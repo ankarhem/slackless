@@ -111,9 +111,18 @@ impl App {
             actions: Vec::new(),
         });
         self.os.notify(title, body);
-        let bounce = self.preferences.read(cx).settings().bounce_dock;
-        if bounce && is_direct_or_mention && !self.window_active {
-            self.os.request_attention(false);
+        let (bounce, bounce_once, allowed_now) = {
+            let settings = self.preferences.read(cx).settings();
+            (
+                settings.bounce_dock,
+                settings.bounce_dock_once,
+                settings.notifications_allowed_now(),
+            )
+        };
+        let bounce_suppressed = !breakthrough
+            && (self.self_state.paused() || self.self_state.focused() || !allowed_now);
+        if bounce && !bounce_suppressed {
+            self.os.request_attention(!bounce_once);
         }
         self.play_notification_sound_with_breakthrough(
             is_direct_or_mention,

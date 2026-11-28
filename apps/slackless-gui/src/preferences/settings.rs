@@ -353,8 +353,11 @@ pub struct Settings {
     pub show_dock_badge: bool,
     /// Show a badge dot on any unread message, not only DMs & mentions (`F-SHELL-178`).
     pub badge_on_unreads: bool,
-    /// Bounce the dock icon on mentions & DMs while window is inactive (`F-SHELL-175`).
+    /// Bounce the macOS Dock icon when receiving a notification (`mac_ssb_bounce`, `F-SHELL-175`).
     pub bounce_dock: bool,
+    /// When `bounce_dock` is enabled, bounce only once (`InformationalRequest` / `"once"`) instead
+    /// of bouncing continuously until activated (`CriticalRequest` / `"indefinite"`).
+    pub bounce_dock_once: bool,
     pub schedule_enabled: bool,
     pub schedule_days: usize,
     /// Per-weekday flags (`Sun..Sat`, index 0 = Sunday) used when `schedule_days == 2` ("Custom") (`F-SHELL-034`, `F-SHELL-035`).
@@ -575,6 +578,7 @@ impl Default for Settings {
             show_dock_badge: true,
             badge_on_unreads: false,
             bounce_dock: true,
+            bounce_dock_once: false,
             schedule_enabled: true,
             schedule_days: 1,
             schedule_custom_days: [false, true, true, true, true, true, false],
@@ -847,6 +851,38 @@ impl Settings {
             0 => "everything",
             2 => "nothing",
             _ => "mentions_dms",
+        }
+    }
+
+    /// Slack's `mac_ssb_bounce` wire value (`""` = off, `"once"` = bounce once,
+    /// `"indefinite"` = bounce continuously until activated).
+    pub fn mac_ssb_bounce_wire(&self) -> &'static str {
+        if !self.bounce_dock {
+            ""
+        } else if self.bounce_dock_once {
+            "once"
+        } else {
+            "indefinite"
+        }
+    }
+
+    /// Apply a Slack `mac_ssb_bounce` preference string (`""`, `"once"`, `"indefinite"`, or
+    /// legacy boolean strings) to [`Self::bounce_dock`] and [`Self::bounce_dock_once`].
+    #[allow(dead_code)]
+    pub fn apply_mac_ssb_bounce(&mut self, raw: &str) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "none" | "off" => {
+                self.bounce_dock = false;
+                self.bounce_dock_once = false;
+            }
+            "once" => {
+                self.bounce_dock = true;
+                self.bounce_dock_once = true;
+            }
+            _ => {
+                self.bounce_dock = true;
+                self.bounce_dock_once = false;
+            }
         }
     }
 

@@ -396,6 +396,9 @@ impl AttentionRequester for MacPlatform {
     fn request_attention(&self, critical: bool) {
         run_on_main(move |mtm| {
             let app = NSApplication::sharedApplication(mtm);
+            if app.isActive() {
+                return;
+            }
             let kind = if critical {
                 NSRequestUserAttentionType::CriticalRequest
             } else {

@@ -45,7 +45,7 @@ impl App {
     /// A huddle event from the core of the workspace in slot `from`. Session events count only
     /// from the workspace running the huddle (any workspace's starts one while none runs);
     /// room updates, invites and links come from every workspace.
-    pub(super) fn on_huddle_core_event(
+    pub(in crate::app) fn on_huddle_core_event(
         &mut self,
         from: usize,
         event: &HuddleEvent,

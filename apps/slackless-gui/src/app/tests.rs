@@ -3788,3 +3788,184 @@ fn deep_link_hardening_multi_workspace_threads_files_and_unsigned_workspace(
     cx.run_until_parked();
     drop(root);
 }
+
+#[gpui::test]
+fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingPlatform {
+        attention: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl slackless_platform::Notifier for RecordingPlatform {
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+    impl slackless_platform::BadgeSetter for RecordingPlatform {
+        fn set_badge(&self, _label: Option<&str>) {}
+    }
+    impl slackless_platform::IconSetter for RecordingPlatform {
+        fn set_icon(&self, _png: &[u8]) {}
+    }
+    impl slackless_platform::AboutPanel for RecordingPlatform {
+        fn show_about(&self) {}
+    }
+    impl slackless_platform::FullScreenItem for RecordingPlatform {
+        fn drop_system_full_screen_item(&self) {}
+    }
+    impl slackless_platform::SoundPlayer for RecordingPlatform {
+        fn play_sound(&self, _data: &[u8]) {}
+    }
+    impl slackless_platform::StatusBarItem for RecordingPlatform {
+        fn update_status_bar(
+            &self,
+            _icon_png: Option<&[u8]>,
+            _state: &slackless_platform::StatusBarState,
+        ) {
+        }
+        fn take_status_bar_action(&self) -> Option<slackless_platform::StatusBarAction> {
+            None
+        }
+    }
+    impl slackless_platform::AttentionRequester for RecordingPlatform {
+        fn request_attention(&self, critical: bool) {
+            self.attention.lock().unwrap().push(critical);
+        }
+    }
+    impl slackless_platform::SpellChecker for RecordingPlatform {
+        fn check_spelling(
+            &self,
+            _text: &str,
+            _language: Option<&str>,
+        ) -> Vec<slackless_platform::Misspelling> {
+            Vec::new()
+        }
+        fn spelling_guesses(&self, _word: &str, _language: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+        fn learn_word(&self, _word: &str) {}
+    }
+
+    let mut fx = fixtures::load();
+    let dm = fx.dms[0].id.clone();
+    let eng = ChannelId::from("C0ENG");
+    let general = ChannelId::from("C0GENERAL");
+    let design = ChannelId::from("C0DESIGN");
+    let me = fx.self_user.clone();
+    let peer = fx
+        .people()
+        .find(|u| u.id != me && !u.is_bot)
+        .expect("peer user")
+        .id
+        .clone();
+    fx.notify_levels
+        .insert(eng.clone(), NotifyLevel::Everything);
+
+    let attention = Arc::new(Mutex::new(Vec::new()));
+    let (root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.os = Rc::new(RecordingPlatform {
+                attention: attention.clone(),
+            });
+            app.window_active = false;
+            // Park on #design so #engineering, #general, and DMs are off-screen.
+            app.select(design.clone(), cx);
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.desktop_notifications = true;
+                s.schedule_enabled = false;
+                s.bounce_dock = true;
+                s.bounce_dock_once = false;
+                s.notify_huddle_invites = true;
+                s.follow_all_threads_channels = vec![general.as_str().to_owned()];
+                prefs.load_settings(s, window, cx);
+            });
+
+            let mk_msg = |ts: &str, text: &str| Message {
+                ts: Ts::from(ts),
+                user: Some(peer.clone()),
+                text: text.to_owned(),
+                ..Default::default()
+            };
+
+            // 1. Default (continuous / indefinite): DM bounces with critical = true.
+            app.message_posted(&dm, &mk_msg("1760000100.000001", "hey there"), window, cx);
+            assert_eq!(*attention.lock().unwrap(), vec![true]);
+
+            // 2. Duplicate message tag within 60s does not double-bounce.
+            app.message_posted(&dm, &mk_msg("1760000100.000001", "hey there"), window, cx);
+            assert_eq!(*attention.lock().unwrap(), vec![true]);
+
+            // 3. Regular channel message in an "All new messages" channel bounces too (not only DMs/mentions).
+            app.message_posted(
+                &eng,
+                &mk_msg("1760000100.000002", "plain channel update"),
+                window,
+                cx,
+            );
+            assert_eq!(*attention.lock().unwrap(), vec![true, true]);
+
+            // 4. Thread reply in a followed-threads channel bounces too.
+            let mut reply = mk_msg("1760000100.000003", "following up on thread");
+            reply.thread_ts = Some(Ts::from("1760000000.000001"));
+            app.message_posted(&general, &reply, window, cx);
+            assert_eq!(*attention.lock().unwrap(), vec![true, true, true]);
+
+            // 5. Incoming huddle invite bounces.
+            app.on_huddle_core_event(
+                0,
+                &slackless_core::HuddleEvent::Invite {
+                    channel: dm.clone(),
+                    inviter: peer.clone(),
+                    call_id: "R0BOUNCE".to_owned(),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(*attention.lock().unwrap(), vec![true, true, true, true]);
+
+            // 6. "Only bounce it once" switches to InformationalRequest (critical = false).
+            attention.lock().unwrap().clear();
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.bounce_dock_once = true;
+                prefs.load_settings(s, window, cx);
+            });
+            app.message_posted(&dm, &mk_msg("1760000100.000004", "single hop"), window, cx);
+            assert_eq!(*attention.lock().unwrap(), vec![false]);
+
+            // 7. Unchecking "Bounce Slack's icon..." disables dock bounce completely.
+            attention.lock().unwrap().clear();
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.bounce_dock = false;
+                prefs.load_settings(s, window, cx);
+            });
+            app.message_posted(&dm, &mk_msg("1760000100.000005", "silent dock"), window, cx);
+            assert!(attention.lock().unwrap().is_empty());
+
+            // 8. DND/Focus suppresses bounce unless a breakthrough notification fires.
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.bounce_dock = true;
+                s.bounce_dock_once = false;
+                s.urgent_dm_override = true;
+                prefs.load_settings(s, window, cx);
+            });
+            app.self_state.paused_until = Some(i64::MAX);
+            app.system_notification("reminder:1", "Reminder", "Check PR", cx);
+            assert!(attention.lock().unwrap().is_empty());
+
+            // Urgent DM breaks through DND and bounces continuously.
+            app.message_posted(
+                &dm,
+                &mk_msg("1760000100.000006", "[URGENT] prod outage"),
+                window,
+                cx,
+            );
+            assert_eq!(*attention.lock().unwrap(), vec![true]);
+        });
+    });
+    cx.run_until_parked();
+    drop(root);
+}

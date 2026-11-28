@@ -338,8 +338,10 @@ impl App {
                 if prev.badge_on_unreads != settings.badge_on_unreads {
                     sync_pref("mac_ssb_bullet", settings.badge_on_unreads.to_string());
                 }
-                if prev.bounce_dock != settings.bounce_dock {
-                    sync_pref("mac_ssb_bounce", settings.bounce_dock.to_string());
+                if prev.bounce_dock != settings.bounce_dock
+                    || prev.bounce_dock_once != settings.bounce_dock_once
+                {
+                    sync_pref("mac_ssb_bounce", settings.mac_ssb_bounce_wire().to_owned());
                 }
                 if prev.schedule_enabled != settings.schedule_enabled {
                     sync_pref("dnd_enabled", settings.schedule_enabled.to_string());

@@ -158,10 +158,18 @@ impl Preferences {
         );
         let bounce_dock = self.checkbox(
             "notify-bounce-dock",
-            "Bounce the dock icon for mentions & direct messages",
+            "Bounce Slack's icon when receiving a notification",
             |s| &mut s.bounce_dock,
             cx,
         );
+        let bounce_dock_once = self.settings.bounce_dock.then(|| {
+            div().pl_6().child(self.checkbox(
+                "notify-bounce-dock-once",
+                "Only bounce it once",
+                |s| &mut s.bounce_dock_once,
+                cx,
+            ))
+        });
         let vip_box = text_input_box_for(&self.vip_input, true, false, m, cx)
             .w_full()
             .max_w(px(420.));
@@ -247,7 +255,8 @@ impl Preferences {
                     .child(mute)
                     .child(dock_badge)
                     .child(badge_unreads)
-                    .child(bounce_dock),
+                    .child(bounce_dock)
+                    .children(bounce_dock_once),
                 cx,
             ))
     }

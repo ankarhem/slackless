@@ -623,3 +623,39 @@ fn set_display_prefs_filters_keywords_by_char_count_and_navigation_dedups_corrup
         });
     });
 }
+
+#[test]
+fn dock_bounce_settings_default_wire_and_parse_match_slack() {
+    let mut s = Settings::default();
+    assert!(s.bounce_dock);
+    assert!(!s.bounce_dock_once);
+    assert_eq!(s.mac_ssb_bounce_wire(), "indefinite");
+
+    // Partial JSON written before `bounce_dock_once` existed defaults to continuous bounce.
+    let legacy: Settings = serde_json::from_str(r#"{"bounce_dock":true}"#).unwrap();
+    assert!(legacy.bounce_dock);
+    assert!(!legacy.bounce_dock_once);
+    assert_eq!(legacy.mac_ssb_bounce_wire(), "indefinite");
+
+    s.bounce_dock_once = true;
+    assert_eq!(s.mac_ssb_bounce_wire(), "once");
+
+    s.bounce_dock = false;
+    assert_eq!(s.mac_ssb_bounce_wire(), "");
+
+    for (raw, expect_bounce, expect_once, expect_wire) in [
+        ("", false, false, ""),
+        ("false", false, false, ""),
+        ("none", false, false, ""),
+        ("once", true, true, "once"),
+        ("ONCE", true, true, "once"),
+        ("indefinite", true, false, "indefinite"),
+        ("continuous", true, false, "indefinite"),
+        ("true", true, false, "indefinite"),
+    ] {
+        s.apply_mac_ssb_bounce(raw);
+        assert_eq!(s.bounce_dock, expect_bounce, "raw={raw:?}");
+        assert_eq!(s.bounce_dock_once, expect_once, "raw={raw:?}");
+        assert_eq!(s.mac_ssb_bounce_wire(), expect_wire, "raw={raw:?}");
+    }
+}
