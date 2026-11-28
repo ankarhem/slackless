@@ -332,6 +332,7 @@ pub struct LaterView {
     filter: LaterFilter,
     creating_todo: bool,
     todo_input: Option<Entity<TextareaState>>,
+    todo_seq: u32,
     items: Vec<LaterItem>,
     /// Workspaces already seeded from fixtures.
     seeded: HashSet<usize>,
@@ -347,6 +348,7 @@ impl LaterView {
             filter: LaterFilter::All,
             creating_todo: false,
             todo_input: None,
+            todo_seq: 0,
             items: Vec::new(),
             seeded: HashSet::new(),
         })
@@ -358,7 +360,8 @@ impl LaterView {
         if trimmed.is_empty() {
             return;
         }
-        let ts = Ts::from(format!("{}.{:06}", now_secs(), self.items.len()));
+        self.todo_seq = self.todo_seq.wrapping_add(1);
+        let ts = Ts::from(format!("{}.{:06}", now_secs(), self.todo_seq));
         self.items.insert(
             0,
             LaterItem {
@@ -375,6 +378,9 @@ impl LaterView {
             },
         );
         self.tab = LaterState::InProgress;
+        if self.filter == LaterFilter::Saved {
+            self.filter = LaterFilter::All;
+        }
         cx.emit(LaterEvent::Changed);
         cx.notify();
     }
@@ -382,6 +388,9 @@ impl LaterView {
     /// Toggle whether item `key` lives in To-dos or Saved (`F-CORE-165`).
     fn toggle_todo(&mut self, key: &LaterKey, cx: &mut Context<Self>) {
         if let Some(item) = self.item_mut(key) {
+            if item.is_personal_todo() {
+                return;
+            }
             item.is_todo = !item.is_todo;
             cx.emit(LaterEvent::Changed);
             cx.notify();
@@ -391,13 +400,14 @@ impl LaterView {
     pub fn set_workspace(&mut self, workspace: usize, cx: &mut Context<Self>) {
         if self.workspace != workspace {
             self.workspace = workspace;
+            self.creating_todo = false;
             cx.emit(LaterEvent::Changed);
             cx.notify();
         }
     }
 
     /// Replace `workspace`'s saved list with live items fetched from Slack (`saved.list`),
-    /// keeping `fired` flags for reminders that already triggered in this session.
+    /// keeping `fired` flags only for reminders whose `due` timestamp did not move forward.
     pub fn replace_live(
         &mut self,
         workspace: usize,
@@ -405,11 +415,11 @@ impl LaterView {
         cx: &mut Context<Self>,
     ) {
         let now = now_secs();
-        let already_fired: HashSet<(ChannelId, Ts)> = self
+        let already_fired: std::collections::HashMap<(ChannelId, Ts), Option<u64>> = self
             .items
             .iter()
             .filter(|item| item.workspace == workspace && item.fired)
-            .map(|item| (item.channel.clone(), item.ts.clone()))
+            .map(|item| ((item.channel.clone(), item.ts.clone()), item.due))
             .collect();
         let moved_to_todos: HashSet<(ChannelId, Ts)> = self
             .items
@@ -420,7 +430,10 @@ impl LaterView {
         for item in &mut incoming {
             item.workspace = workspace;
             let key = (item.channel.clone(), item.ts.clone());
-            if already_fired.contains(&key) || item.due.is_some_and(|due| due <= now) {
+            let same_fired_due = already_fired
+                .get(&key)
+                .is_some_and(|prev_due| *prev_due == item.due);
+            if same_fired_due || item.due.is_some_and(|due| due <= now) {
                 item.fired = true;
             }
             if moved_to_todos.contains(&key) {
@@ -532,7 +545,7 @@ impl LaterView {
     pub fn saved_in(&self, workspace: usize) -> Vec<(ChannelId, Ts)> {
         self.items
             .iter()
-            .filter(|item| item.workspace == workspace)
+            .filter(|item| item.workspace == workspace && !item.is_personal_todo())
             .map(|item| (item.channel.clone(), item.ts.clone()))
             .collect()
     }
@@ -638,18 +651,25 @@ impl LaterView {
 
     fn clear_completed(&mut self, cx: &mut Context<Self>) {
         let ws = self.workspace;
-        let removed: Vec<(ChannelId, Ts)> = self
-            .items
-            .iter()
-            .filter(|item| item.workspace == ws && item.state == LaterState::Completed)
-            .map(|item| (item.channel.clone(), item.ts.clone()))
-            .collect();
-        if removed.is_empty() {
+        let mut removed_any = false;
+        let mut removed_remote = false;
+        self.items.retain(|item| {
+            if item.workspace == ws && item.state == LaterState::Completed {
+                removed_any = true;
+                if !item.is_personal_todo() {
+                    removed_remote = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_any {
             return;
         }
-        self.items
-            .retain(|item| !(item.workspace == ws && item.state == LaterState::Completed));
-        cx.emit(LaterEvent::ClearCompleted { workspace: ws });
+        if removed_remote {
+            cx.emit(LaterEvent::ClearCompleted { workspace: ws });
+        }
         cx.emit(LaterEvent::Changed);
         cx.notify();
     }
@@ -680,7 +700,7 @@ impl LaterView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.weak_entity();
-        let id = SharedString::from(format!("later-remind-{}", key.ts.as_str()));
+        let id = SharedString::from(format!("later-remind-{}-{}", key.channel, key.ts.as_str()));
         Button::new(id)
             .ghost()
             .with_size(Size::Small)
@@ -1279,7 +1299,36 @@ mod tests {
         let due_again = view.update(cx, |v, cx| v.take_due(1_500, cx));
         assert!(due_again.is_empty());
 
-        // `replace_live` preserves `fired` for ts1 while replacing workspace 0 items.
+        // `replace_live` preserves `fired` when `due` is unchanged, and resets `fired` when
+        // rescheduled to a new future timestamp so `take_due` fires at the new due time.
+        view.update(cx, |v, cx| {
+            v.replace_live(
+                0,
+                vec![LaterItem {
+                    workspace: 0,
+                    channel: ch.clone(),
+                    ts: ts1.clone(),
+                    label: "# general".into(),
+                    author: "Ada".into(),
+                    text: "Ship it".into(),
+                    state: LaterState::InProgress,
+                    due: Some(1_000),
+                    fired: false,
+                    is_todo: false,
+                }],
+                cx,
+            );
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.in_progress_count(), 1);
+            assert_eq!(v.saved_in(1).len(), 1);
+            let item = v
+                .items
+                .iter()
+                .find(|i| i.workspace == 0 && i.ts == ts1)
+                .unwrap();
+            assert!(item.fired, "unchanged due timestamp keeps fired=true");
+        });
         view.update(cx, |v, cx| {
             v.replace_live(
                 0,
@@ -1299,14 +1348,15 @@ mod tests {
             );
         });
         view.read_with(cx, |v, _| {
-            assert_eq!(v.in_progress_count(), 1);
-            assert_eq!(v.saved_in(1).len(), 1);
             let item = v
                 .items
                 .iter()
                 .find(|i| i.workspace == 0 && i.ts == ts1)
                 .unwrap();
-            assert!(item.fired);
+            assert!(
+                !item.fired,
+                "rescheduling a previously fired reminder to a future due must re-arm it"
+            );
         });
 
         // Unsaving removes the item from workspace 0 only.
@@ -1441,5 +1491,88 @@ mod tests {
             * 86_400
             + 16 * 3_600) as u64;
         assert_eq!(Remind::Tomorrow.at(base_utc), expected_tomorrow_pdt);
+    }
+
+    #[gpui::test]
+    fn later_personal_todos_unique_ids_filter_switch_and_clear_completed_rules(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(LaterView::new);
+        let clear_events = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let clear_in = clear_events.clone();
+        let _rec = cx.new(|cx| {
+            struct Rec {
+                _sub: gpui::Subscription,
+            }
+            Rec {
+                _sub: cx.subscribe(&view, move |_, _, ev: &LaterEvent, _| {
+                    if matches!(ev, LaterEvent::ClearCompleted { .. }) {
+                        *clear_in.borrow_mut() += 1;
+                    }
+                }),
+            }
+        });
+
+        view.update(cx, |v, cx| {
+            v.filter = LaterFilter::Saved;
+            v.add_todo("First todo".into(), cx);
+            // Adding a to-do while filtered to Saved switches filter so it's visible.
+            assert!(v.filter == LaterFilter::All);
+            assert!(
+                v.saved_in(0).is_empty(),
+                "personal TODOs must never leak into saved_in()"
+            );
+
+            // Personal TODO cannot be toggled into Saved.
+            let key1 = v.items[0].key();
+            v.toggle_todo(&key1, cx);
+            assert!(v.items[0].is_todo);
+
+            // Rapid delete + add within the same second yields distinct `ts` keys.
+            let ts1 = v.items[0].ts.clone();
+            v.remove(&key1, cx);
+            v.add_todo("Second todo".into(), cx);
+            assert_ne!(v.items[0].ts, ts1);
+
+            // Clearing a completed personal-only to-do does NOT emit ClearCompleted to Slack.
+            let key2 = v.items[0].key();
+            v.set_state(&key2, LaterState::Completed, cx);
+            v.clear_completed(cx);
+            assert!(v.items.is_empty());
+        });
+        assert_eq!(
+            *clear_events.borrow(),
+            0,
+            "personal-only clear_completed must not call remote saved.clearCompleted"
+        );
+
+        // Clearing a completed saved message DOES emit ClearCompleted.
+        view.update(cx, |v, cx| {
+            v.save(
+                SaveRequest {
+                    channel: ChannelId::from("C1"),
+                    ts: Ts::from("1700.1"),
+                    author: "Ada".into(),
+                    text: "Saved msg".into(),
+                    saved: true,
+                    due: None,
+                },
+                0,
+                "# general".into(),
+                cx,
+            );
+            let k = v.items[0].key();
+            v.set_state(&k, LaterState::Completed, cx);
+            v.clear_completed(cx);
+            assert!(v.items.is_empty());
+        });
+        assert_eq!(*clear_events.borrow(), 1);
+
+        // Switching workspace closes `creating_todo`.
+        view.update(cx, |v, cx| {
+            v.creating_todo = true;
+            v.set_workspace(1, cx);
+            assert!(!v.creating_todo);
+        });
     }
 }

@@ -18,9 +18,9 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, ClipboardItem, Div, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    App, AppContext as _, ClipboardItem, Div, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{ChannelId, ConversationKind};
 
@@ -93,6 +93,21 @@ impl Bookmark {
     }
 }
 
+/// Validate and normalize a user-supplied bookmark URL: rejects empty strings, embedded
+/// newlines, and non-`http(s)://` schemes (e.g. `javascript:`, `file:`).
+pub(crate) fn sanitize_bookmark_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 /// The fixture bookmarks of `channel`: channels get a runbook, a roadmap doc and a shared
 /// folder named after the channel; DMs get a single shared doc. Sample workspace only.
 pub fn fixture(fixtures: &Fixtures, channel: &ChannelId) -> Vec<Bookmark> {
@@ -112,7 +127,7 @@ pub fn fixture(fixtures: &Fixtures, channel: &ChannelId) -> Vec<Bookmark> {
         ConversationKind::PublicChannel | ConversationKind::PrivateChannel => vec![
             bookmark(format!("{name} runbook"), "runbook", BookmarkKind::Link),
             bookmark("Roadmap".to_owned(), "roadmap", BookmarkKind::Doc),
-            bookmark("Shared files".to_owned(), "files", BookmarkKind::Folder),
+            Bookmark::folder("Shared files".to_owned(), format!("fixture-folder-{name}")),
         ],
         ConversationKind::Im | ConversationKind::Mpim => {
             vec![bookmark("1:1 notes".to_owned(), "notes", BookmarkKind::Doc)]
@@ -201,7 +216,11 @@ pub fn bar(
             .child(bookmark.title);
         match bookmark.target {
             Target::Url(url) => chip
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                .on_click(move |_, _, cx| {
+                    if let Some(safe) = sanitize_bookmark_url(&url) {
+                        cx.open_url(&safe);
+                    }
+                })
                 .into_any_element(),
             Target::Folder(folder) => {
                 let on_folder = clicks.folder.clone();
@@ -306,6 +325,7 @@ pub fn open_add_dialog(
             .placeholder("https://…")
             .auto_grow(1, 1)
     });
+    link.read(cx).focus_handle(cx).focus(window, cx);
     let title = cx.new(|cx| {
         TextareaState::new(window, cx)
             .placeholder("Title")
@@ -336,10 +356,10 @@ pub fn open_add_dialog(
                                 cx,
                             )
                             .on_click(move |_, window, cx| {
-                                let url = link.read(cx).value().trim().to_string();
-                                if url.is_empty() {
+                                let Some(url) = sanitize_bookmark_url(&link.read(cx).value())
+                                else {
                                     return;
-                                }
+                                };
                                 let title = title.read(cx).value().trim().to_string();
                                 let title = if title.is_empty() { url.clone() } else { title };
                                 on_add(title, url, cx);
@@ -349,4 +369,92 @@ pub fn open_add_dialog(
                 ),
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::{self, Context, Render, TestAppContext};
+
+    #[test]
+    fn sanitize_bookmark_url_allows_http_https_and_rejects_unsafe_schemes_or_newlines() {
+        assert_eq!(
+            sanitize_bookmark_url("  https://example.com/docs  ").as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(
+            sanitize_bookmark_url("http://internal.local:8080/runbook").as_deref(),
+            Some("http://internal.local:8080/runbook")
+        );
+        assert_eq!(sanitize_bookmark_url(""), None);
+        assert_eq!(sanitize_bookmark_url("   "), None);
+        assert_eq!(sanitize_bookmark_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_bookmark_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_bookmark_url("https://example.com/\nfoo"), None);
+    }
+
+    #[test]
+    fn fixture_bookmarks_cover_channels_dms_non_sample_and_folder_target() {
+        let mut fx = crate::fixtures::load();
+        let ch = fx.channels[0].id.clone();
+        let dm = fx.dms[0].id.clone();
+
+        let ch_marks = fixture(&fx, &ch);
+        assert_eq!(ch_marks.len(), 3);
+        assert!(matches!(ch_marks[2].target, Target::Folder(_)));
+
+        let dm_marks = fixture(&fx, &dm);
+        assert_eq!(dm_marks.len(), 1);
+        assert_eq!(dm_marks[0].title, "1:1 notes");
+
+        assert!(fixture(&fx, &ChannelId::from("C_UNKNOWN")).is_empty());
+
+        fx.sample = false;
+        assert!(fixture(&fx, &ch).is_empty());
+    }
+
+    #[gpui::test]
+    fn bookmark_bar_renders_pin_counts_links_folders_and_workflows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        struct Host {
+            pin_count: Option<usize>,
+            pins_open: bool,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let clicks = BarClicks {
+                    pins: Rc::new(|_, _| {}),
+                    folder: Rc::new(|_, _, _| {}),
+                    workflow_run: Rc::new(|_, _, _| {}),
+                    workflow_details: Rc::new(|_, _, _| {}),
+                    add: Rc::new(|_, _| {}),
+                };
+                let marks = vec![
+                    Bookmark::link("Runbook".into(), "https://example.com/runbook".into()),
+                    Bookmark::folder("Docs".into(), "Bk01".into()),
+                    Bookmark::workflow(
+                        "Deploy".into(),
+                        "https://slack.com/shortcuts/Ft01ABC/hash".into(),
+                    ),
+                ];
+                bar(marks, self.pin_count, self.pins_open, clicks, cx)
+            }
+        }
+        let (view, vcx) = cx.add_window_view(|_, _| Host {
+            pin_count: None,
+            pins_open: false,
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |h, cx| {
+                h.pin_count = Some(3);
+                h.pins_open = true;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+    }
 }

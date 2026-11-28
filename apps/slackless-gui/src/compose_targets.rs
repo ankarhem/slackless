@@ -61,6 +61,13 @@ pub(crate) fn suggestions(fixtures: &Fixtures, picked: &[Picked], query: &str) -
     if !picked.is_empty() && !people_only {
         return Vec::new();
     }
+    // A self-DM cannot be combined with other users into a group DM.
+    if picked
+        .iter()
+        .any(|p| matches!(&p.recipient, Recipient::User(u) if u == &fixtures.self_user))
+    {
+        return Vec::new();
+    }
     if people_only && picked.len() >= MAX_GROUP_USERS {
         return Vec::new();
     }
@@ -87,6 +94,13 @@ pub(crate) fn suggestions(fixtures: &Fixtures, picked: &[Picked], query: &str) -
             .channels
             .iter()
             .chain(&fixtures.dms)
+            .filter(|c| !c.is_archived)
+            .filter(|c| {
+                !(c.kind() == ConversationKind::Im
+                    && c.user
+                        .as_ref()
+                        .is_some_and(|u| fixtures.user(u).is_some_and(|user| user.deleted)))
+            })
             .cloned()
             .collect();
         conversations
@@ -94,6 +108,7 @@ pub(crate) fn suggestions(fixtures: &Fixtures, picked: &[Picked], query: &str) -
         let with_dm: HashSet<UserId> = fixtures
             .dms
             .iter()
+            .filter(|dm| !dm.is_archived)
             .filter_map(|dm| dm.user.clone())
             .collect();
         conversations
@@ -154,11 +169,31 @@ pub(crate) fn suggestions(fixtures: &Fixtures, picked: &[Picked], query: &str) -
             )
             .collect()
     };
+    let needle = query.trim().trim_start_matches(['#', '@']).to_lowercase();
     let key = |label: &str| label.trim_start_matches("# ").to_lowercase();
+    let matches_query = |s: &Suggestion| -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if key(&s.label).contains(&needle) {
+            return true;
+        }
+        if let Recipient::User(uid) = &s.recipient
+            && let Some(user) = fixtures.user(uid)
+        {
+            return user.name.to_lowercase().contains(&needle)
+                || user
+                    .profile
+                    .email
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(&needle));
+        }
+        false
+    };
     let (mut prefix, mut rest): (Vec<_>, Vec<_>) = all
         .into_iter()
-        .filter(|suggestion| key(&suggestion.label).contains(query))
-        .partition(|suggestion| key(&suggestion.label).starts_with(query));
+        .filter(matches_query)
+        .partition(|suggestion| key(&suggestion.label).starts_with(&needle));
     prefix.append(&mut rest);
     prefix.truncate(MAX_ROWS);
     prefix
@@ -259,10 +294,9 @@ impl NewMessageView {
     pub(super) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query.clone();
         let fixtures = self.fixtures.clone();
-        let Some(suggestion) = suggestions(&fixtures, &self.picked, &query)
-            .into_iter()
-            .nth(self.selected)
-        else {
+        let list = suggestions(&fixtures, &self.picked, &query);
+        let idx = self.selected.min(list.len().saturating_sub(1));
+        let Some(suggestion) = list.into_iter().nth(idx) else {
             return;
         };
         let label = suggestion.label.trim_start_matches("# ").to_owned();
@@ -342,9 +376,19 @@ impl NewMessageView {
         }
     }
 
-    pub(super) fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only intercept Backspace / Up / Down while the To: field itself is focused, so the
+        // message composer's own Backspace and cursor/menu navigation are never hijacked.
+        if !self.to.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
         if event.keystroke.key.as_str() == "backspace"
-            && self.query.is_empty()
+            && self.to.read(cx).value().is_empty()
             && !self.picked.is_empty()
         {
             self.picked.pop();
@@ -362,5 +406,132 @@ impl NewMessageView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::types::{Profile, User};
+
+    #[test]
+    fn suggestions_filter_archived_deleted_self_dm_and_match_prefix_handle_and_email() {
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.dms.clear();
+        let me = UserId::from("U_ME");
+        let alice = UserId::from("U_ALICE");
+        let bob = UserId::from("U_BOB");
+        let gone = UserId::from("U_GONE");
+        fx.self_user = me.clone();
+        fx.users_mut().clear();
+        fx.users_mut().extend([
+            User {
+                id: me.clone(),
+                name: "me".into(),
+                real_name: Some("Me Self".into()),
+                ..Default::default()
+            },
+            User {
+                id: alice.clone(),
+                name: "alice_handle".into(),
+                profile: Profile {
+                    display_name: Some("Alice Ada".into()),
+                    email: Some("alice@acme.test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: bob.clone(),
+                name: "bob".into(),
+                profile: Profile {
+                    display_name: Some("Bob Builder".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: gone.clone(),
+                name: "gone".into(),
+                deleted: true,
+                ..Default::default()
+            },
+        ]);
+        fx.channels.extend([
+            Conversation {
+                id: ChannelId::from("C_ENG"),
+                name: Some("engineering".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_ARCH"),
+                name: Some("archived-eng".into()),
+                is_channel: true,
+                is_archived: true,
+                ..Default::default()
+            },
+        ]);
+        fx.dms.extend([
+            Conversation {
+                id: ChannelId::from("D_GONE"),
+                is_im: true,
+                user: Some(gone.clone()),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D_SELF"),
+                is_im: true,
+                user: Some(me.clone()),
+                ..Default::default()
+            },
+        ]);
+
+        // Archived channels and deleted DM peers are excluded.
+        let all = suggestions(&fx, &[], "");
+        assert!(
+            all.iter()
+                .all(|s| !s.label.contains("archived-eng") && !s.label.contains("gone")),
+            "archived channel and deleted DM peer must be excluded"
+        );
+
+        // `#`, `@`, handle, and email queries all match.
+        let hash = suggestions(&fx, &[], "#eng");
+        assert_eq!(hash.len(), 1);
+        assert!(
+            matches!(hash[0].recipient, Recipient::Conversation(ref c) if c.as_str() == "C_ENG")
+        );
+
+        let at = suggestions(&fx, &[], "@alice_handle");
+        assert_eq!(at.len(), 1);
+        assert!(matches!(at[0].recipient, Recipient::User(ref u) if u == &alice));
+
+        let by_email = suggestions(&fx, &[], "alice@acme.test");
+        assert_eq!(by_email.len(), 1);
+        assert!(matches!(by_email[0].recipient, Recipient::User(ref u) if u == &alice));
+
+        // Picking self-DM yields no further suggestions (cannot mix self into a group DM).
+        let self_picked = vec![Picked {
+            recipient: Recipient::User(me.clone()),
+            label: "Me Self (you)".into(),
+        }];
+        assert!(suggestions(&fx, &self_picked, "").is_empty());
+
+        // Picking a normal user enters people_only mode, excluding self and already-picked users.
+        let alice_picked = vec![Picked {
+            recipient: Recipient::User(alice.clone()),
+            label: "Alice Ada".into(),
+        }];
+        let more = suggestions(&fx, &alice_picked, "");
+        assert_eq!(more.len(), 1);
+        assert!(matches!(more[0].recipient, Recipient::User(ref u) if u == &bob));
+
+        // Picking a channel yields no further suggestions.
+        let ch_picked = vec![Picked {
+            recipient: Recipient::Conversation(ChannelId::from("C_ENG")),
+            label: "engineering".into(),
+        }];
+        assert!(suggestions(&fx, &ch_picked, "").is_empty());
     }
 }

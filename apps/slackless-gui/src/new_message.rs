@@ -83,60 +83,113 @@ impl NewMessageView {
             let composer =
                 Composer::new("Start a new message".into(), fixtures.clone(), window, cx);
             composer.update(cx, |composer, cx| composer.set_scheduling(false, cx));
-            let subscriptions =
-                vec![
-                cx.subscribe_in(
-                    &to,
-                    window,
-                    |this: &mut NewMessageView, to, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change => this.on_query_change(to, cx),
-                        InputEvent::PressEnter { .. } => this.confirm(window, cx),
-                        _ => {}
-                    },
-                ),
-                cx.subscribe_in(
-                    &composer,
-                    window,
-                    |this: &mut NewMessageView, _, event: &ComposerEvent, window, cx| match event {
-                        ComposerEvent::Submit(content) => this.send(content.clone(), window, cx),
-                        ComposerEvent::SubmitWithFiles { content, files } => {
-                            if let [Picked {
-                                recipient: crate::compose_targets::Recipient::Conversation(channel),
-                                ..
-                            }] = this.picked.as_slice()
-                            {
-                                cx.emit(NewMessageEvent::SendWithFiles {
-                                    channel: channel.clone(),
-                                    content: content.clone(),
-                                    files: files.clone(),
-                                });
-                            }
-                        }
-                        ComposerEvent::OpenEmojiPicker(position) => {
-                            cx.emit(NewMessageEvent::PickEmoji(*position));
-                        }
-                        ComposerEvent::OpenGifPicker(position) => {
-                            cx.emit(NewMessageEvent::PickGif(*position));
-                        }
-                        ComposerEvent::SlashCommand(invocation) => {
-                            // /shrug posts right away, like Slack's.
-                            match invocation.command.map(|command| command.kind) {
-                                Some(SlashKind::Shrug) => {
-                                    let text = crate::composer::format_shrug(&invocation.args);
-                                    this.send(MessageContent::plain(text), window, cx);
+            let subscriptions = vec![
+                    cx.subscribe_in(
+                        &to,
+                        window,
+                        |this: &mut NewMessageView, to, event: &InputEvent, window, cx| match event
+                        {
+                            InputEvent::Change => this.on_query_change(to, cx),
+                            InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                            _ => {}
+                        },
+                    ),
+                    cx.subscribe_in(
+                        &composer,
+                        window,
+                        |this: &mut NewMessageView, _, event: &ComposerEvent, window, cx| {
+                            match event {
+                                ComposerEvent::Submit(content) => {
+                                    this.send(content.clone(), window, cx)
                                 }
-                                _ => cx.emit(NewMessageEvent::SlashCommand(invocation.clone())),
+                                ComposerEvent::SubmitWithFiles { content, files } => {
+                                    match this.picked.as_slice() {
+                                        [
+                                            Picked {
+                                                recipient:
+                                                    crate::compose_targets::Recipient::Conversation(
+                                                        channel,
+                                                    ),
+                                                ..
+                                            },
+                                        ] => {
+                                            cx.emit(NewMessageEvent::SendWithFiles {
+                                                channel: channel.clone(),
+                                                content: content.clone(),
+                                                files: files.clone(),
+                                            });
+                                        }
+                                        [
+                                            Picked {
+                                                recipient:
+                                                    crate::compose_targets::Recipient::User(user),
+                                                ..
+                                            },
+                                        ] => {
+                                            if let Some(dm_id) = this
+                                        .fixtures
+                                        .dms
+                                        .iter()
+                                        .find(|dm| {
+                                            dm.kind() == slackless_core::types::ConversationKind::Im
+                                                && dm.user.as_ref() == Some(user)
+                                        })
+                                        .map(|dm| dm.id.clone())
+                                    {
+                                        cx.emit(NewMessageEvent::SendWithFiles {
+                                            channel: dm_id,
+                                            content: content.clone(),
+                                            files: files.clone(),
+                                        });
+                                    } else if let Some(msg) = content {
+                                        this.send(msg.clone(), window, cx);
+                                    }
+                                        }
+                                        [] => {
+                                            if let Some(msg) = content {
+                                                this.composer.update(cx, |composer, cx| {
+                                                    composer.load_draft(&msg.text, cx);
+                                                });
+                                            }
+                                            this.to.read(cx).focus_handle(cx).focus(window, cx);
+                                            cx.notify();
+                                        }
+                                        _ => {
+                                            if let Some(msg) = content {
+                                                this.send(msg.clone(), window, cx);
+                                            }
+                                        }
+                                    }
+                                }
+                                ComposerEvent::OpenEmojiPicker(position) => {
+                                    cx.emit(NewMessageEvent::PickEmoji(*position));
+                                }
+                                ComposerEvent::OpenGifPicker(position) => {
+                                    cx.emit(NewMessageEvent::PickGif(*position));
+                                }
+                                ComposerEvent::SlashCommand(invocation) => {
+                                    // /shrug posts right away, like Slack's.
+                                    match invocation.command.map(|command| command.kind) {
+                                        Some(SlashKind::Shrug) => {
+                                            let text =
+                                                crate::composer::format_shrug(&invocation.args);
+                                            this.send(MessageContent::plain(text), window, cx);
+                                        }
+                                        _ => cx.emit(NewMessageEvent::SlashCommand(
+                                            invocation.clone(),
+                                        )),
+                                    }
+                                }
+                                // Scheduling is turned off here, and a new message has nothing to edit.
+                                ComposerEvent::Schedule { .. }
+                                | ComposerEvent::ScheduleCustom(_)
+                                | ComposerEvent::EditLast
+                                | ComposerEvent::Typing
+                                | ComposerEvent::Cancel => {}
                             }
-                        }
-                        // Scheduling is turned off here, and a new message has nothing to edit.
-                        ComposerEvent::Schedule { .. }
-                        | ComposerEvent::ScheduleCustom(_)
-                        | ComposerEvent::EditLast
-                        | ComposerEvent::Typing
-                        | ComposerEvent::Cancel => {}
-                    },
-                ),
-            ];
+                        },
+                    ),
+                ];
             NewMessageView {
                 fixtures,
                 to,
@@ -167,6 +220,8 @@ impl NewMessageView {
     /// Live refresh: match the query against the conversations and people in `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures.clone();
+        let count = suggestions(&self.fixtures, &self.picked, &self.query).len();
+        self.selected = self.selected.min(count.saturating_sub(1));
         self.composer
             .update(cx, |composer, cx| composer.set_fixtures(fixtures, cx));
         cx.notify();
@@ -342,5 +397,132 @@ impl Render for NewMessageView {
                     ),
             )
             .child(self.composer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compose_targets::Recipient;
+    use gpui_kit::gpui::{self, KeyDownEvent, Keystroke, TestAppContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn new_message_routes_send_open_dm_preserves_empty_draft_and_guards_on_key_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let peer = fx
+            .people()
+            .find(|u| u.id != fx.self_user && !u.deleted)
+            .unwrap()
+            .id
+            .clone();
+        let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen_in = seen.clone();
+
+        let slot: Rc<RefCell<Option<Entity<NewMessageView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view({
+            let fx = fx.clone();
+            move |window, cx| {
+                let entity = NewMessageView::new(fx, window, cx);
+                cx.subscribe(&entity, move |_, _, ev: &NewMessageEvent, _| {
+                    let tag = match ev {
+                        NewMessageEvent::Send { channel, content } => {
+                            format!("send:{}:{}", channel, content.text)
+                        }
+                        NewMessageEvent::OpenDm { users, content } => {
+                            format!("dm:{}:{}", users.len(), content.text)
+                        }
+                        NewMessageEvent::SendWithFiles { channel, files, .. } => {
+                            format!("files:{}:{}", channel, files.len())
+                        }
+                        NewMessageEvent::Close => "close".into(),
+                        _ => "other".into(),
+                    };
+                    seen_in.borrow_mut().push(tag);
+                })
+                .detach();
+                *slot_in.borrow_mut() = Some(entity.clone());
+                gpui_kit::base::Root::new(entity, window, cx)
+            }
+        });
+        let view = slot.borrow_mut().take().unwrap();
+
+        // 1. Submitting with no recipient picked emits nothing and keeps draft.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open("", window, cx);
+                v.send(MessageContent::plain("draft text"), window, cx);
+            });
+        });
+        assert!(seen.borrow().is_empty());
+
+        // 2. Picking a channel routes `Send`.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.picked = vec![Picked {
+                    recipient: Recipient::Conversation(ch.clone()),
+                    label: "general".into(),
+                }];
+                v.send(MessageContent::plain("hello channel"), window, cx);
+            });
+        });
+        assert_eq!(
+            seen.borrow().last().unwrap(),
+            &format!("send:{ch}:hello channel")
+        );
+
+        // 3. Picking a user routes `OpenDm`.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.picked = vec![Picked {
+                    recipient: Recipient::User(peer.clone()),
+                    label: "Peer".into(),
+                }];
+                v.send(MessageContent::plain("hi peer"), window, cx);
+            });
+        });
+        assert_eq!(seen.borrow().last().unwrap(), "dm:1:hi peer");
+
+        // 4. `on_key` does NOT pop picked chips when `to` is unfocused (e.g. composer focused).
+        vcx.update(|window, cx| {
+            let bs = KeyDownEvent {
+                keystroke: Keystroke::parse("backspace").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            window.blur(cx);
+            view.update(cx, |v, cx| {
+                v.on_key(&bs, window, cx);
+                assert_eq!(
+                    v.picked.len(),
+                    1,
+                    "unfocused To: must not steal Backspace from composer"
+                );
+                // Focusing `to` with empty input pops the chip.
+                v.to.read(cx).focus_handle(cx).focus(window, cx);
+                v.on_key(&bs, window, cx);
+                assert!(
+                    v.picked.is_empty(),
+                    "focused empty To: pops chip on Backspace"
+                );
+            });
+
+            // 5. `confirm()` clamps `self.selected` even if out of bounds.
+            view.update(cx, |v, cx| {
+                v.selected = 99;
+                v.confirm(window, cx);
+                assert_eq!(v.picked.len(), 1);
+            });
+        });
     }
 }

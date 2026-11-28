@@ -57,7 +57,7 @@ pub fn tab(
 /// A muted centered line for a tab body's loading, error and empty states.
 pub fn state_line(text: &str, muted: Hsla) -> Stateful<Div> {
     v_flex()
-        .id("tab-state-line")
+        .id(SharedString::from(format!("tab-state-line-{text}")))
         .flex_1()
         .min_h_0()
         .items_center()
@@ -66,16 +66,55 @@ pub fn state_line(text: &str, muted: Hsla) -> Stateful<Div> {
         .child(text.to_owned())
 }
 
+fn file_display_label(file: &File) -> String {
+    file.name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| file.title.as_deref().filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| file.id.to_string())
+}
+
+fn file_kind_label(file: &File) -> String {
+    file.pretty_type
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            file.filetype
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_uppercase)
+        })
+        .unwrap_or_else(|| "File".to_owned())
+}
+
+fn file_open_link(file: &File) -> Option<String> {
+    [
+        file.permalink.as_deref(),
+        file.url_private_download.as_deref(),
+        file.url_private.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(crate::bookmarks::sanitize_bookmark_url)
+}
+
+fn bookmark_host_suffix(link: &str) -> String {
+    link.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .filter(|host| !host.is_empty())
+        .map(|host| format!(" · {host}"))
+        .unwrap_or_default()
+}
+
 /// One shared-file row: type tile, name, `kind · size · shared by`; opens the file's
 /// permalink in the browser.
 fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     let (icon, tile) = file_icon(file, cx);
-    let kind = file
-        .pretty_type
-        .clone()
-        .or_else(|| file.filetype.as_ref().map(|t| t.to_uppercase()))
-        .unwrap_or_else(|| "File".to_owned());
+    let kind = file_kind_label(file);
     let meta = match file.size {
         Some(size) => format!("{kind} · {}", human_size(size)),
         None => kind,
@@ -85,11 +124,7 @@ fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
         .as_ref()
         .map(|user| format!(" · {}", fixtures.user_name(user)))
         .unwrap_or_default();
-    let name = file
-        .name
-        .clone()
-        .or_else(|| file.title.clone())
-        .unwrap_or_else(|| file.id.to_string());
+    let name = file_display_label(file);
     let row = h_flex()
         .id(SharedString::from(format!("file-{}", file.id)))
         .items_center()
@@ -127,17 +162,13 @@ fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(format!("{meta}{shared_by}")),
                 ),
         );
-    let link = file
-        .permalink
-        .clone()
-        .or_else(|| file.url_private_download.clone())
-        .or_else(|| file.url_private.clone());
-    match link {
+    match file_open_link(file) {
         Some(link) => {
             let hover = theme.muted;
             row.cursor_pointer()
@@ -180,13 +211,8 @@ fn bookmark_row(
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let (muted, hover, danger) = (theme.muted_foreground, theme.muted, theme.danger);
-    let host = link
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .map(|host| format!(" · {host}"))
-        .unwrap_or_default();
-    let link = link.to_owned();
+    let host = bookmark_host_suffix(link);
+    let safe_link = crate::bookmarks::sanitize_bookmark_url(link);
     let bm_id = bookmark.id.clone();
     let remove_btn = on_remove.cloned().map(|remove| {
         div()
@@ -233,13 +259,18 @@ fn bookmark_row(
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_xs()
                         .text_color(muted)
                         .child(format!("Link{host}")),
                 ),
         )
         .children(remove_btn)
-        .on_click(move |_, _, cx| cx.open_url(&link))
+        .on_click(move |_, _, cx| {
+            if let Some(url) = &safe_link {
+                cx.open_url(url);
+            }
+        })
 }
 
 /// A folder tab's body: the link bookmarks inside the folder, with add/remove controls (`F-CORE-062`).
@@ -312,4 +343,129 @@ pub fn folder_view(
         .bg(theme.background)
         .children(toolbar)
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::{self, Context, IntoElement, Render, TestAppContext, Window};
+    use slackless_core::types::FileId;
+
+    #[test]
+    fn file_formatters_and_bookmark_host_handle_empty_strings_and_query_fragments() {
+        let empty_fields = File {
+            id: FileId::from("F0EMPTY"),
+            name: Some(String::new()),
+            title: Some("Spec Doc".into()),
+            pretty_type: Some(String::new()),
+            filetype: Some("pdf".into()),
+            permalink: Some("javascript:alert(1)".into()),
+            url_private: Some("https://files.slack.com/pri/spec.pdf".into()),
+            ..Default::default()
+        };
+        assert_eq!(file_display_label(&empty_fields), "Spec Doc");
+        assert_eq!(file_kind_label(&empty_fields), "PDF");
+        assert_eq!(
+            file_open_link(&empty_fields).as_deref(),
+            Some("https://files.slack.com/pri/spec.pdf")
+        );
+
+        let bare = File {
+            id: FileId::from("F0BARE"),
+            name: Some(String::new()),
+            title: Some(String::new()),
+            pretty_type: Some(String::new()),
+            filetype: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(file_display_label(&bare), "F0BARE");
+        assert_eq!(file_kind_label(&bare), "File");
+        assert_eq!(file_open_link(&bare), None);
+
+        assert_eq!(
+            bookmark_host_suffix("https://example.com/path"),
+            " · example.com"
+        );
+        assert_eq!(
+            bookmark_host_suffix("https://example.com?a=1"),
+            " · example.com"
+        );
+        assert_eq!(
+            bookmark_host_suffix("https://example.com#top"),
+            " · example.com"
+        );
+        assert_eq!(bookmark_host_suffix("https://"), "");
+        assert_eq!(bookmark_host_suffix("not-a-url"), "");
+    }
+
+    #[gpui::test]
+    fn files_view_and_folder_view_render_all_states_without_id_collisions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        struct Host {
+            fixtures: Fixtures,
+            files: Option<Loaded<File>>,
+            bookmarks: Option<Loaded<ChannelBookmark>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .child(files_view(&self.fixtures, self.files.as_ref(), cx))
+                    .child(folder_view(
+                        "BkFolder",
+                        self.bookmarks.as_ref(),
+                        Some(std::rc::Rc::new(|_, _| {})),
+                        Some(std::rc::Rc::new(|_, _| {})),
+                        cx,
+                    ))
+            }
+        }
+        let fixtures = crate::fixtures::load();
+        let (view, vcx) = cx.add_window_view(|_, _| Host {
+            fixtures,
+            files: None,
+            bookmarks: None,
+        });
+        vcx.update(|window, cx| {
+            // Loading
+            let _ = window.draw(cx);
+            // Errors
+            view.update(cx, |h, cx| {
+                h.files = Some(Err("timeout".into()));
+                h.bookmarks = Some(Err("forbidden".into()));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            // Empty
+            view.update(cx, |h, cx| {
+                h.files = Some(Ok(Vec::new()));
+                h.bookmarks = Some(Ok(Vec::new()));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            // Populated
+            view.update(cx, |h, cx| {
+                h.files = Some(Ok(vec![File {
+                    id: FileId::from("F1"),
+                    name: Some("arch.pdf".into()),
+                    size: Some(4096),
+                    permalink: Some("https://slack.com/files/F1".into()),
+                    ..Default::default()
+                }]));
+                h.bookmarks = Some(Ok(vec![ChannelBookmark {
+                    id: "Bk1".into(),
+                    channel_id: slackless_core::types::ChannelId::from("C1"),
+                    title: "Runbook".into(),
+                    link: Some("https://example.com/runbook?v=1".into()),
+                    kind: Some("link".into()),
+                    parent_id: Some("BkFolder".into()),
+                    ..Default::default()
+                }]));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+    }
 }
