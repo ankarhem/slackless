@@ -1415,3 +1415,89 @@ fn outgoing_transforms_emoticons_preserve_underline_fences_header_tracking_and_e
         "edit composer still completes @mentions inside messages starting with `/`"
     );
 }
+
+#[gpui::test]
+fn slash_menu_lists_all_commands_and_scrolls_with_arrow_keys(cx: &mut TestAppContext) {
+    use gpui::px;
+    use gpui_kit::component::input::{MoveDown, MoveUp};
+    use slackless_core::api::AppCommand;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.app_commands = (0..15)
+            .map(|i| AppCommand {
+                name: format!("zcmd{i:02}"),
+                usage: "[arg]".into(),
+                description: format!("Workspace command {i}"),
+                app_name: Some("DemoApp".into()),
+                app_id: Some("A0DEMO".into()),
+            })
+            .collect();
+        let composer = Composer::new("Message".into(), Arc::new(fixtures), window, cx);
+        *slot_c.borrow_mut() = Some(composer.clone());
+        let view = cx.new(|_| ComposerHarness { composer });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let composer = slot.borrow_mut().take().unwrap();
+
+    // Open `/` with all built-ins + 15 workspace commands and lay out the popup.
+    cx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.editor.replace_all("/");
+            c.changed(cx);
+            let count = c.menu.as_ref().expect("slash menu").entries.len();
+            assert_eq!(count, crate::slash::BUILTINS.len() + 15);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    // Press Up from 0 -> wraps to last command and scrolls down into view.
+    cx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.on_up(&MoveUp, window, cx);
+            let menu = c.menu.as_ref().unwrap();
+            assert_eq!(menu.selected, menu.entries.len() - 1);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        composer.read_with(cx, |c, _| {
+            assert!(
+                c.menu_scroll.offset().y < px(0.),
+                "wrapping to the bottom of a long slash menu must scroll the list down, got {:?}",
+                c.menu_scroll.offset()
+            );
+        });
+    });
+
+    // Press Down from last -> wraps back to 0 and scrolls back to top.
+    cx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.on_down(&MoveDown, window, cx);
+            assert_eq!(c.menu.as_ref().unwrap().selected, 0);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        composer.read_with(cx, |c, _| {
+            assert_eq!(
+                c.menu_scroll.offset().y,
+                px(0.),
+                "wrapping back to index 0 must scroll back to the top"
+            );
+        });
+    });
+
+    drop(root);
+}

@@ -71,8 +71,6 @@ impl Composer {
             .left(px(16.))
             .right(px(16.))
             .bottom(relative(1.))
-            .max_h(px(320.))
-            .overflow_y_scroll()
             .p_1()
             .gap_0p5()
             .rounded_lg()
@@ -84,7 +82,15 @@ impl Composer {
             .child(div().px_3().py_1().text_xs().text_color(colors.muted).child(format!(
                 "{hint} \u{b7} \u{2191}\u{2193} navigate \u{b7} tab or enter to pick \u{b7} esc to dismiss"
             )))
-            .children(rows)
+            .child(
+                v_flex()
+                    .id("composer-menu-rows")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.menu_scroll)
+                    .gap_0p5()
+                    .children(rows),
+            )
     }
 }
 

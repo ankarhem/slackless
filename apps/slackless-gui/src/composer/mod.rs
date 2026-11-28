@@ -39,8 +39,8 @@ use gpui_kit::component::input::{InputEditsEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Image,
-    ParentElement as _, Pixels, Point, RenderImage, SharedString, Styled as _, Subscription, Task,
-    Window, div, px,
+    ParentElement as _, Pixels, Point, RenderImage, ScrollHandle, SharedString, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use slackless_core::api::{GifItem, MessageContent};
 use slackless_core::huddle::{AudioClipRecorder, VideoClipRecorder};
@@ -547,6 +547,8 @@ pub struct Composer {
     fixtures: Arc<Fixtures>,
     /// The completion menu open at the caret.
     menu: Option<Menu>,
+    /// Scroll state for the floating completion menu list, kept in step with arrow-key selection.
+    menu_scroll: ScrollHandle,
     /// Explicit slash-command target picked from autocomplete (`F-COLLAB-686`).
     selected_slash_target: Option<SelectedSlashTarget>,
     /// Optional broadcast permission/size badge shown on `@channel`/`@here`/`@everyone` rows
@@ -695,6 +697,7 @@ impl Composer {
                 editor: Editor::default(),
                 fixtures,
                 menu: None,
+                menu_scroll: ScrollHandle::new(),
                 selected_slash_target: None,
                 broadcast_hint: None,
                 external_file_notice: None,

@@ -315,6 +315,8 @@ impl Composer {
                 menu
             }
         };
+        self.menu_scroll
+            .set_offset(gpui_kit::gpui::Point::default());
         self.update_spell_guesses();
         cx.notify();
     }

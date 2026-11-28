@@ -24,10 +24,9 @@ pub enum SlashKind {
     Shrug,
     Collapse,
     Msg,
-    Giphy,
 }
 
-pub const BUILTINS: [SlashCommand; 12] = [
+pub const BUILTINS: [SlashCommand; 11] = [
     SlashCommand {
         kind: SlashKind::Away,
         name: "away",
@@ -45,12 +44,6 @@ pub const BUILTINS: [SlashCommand; 12] = [
         name: "dnd",
         usage: "[some description of time]",
         description: "Pause notifications or set your do not disturb schedule",
-    },
-    SlashCommand {
-        kind: SlashKind::Giphy,
-        name: "giphy",
-        usage: "[text]",
-        description: "Post a random gif to channel",
     },
     SlashCommand {
         kind: SlashKind::Invite,
@@ -252,10 +245,16 @@ mod tests {
 
     #[test]
     fn parse_recognizes_builtins_unknowns_and_rejects_paths() {
-        let giphy = parse("/Giphy   dancing cat  ").expect("valid command");
+        let shrug = parse("/Shrug   oh well  ").expect("valid built-in command");
+        assert_eq!(shrug.name, "shrug");
+        assert_eq!(shrug.args, "oh well");
+        assert_eq!(shrug.command.map(|c| c.kind), Some(SlashKind::Shrug));
+
+        // `/giphy` is an optional workspace app command, not a hardcoded built-in.
+        let giphy = parse("/Giphy   dancing cat  ").expect("valid app command");
         assert_eq!(giphy.name, "giphy");
         assert_eq!(giphy.args, "dancing cat");
-        assert_eq!(giphy.command.map(|c| c.kind), Some(SlashKind::Giphy));
+        assert!(giphy.command.is_none());
 
         let custom = parse("/deploy-prod staging").expect("custom command");
         assert_eq!(custom.name, "deploy-prod");

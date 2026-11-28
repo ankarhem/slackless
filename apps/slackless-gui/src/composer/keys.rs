@@ -190,6 +190,7 @@ impl Composer {
     pub(super) fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.menu {
             menu.step(false);
+            self.menu_scroll.scroll_to_item(menu.selected);
             cx.notify();
         } else if !self.edit_mode && self.editor.doc().text().is_empty() && !self.link_open {
             cx.emit(ComposerEvent::EditLast);
@@ -202,6 +203,7 @@ impl Composer {
     pub(super) fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.menu {
             menu.step(true);
+            self.menu_scroll.scroll_to_item(menu.selected);
             cx.notify();
             cx.stop_propagation();
         }

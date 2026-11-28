@@ -186,7 +186,6 @@ fn slash_commands(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
         entry.is_duplicate = name_counts.get(name).copied().unwrap_or(0) > 1;
     }
     found.sort_unstable_by(|a, b| (a.0, &a.1, a.2, &a.3).cmp(&(b.0, &b.1, b.2, &b.3)));
-    found.truncate(LIMIT);
     found
         .into_iter()
         .map(|(_, _, _, _, entry)| Entry::Slash(entry))
@@ -404,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_preserves_duplicates_marks_them_and_caps_at_limit() {
+    fn slash_commands_preserves_duplicates_marks_them_and_lists_all() {
         let mut fixtures = crate::fixtures::load();
         fixtures.app_commands = vec![
             AppCommand {
@@ -472,7 +471,27 @@ mod tests {
             _ => panic!("expected Slash entry"),
         }
 
-        // Empty query returns at most LIMIT entries.
+        // Installed `/giphy` app command appears once (no hardcoded built-in duplicate).
+        fixtures.app_commands.push(AppCommand {
+            name: "giphy".into(),
+            usage: "[text]".into(),
+            description: "Post a GIF".into(),
+            app_name: Some("Giphy".into()),
+            app_id: Some("A0GIPHY".into()),
+        });
+        let giphys = slash_commands(&fixtures, "giphy");
+        assert_eq!(giphys.len(), 1);
+        match &giphys[0] {
+            Entry::Slash(entry) => {
+                assert_eq!(entry.name, "giphy");
+                assert!(!entry.is_builtin);
+                assert!(!entry.is_duplicate);
+                assert_eq!(entry.app_name.as_deref(), Some("Giphy"));
+            }
+            _ => panic!("expected Slash entry"),
+        }
+
+        // Empty query returns ALL matching built-ins + workspace app commands (not capped at LIMIT).
         for i in 0..12 {
             fixtures.app_commands.push(AppCommand {
                 name: format!("cmd{i:02}"),
@@ -482,7 +501,12 @@ mod tests {
                 app_id: None,
             });
         }
-        assert_eq!(slash_commands(&fixtures, "").len(), LIMIT);
+        let all = slash_commands(&fixtures, "");
+        assert_eq!(
+            all.len(),
+            slash::BUILTINS.len() + fixtures.app_commands.len()
+        );
+        assert!(all.len() > LIMIT);
     }
 
     #[test]
