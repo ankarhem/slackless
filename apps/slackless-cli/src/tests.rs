@@ -2384,3 +2384,151 @@ async fn live_thread_read_deduplicates_repeated_root_across_pages_without_droppi
         "repeated thread root on page 2 must be deduplicated without dropping reply-2"
     );
 }
+
+#[test]
+fn browse_payloads_cover_users_threads_revisions_and_sanitize_tsv() {
+    use crate::archive::Archive;
+    use crate::commands::browse::{revisions_payload, threads_payload, users_payload};
+    use slackless_core::store::Store;
+    use slackless_core::types::{
+        BotId, ChannelId, Conversation, Message, Profile, TeamId, Ts, User, UserId,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "slackless-cli-browse-payloads-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db = tmp_dir.join("T1.sqlite");
+    let ws = TeamId::from("T1");
+    let c1 = ChannelId::from("C1");
+    let root_ts = Ts::from("1700000100.000100");
+    let rev_ts = Ts::from("1700000300.000100");
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    name: Some("ops".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_users(
+                &ws,
+                &[
+                    User {
+                        id: UserId::from("U1"),
+                        name: "alice".into(),
+                        real_name: Some("Alice Real".into()),
+                        profile: Profile {
+                            display_name: Some(String::new()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    User {
+                        id: UserId::from("UBOT"),
+                        name: "deploybot".into(),
+                        is_bot: true,
+                        ..Default::default()
+                    },
+                    User {
+                        id: UserId::from("UGONE"),
+                        name: "gone".into(),
+                        deleted: true,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        // Live bot-authored thread root with embedded newline + tab to verify TSV sanitization & bot fallback.
+        store
+            .upsert_message(
+                &ws,
+                &c1,
+                &Message {
+                    ts: root_ts.clone(),
+                    bot_id: Some(BotId::from("B0DEPLOY")),
+                    text: "line1\nline2\tcol".into(),
+                    reply_count: Some(2),
+                    latest_reply: Some(Ts::from("1700000200.000100")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Separate message with original, edit, and delete revisions.
+        store
+            .upsert_message(
+                &ws,
+                &c1,
+                &Message {
+                    ts: rev_ts.clone(),
+                    user: Some(UserId::from("U1")),
+                    text: "orig\nline\t1".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &ws,
+                &c1,
+                &Message {
+                    ts: rev_ts.clone(),
+                    user: Some(UserId::from("U1")),
+                    text: "edited\nline".into(),
+                    edited: Some(slackless_core::types::Edited {
+                        user: None,
+                        ts: Ts::from("1700000350.000100"),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .record_deletion(
+                &ws,
+                &c1,
+                &rev_ts,
+                Some(&Ts::from("1700000380.000100")),
+                None,
+            )
+            .unwrap();
+    }
+
+    let archive = Archive::open_path(&db).unwrap().unwrap();
+
+    // 1. users_payload: skips empty display_name to real_name, formats bot/deleted flags, honors include_deleted.
+    let (u_json, u_human) = users_payload(&ws, Some(&archive), None, false).unwrap();
+    assert_eq!(u_json["count"], 2);
+    assert!(u_human.contains("U1\t@alice\tAlice Real\n"));
+    assert!(u_human.contains("UBOT\t@deploybot\tdeploybot (bot)\n"));
+    let (u_all_json, u_all_human) = users_payload(&ws, Some(&archive), None, true).unwrap();
+    assert_eq!(u_all_json["count"], 3);
+    assert!(u_all_human.contains("(deleted)"));
+
+    // 2. threads_payload: resolves bot_id author and flattens newlines/tabs in TSV output.
+    let (t_json, t_human) = threads_payload(&ws, Some(&archive), Some("#ops"), 10).unwrap();
+    assert_eq!(t_json["count"], 1);
+    assert_eq!(t_human.lines().count(), 1, "TSV must stay on one line");
+    assert!(t_human.contains("B0DEPLOY: line1 line2 col"));
+
+    // 3. revisions_payload: preserves original/edited/deleted kinds and keeps each row single-line TSV.
+    let (r_json, r_human) =
+        revisions_payload(&ws, Some(&archive), "#ops", rev_ts.as_str()).unwrap();
+    assert_eq!(r_json["count"], 3);
+    assert!(r_human.contains("\toriginal\t"));
+    assert!(r_human.contains("\tedited\t"));
+    assert!(r_human.contains("\tdeleted\t"));
+    assert!(r_human.contains("orig line 1"));
+    assert!(r_human.contains("edited line"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

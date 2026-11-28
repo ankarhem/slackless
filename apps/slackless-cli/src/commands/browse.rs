@@ -72,6 +72,55 @@ fn dms_payload(workspace: &TeamId, archive: Option<&Archive>) -> Result<Payload,
     ))
 }
 
+fn sanitize_tsv_cell(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+pub(crate) fn users_payload(
+    workspace: &TeamId,
+    archive: Option<&Archive>,
+    query: Option<&str>,
+    include_deleted: bool,
+) -> Result<Payload, CmdError> {
+    let users = match archive {
+        Some(archive) => archive
+            .users(workspace, query, include_deleted)
+            .map_err(|err| CmdError::store(err, format!("listing users for {workspace}")))?,
+        None => Vec::new(),
+    };
+    let mut human = String::new();
+    for u in &users {
+        let display = u
+            .display_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| u.real_name.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or(&u.name);
+        let mut flags = Vec::new();
+        if u.is_bot {
+            flags.push("bot");
+        }
+        if u.deleted {
+            flags.push("deleted");
+        }
+        let flag_str = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", flags.join(", "))
+        };
+        human.push_str(&format!("{}\t@{}\t{}{flag_str}\n", u.id, u.name, display));
+    }
+    Ok((
+        serde_json::json!({"count": users.len(), "users": users}),
+        human,
+    ))
+}
+
 pub(crate) fn cmd_users(
     ctx: &Ctx,
     workspace: Option<&TeamId>,
@@ -84,46 +133,71 @@ pub(crate) fn cmd_users(
         serde_json::json!({"count": 0, "users": []}),
         "listing users",
         |workspace, archive| {
-            let users = match archive {
-                Some(archive) => {
-                    archive
-                        .users(workspace, query, include_deleted)
-                        .map_err(|err| {
-                            CmdError::store(err, format!("listing users for {workspace}"))
-                        })?
-                }
-                None => Vec::new(),
-            };
-            let mut human = String::new();
-            for u in &users {
-                let display = u
-                    .display_name
-                    .as_deref()
-                    .or(u.real_name.as_deref())
-                    .unwrap_or(&u.name);
-                let mut flags = Vec::new();
-                if u.is_bot {
-                    flags.push("bot");
-                }
-                if u.deleted {
-                    flags.push("deleted");
-                }
-                let flag_str = if flags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", flags.join(", "))
-                };
-                human.push_str(&format!("{}\t@{}\t{}{flag_str}\n", u.id, u.name, display));
-            }
             Ok(emit_payload(
                 ctx,
-                Ok((
-                    serde_json::json!({"count": users.len(), "users": users}),
-                    human,
-                )),
+                users_payload(workspace, archive, query, include_deleted),
             ))
         },
     )
+}
+
+pub(crate) fn threads_payload(
+    workspace: &TeamId,
+    archive: Option<&Archive>,
+    channel_arg: Option<&str>,
+    limit: usize,
+) -> Result<Payload, CmdError> {
+    let (messages, names, user_names) = match archive {
+        Some(archive) => {
+            let resolved_ch = match channel_arg {
+                Some(arg) => Some(
+                    archive
+                        .resolve_channel(workspace, arg)
+                        .map_err(|err| CmdError::store(err, format!("resolving channel {arg}")))?
+                        .map_or_else(|| raw_channel_id(arg), |row| row.id),
+                ),
+                None => None,
+            };
+            (
+                archive
+                    .store()
+                    .recent_threads(workspace, resolved_ch.as_ref(), limit)
+                    .map_err(|err| {
+                        CmdError::store(err, format!("listing archived threads for {workspace}"))
+                    })?,
+                archive.channel_names(workspace)?,
+                archive.user_display_map(workspace)?,
+            )
+        }
+        None => (Vec::new(), HashMap::new(), HashMap::new()),
+    };
+    let rows: Vec<MessageRow> = messages
+        .iter()
+        .map(|m| MessageRow::from_stored(m, &user_names))
+        .collect();
+    let mut human = String::new();
+    for row in &rows {
+        let label = names
+            .get(row.channel.as_str())
+            .map(String::as_str)
+            .unwrap_or(&row.channel);
+        let replies = row.reply_count.unwrap_or(0);
+        let author = row
+            .user_name
+            .as_deref()
+            .or(row.user.as_deref())
+            .or(row.bot_id.as_deref())
+            .unwrap_or("unknown");
+        let snippet: String = sanitize_tsv_cell(&row.text).chars().take(80).collect();
+        human.push_str(&format!(
+            "{label}\t{}\t{replies} replies\t{author}: {snippet}\n",
+            row.ts
+        ));
+    }
+    Ok((
+        serde_json::json!({"count": rows.len(), "threads": rows}),
+        human,
+    ))
 }
 
 pub(crate) fn cmd_threads(
@@ -138,66 +212,75 @@ pub(crate) fn cmd_threads(
         serde_json::json!({"count": 0, "threads": []}),
         "listing threads",
         |workspace, archive| {
-            let (messages, names, user_names) = match archive {
-                Some(archive) => {
-                    let resolved_ch = match channel_arg {
-                        Some(arg) => Some(
-                            archive
-                                .resolve_channel(workspace, arg)
-                                .map_err(|err| {
-                                    CmdError::store(err, format!("resolving channel {arg}"))
-                                })?
-                                .map_or_else(|| raw_channel_id(arg), |row| row.id),
-                        ),
-                        None => None,
-                    };
-                    (
-                        archive
-                            .store()
-                            .recent_threads(workspace, resolved_ch.as_ref(), limit)
-                            .map_err(|err| {
-                                CmdError::store(
-                                    err,
-                                    format!("listing archived threads for {workspace}"),
-                                )
-                            })?,
-                        archive.channel_names(workspace)?,
-                        archive.user_display_map(workspace)?,
-                    )
-                }
-                None => (Vec::new(), HashMap::new(), HashMap::new()),
-            };
-            let rows: Vec<MessageRow> = messages
-                .iter()
-                .map(|m| MessageRow::from_stored(m, &user_names))
-                .collect();
-            let mut human = String::new();
-            for row in &rows {
-                let label = names
-                    .get(row.channel.as_str())
-                    .map(String::as_str)
-                    .unwrap_or(&row.channel);
-                let replies = row.reply_count.unwrap_or(0);
-                let author = row
-                    .user_name
-                    .as_deref()
-                    .or(row.user.as_deref())
-                    .unwrap_or("unknown");
-                let snippet: String = row.text.chars().take(80).collect();
-                human.push_str(&format!(
-                    "{label}\t{}\t{replies} replies\t{author}: {snippet}\n",
-                    row.ts
-                ));
-            }
             Ok(emit_payload(
                 ctx,
-                Ok((
-                    serde_json::json!({"count": rows.len(), "threads": rows}),
-                    human,
-                )),
+                threads_payload(workspace, archive, channel_arg, limit),
             ))
         },
     )
+}
+
+pub(crate) fn revisions_payload(
+    workspace: &TeamId,
+    archive: Option<&Archive>,
+    channel_arg: &str,
+    ts: &str,
+) -> Result<Payload, CmdError> {
+    let (channel_id, revisions) = match archive {
+        Some(archive) => {
+            let channel_id = archive
+                .resolve_channel(workspace, channel_arg)
+                .map_err(|err| CmdError::store(err, format!("resolving channel {channel_arg}")))?
+                .map_or_else(|| raw_channel_id(channel_arg), |row| row.id);
+            let revisions = archive
+                .store()
+                .revisions(workspace, &channel_id, &Ts::from(ts))
+                .map_err(|err| {
+                    CmdError::store(err, format!("reading revisions of {channel_id} {ts}"))
+                })?;
+            (channel_id, revisions)
+        }
+        None => (raw_channel_id(channel_arg), Vec::new()),
+    };
+    let json_rows: Vec<_> = revisions
+        .iter()
+        .map(|rev| {
+            serde_json::json!({
+                "edit_ts": rev.edit_ts,
+                "deleted": rev.deleted,
+                "text": rev.message.text,
+            })
+        })
+        .collect();
+    let mut human = String::new();
+    for (ix, rev) in revisions.iter().enumerate() {
+        let kind = if rev.edit_ts.is_empty() {
+            "original"
+        } else if rev.deleted {
+            "deleted"
+        } else {
+            "edited"
+        };
+        let stamp = if rev.edit_ts.is_empty() {
+            ts
+        } else {
+            rev.edit_ts.as_str()
+        };
+        human.push_str(&format!(
+            "#{}\t{kind}\t{stamp}\t{}\n",
+            ix + 1,
+            sanitize_tsv_cell(&rev.message.text)
+        ));
+    }
+    Ok((
+        serde_json::json!({
+            "channel": channel_id.as_str(),
+            "ts": ts,
+            "count": json_rows.len(),
+            "revisions": json_rows,
+        }),
+        human,
+    ))
 }
 
 pub(crate) fn cmd_revisions(
@@ -212,65 +295,9 @@ pub(crate) fn cmd_revisions(
         serde_json::json!({"count": 0, "revisions": []}),
         "reading revisions",
         |workspace, archive| {
-            let (channel_id, revisions) = match archive {
-                Some(archive) => {
-                    let channel_id = archive
-                        .resolve_channel(workspace, channel_arg)
-                        .map_err(|err| {
-                            CmdError::store(err, format!("resolving channel {channel_arg}"))
-                        })?
-                        .map_or_else(|| raw_channel_id(channel_arg), |row| row.id);
-                    let revisions = archive
-                        .store()
-                        .revisions(workspace, &channel_id, &Ts::from(ts))
-                        .map_err(|err| {
-                            CmdError::store(err, format!("reading revisions of {channel_id} {ts}"))
-                        })?;
-                    (channel_id, revisions)
-                }
-                None => (raw_channel_id(channel_arg), Vec::new()),
-            };
-            let json_rows: Vec<_> = revisions
-                .iter()
-                .map(|rev| {
-                    serde_json::json!({
-                        "edit_ts": rev.edit_ts,
-                        "deleted": rev.deleted,
-                        "text": rev.message.text,
-                    })
-                })
-                .collect();
-            let mut human = String::new();
-            for (ix, rev) in revisions.iter().enumerate() {
-                let kind = if rev.edit_ts.is_empty() {
-                    "original"
-                } else if rev.deleted {
-                    "deleted"
-                } else {
-                    "edited"
-                };
-                let stamp = if rev.edit_ts.is_empty() {
-                    ts
-                } else {
-                    rev.edit_ts.as_str()
-                };
-                human.push_str(&format!(
-                    "#{}\t{kind}\t{stamp}\t{}\n",
-                    ix + 1,
-                    rev.message.text
-                ));
-            }
             Ok(emit_payload(
                 ctx,
-                Ok((
-                    serde_json::json!({
-                        "channel": channel_id.as_str(),
-                        "ts": ts,
-                        "count": json_rows.len(),
-                        "revisions": json_rows,
-                    }),
-                    human,
-                )),
+                revisions_payload(workspace, archive, channel_arg, ts),
             ))
         },
     )

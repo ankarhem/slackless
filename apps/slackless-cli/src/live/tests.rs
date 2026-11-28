@@ -1683,3 +1683,150 @@ fn sanitize_download_name_handles_empty_name_and_blocks_file_id_path_traversal()
         "download.bin"
     );
 }
+
+#[test]
+fn huddle_transcripts_payload_covers_call_id_search_lang_sessions_and_empty_json() {
+    use crate::HuddleTranscriptsArgs;
+    use crate::archive::Archive;
+    use crate::cli::ExportFormat;
+    use crate::live::huddle::{empty_transcripts_json, huddle_transcripts_payload};
+    use slackless_core::store::{NewHuddleTranscriptSegment, Store};
+    use slackless_core::types::{Conversation, Profile, User};
+
+    let mk_args = || HuddleTranscriptsArgs {
+        channel: None,
+        search: None,
+        lang: None,
+        call_id: None,
+        format: None,
+        limit: 20,
+    };
+
+    // Empty JSON envelope shapes for all 3 modes.
+    let mut a_call = mk_args();
+    a_call.call_id = Some("R1".into());
+    assert_eq!(
+        empty_transcripts_json(&a_call)["segments"],
+        serde_json::json!([])
+    );
+    let mut a_search = mk_args();
+    a_search.search = Some("deploy".into());
+    assert_eq!(
+        empty_transcripts_json(&a_search)["hits"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        empty_transcripts_json(&mk_args())["sessions"],
+        serde_json::json!([])
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "slackless-cli-huddle-transcripts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db = tmp_dir.join("T1.sqlite");
+    let ws = TeamId::from("T1");
+    let c_eng = ChannelId::from("C_ENG");
+    let u_alice = UserId::from("U_ALICE");
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c_eng.clone(),
+                    name: Some("eng".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_users(
+                &ws,
+                &[User {
+                    id: u_alice.clone(),
+                    name: "alice".into(),
+                    profile: Profile {
+                        display_name: Some("Alice".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        store
+            .insert_huddle_transcript_segment(
+                &ws,
+                &NewHuddleTranscriptSegment {
+                    channel: &c_eng,
+                    call_id: "R_STANDUP",
+                    thread_root_ts: None,
+                    speaker_id: Some(&u_alice),
+                    lang: Some("en"),
+                    source: "local",
+                    text: "Ship the release\ntoday",
+                    at_ms: 1_700_000_000_000,
+                },
+            )
+            .unwrap();
+        store
+            .insert_huddle_transcript_segment(
+                &ws,
+                &NewHuddleTranscriptSegment {
+                    channel: &c_eng,
+                    call_id: "R_STANDUP",
+                    thread_root_ts: None,
+                    speaker_id: None,
+                    lang: Some("sv"),
+                    source: "local",
+                    text: "Allt ser bra ut",
+                    at_ms: 1_700_000_005_000,
+                },
+            )
+            .unwrap();
+    }
+    let archive = Archive::open_path(&db).unwrap().unwrap();
+
+    // Mode 1: --call-id (TSV + Markdown + JSON).
+    let mut call_tsv = mk_args();
+    call_tsv.call_id = Some("R_STANDUP".into());
+    let (json, tsv) = huddle_transcripts_payload(&ws, &archive, &call_tsv).unwrap();
+    assert_eq!(json["count"], 2);
+    assert_eq!(json["segments"][0]["speaker"], "Alice");
+    assert_eq!(json["segments"][1]["speaker"], "unknown");
+    assert_eq!(
+        tsv.lines().count(),
+        2,
+        "newlines in transcript lines must be sanitized in TSV"
+    );
+    assert!(tsv.contains("Ship the release today"));
+
+    let mut call_md = call_tsv;
+    call_md.format = Some(ExportFormat::Md);
+    let (_, md) = huddle_transcripts_payload(&ws, &archive, &call_md).unwrap();
+    assert!(md.contains("# Huddle Transcript — #eng (`R_STANDUP`)"));
+    assert!(md.contains("- **Alice**"));
+    assert!(md.contains("`[sv]`"));
+
+    // Mode 2: --search + --lang + channel filter.
+    let mut search_args = mk_args();
+    search_args.channel = Some("#eng".into());
+    search_args.search = Some("release".into());
+    search_args.lang = Some("en".into());
+    let (s_json, s_human) = huddle_transcripts_payload(&ws, &archive, &search_args).unwrap();
+    assert_eq!(s_json["count"], 1);
+    assert_eq!(s_json["hits"][0]["call_id"], "R_STANDUP");
+    assert!(s_human.contains("#eng\tR_STANDUP\tAlice\t[en]\tShip the release today"));
+
+    // Mode 3: sessions listing.
+    let (sess_json, sess_human) = huddle_transcripts_payload(&ws, &archive, &mk_args()).unwrap();
+    assert_eq!(sess_json["count"], 1);
+    assert_eq!(sess_json["sessions"][0]["segment_count"], 2);
+    assert!(sess_human.contains("#eng\tR_STANDUP\t2 lines"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

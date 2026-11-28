@@ -497,7 +497,7 @@ pub async fn run_huddle_join(
     Ok(exit_code)
 }
 
-fn empty_transcripts_json(args: &HuddleTranscriptsArgs) -> serde_json::Value {
+pub(crate) fn empty_transcripts_json(args: &HuddleTranscriptsArgs) -> serde_json::Value {
     if let Some(cid) = args.call_id.as_deref() {
         serde_json::json!({ "ok": true, "call_id": cid, "count": 0, "segments": [] })
     } else if args.search.is_some() || args.lang.is_some() {
@@ -505,6 +505,201 @@ fn empty_transcripts_json(args: &HuddleTranscriptsArgs) -> serde_json::Value {
     } else {
         serde_json::json!({ "ok": true, "count": 0, "sessions": [] })
     }
+}
+
+fn sanitize_tsv(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Build the `(json, human)` payload for `huddle transcripts` from an open local archive.
+pub(crate) fn huddle_transcripts_payload(
+    workspace: &TeamId,
+    archive: &Archive,
+    args: &HuddleTranscriptsArgs,
+) -> std::result::Result<crate::commands::Payload, crate::commands::CmdError> {
+    use crate::commands::CmdError;
+
+    let channel_names = archive
+        .channel_names(workspace)
+        .map_err(|err| CmdError::new("store_error", err.to_string()))?;
+    let user_names = archive
+        .user_display_map(workspace)
+        .map_err(|err| CmdError::new("store_error", err.to_string()))?;
+    let resolved_channel = match args.channel.as_deref() {
+        Some(arg) => match archive.resolve_channel(workspace, arg) {
+            Ok(Some(c)) => Some(c.id),
+            Ok(None) => Some(crate::commands::raw_channel_id(arg)),
+            Err(err) => return Err(CmdError::new("store_error", err.to_string())),
+        },
+        None => None,
+    };
+    let resolve_user = |u: Option<&UserId>| -> String {
+        match u {
+            Some(uid) => user_names
+                .get(uid)
+                .cloned()
+                .unwrap_or_else(|| uid.to_string()),
+            None => "unknown".to_owned(),
+        }
+    };
+    let resolve_channel_label = |ch: &ChannelId| -> String {
+        channel_names
+            .get(ch.as_str())
+            .cloned()
+            .unwrap_or_else(|| ch.to_string())
+    };
+    let store = archive.store();
+
+    // Mode 1: Full transcript for one specific huddle call_id.
+    if let Some(cid) = args.call_id.as_deref() {
+        let segments = store
+            .huddle_transcript_for_call(workspace, cid)
+            .map_err(|err| CmdError::new("store_error", err.to_string()))?;
+        let json_rows: Vec<_> = segments
+            .iter()
+            .map(|seg| {
+                serde_json::json!({
+                    "id": seg.id,
+                    "call_id": seg.call_id,
+                    "channel": seg.channel.as_str(),
+                    "channel_label": resolve_channel_label(&seg.channel),
+                    "speaker_id": seg.speaker_id.as_ref().map(|u| u.as_str()),
+                    "speaker": resolve_user(seg.speaker_id.as_ref()),
+                    "lang": seg.lang,
+                    "source": seg.source,
+                    "at_ms": seg.at_ms,
+                    "text": seg.text,
+                })
+            })
+            .collect();
+        let json = serde_json::json!({
+            "ok": true,
+            "call_id": cid,
+            "count": segments.len(),
+            "segments": json_rows,
+        });
+        let mut human = String::new();
+        if matches!(args.format, Some(ExportFormat::Md)) {
+            let ch_label = segments
+                .first()
+                .map(|s| resolve_channel_label(&s.channel))
+                .unwrap_or_else(|| cid.to_owned());
+            human.push_str(&format!("# Huddle Transcript — {ch_label} (`{cid}`)\n\n"));
+            for seg in &segments {
+                let who = resolve_user(seg.speaker_id.as_ref());
+                let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
+                let lang_tag = seg
+                    .lang
+                    .as_deref()
+                    .map(|l| format!(" `[{l}]`"))
+                    .unwrap_or_default();
+                human.push_str(&format!("- **{who}** ({stamp}){lang_tag}: {}\n", seg.text));
+            }
+        } else {
+            for seg in &segments {
+                let who = resolve_user(seg.speaker_id.as_ref());
+                let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
+                let lang_tag = seg.lang.as_deref().unwrap_or("-");
+                human.push_str(&format!(
+                    "{stamp}\t{who}\t[{lang_tag}]\t{}\n",
+                    sanitize_tsv(&seg.text)
+                ));
+            }
+        }
+        return Ok((json, human));
+    }
+
+    // Mode 2: Full-text search across huddle transcripts (or filtered by --lang).
+    if args.search.is_some() || args.lang.is_some() {
+        let query = args.search.as_deref().unwrap_or("");
+        let hits = store
+            .search_huddle_transcripts(
+                workspace,
+                query,
+                resolved_channel.as_ref(),
+                args.lang.as_deref(),
+                args.limit,
+            )
+            .map_err(|err| CmdError::new("store_error", err.to_string()))?;
+        let json_rows: Vec<_> = hits
+            .iter()
+            .map(|seg| {
+                serde_json::json!({
+                    "id": seg.id,
+                    "call_id": seg.call_id,
+                    "channel": seg.channel.as_str(),
+                    "channel_label": resolve_channel_label(&seg.channel),
+                    "speaker_id": seg.speaker_id.as_ref().map(|u| u.as_str()),
+                    "speaker": resolve_user(seg.speaker_id.as_ref()),
+                    "lang": seg.lang,
+                    "at_ms": seg.at_ms,
+                    "text": seg.text,
+                })
+            })
+            .collect();
+        let mut human = String::new();
+        for seg in &hits {
+            let who = resolve_user(seg.speaker_id.as_ref());
+            let ch = resolve_channel_label(&seg.channel);
+            let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
+            let lang_tag = seg.lang.as_deref().unwrap_or("-");
+            human.push_str(&format!(
+                "{stamp}\t{ch}\t{}\t{who}\t[{lang_tag}]\t{}\n",
+                seg.call_id,
+                sanitize_tsv(&seg.text)
+            ));
+        }
+        return Ok((
+            serde_json::json!({"ok": true, "count": hits.len(), "hits": json_rows}),
+            human,
+        ));
+    }
+
+    // Mode 3: List recent huddle transcript sessions.
+    let sessions = store
+        .list_huddle_transcript_sessions(workspace, resolved_channel.as_ref(), args.limit)
+        .map_err(|err| CmdError::new("store_error", err.to_string()))?;
+    let json_rows: Vec<_> = sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "call_id": s.call_id,
+                "channel": s.channel.as_str(),
+                "channel_label": resolve_channel_label(&s.channel),
+                "thread_root_ts": s.thread_root_ts.as_ref().map(|t| t.as_str()),
+                "started_at_ms": s.started_at_ms,
+                "ended_at_ms": s.ended_at_ms,
+                "segment_count": s.segment_count,
+                "languages": s.languages,
+                "preview": s.preview,
+            })
+        })
+        .collect();
+    let mut human = String::new();
+    for s in &sessions {
+        let ch = resolve_channel_label(&s.channel);
+        let stamp = format_utc_timestamp(s.started_at_ms.div_euclid(1_000));
+        let langs = if s.languages.is_empty() {
+            "-".to_owned()
+        } else {
+            s.languages.join(",")
+        };
+        human.push_str(&format!(
+            "{stamp}\t{ch}\t{}\t{} lines\t[{langs}]\t{}\n",
+            s.call_id,
+            s.segment_count,
+            sanitize_tsv(&s.preview)
+        ));
+    }
+    Ok((
+        serde_json::json!({"ok": true, "count": sessions.len(), "sessions": json_rows}),
+        human,
+    ))
 }
 
 /// `huddle transcripts [channel] [--search QUERY] [--lang sv|en] [--call-id ID] [--format md|json] [--limit N]`:
@@ -534,192 +729,13 @@ pub fn run_huddle_transcripts(ctx: &Ctx, args: HuddleTranscriptsArgs) -> Result<
         }
         Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
     };
-    let channel_names = match archive.channel_names(&workspace) {
-        Ok(m) => m,
-        Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-    };
-    let user_names = match archive.user_display_map(&workspace) {
-        Ok(m) => m,
-        Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-    };
-    let resolved_channel = match args.channel.as_deref() {
-        Some(arg) => match archive.resolve_channel(&workspace, arg) {
-            Ok(Some(c)) => Some(c.id),
-            Ok(None) => Some(crate::commands::raw_channel_id(arg)),
-            Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-        },
-        None => None,
-    };
-    let resolve_user = |u: Option<&UserId>| -> String {
-        match u {
-            Some(uid) => user_names
-                .get(uid)
-                .cloned()
-                .unwrap_or_else(|| uid.to_string()),
-            None => "unknown".to_owned(),
+    match huddle_transcripts_payload(&workspace, &archive, &args) {
+        Ok((json, human)) => {
+            let as_json = ctx.json
+                || (args.call_id.is_some() && matches!(args.format, Some(ExportFormat::Json)));
+            output::emit(as_json, &json, &human);
+            Ok(ExitCode::SUCCESS)
         }
-    };
-    let resolve_channel_label = |ch: &ChannelId| -> String {
-        channel_names
-            .get(ch.as_str())
-            .cloned()
-            .unwrap_or_else(|| ch.to_string())
-    };
-    let store = archive.store();
-
-    // Mode 1: Full transcript for one specific huddle call_id.
-    if let Some(cid) = args.call_id.as_deref() {
-        let segments = match store.huddle_transcript_for_call(&workspace, cid) {
-            Ok(s) => s,
-            Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-        };
-        let as_json = ctx.json || matches!(args.format, Some(ExportFormat::Json));
-        if as_json {
-            let json_rows: Vec<_> = segments
-                .iter()
-                .map(|seg| {
-                    serde_json::json!({
-                        "id": seg.id,
-                        "call_id": seg.call_id,
-                        "channel": seg.channel.as_str(),
-                        "channel_label": resolve_channel_label(&seg.channel),
-                        "speaker_id": seg.speaker_id.as_ref().map(|u| u.as_str()),
-                        "speaker": resolve_user(seg.speaker_id.as_ref()),
-                        "lang": seg.lang,
-                        "source": seg.source,
-                        "at_ms": seg.at_ms,
-                        "text": seg.text,
-                    })
-                })
-                .collect();
-            output::emit_json(&serde_json::json!({
-                "ok": true,
-                "call_id": cid,
-                "count": segments.len(),
-                "segments": json_rows,
-            }));
-            return Ok(ExitCode::SUCCESS);
-        }
-        let mut human = String::new();
-        if matches!(args.format, Some(ExportFormat::Md)) {
-            let ch_label = segments
-                .first()
-                .map(|s| resolve_channel_label(&s.channel))
-                .unwrap_or_else(|| cid.to_owned());
-            human.push_str(&format!("# Huddle Transcript — {ch_label} (`{cid}`)\n\n"));
-            for seg in &segments {
-                let who = resolve_user(seg.speaker_id.as_ref());
-                let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
-                let lang_tag = seg
-                    .lang
-                    .as_deref()
-                    .map(|l| format!(" `[{l}]`"))
-                    .unwrap_or_default();
-                human.push_str(&format!("- **{who}** ({stamp}){lang_tag}: {}\n", seg.text));
-            }
-        } else {
-            for seg in &segments {
-                let who = resolve_user(seg.speaker_id.as_ref());
-                let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
-                let lang_tag = seg.lang.as_deref().unwrap_or("-");
-                human.push_str(&format!("{stamp}\t{who}\t[{lang_tag}]\t{}\n", seg.text));
-            }
-        }
-        print!("{human}");
-        return Ok(ExitCode::SUCCESS);
+        Err(err) => Ok(fail(ctx, err.code, &err.message)),
     }
-
-    // Mode 2: Full-text search across huddle transcripts (or filtered by --lang).
-    if args.search.is_some() || args.lang.is_some() {
-        let query = args.search.as_deref().unwrap_or("");
-        let hits = match store.search_huddle_transcripts(
-            &workspace,
-            query,
-            resolved_channel.as_ref(),
-            args.lang.as_deref(),
-            args.limit,
-        ) {
-            Ok(h) => h,
-            Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-        };
-        let json_rows: Vec<_> = hits
-            .iter()
-            .map(|seg| {
-                serde_json::json!({
-                    "id": seg.id,
-                    "call_id": seg.call_id,
-                    "channel": seg.channel.as_str(),
-                    "channel_label": resolve_channel_label(&seg.channel),
-                    "speaker_id": seg.speaker_id.as_ref().map(|u| u.as_str()),
-                    "speaker": resolve_user(seg.speaker_id.as_ref()),
-                    "lang": seg.lang,
-                    "at_ms": seg.at_ms,
-                    "text": seg.text,
-                })
-            })
-            .collect();
-        let mut human = String::new();
-        for seg in &hits {
-            let who = resolve_user(seg.speaker_id.as_ref());
-            let ch = resolve_channel_label(&seg.channel);
-            let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
-            let lang_tag = seg.lang.as_deref().unwrap_or("-");
-            human.push_str(&format!(
-                "{stamp}\t{ch}\t{}\t{who}\t[{lang_tag}]\t{}\n",
-                seg.call_id, seg.text
-            ));
-        }
-        output::emit(
-            ctx.json,
-            &serde_json::json!({"ok": true, "count": hits.len(), "hits": json_rows}),
-            &human,
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    // Mode 3: List recent huddle transcript sessions.
-    let sessions = match store.list_huddle_transcript_sessions(
-        &workspace,
-        resolved_channel.as_ref(),
-        args.limit,
-    ) {
-        Ok(s) => s,
-        Err(err) => return Ok(fail(ctx, "store_error", &err.to_string())),
-    };
-    let json_rows: Vec<_> = sessions
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "call_id": s.call_id,
-                "channel": s.channel.as_str(),
-                "channel_label": resolve_channel_label(&s.channel),
-                "thread_root_ts": s.thread_root_ts.as_ref().map(|t| t.as_str()),
-                "started_at_ms": s.started_at_ms,
-                "ended_at_ms": s.ended_at_ms,
-                "segment_count": s.segment_count,
-                "languages": s.languages,
-                "preview": s.preview,
-            })
-        })
-        .collect();
-    let mut human = String::new();
-    for s in &sessions {
-        let ch = resolve_channel_label(&s.channel);
-        let stamp = format_utc_timestamp(s.started_at_ms.div_euclid(1_000));
-        let langs = if s.languages.is_empty() {
-            "-".to_owned()
-        } else {
-            s.languages.join(",")
-        };
-        human.push_str(&format!(
-            "{stamp}\t{ch}\t{}\t{} lines\t[{langs}]\t{}\n",
-            s.call_id, s.segment_count, s.preview
-        ));
-    }
-    output::emit(
-        ctx.json,
-        &serde_json::json!({"ok": true, "count": sessions.len(), "sessions": json_rows}),
-        &human,
-    );
-    Ok(ExitCode::SUCCESS)
 }

@@ -123,6 +123,7 @@ struct FakeState {
     user_profile_teams: HashMap<UserId, TeamId>,
     fail_files_favorites: bool,
     fail_gifs: bool,
+    fail_presence: bool,
     leave_calls: Vec<ChannelId>,
     /// `conversations.setTopic` asks: (channel, topic).
     topic_calls: Vec<(ChannelId, String)>,
@@ -1455,6 +1456,9 @@ impl crate::backend::UsersBackend for FakeBackend {
     async fn user_presence(&self, user: UserId) -> api::Result<UserPresence> {
         let mut state = self.state.lock().unwrap();
         state.presence_calls.push(user.clone());
+        if state.fail_presence {
+            return Err(ApiError::Slack("transient_presence_error".into()));
+        }
         Ok(state.presence.get(&user).cloned().unwrap_or(UserPresence {
             presence: Presence::Away,
             online: None,
@@ -9680,5 +9684,142 @@ async fn collab_error_resilience_and_profile_team_resolution() {
             .contains(&ext_team)
     })
     .await;
+    core.shutdown().await;
+}
+
+#[test]
+fn merge_view_envelope_hoists_ids_types_and_null_fallbacks() {
+    use super::rtm::merge_view_envelope;
+
+    // Nested view missing id/type and with explicit null title/submit/app_id inherits envelope fields.
+    let raw = serde_json::json!({
+        "view_id": "V_ENV_1",
+        "view_type": "modal",
+        "title": { "type": "plain_text", "text": "Deploy" },
+        "submit": { "type": "plain_text", "text": "Go" },
+        "app_id": "A_DEPLOY",
+        "view": {
+            "title": null,
+            "submit": null,
+            "close": { "type": "plain_text", "text": "Keep me" },
+            "app_id": null,
+            "blocks": []
+        }
+    });
+    let merged = merge_view_envelope(&raw);
+    assert_eq!(merged["id"], "V_ENV_1");
+    assert_eq!(merged["type"], "modal");
+    assert_eq!(merged["title"]["text"], "Deploy");
+    assert_eq!(merged["submit"]["text"], "Go");
+    assert_eq!(merged["close"]["text"], "Keep me");
+    assert_eq!(merged["app_id"], "A_DEPLOY");
+
+    // Flat payload without nested `view` object still hoists view_id / view_type.
+    let flat = serde_json::json!({
+        "view_id": "V_FLAT",
+        "view_type": "home"
+    });
+    let merged_flat = merge_view_envelope(&flat);
+    assert_eq!(merged_flat["id"], "V_FLAT");
+    assert_eq!(merged_flat["type"], "home");
+}
+
+#[tokio::test]
+async fn transcribe_media_file_uses_sqlite_cache_and_watch_peer_presence_retries_after_error() {
+    let fake = FakeBackend::default();
+    let dm = ChannelId::from("D_PRES");
+    let peer = UserId::from("U_PRES");
+    fake.state.lock().unwrap().fail_presence = true;
+    fake.state.lock().unwrap().presence.insert(
+        peer.clone(),
+        UserPresence {
+            presence: Presence::Active,
+            online: Some(true),
+            auto_away: None,
+            manual_away: None,
+            connection_count: None,
+            last_activity: None,
+        },
+    );
+
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let fid = crate::types::FileId::from("F_CACHED_CLIP");
+    {
+        let mut s = store.lock().unwrap();
+        s.upsert_conversation(
+            &ws,
+            &Conversation {
+                id: dm.clone(),
+                is_im: true,
+                is_open: true,
+                user: Some(peer.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        s.upsert_file_transcript_with_cues(
+            &ws,
+            &fid,
+            "local",
+            "Cached clip transcript",
+            &[crate::types::TranscriptCue {
+                start_secs: 0.0,
+                end_secs: 1.5,
+                text: "Cached clip transcript".into(),
+            }],
+        )
+        .unwrap();
+    }
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Cached transcript returns immediately from SQLite without touching the filesystem path.
+    core.handle(Command::Collab(CollabCommand::TranscribeMediaFile {
+        file_id: fid.clone(),
+        local_path: std::path::PathBuf::from("/nonexistent/should/not/be/read.mp4"),
+        provider: crate::huddle::TranscriptionProvider::ParakeetV3,
+    }))
+    .await;
+    loop {
+        if let Event::FileTranscriptReady {
+            file_id,
+            text,
+            cues,
+        } = next(&mut rx).await
+        {
+            assert_eq!(file_id, fid);
+            assert_eq!(text, "Cached clip transcript");
+            assert_eq!(cues.len(), 1);
+            break;
+        }
+    }
+
+    // 2. Transient `user_presence` failure must unmark `presence_peers` so a retry succeeds.
+    core.watch_peer_presence(dm.clone());
+    loop {
+        if matches!(next(&mut rx).await, Event::Error(msg) if msg.contains("users.getPresence")) {
+            break;
+        }
+    }
+    assert_eq!(fake.state.lock().unwrap().presence_calls.len(), 1);
+
+    fake.state.lock().unwrap().fail_presence = false;
+    core.watch_peer_presence(dm.clone());
+    loop {
+        if let Event::Presence { users, presence } = next(&mut rx).await {
+            assert_eq!(users, vec![peer.clone()]);
+            assert_eq!(presence, Presence::Active);
+            break;
+        }
+    }
+    assert_eq!(fake.state.lock().unwrap().presence_calls.len(), 2);
     core.shutdown().await;
 }
