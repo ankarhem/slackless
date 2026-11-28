@@ -13,8 +13,8 @@ use gpui_kit::gpui::{
 use slackless_core::types::{File, FileId};
 
 use super::meta::{
-    SNIPPET_COLLAPSED_LINES, download_url, file_name, snippet_hidden_lines, snippet_is_truncated,
-    snippet_lines, snippet_visible_and_omitted, text_lines,
+    SNIPPET_COLLAPSED_LINES, download_url, extra_usize, file_name, snippet_hidden_lines,
+    snippet_is_truncated, snippet_lines, snippet_visible_and_omitted, text_lines,
 };
 
 #[derive(Clone, Default)]
@@ -318,7 +318,10 @@ impl RenderOnce for SnippetCard {
                     )),
             )
         } else if expanded && !loading && is_truncated && !has_full_text && error.is_none() {
-            let total = lines.len() + hidden_lines;
+            let total = extra_usize(&file, "lines")
+                .or_else(|| extra_usize(&file, "lines_more").map(|m| visible_count + m))
+                .unwrap_or(lines.len())
+                .max(lines.len());
             Some(
                 h_flex()
                     .w_full()
@@ -405,34 +408,36 @@ impl RenderOnce for SnippetCard {
                                         .loading = true;
                                     window.refresh();
                                     let fid = toggle_file_id.clone();
-                                    window
-                                        .spawn(cx, async move |cx| {
-                                            let res = fut.await;
-                                            let _ = cx.update(|window, cx| {
-                                                let entry = cx
-                                                    .default_global::<SnippetStore>()
-                                                    .entries
-                                                    .entry(fid)
-                                                    .or_default();
-                                                entry.loading = false;
-                                                match res {
-                                                    Ok(bytes) => {
-                                                        entry.full_text = Some(
-                                                            String::from_utf8_lossy(&bytes)
-                                                                .into_owned(),
-                                                        );
-                                                        entry.error = None;
-                                                    }
-                                                    Err(err) => {
-                                                        entry.error = Some(format!(
-                                                            "Could not load full snippet ({err})."
-                                                        ));
-                                                    }
+                                    let win_handle = window.window_handle();
+                                    cx.spawn(async move |cx| {
+                                        let res = fut.await;
+                                        cx.update(|cx| {
+                                            let entry = cx
+                                                .default_global::<SnippetStore>()
+                                                .entries
+                                                .entry(fid)
+                                                .or_default();
+                                            entry.loading = false;
+                                            match res {
+                                                Ok(bytes) => {
+                                                    entry.full_text = Some(
+                                                        String::from_utf8_lossy(&bytes)
+                                                            .into_owned(),
+                                                    );
+                                                    entry.error = None;
                                                 }
+                                                Err(err) => {
+                                                    entry.error = Some(format!(
+                                                        "Could not load full snippet ({err})."
+                                                    ));
+                                                }
+                                            }
+                                            let _ = win_handle.update(cx, |_, window, _| {
                                                 window.refresh();
                                             });
-                                        })
-                                        .detach();
+                                        });
+                                    })
+                                    .detach();
                                 } else {
                                     cx.default_global::<SnippetStore>()
                                         .entries

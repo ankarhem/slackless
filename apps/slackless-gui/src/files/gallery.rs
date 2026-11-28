@@ -60,8 +60,8 @@ pub(super) fn gallery_tiles_for_dims(
     dims: &[(Option<i64>, Option<i64>)],
 ) -> Vec<(f32, f32, f32)> {
     if width < COMPACT_BELOW {
-        let cell = (width - GUTTER) / 2.;
-        let tile = (width / 2. - GUTTER).max(COLUMN);
+        let cell = ((width - GUTTER) / 2.).max(0.);
+        let tile = (width / 2. - GUTTER).max(COLUMN).min(cell);
         return dims.iter().map(|_| (cell, tile, cell)).collect();
     }
     let (container, max_row, spans) = if width < WIDE_FROM {

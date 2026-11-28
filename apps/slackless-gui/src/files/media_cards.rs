@@ -59,6 +59,15 @@ pub(crate) fn set_clip_transcript_expanded(file_id: FileId, expanded: bool, cx: 
         .expanded = expanded;
 }
 
+#[cfg(test)]
+pub(crate) fn set_clip_transcript_error(file_id: FileId, error: Option<String>, cx: &mut App) {
+    cx.default_global::<ClipTranscriptStore>()
+        .entries
+        .entry(file_id)
+        .or_default()
+        .error = error;
+}
+
 /// Read the cached WebVTT transcript fetch status for `file_id`.
 pub(crate) fn clip_transcript_status(file_id: &FileId, cx: &App) -> ClipTranscriptStatus {
     cx.try_global::<ClipTranscriptStore>()

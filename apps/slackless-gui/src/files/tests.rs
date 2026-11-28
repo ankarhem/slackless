@@ -710,6 +710,16 @@ fn clip_transcript_prefers_completed_local_transcript_over_stale_vtt_error(
     let fixtures = crate::fixtures::load()
         .with_file_transcript(file_id.clone(), "Completed local transcript".into());
 
+    // Inject a stale VTT fetch error into `ClipTranscriptStore` and expand the transcript panel.
+    cx.update(|cx| {
+        super::media_cards::set_clip_transcript_expanded(file_id.clone(), true, cx);
+        super::media_cards::set_clip_transcript_error(
+            file_id.clone(),
+            Some("403 stale VTT error".into()),
+            cx,
+        );
+    });
+
     let msg = slackless_core::types::Message {
         ts: slackless_core::types::Ts::from("1700000200.000100"),
         files: vec![file],
@@ -727,6 +737,55 @@ fn clip_transcript_prefers_completed_local_transcript_over_stale_vtt_error(
     let (_view, cx) = cx.add_window_view(|_, _| ClipHost { fixtures, msg });
     cx.update(|window, cx| {
         let _ = window.draw(cx);
+        let status = super::media_cards::clip_transcript_status(&file_id, cx);
+        assert!(
+            !status.loading,
+            "completed local transcript must not kick off a redundant VTT fetch"
+        );
     });
     cx.run_until_parked();
+}
+
+#[test]
+fn file_classifiers_handle_uppercase_external_and_gallery_narrow_widths() {
+    use super::gallery::gallery_tiles_for_dims;
+    use super::meta::{is_audio, is_snippet, is_video};
+
+    // Uppercase audio/video filetypes classify without mimetype.
+    let upper_vid = File {
+        id: FileId::from("F_VID"),
+        filetype: Some("MP4".into()),
+        ..Default::default()
+    };
+    assert!(is_video(&upper_vid));
+    let upper_aud = File {
+        id: FileId::from("F_AUD"),
+        filetype: Some("M4A".into()),
+        ..Default::default()
+    };
+    assert!(is_audio(&upper_aud));
+
+    // External files carrying a preview must NOT be misclassified as code snippets.
+    let ext_doc = File {
+        id: FileId::from("F_EXT"),
+        is_external: true,
+        external_type: Some("gdrive".into()),
+        preview: Some("Quarterly roadmap summary".into()),
+        ..Default::default()
+    };
+    assert!(!is_snippet(&ext_doc));
+
+    // Narrow and zero gallery widths must never yield negative geometry or tile > cell.
+    for width in [0.0_f32, 4.0, 60.0, 96.0, 375.0, 376.0, 664.0] {
+        let tiles =
+            gallery_tiles_for_dims(width, &[(Some(1920), Some(1080)), (Some(800), Some(600))]);
+        for (cell, tile, height) in tiles {
+            assert!(cell >= 0.0, "width={width} cell={cell}");
+            assert!(tile >= 0.0, "width={width} tile={tile}");
+            assert!(height >= 0.0, "width={width} height={height}");
+            if width < super::gallery::COMPACT_BELOW {
+                assert!(tile <= cell, "width={width} tile={tile} > cell={cell}");
+            }
+        }
+    }
 }

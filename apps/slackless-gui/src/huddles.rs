@@ -160,26 +160,45 @@ impl HuddlesView {
         }
     }
 
-    /// Frequent recent DM huddle partner for Slack's quick-start card ("Start a huddle with …?").
+    /// Frequent recent 1:1 DM huddle partner for Slack's quick-start card ("Start a huddle with …?").
+    /// Excludes channels with an already-live huddle, group DMs, self-DMs, and deactivated users.
     fn suggested_peer(&self) -> Option<(ChannelId, UserId, usize)> {
-        let mut counts: HashMap<ChannelId, usize> = HashMap::new();
+        let live_channels: std::collections::HashSet<&ChannelId> = self
+            .huddles
+            .iter()
+            .filter(|h| h.live)
+            .map(|h| &h.channel)
+            .collect();
+        let mut counts: HashMap<ChannelId, (UserId, usize)> = HashMap::new();
         for h in &self.huddles {
-            if !h.live && self.is_dm(&h.channel) {
-                *counts.entry(h.channel.clone()).or_default() += 1;
+            if h.live || live_channels.contains(&h.channel) {
+                continue;
             }
+            let Some(conv) = self.fixtures.conversation(&h.channel) else {
+                continue;
+            };
+            if conv.kind() != ConversationKind::Im {
+                continue;
+            }
+            let Some(peer) = conv.user.as_ref() else {
+                continue;
+            };
+            if *peer == self.fixtures.self_user
+                || self.fixtures.user(peer).is_some_and(|u| u.deleted)
+            {
+                continue;
+            }
+            counts
+                .entry(h.channel.clone())
+                .and_modify(|(_, n)| *n += 1)
+                .or_insert_with(|| (peer.clone(), 1));
         }
-        let (ch, freq) = counts.into_iter().max_by(|(ch_a, n_a), (ch_b, n_b)| {
-            n_a.cmp(n_b).then_with(|| ch_b.as_str().cmp(ch_a.as_str()))
-        })?;
-        let conv = self.fixtures.conversation(&ch)?;
-        let peer = conv.user.clone().or_else(|| {
-            self.fixtures
-                .peers(conv)
-                .into_iter()
-                .find(|u| **u != self.fixtures.self_user)
-                .cloned()
-        })?;
-        Some((ch, peer, freq))
+        counts
+            .into_iter()
+            .max_by(|(ch_a, (_, n_a)), (ch_b, (_, n_b))| {
+                n_a.cmp(n_b).then_with(|| ch_b.as_str().cmp(ch_a.as_str()))
+            })
+            .map(|(ch, (peer, freq))| (ch, peer, freq))
     }
 
     fn render_live_card(
@@ -821,12 +840,13 @@ pub fn store_huddles(store: &Store, team: &TeamId) -> Vec<RecentHuddle> {
 
 #[cfg(test)]
 mod tests {
-    use super::store_huddles;
+    use super::{HuddlesView, RecentHuddle, store_huddles};
     use serde_json::json;
     use slackless_core::store::Store;
     use slackless_core::types::{
         ChannelId, Conversation, Message, MessageSubtype, TeamId, Ts, UserId,
     };
+    use std::sync::Arc;
 
     #[test]
     fn store_huddles_filters_huddle_threads_computes_live_duration_and_sorts_newest_first() {
@@ -947,5 +967,100 @@ mod tests {
         );
         assert_eq!(huddles[2].duration_secs, Some(600));
         assert_eq!(huddles[2].reply_count, 3);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn huddles_suggested_peer_excludes_self_deleted_mpim_and_live_dms(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let mut fx = crate::fixtures::load();
+        let me = fx.self_user.clone();
+        let u_alice = UserId::from("U_HUD_ALICE");
+        let u_gone = UserId::from("U_HUD_GONE");
+        let u_live = UserId::from("U_HUD_LIVE");
+        fx.users_mut().extend([
+            slackless_core::types::User {
+                id: u_alice.clone(),
+                name: "alice".into(),
+                ..Default::default()
+            },
+            slackless_core::types::User {
+                id: u_gone.clone(),
+                name: "gone".into(),
+                deleted: true,
+                ..Default::default()
+            },
+            slackless_core::types::User {
+                id: u_live.clone(),
+                name: "live".into(),
+                ..Default::default()
+            },
+        ]);
+        let d_self = ChannelId::from("D_SELF");
+        let d_gone = ChannelId::from("D_GONE");
+        let d_mpim = ChannelId::from("G_MPIM");
+        let d_live = ChannelId::from("D_LIVE");
+        let d_ok = ChannelId::from("D_ALICE");
+        fx.dms.extend([
+            slackless_core::types::Conversation {
+                id: d_self.clone(),
+                is_im: true,
+                user: Some(me.clone()),
+                ..Default::default()
+            },
+            slackless_core::types::Conversation {
+                id: d_gone.clone(),
+                is_im: true,
+                user: Some(u_gone),
+                ..Default::default()
+            },
+            slackless_core::types::Conversation {
+                id: d_mpim.clone(),
+                is_mpim: true,
+                ..Default::default()
+            },
+            slackless_core::types::Conversation {
+                id: d_live.clone(),
+                is_im: true,
+                user: Some(u_live),
+                ..Default::default()
+            },
+            slackless_core::types::Conversation {
+                id: d_ok.clone(),
+                is_im: true,
+                user: Some(u_alice.clone()),
+                ..Default::default()
+            },
+        ]);
+
+        let view = cx.update(|cx| HuddlesView::new(Arc::new(fx), cx));
+        let mk = |ch: &ChannelId, ts: &str, live: bool| RecentHuddle {
+            channel: ch.clone(),
+            ts: Ts::from(ts),
+            participants: vec![me.clone()],
+            live,
+            duration_secs: (!live).then_some(300),
+            reply_count: 0,
+            transcript_call_id: None,
+            transcript_lines: 0,
+        };
+        view.update(cx, |v, cx| {
+            v.set_huddles(
+                vec![
+                    mk(&d_self, "1700.1", false),
+                    mk(&d_self, "1700.2", false),
+                    mk(&d_gone, "1700.3", false),
+                    mk(&d_gone, "1700.4", false),
+                    mk(&d_mpim, "1700.5", false),
+                    mk(&d_mpim, "1700.6", false),
+                    mk(&d_live, "1700.7", true),
+                    mk(&d_live, "1700.8", false),
+                    mk(&d_live, "1700.9", false),
+                    mk(&d_ok, "1700.10", false),
+                ],
+                cx,
+            );
+            assert_eq!(v.suggested_peer(), Some((d_ok.clone(), u_alice.clone(), 1)));
+        });
     }
 }

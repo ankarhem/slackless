@@ -129,9 +129,10 @@ pub enum SectionFormEvent {
     Create(String),
 }
 
-/// The "Create a channel section" dialog body: a name field and the Create button.
+/// The "Create / Rename a channel section" dialog body: a name field and primary submit button.
 pub struct SectionNameForm {
     name: Entity<TextareaState>,
+    editing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,13 +149,17 @@ impl SectionNameForm {
             let subscriptions = vec![cx.subscribe(
                 &name,
                 |this: &mut SectionNameForm, _, event: &InputEvent, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
+                    if let InputEvent::PressEnter {
+                        secondary: false, ..
+                    } = event
+                    {
                         this.create(cx);
                     }
                 },
             )];
             SectionNameForm {
                 name,
+                editing: false,
                 _subscriptions: subscriptions,
             }
         })
@@ -162,6 +167,7 @@ impl SectionNameForm {
 
     /// Clear and focus the name field; call when the dialog opens.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = false;
         self.set_value("", window, cx);
         self.name.update(cx, |state, cx| {
             state.focus_handle(cx).focus(window, cx);
@@ -171,6 +177,7 @@ impl SectionNameForm {
 
     /// [`Self::open`], seeding the field with the current name (the rename dialog).
     pub fn open_editing(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = true;
         self.set_value(name, window, cx);
         self.name.update(cx, |state, cx| {
             state.focus_handle(cx).focus(window, cx);
@@ -184,7 +191,13 @@ impl SectionNameForm {
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
-        let name = self.name.read(cx).value().trim().to_owned();
+        let name: String = self
+            .name
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if name.is_empty() {
             return;
         }
@@ -196,6 +209,17 @@ impl Render for SectionNameForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = crate::preferences::control_metrics(cx);
         let (border, muted) = (cx.theme().input, cx.theme().muted_foreground);
+        let (helper_text, submit_label) = if self.editing {
+            (
+                "Renaming updates this section across your Slack clients.",
+                "Save",
+            )
+        } else {
+            (
+                "Sections created here appear in Slack on every client.",
+                "Create",
+            )
+        };
         v_flex()
             .id("section-form")
             .gap_3()
@@ -229,15 +253,10 @@ impl Render for SectionNameForm {
                     .items_center()
                     .gap_2()
                     .justify_end()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Sections created here appear in Slack on every client."),
-                    )
+                    .child(div().text_xs().text_color(muted).child(helper_text))
                     .child(
                         crate::preferences::form_button(
-                            Button::new("section-create").primary().label("Create"),
+                            Button::new("section-create").primary().label(submit_label),
                             cx,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
@@ -978,8 +997,8 @@ impl Render for ChannelDrag {
             unread: false,
         };
         div()
-            .pl(self.position.x - px(80.))
-            .pt(self.position.y - px(14.))
+            .pl((self.position.x - px(80.)).max(px(0.)))
+            .pt((self.position.y - px(14.)).max(px(0.)))
             .child(
                 h_flex()
                     .h(px(28.))
@@ -995,5 +1014,58 @@ impl Render for ChannelDrag {
                     .text_color(theme.sidebar_primary_foreground)
                     .child(channel_menu_row(&row, None)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::base::Root;
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn section_name_form_distinguishes_create_vs_rename_and_sanitizes_whitespace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let form = SectionNameForm::new(window, cx);
+            *slot.borrow_mut() = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let form = mounted.borrow_mut().take().unwrap();
+        let submitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let sub_ref = submitted.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&form, move |_, event: &SectionFormEvent, _| match event {
+                SectionFormEvent::Create(name) => sub_ref.borrow_mut().push(name.clone()),
+            })
+            .detach();
+        });
+
+        // 1. Blank/whitespace-only submit emits nothing; embedded newlines collapse to spaces.
+        form.update(vcx, |f, cx| {
+            assert!(!f.editing);
+            f.create(cx);
+        });
+        assert!(submitted.borrow().is_empty());
+
+        vcx.update(|window, cx| {
+            form.update(cx, |f, cx| {
+                f.open(window, cx);
+                assert!(!f.editing);
+                f.set_value("  Core\nTeam\tOps  ", window, cx);
+                f.create(cx);
+                f.open_editing("Renamed", window, cx);
+                assert!(f.editing);
+                f.create(cx);
+            });
+        });
+        assert_eq!(
+            *submitted.borrow(),
+            vec!["Core Team Ops".to_owned(), "Renamed".to_owned()]
+        );
     }
 }

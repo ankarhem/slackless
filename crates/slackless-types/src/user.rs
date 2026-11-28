@@ -149,6 +149,8 @@ pub struct Profile {
     pub team: Option<TeamId>,
     #[serde(default)]
     pub bot_id: Option<BotId>,
+    #[serde(default)]
+    pub api_app_id: Option<String>,
     /// Huddle presence state (`"in_a_huddle"`, `"default_unset"`, etc.).
     #[serde(default)]
     pub huddle_state: Option<String>,

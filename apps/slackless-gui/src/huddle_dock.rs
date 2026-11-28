@@ -401,6 +401,7 @@ impl HuddleDock {
             )
             .on_click(cx.listener(|_, _, _, cx| cx.emit(HuddleDockEvent::ToggleScreenShare)));
 
+        let more_was_open = self.menu_open;
         let more_btn = div()
             .id("huddle-dock-more")
             .size(px(32.))
@@ -416,8 +417,8 @@ impl HuddleDock {
                     .size(px(15.))
                     .text_color(btn_fg),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.menu_open = !this.menu_open;
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.menu_open = !more_was_open;
                 if this.menu_open {
                     cx.spawn(async move |dock, cx| {
                         let devices = cx
@@ -789,6 +790,8 @@ impl Render for HuddleDock {
                     .right_2()
                     .bottom(px(52.))
                     .w(px(260.))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         if this.menu_open {
                             this.menu_open = false;

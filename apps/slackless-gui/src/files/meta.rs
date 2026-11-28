@@ -127,7 +127,11 @@ pub(super) fn is_audio(file: &File) -> bool {
         return true;
     }
     matches!(
-        file.filetype.as_deref().unwrap_or_default(),
+        file.filetype
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
         "mp3" | "m4a" | "wav" | "aac" | "ogg" | "flac" | "opus"
     )
 }
@@ -141,7 +145,11 @@ pub(crate) fn is_video(file: &File) -> bool {
         return true;
     }
     matches!(
-        file.filetype.as_deref().unwrap_or_default(),
+        file.filetype
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
         "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v"
     )
 }
@@ -187,10 +195,13 @@ pub(super) fn is_snippet(file: &File) -> bool {
         .is_some_and(|p| !p.trim().is_empty());
     has_preview
         && (file.mode == Some(FileMode::Snippet)
-            || (!is_audio(file)
+            || (!file.is_external
+                && file.external_type.is_none()
+                && !is_audio(file)
                 && !is_video(file)
+                && !is_pdf(file)
                 && remote_thumbnail(file).is_none()
-                && !matches!(file.filetype.as_deref(), Some("quip" | "list" | "pdf"))))
+                && !matches!(file.filetype.as_deref(), Some("quip" | "list"))))
 }
 
 pub(crate) fn media_duration_ms(file: &File) -> Option<u64> {

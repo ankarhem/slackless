@@ -80,7 +80,7 @@ impl ToolsPage {
         let mut list: Vec<(Option<UserId>, String, String)> = self
             .fixtures
             .people()
-            .filter(|u| u.is_bot && !u.deleted && u.id.as_str() != "USLACKBOT")
+            .filter(|u| (u.is_bot || u.is_app_user) && !u.deleted && u.id.as_str() != "USLACKBOT")
             .map(|u| {
                 let title = u
                     .profile
@@ -112,6 +112,122 @@ impl ToolsPage {
         });
         list.sort_by_key(|a| a.1.to_ascii_lowercase());
         list
+    }
+
+    fn slash_commands(&self, needle: &str) -> Vec<(String, String, String)> {
+        let mut cmds: Vec<(String, String, String, Option<String>)> = crate::slash::BUILTINS
+            .iter()
+            .map(|c| {
+                (
+                    format!("/{}", c.name),
+                    c.usage.to_owned(),
+                    c.description.to_owned(),
+                    None,
+                )
+            })
+            .collect();
+        for c in &self.fixtures.app_commands {
+            let slash = if c.name.starts_with('/') {
+                c.name.clone()
+            } else {
+                format!("/{}", c.name)
+            };
+            let app_key = c
+                .app_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    c.app_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            let dup = cmds.iter().any(|(n, _, _, existing_app)| {
+                n.eq_ignore_ascii_case(&slash) && *existing_app == app_key
+            });
+            if !dup {
+                let desc = match (&c.app_name, c.description.is_empty()) {
+                    (Some(app), false) if !app.is_empty() => format!("{} · {app}", c.description),
+                    (Some(app), true) if !app.is_empty() => app.clone(),
+                    _ => c.description.clone(),
+                };
+                cmds.push((slash, c.usage.clone(), desc, app_key));
+            }
+        }
+        cmds.into_iter()
+            .filter(|(name, usage, desc, _)| {
+                needle.is_empty()
+                    || name.to_ascii_lowercase().contains(needle)
+                    || usage.to_ascii_lowercase().contains(needle)
+                    || desc.to_ascii_lowercase().contains(needle)
+            })
+            .map(|(name, usage, desc, _)| (name, usage, desc))
+            .collect()
+    }
+
+    fn format_app_link(&self, uid: &UserId) -> String {
+        let app_or_user_id = self
+            .fixtures
+            .user(uid)
+            .and_then(|u| {
+                u.profile
+                    .api_app_id
+                    .as_deref()
+                    .or_else(|| u.extra.get("api_app_id").and_then(|v| v.as_str()))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(uid.as_str());
+        match self
+            .fixtures
+            .own_team()
+            .map(|t| t.id.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            Some(team_id) => format!("slack://app?team={team_id}&id={app_or_user_id}&tab=home"),
+            None => format!("slack://app?id={app_or_user_id}&tab=home"),
+        }
+    }
+
+    fn connect_channel_display(&self, ch: &Conversation) -> (IconName, String) {
+        use slackless_core::types::ConversationKind;
+        match ch.kind() {
+            ConversationKind::Im => (
+                IconName::MessageSquare,
+                self.fixtures.conversation_label(ch),
+            ),
+            ConversationKind::Mpim => (IconName::Users, self.fixtures.conversation_label(ch)),
+            ConversationKind::PrivateChannel => {
+                let label = ch
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        self.fixtures
+                            .conversation_label(ch)
+                            .trim_start_matches('#')
+                            .trim()
+                            .to_owned()
+                    });
+                (IconName::Lock, label)
+            }
+            ConversationKind::PublicChannel => {
+                let label = ch
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        self.fixtures
+                            .conversation_label(ch)
+                            .trim_start_matches('#')
+                            .trim()
+                            .to_owned()
+                    });
+                (IconName::Hash, label)
+            }
+        }
     }
 
     fn connect_channels(&self, needle: &str) -> Vec<&Conversation> {
@@ -298,15 +414,7 @@ impl Render for ToolsPage {
                                         ),
                                 )
                                 .when_some(uid_opt, |row, uid| {
-                                    let team_id = self
-                                        .fixtures
-                                        .own_team()
-                                        .map(|t| t.id.as_str().to_owned())
-                                        .unwrap_or_default();
-                                    let app_link = format!(
-                                        "slack://app?team={team_id}&id={}&tab=home",
-                                        uid.as_str()
-                                    );
+                                    let app_link = self.format_app_link(&uid);
                                     row.child(
                                         h_flex()
                                             .items_center()
@@ -350,32 +458,7 @@ impl Render for ToolsPage {
                 col
             }
             ToolsTab::Commands => {
-                let mut cmds: Vec<(String, String, String)> = crate::slash::BUILTINS
-                    .iter()
-                    .map(|c| {
-                        (
-                            format!("/{}", c.name),
-                            c.usage.to_owned(),
-                            c.description.to_owned(),
-                        )
-                    })
-                    .collect();
-                for c in &self.fixtures.app_commands {
-                    let slash = if c.name.starts_with('/') {
-                        c.name.clone()
-                    } else {
-                        format!("/{}", c.name)
-                    };
-                    if !cmds.iter().any(|(n, _, _)| n == &slash) {
-                        cmds.push((slash, c.usage.clone(), c.description.clone()));
-                    }
-                }
-                cmds.retain(|(name, usage, desc)| {
-                    needle.is_empty()
-                        || name.to_ascii_lowercase().contains(&needle)
-                        || usage.to_ascii_lowercase().contains(&needle)
-                        || desc.to_ascii_lowercase().contains(&needle)
-                });
+                let cmds = self.slash_commands(&needle);
                 let mut col = v_flex().gap_1p5().p_4();
                 if cmds.is_empty() {
                     col = col.child(
@@ -508,23 +591,7 @@ impl Render for ToolsPage {
                 } else {
                     for (ix, ch) in channels.into_iter().take(60).enumerate() {
                         let cid = ch.id.clone();
-                        let label = ch
-                            .name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                self.fixtures
-                                    .conversation_label(ch)
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .to_owned()
-                            });
-                        let icon = if ch.is_private {
-                            IconName::Lock
-                        } else {
-                            IconName::Hash
-                        };
+                        let (icon, label) = self.connect_channel_display(ch);
                         let ext_teams = self.fixtures.shared_teams(ch);
                         let owner = self.fixtures.channel_owner_team(ch);
                         let detail_note = if ch.is_external_connect() {
@@ -649,5 +716,131 @@ impl Render for ToolsPage {
                     .overflow_y_scroll()
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::base::Root;
+    use slackless_core::api::AppCommand;
+    use slackless_core::types::{ChannelId, Conversation, Profile, Team, TeamId, User, UserId};
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn tools_page_includes_app_users_preserves_duplicate_commands_formats_app_links_and_connect_dms(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut fx = crate::fixtures::load();
+        fx.teams = vec![
+            Team {
+                id: TeamId::from("T_OWN"),
+                name: "Own".into(),
+                domain: "own".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T_PARTNER"),
+                name: "Partner".into(),
+                domain: "partner".into(),
+                ..Default::default()
+            },
+        ];
+        fx.set_rail_workspaces(vec![fx.teams[0].clone()]);
+
+        let app_profile = Profile {
+            title: Some("Deployment assistant".into()),
+            api_app_id: Some("A0DEPLOY".into()),
+            ..Default::default()
+        };
+        let app_uid = UserId::from("U_APP_USER");
+        fx.users_mut().extend([
+            User {
+                id: app_uid.clone(),
+                name: "deploy-app".into(),
+                real_name: Some("Deploy App".into()),
+                is_app_user: true,
+                profile: app_profile,
+                ..Default::default()
+            },
+            User {
+                id: UserId::from("USLACKBOT"),
+                name: "slackbot".into(),
+                is_bot: true,
+                ..Default::default()
+            },
+            User {
+                id: UserId::from("U_PARTNER"),
+                name: "partner".into(),
+                real_name: Some("Pat Partner".into()),
+                ..Default::default()
+            },
+        ]);
+        fx.app_commands = vec![
+            AppCommand {
+                name: "/deploy".into(),
+                usage: "[env]".into(),
+                description: "Deploy via App One".into(),
+                app_id: Some("A1".into()),
+                app_name: Some("App One".into()),
+            },
+            AppCommand {
+                name: "deploy".into(),
+                usage: "[svc]".into(),
+                description: "Deploy via App Two".into(),
+                app_id: Some("A2".into()),
+                app_name: Some("App Two".into()),
+            },
+        ];
+        let ext_mpim = Conversation {
+            id: ChannelId::from("G_EXT_MPIM"),
+            name: Some("mpdm-me--partner-1".into()),
+            is_mpim: true,
+            is_ext_shared: true,
+            ..Default::default()
+        };
+        fx.dms.push(ext_mpim.clone());
+
+        let fx_arc = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = ToolsPage::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(page.clone());
+            Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().unwrap();
+
+        page.update(vcx, |p, _| {
+            // 1. `is_app_user` included, `USLACKBOT` excluded, filtered by title.
+            let apps = p.apps("deployment");
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0].0.as_ref(), Some(&app_uid));
+            assert!(
+                p.apps("")
+                    .iter()
+                    .all(|(id, _, _)| id.as_ref().map(|u| u.as_str()) != Some("USLACKBOT"))
+            );
+
+            // 2. App deep link prefers `profile.api_app_id` (`A...`) over `UserId` (`U...`).
+            assert_eq!(
+                p.format_app_link(&app_uid),
+                "slack://app?team=T_OWN&id=A0DEPLOY&tab=home"
+            );
+
+            // 3. Multi-app duplicate `/deploy` commands are both preserved.
+            let deploy_cmds = p.slash_commands("deploy");
+            assert_eq!(deploy_cmds.len(), 2);
+
+            // 4. External orgs excludes own team; external MPIM uses Users icon (not `#`) and
+            //    never shows the raw `mpdm-...` slug.
+            let orgs = p.external_orgs("");
+            assert_eq!(orgs.len(), 1);
+            assert_eq!(orgs[0].id.as_str(), "T_PARTNER");
+            let (icon, label) = p.connect_channel_display(&ext_mpim);
+            assert_eq!(icon, IconName::Users);
+            assert!(!label.starts_with("mpdm-"), "raw mpim slug leaked: {label}");
+        });
     }
 }

@@ -66,7 +66,12 @@ pub fn attachments_in_channel(
         .iter()
         .enumerate()
         .filter_map(|(ix, file)| {
-            if !inline_allowed(file, show_large) {
+            if is_audio(file)
+                || is_video(file)
+                || is_pdf(file)
+                || is_snippet(file)
+                || !inline_allowed(file, show_large)
+            {
                 return None;
             }
             Some(GalleryImage {

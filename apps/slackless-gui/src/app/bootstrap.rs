@@ -1113,6 +1113,7 @@ fn wire_feature_view_subscriptions(
                 HuddlesEvent::NewHuddle => {
                     if this.page == MainPage::Huddles {
                         this.page = MainPage::Channel;
+                        this.sidebar.update(cx, |s, cx| s.set_home_page(None, cx));
                     }
                     this.start_huddle(window, cx);
                     cx.notify();
@@ -1135,6 +1136,7 @@ fn wire_feature_view_subscriptions(
                 HuddlesEvent::Close => {
                     if this.page == MainPage::Huddles {
                         this.page = MainPage::Channel;
+                        this.sidebar.update(cx, |s, cx| s.set_home_page(None, cx));
                     }
                     cx.notify();
                 }
