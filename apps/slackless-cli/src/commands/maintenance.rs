@@ -46,7 +46,17 @@ pub(crate) fn cmd_stats(
     let Some(workspace) = workspace else {
         return Ok(empty_local(
             ctx,
-            serde_json::json!({"workspace": null, "archive_exists": false, "messages": 0}),
+            serde_json::json!({
+                "workspace": null,
+                "db_path": null,
+                "archive_exists": false,
+                "db_bytes": 0,
+                "messages": 0,
+                "revisions": 0,
+                "conversations": 0,
+                "users": 0,
+                "offline_queued": 0,
+            }),
             "reading archive stats",
         ));
     };
@@ -71,6 +81,17 @@ pub(crate) fn cmd_stats(
         }
         return Ok(ExitCode::SUCCESS);
     };
+    let (json, human) = build_stats_report(workspace, db_path.as_deref(), &archive, breakdown)?;
+    output::emit(ctx.json, &json, &human);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn build_stats_report(
+    workspace: &TeamId,
+    db_path: Option<&Path>,
+    archive: &Archive,
+    breakdown: bool,
+) -> Result<(serde_json::Value, String)> {
     let store = archive.store();
     let stats = store
         .stats(workspace)
@@ -86,7 +107,7 @@ pub(crate) fn cmd_stats(
     };
     let mut json = serde_json::json!({
         "workspace": workspace.as_str(),
-        "db_path": db_path.as_ref().map(|p| p.display().to_string()),
+        "db_path": db_path.map(|p| p.display().to_string()),
         "archive_exists": true,
         "db_bytes": stats.db_bytes(),
         "messages": stats.messages,
@@ -97,7 +118,7 @@ pub(crate) fn cmd_stats(
     });
     let mut human = format_stats_human(&StatsSummary {
         workspace: workspace.as_str(),
-        db_path: db_path.as_deref(),
+        db_path,
         db_bytes: stats.db_bytes(),
         messages: stats.messages,
         revisions: stats.revisions,
@@ -142,8 +163,7 @@ pub(crate) fn cmd_stats(
             }
         }
     }
-    output::emit(ctx.json, &json, &human);
-    Ok(ExitCode::SUCCESS)
+    Ok((json, human))
 }
 
 pub(crate) fn cmd_vacuum(ctx: &Ctx, workspace: Option<&TeamId>) -> Result<ExitCode> {
@@ -155,12 +175,26 @@ pub(crate) fn cmd_vacuum(ctx: &Ctx, workspace: Option<&TeamId>) -> Result<ExitCo
     else {
         return Ok(fail_no_archive(ctx, workspace));
     };
-    let store = archive.store_mut();
-    let before = store.stats(workspace).map(|s| s.db_bytes()).unwrap_or(0);
+    let (json, human) = vacuum_store_report(workspace, archive.store_mut())?;
+    output::emit(ctx.json, &json, &human);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn vacuum_store_report(
+    workspace: &TeamId,
+    store: &mut slackless_core::store::Store,
+) -> Result<(serde_json::Value, String)> {
+    let before = store
+        .stats(workspace)
+        .with_context(|| format!("reading pre-vacuum archive stats for {workspace}"))?
+        .db_bytes();
     store
         .vacuum()
         .with_context(|| format!("compacting local archive for {workspace}"))?;
-    let after = store.stats(workspace).map(|s| s.db_bytes()).unwrap_or(0);
+    let after = store
+        .stats(workspace)
+        .with_context(|| format!("reading post-vacuum archive stats for {workspace}"))?
+        .db_bytes();
     let reclaimed = before.saturating_sub(after);
     let json = serde_json::json!({
         "ok": true,
@@ -170,13 +204,12 @@ pub(crate) fn cmd_vacuum(ctx: &Ctx, workspace: Option<&TeamId>) -> Result<ExitCo
         "reclaimed_bytes": reclaimed,
     });
     let human = format!(
-        "Compacted {workspace}: {:.1} MiB -> {:.1} MiB (reclaimed {:.1} MiB)\n",
-        before as f64 / (1024.0 * 1024.0),
-        after as f64 / (1024.0 * 1024.0),
-        reclaimed as f64 / (1024.0 * 1024.0),
+        "Compacted {workspace}: {} -> {} (reclaimed {})\n",
+        format_bytes(before),
+        format_bytes(after),
+        format_bytes(reclaimed),
     );
-    output::emit(ctx.json, &json, &human);
-    Ok(ExitCode::SUCCESS)
+    Ok((json, human))
 }
 
 pub(crate) fn format_stats_human(summary: &StatsSummary<'_>) -> String {
@@ -230,7 +263,7 @@ pub(crate) fn archive_check_report(
     path: &Path,
     mode: IntegrityMode,
 ) -> (serde_json::Value, String, bool) {
-    let outcome = Archive::open_path(path)
+    let outcome = Archive::open_read_only_path(path)
         .map_err(|e| e.to_string())
         .and_then(|a| a.ok_or_else(|| "archive file not found".to_owned()))
         .and_then(|archive| {

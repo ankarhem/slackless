@@ -463,6 +463,7 @@ impl PopoutWindow {
                     subscriptions.push(cx.observe(&state_entity, |this, state_entity, cx| {
                         let (channel, root) = huddle_session_of(&state_entity, cx);
                         if !state_entity.read(cx).draw_mode() {
+                            this.finish_local_draw_stroke("", cx);
                             this.huddle_draw_mode = false;
                             this.huddle_drawing_active = false;
                             this.huddle_draw_points.clear();
@@ -481,18 +482,21 @@ impl PopoutWindow {
                             if let Some(composer) = &this.composer {
                                 composer.update(cx, |c, cx| c.set_also_send(target, cx));
                             }
+                        }
+                        this.huddle_session_key = Some((channel, root));
+                        if channel_changed || root_changed {
                             this.huddle_thread_fetched = None;
                             this.huddle_thread_root_cache = None;
                             this.huddle_thread_store_msgs.clear();
                             this.huddle_thread_local.clear();
-                        }
-                        this.huddle_session_key = Some((channel, root));
-                        // Audio levels alone notify ~8x/s: only a new channel or thread root
-                        // changes the query (new replies arrive as its channel's store changes).
-                        if (channel_changed || root_changed)
-                            && this.huddle_drawer == Some(HuddleDrawer::Thread)
-                        {
-                            this.refresh_huddle_thread_async(cx);
+                            // Audio levels alone notify ~8x/s: only a new channel or thread root
+                            // changes the query (new replies arrive as its channel's store changes).
+                            if this.huddle_drawer == Some(HuddleDrawer::Thread) {
+                                this.refresh_huddle_thread_async(cx);
+                            } else {
+                                // Invalidate any in-flight store query from the previous session.
+                                this.reload_gen = this.reload_gen.wrapping_add(1);
+                            }
                         }
                         this.maybe_fetch_huddle_thread(cx);
                         cx.notify();

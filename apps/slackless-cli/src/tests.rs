@@ -2532,3 +2532,160 @@ fn browse_payloads_cover_users_threads_revisions_and_sanitize_tsv() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
+    use crate::archive::Archive;
+    use crate::commands::maintenance::{
+        archive_check_report, build_archive_status_report, build_stats_report, prune_report_output,
+        vacuum_store_report,
+    };
+    use slackless_core::maintenance::{MediaCachePolicy, PruneReport};
+    use slackless_core::store::{IntegrityMode, Store};
+    use slackless_core::types::{ChannelId, Conversation, Message, TeamId, Ts};
+    use slackless_core::{Synced, write_synced_spans};
+    use std::collections::HashMap;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("slackless-cli-maint-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ws = TeamId::from("T_MAINT");
+
+    // 1. 0-byte truncated file must fail `archive_check_report` and NOT be rewritten on disk.
+    let zero_path = tmp_dir.join("zero.sqlite");
+    std::fs::write(&zero_path, b"").unwrap();
+    let (z_json, _z_human, z_ok) = archive_check_report(&ws, &zero_path, IntegrityMode::Quick);
+    assert!(!z_ok, "0-byte truncated archive must NOT report ok=true");
+    assert_eq!(z_json["ok"], false);
+    assert_eq!(
+        std::fs::metadata(&zero_path).unwrap().len(),
+        0,
+        "archive check must never mutate/migrate a 0-byte file on disk"
+    );
+
+    // Corrupt non-SQLite garbage file also reports ok=false without mutating.
+    let bad_path = tmp_dir.join("corrupt.sqlite");
+    std::fs::write(&bad_path, b"not a sqlite file").unwrap();
+    let (b_json, _b_human, b_ok) = archive_check_report(&ws, &bad_path, IntegrityMode::Full);
+    assert!(!b_ok);
+    assert_eq!(b_json["ok"], false);
+
+    // 2. Real SQLite archive: stats + breakdown, archive status ordering/orphans, and vacuum.
+    let db = tmp_dir.join("T_MAINT.sqlite");
+    let c_done = ChannelId::from("C_DONE");
+    let c_part = ChannelId::from("C_PART");
+    let c_idle = ChannelId::from("C_IDLE");
+    let c_orphan = ChannelId::from("C_ORPHAN");
+    {
+        let mut store = Store::open(&db).unwrap();
+        for (id, name) in [(&c_done, "done"), (&c_part, "partial"), (&c_idle, "idle")] {
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: id.clone(),
+                        name: Some(name.into()),
+                        is_channel: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        for i in 0..3 {
+            store
+                .upsert_message(
+                    &ws,
+                    &c_done,
+                    &Message {
+                        ts: Ts::from(format!("170000010{i}.000100")),
+                        text: format!("done msg {i}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .upsert_message(
+                &ws,
+                &c_orphan,
+                &Message {
+                    ts: Ts::from("1700000200.000100"),
+                    text: "orphan msg".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut spans = HashMap::new();
+        spans.insert(
+            c_done.clone(),
+            Synced {
+                oldest: Ts::from("1700000100.000100"),
+                newest: Ts::from("1700000102.000100"),
+                complete: true,
+            },
+        );
+        spans.insert(
+            c_part.clone(),
+            Synced {
+                oldest: Ts::from("1700000050.000100"),
+                newest: Ts::from("1700000060.000100"),
+                complete: false,
+            },
+        );
+        write_synced_spans(&mut store, &ws, &spans).unwrap();
+    }
+
+    // Healthy archive passes read-only `archive_check_report`.
+    let (ok_json, ok_human, ok) = archive_check_report(&ws, &db, IntegrityMode::Quick);
+    assert!(ok, "healthy archive check failed: {ok_json}");
+    assert!(ok_human.contains("Integrity:\tok"));
+
+    // `build_stats_report` with breakdown includes tables + top_channels.
+    let archive = Archive::open_path(&db).unwrap().unwrap();
+    let (st_json, st_human) = build_stats_report(&ws, Some(&db), &archive, true).unwrap();
+    assert_eq!(st_json["messages"], 4);
+    assert_eq!(st_json["conversations"], 3);
+    assert!(st_json["tables"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(st_human.contains("Top channels by message count:"));
+
+    // `build_archive_status_report` classifies complete/partial/idle/orphan and sorts deterministically.
+    let (as_json, as_human) = build_archive_status_report(&ws, &archive).unwrap();
+    assert_eq!(as_json["total_channels"], 4);
+    assert_eq!(as_json["completed_channels"], 1);
+    assert_eq!(as_json["synced_channels"], 3);
+    let rows = as_json["channels"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "C_DONE");
+    assert_eq!(rows[1]["id"], "C_ORPHAN");
+    assert_eq!(rows[1]["kind"], "unknown");
+    assert!(
+        as_human.contains("complete") && as_human.contains("partial") && as_human.contains("idle")
+    );
+    drop(archive);
+
+    // `vacuum_store_report` formats sub-MiB byte sizes cleanly (not `0.0 MiB -> 0.0 MiB`).
+    let mut rw = Archive::open_rw_path(&db).unwrap().unwrap();
+    let (v_json, v_human) = vacuum_store_report(&ws, rw.store_mut()).unwrap();
+    assert_eq!(v_json["ok"], true);
+    assert!(v_json["after_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        !v_human.contains("0.0 MiB"),
+        "small archive vacuum should use format_bytes, got: {v_human}"
+    );
+
+    // `prune_report_output` handles optional semantic vector count.
+    let (p_json, p_human) = prune_report_output(
+        MediaCachePolicy::from_mb_days(250, 14),
+        &PruneReport {
+            removed_files: 3,
+            removed_bytes: 2048,
+            remaining_files: 5,
+            remaining_bytes: 8192,
+        },
+        Some(12),
+    );
+    assert_eq!(p_json["semantic_vectors_pruned"], 12);
+    assert!(p_human.contains("pruned 12 orphaned vector(s)"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

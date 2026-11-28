@@ -47,6 +47,18 @@ impl PopoutWindow {
         cx.notify();
     }
 
+    fn find_message_mut(&mut self, ts: &Ts) -> Option<&mut Message> {
+        self.messages
+            .iter_mut()
+            .find(|m| m.ts == *ts)
+            .or_else(|| {
+                self.huddle_thread_store_msgs
+                    .iter_mut()
+                    .find(|m| m.ts == *ts)
+            })
+            .or_else(|| self.huddle_thread_local.iter_mut().find(|m| m.ts == *ts))
+    }
+
     pub(super) fn pick_emoji(
         &mut self,
         choice: &EmojiChoice,
@@ -63,8 +75,9 @@ impl PopoutWindow {
                 }
             }
             PopoutPickerTarget::Message { channel, ts } => {
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.ts == ts)
-                    && actions::add_reaction(msg, &self.fixtures.self_user, &choice.name)
+                let self_user = self.fixtures.self_user.clone();
+                if let Some(msg) = self.find_message_mut(&ts)
+                    && actions::add_reaction(msg, &self_user, &choice.name)
                 {
                     (self.send)(
                         MessagingCommand::AddReaction {
@@ -115,8 +128,9 @@ impl PopoutWindow {
             return;
         }
         let content = composer::content_of(&text, &self.fixtures);
-        if let Some(msg) = self.messages.iter_mut().find(|m| m.ts == ts) {
-            actions::apply_edit(msg, &self.fixtures.self_user, content.clone());
+        let self_user = self.fixtures.self_user.clone();
+        if let Some(msg) = self.find_message_mut(&ts) {
+            actions::apply_edit(msg, &self_user, content.clone());
         }
         (self.send)(
             MessagingCommand::EditMessage {
@@ -182,8 +196,20 @@ impl PopoutWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let huddle_msgs: Vec<Message>;
+        let slice: &[Message] = if matches!(self.kind, PopoutKind::Huddle { .. }) {
+            huddle_msgs = self
+                .huddle_thread_store_msgs
+                .iter()
+                .chain(&self.huddle_thread_local)
+                .cloned()
+                .collect();
+            &huddle_msgs
+        } else {
+            &self.messages
+        };
         let Some((images, index)) =
-            image_viewer::collect_viewer_images(&self.fixtures, &self.messages, ts, &origin)
+            image_viewer::collect_viewer_images(&self.fixtures, slice, ts, &origin)
         else {
             return;
         };
@@ -227,16 +253,18 @@ impl PopoutWindow {
         let ts = message.ts.clone();
         match action {
             MessageAction::React(name) => {
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.ts == ts)
-                    && actions::add_reaction(msg, &self.fixtures.self_user, &name)
+                let self_user = self.fixtures.self_user.clone();
+                if let Some(msg) = self.find_message_mut(&ts)
+                    && actions::add_reaction(msg, &self_user, &name)
                 {
                     (self.send)(MessagingCommand::AddReaction { channel, ts, name }.into());
                     cx.notify();
                 }
             }
             MessageAction::ToggleReaction(name) => {
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.ts == ts) {
-                    let add = actions::toggle_reaction(msg, &self.fixtures.self_user, &name);
+                let self_user = self.fixtures.self_user.clone();
+                if let Some(msg) = self.find_message_mut(&ts) {
+                    let add = actions::toggle_reaction(msg, &self_user, &name);
                     if add {
                         (self.send)(MessagingCommand::AddReaction { channel, ts, name }.into());
                     } else {
@@ -444,6 +472,8 @@ impl PopoutWindow {
             }
             MessageAction::DismissEphemeral => {
                 self.messages.retain(|m| m.ts != ts);
+                self.huddle_thread_store_msgs.retain(|m| m.ts != ts);
+                self.huddle_thread_local.retain(|m| m.ts != ts);
                 cx.notify();
             }
             MessageAction::AddToList => {}

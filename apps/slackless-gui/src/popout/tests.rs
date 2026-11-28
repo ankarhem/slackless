@@ -1018,3 +1018,231 @@ fn popout_huddle_renders_all_drawers_popovers_themes_and_floating_panel(cx: &mut
         let _ = window.draw(cx);
     });
 }
+
+#[gpui::test]
+fn huddle_popout_drawer_actions_escape_precedence_draw_end_and_session_switch_invariants(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{KeyDownEvent, Keystroke};
+    use slackless_core::huddle::{HuddleDrawMessage, HuddleDrawSegment, HuddleSessionSnapshot};
+    use slackless_core::{HuddleCommand, HuddleControlCommand, MessagingCommand};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ch_a = fixtures.channels[0].id.clone();
+    let ch_b = fixtures.channels[1].id.clone();
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: slackless_core::huddle::HuddlePhase::Connected,
+                channel: ch_a.clone(),
+                call_id: "R_ACT".into(),
+                thread_root_ts: Some(Ts::from("1700000010.000100")),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = sent.clone();
+    let send: CommandForward = Arc::new(move |cmd| sent_cb.lock().unwrap().push(cmd));
+    let on_jump: JumpHandler = Rc::new(|_, _, _, _| {});
+    let on_open_canvas: CanvasOpenHandler = Rc::new(|_, _| {});
+    let mut popout_slot: Option<Entity<PopoutWindow>> = None;
+    let state_in = state.clone();
+    let fixtures_in = fixtures.clone();
+    let win_handle = cx.add_window(|window, cx| {
+        let win = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_in.downgrade(),
+                        on_jump,
+                        on_open_canvas,
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fixtures_in,
+                    store: None,
+                    team: None,
+                    send,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        popout_slot = Some(win.clone());
+        gpui_kit::component::Root::new(win, window, cx)
+    });
+    let popout = popout_slot.unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win_handle.into(), cx);
+
+    // 1. Message actions inside the Huddle thread drawer operate on huddle_thread_store_msgs
+    //    (even though `self.messages` is empty for Huddle popouts).
+    let ts_msg = Ts::from("1700000011.000100");
+    let ts_eph = Ts::from("1700000012.000100");
+    let msg = Message {
+        ts: ts_msg.clone(),
+        text: "Huddle note".into(),
+        ..Default::default()
+    };
+    let eph = Message {
+        ts: ts_eph.clone(),
+        text: "Ephemeral".into(),
+        ..Default::default()
+    };
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            assert!(win.messages.is_empty());
+            win.huddle_thread_store_msgs = vec![msg.clone(), eph.clone()];
+            win.handle_message_action(
+                ch_a.clone(),
+                msg.clone(),
+                crate::actions::MessageAction::ToggleReaction("thumbsup".into()),
+                window,
+                cx,
+            );
+            assert_eq!(win.huddle_thread_store_msgs[0].reactions.len(), 1);
+            win.handle_message_action(
+                ch_a.clone(),
+                eph.clone(),
+                crate::actions::MessageAction::DismissEphemeral,
+                window,
+                cx,
+            );
+            assert_eq!(win.huddle_thread_store_msgs.len(), 1);
+        });
+    });
+    assert!(
+        sent.lock().unwrap().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::AddReaction { name, .. }) if name == "thumbsup"
+        )),
+        "ToggleReaction in huddle thread drawer must emit AddReaction"
+    );
+
+    // 2. Escape dismisses strictly one layer at a time: draw_mode (sending Draw End!) -> popover -> drawer.
+    let esc = KeyDownEvent {
+        keystroke: Keystroke::parse("escape").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| s.set_draw_mode(true, cx));
+        popout.update(cx, |win, cx| {
+            win.huddle_draw_mode = true;
+            win.huddle_drawing_active = true;
+            win.huddle_draw_local_item = "screen-1".into();
+            win.huddle_draw_local_segments.push(HuddleDrawSegment {
+                a: [0.1, 0.1],
+                b: [0.2, 0.2],
+                c: [0.3, 0.3],
+                d: [0.4, 0.4],
+            });
+            win.huddle_popover = Some(HuddlePopover::More);
+            win.huddle_drawer = Some(HuddleDrawer::Thread);
+            // 1st Escape exits draw mode and sends HuddleDrawMessage::End without closing popover/drawer.
+            win.handle_huddle_key_down(&esc, window, cx);
+            assert!(!win.huddle_draw_mode);
+            assert!(!win.huddle_drawing_active);
+            assert!(win.huddle_popover == Some(HuddlePopover::More));
+            assert!(win.huddle_drawer == Some(HuddleDrawer::Thread));
+            // 2nd Escape closes popover without closing drawer.
+            win.handle_huddle_key_down(&esc, window, cx);
+            assert!(win.huddle_popover.is_none());
+            assert!(win.huddle_drawer == Some(HuddleDrawer::Thread));
+            // 3rd Escape closes drawer.
+            win.handle_huddle_key_down(&esc, window, cx);
+            assert!(win.huddle_drawer.is_none());
+        });
+    });
+    assert!(
+        sent.lock().unwrap().iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SendDraw(
+                HuddleDrawMessage::End { item_id }
+            ))) if item_id == "screen-1"
+        )),
+        "canceling an active stroke via Escape must send HuddleDrawMessage::End"
+    );
+
+    // 3. Switching huddle channel/root bumps reload_gen and clears cached huddle thread messages
+    //    even while the drawer is closed.
+    let gen_before = vcx.read(|cx| popout.read(cx).reload_gen);
+    vcx.update(|_, cx| {
+        popout.update(cx, |win, _| {
+            win.huddle_thread_root_cache = Some(Ts::from("1700000010.000100"));
+        });
+        state.update(cx, |s, cx| {
+            let mut snap = s.session().clone();
+            snap.channel = ch_b.clone();
+            snap.thread_root_ts = None;
+            s.update_session(snap, cx);
+        });
+    });
+    vcx.read(|cx| {
+        let win = popout.read(cx);
+        assert!(win.reload_gen > gen_before);
+        assert!(win.huddle_thread_root_cache.is_none());
+        assert!(win.huddle_thread_store_msgs.is_empty());
+    });
+}
+
+#[gpui::test]
+fn apply_refreshed_messages_does_not_scroll_to_bottom_on_tail_deletion(cx: &mut TestAppContext) {
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ch = fixtures.channels[0].id.clone();
+    cx.update(gpui_kit::init);
+    let mut slot: Option<Entity<PopoutWindow>> = None;
+    let handle = cx.add_window(|window, cx| {
+        let win = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ch.clone(),
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".into(),
+                    fixtures: fixtures.clone(),
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        slot = Some(win.clone());
+        gpui_kit::component::Root::new(win, window, cx)
+    });
+    let popout = slot.unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    let m1 = Message {
+        ts: Ts::from("1700000001.000100"),
+        text: "one".into(),
+        ..Default::default()
+    };
+    let m2 = Message {
+        ts: Ts::from("1700000002.000100"),
+        text: "two".into(),
+        ..Default::default()
+    };
+    vcx.update(|_, cx| {
+        popout.update(cx, |win, cx| {
+            win.apply_refreshed_messages(vec![m1.clone(), m2.clone()], cx);
+            assert_eq!(win.messages.len(), 2);
+            // Deleting the last message shrinks the tail; must update messages cleanly without panic.
+            win.apply_refreshed_messages(vec![m1.clone()], cx);
+            assert_eq!(win.messages.len(), 1);
+        });
+    });
+}

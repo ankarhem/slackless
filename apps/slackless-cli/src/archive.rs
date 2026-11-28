@@ -134,6 +134,17 @@ impl Archive {
         }))
     }
 
+    /// Strictly read-only open (never migrates or writes); used by integrity checks so a
+    /// damaged or truncated 0-byte file is never silently rewritten into an empty archive.
+    pub(crate) fn open_read_only_path(path: &Path) -> store::Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            store: Store::open_read_only(path)?,
+        }))
+    }
+
     /// Opens an existing workspace archive read-write; returns `Ok(None)` when no file exists yet.
     pub fn open_rw(team_id: &TeamId) -> store::Result<Option<Self>> {
         let Some(path) = store_path(team_id) else {

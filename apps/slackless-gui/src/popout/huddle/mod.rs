@@ -263,6 +263,62 @@ impl PopoutWindow {
         cx.notify();
     }
 
+    pub(super) fn handle_huddle_key_down(
+        &mut self,
+        event: &gpui_kit::gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.image_viewer.clone() {
+            match viewer.update(cx, |v, cx| v.handle_keystroke(&event.keystroke, window, cx)) {
+                crate::image_viewer::ViewerKeyOutcome::Close => {
+                    self.close_image_viewer(window, cx);
+                    cx.stop_propagation();
+                }
+                crate::image_viewer::ViewerKeyOutcome::Handled => {
+                    cx.stop_propagation();
+                }
+                crate::image_viewer::ViewerKeyOutcome::Ignored => {}
+            }
+            return;
+        }
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        // Strict top-down overlay dismissal: one Escape dismisses only the top-most layer.
+        if self.picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(st) = self
+            .huddle_state_entity()
+            .filter(|st| st.read(cx).draw_mode())
+        {
+            self.finish_local_draw_stroke("", cx);
+            st.update(cx, |s, cx| s.set_draw_mode(false, cx));
+            self.huddle_draw_mode = false;
+            self.huddle_drawing_active = false;
+            self.huddle_draw_points.clear();
+            self.huddle_draw_local_segments.clear();
+            self.huddle_draw_local_item.clear();
+            cx.notify();
+            return;
+        }
+        if self.huddle_topic_editing.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.huddle_popover.is_some() {
+            self.close_share_modal(cx);
+            self.close_huddle_popovers();
+            cx.notify();
+            return;
+        }
+        if self.huddle_drawer.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_huddle_window(
         &self,
         on_jump: JumpHandler,
@@ -606,30 +662,8 @@ impl PopoutWindow {
             .bg(pal.stage_solid)
             .text_color(pal.drawer_fg)
             .on_key_down(
-                cx.listener(|this, event: &gpui_kit::gpui::KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        let exited_draw = this
-                            .huddle_state_entity()
-                            .filter(|st| st.read(cx).draw_mode())
-                            .map(|st| {
-                                st.update(cx, |s, cx| s.set_draw_mode(false, cx));
-                                this.huddle_draw_mode = false;
-                                this.huddle_drawing_active = false;
-                                this.huddle_draw_points.clear();
-                                this.huddle_draw_local_segments.clear();
-                                this.huddle_draw_local_item.clear();
-                            })
-                            .is_some();
-                        if exited_draw
-                            || this.huddle_topic_editing.take().is_some()
-                            || this.huddle_popover.is_some()
-                            || this.huddle_drawer.take().is_some()
-                        {
-                            this.close_share_modal(cx);
-                            this.close_huddle_popovers();
-                            cx.notify();
-                        }
-                    }
+                cx.listener(|this, event: &gpui_kit::gpui::KeyDownEvent, window, cx| {
+                    this.handle_huddle_key_down(event, window, cx);
                 }),
             )
             .child(header)
@@ -643,6 +677,8 @@ impl PopoutWindow {
                         .id("popout-huddle-popover-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {

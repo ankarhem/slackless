@@ -432,13 +432,12 @@ impl PopoutWindow {
                     .text_color(if thread_open { active_fg } else { ctrl_fg }),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.huddle_drawer = if this.huddle_drawer == Some(HuddleDrawer::Thread) {
-                    None
-                } else {
-                    Some(HuddleDrawer::Thread)
-                };
-                this.refresh_huddle_thread_async(cx);
-                this.maybe_fetch_huddle_thread(cx);
+                let opening = this.huddle_drawer != Some(HuddleDrawer::Thread);
+                this.huddle_drawer = opening.then_some(HuddleDrawer::Thread);
+                if opening {
+                    this.refresh_huddle_thread_async(cx);
+                    this.maybe_fetch_huddle_thread(cx);
+                }
                 cx.notify();
             }));
 

@@ -206,7 +206,7 @@ impl Store {
         let path = path.as_ref();
         match Self::open_read_only(path) {
             Ok(store) => Ok(store),
-            Err(StoreError::OutdatedSchema { .. }) => Self::open(path),
+            Err(StoreError::OutdatedSchema { found, .. }) if found > 0 => Self::open(path),
             Err(StoreError::Sqlite(_)) if path.exists() => Self::open(path),
             Err(err) => Err(err),
         }

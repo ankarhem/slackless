@@ -923,6 +923,8 @@ impl PopoutWindow {
             .id("popout-huddle-share-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(crate::theme::media_overlay_scrim())
             .flex()
             .items_center()

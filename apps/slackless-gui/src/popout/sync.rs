@@ -94,8 +94,13 @@ impl PopoutWindow {
         if fresh == self.messages {
             return;
         }
-        let appended = fresh.len() > self.messages.len()
-            || fresh.last().map(|m| &m.ts) != self.messages.last().map(|m| &m.ts);
+        // Only scroll to bottom when a newer message arrived at the tail (never when the last
+        // message was deleted).
+        let appended = match (self.messages.last(), fresh.last()) {
+            (None, Some(_)) => true,
+            (Some(old_last), Some(new_last)) => new_last.ts > old_last.ts,
+            _ => false,
+        };
         self.messages = fresh;
         if appended {
             self.scroll.scroll_to_bottom();

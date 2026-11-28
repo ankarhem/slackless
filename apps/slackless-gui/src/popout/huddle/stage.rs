@@ -108,6 +108,9 @@ impl PopoutWindow {
                 .child(if draw_mode { "Drawing" } else { "Draw" })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let next = !draw_mode;
+                    if !next {
+                        this.finish_local_draw_stroke(&item, cx);
+                    }
                     this.huddle_draw_mode = next;
                     this.huddle_drawing_active = false;
                     this.huddle_draw_points.clear();
@@ -685,7 +688,11 @@ impl PopoutWindow {
         pane
     }
 
-    fn finish_local_draw_stroke(&mut self, fallback_item: &str, cx: &mut Context<Self>) {
+    pub(in crate::popout) fn finish_local_draw_stroke(
+        &mut self,
+        fallback_item: &str,
+        cx: &mut Context<Self>,
+    ) {
         use slackless_core::huddle::HuddleDrawMessage;
         if !self.huddle_drawing_active {
             return;
