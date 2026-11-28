@@ -101,9 +101,9 @@ fn crate_built_catalog_keeps_slack_names_and_glyphs() {
         ("robot_face", "🤖"),
         ("face_palm", "🤦"),
         ("unicorn_face", "🦄"),
-        ("medal", "🏅"),
+        ("sports_medal", "🏅"),
         ("beach_with_umbrella", "🏖️"),
-        ("train", "🚆"),
+        ("train2", "🚆"),
         ("spiral_calendar_pad", "🗓️"),
         ("large_green_circle", "🟢"),
         ("waving_black_flag", "🏴"),
@@ -363,4 +363,85 @@ fn cldr_gendered_zwj_flags_and_skin_toned_slack_shortcodes_resolve() {
         replace_shortcodes(":male_mage::skin-tone-4: :briefs:"),
         "🧙🏽‍♂️ 🩲"
     );
+}
+
+#[test]
+fn slack_shortcode_strictness_normalization_and_autocomplete() {
+    // Non-Slack GitHub shortcodes MUST NOT falsely render as emojis on incoming Slack messages
+    // (otherwise the sender sees an emoji while colleagues on official Slack see `:thinking:`).
+    for github_only in [
+        "thinking",
+        "rofl",
+        "facepalm",
+        "hugs",
+        "roll_eyes",
+        "raised_eyebrow",
+        "1st_place_medal",
+        "beach_umbrella",
+        "sweden",
+        "green_circle",
+    ] {
+        assert_eq!(
+            display_glyph(github_only),
+            None,
+            "GitHub-only shortcode :{github_only}: must not render as a Slack emoji"
+        );
+    }
+
+    // Slack's exact `medal` (military 🎖️) and `train` (tram 🚋) vs `sports_medal` (🏅) & `train2` (🚆).
+    assert_eq!(display_glyph("medal").as_deref(), Some("🎖️"));
+    assert_eq!(display_glyph("sports_medal").as_deref(), Some("🏅"));
+    assert_eq!(display_glyph("train").as_deref(), Some("🚋"));
+    assert_eq!(display_glyph("train2").as_deref(), Some("🚆"));
+
+    // Outgoing/typed normalization turns GitHub/CLDR aliases into canonical Slack shortcodes
+    // while keeping already-valid Slack shortcodes & aliases intact.
+    for (input, expected) in [
+        ("thinking", "thinking_face"),
+        ("thinking_face", "thinking_face"),
+        ("rofl", "rolling_on_the_floor_laughing"),
+        ("facepalm", "face_palm"),
+        ("facepalm::skin-tone-3", "face_palm::skin-tone-3"),
+        ("hugs", "hugging_face"),
+        ("roll_eyes", "face_with_rolling_eyes"),
+        ("raised_eyebrow", "face_with_raised_eyebrow"),
+        ("1st_place_medal", "first_place_medal"),
+        ("beach_umbrella", "beach_with_umbrella"),
+        ("sweden", "flag-se"),
+        ("green_circle", "large_green_circle"),
+        ("thumbsup", "thumbsup"),
+        ("+1", "+1"),
+        ("+1::skin-tone-4", "+1::skin-tone-4"),
+        ("poop", "poop"),
+        ("flag-us", "flag-us"),
+    ] {
+        assert_eq!(
+            canonical_slack_shortcode(input).as_deref(),
+            Some(expected),
+            "canonical_slack_shortcode({input:?})"
+        );
+    }
+    assert_eq!(canonical_slack_shortcode("definitely_not_an_emoji"), None);
+
+    // Composer `:emoji` autocomplete suggests ONLY valid Slack shortcodes (plus custom emoji),
+    // yet still finds emojis when searched by GitHub alias (`thinking`, `rofl`, `facepalm`, `sweden`).
+    let ac = |q: &str| search_autocomplete_shortcodes(q, std::iter::empty(), 8);
+    assert!(ac("thin").contains(&"thinking_face".to_owned()));
+    assert!(!ac("thin").contains(&"thinking".to_owned()));
+    assert_eq!(ac("thinking")[0], "thinking_face");
+    assert!(ac("rofl").contains(&"rolling_on_the_floor_laughing".to_owned()));
+    assert!(!ac("rofl").contains(&"rofl".to_owned()));
+    assert!(ac("facepalm").contains(&"face_palm".to_owned()));
+    assert!(!ac("facepalm").contains(&"facepalm".to_owned()));
+    assert!(ac("sweden").contains(&"flag-se".to_owned()));
+    assert!(!ac("sweden").contains(&"sweden".to_owned()));
+
+    // Every entry in `SLACK_EMOJIS` resolves via `display_glyph`.
+    for &(name, expected) in super::slack_data::SLACK_EMOJIS {
+        assert_eq!(
+            display_glyph(name).as_deref(),
+            Some(expected),
+            "Slack shortcode :{name}: failed to resolve"
+        );
+    }
 }

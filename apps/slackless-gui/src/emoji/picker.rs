@@ -15,7 +15,7 @@ use gpui_kit::gpui::{
 };
 use slackless_core::api::GifItem;
 
-use super::catalog::{CATALOG, Category, FREQUENT_SEED, TABS, WORK, lookup, unicode_emoji};
+use super::catalog::{CATALOG, Category, FREQUENT_SEED, TABS, WORK, lookup, slack_emoji};
 use super::gifs::{GIF_PRESETS, evict_gif_asset};
 use super::resolve::{
     emoji_element, normalize_emoji_query, record_frequent, search_emoji_choices, toned,
@@ -382,7 +382,7 @@ impl EmojiPicker {
         if let Some(emoji) = lookup(name) {
             return Some(toned_choice(emoji.name, emoji.emoji, self.tone));
         }
-        if let Some(emoji) = unicode_emoji(name) {
+        if let Some(emoji) = slack_emoji(name) {
             return Some(toned_choice(name, emoji, self.tone));
         }
         self.fixtures.custom_emoji(name).map(|_| EmojiChoice {
@@ -766,7 +766,7 @@ impl Render for EmojiPicker {
                             .child(format!(":{}:", choice.name)),
                     )
             });
-        let hand = unicode_emoji("raised_hand");
+        let hand = slack_emoji("raised_hand");
         let skin = if self.tones_open {
             h_flex()
                 .gap_0p5()

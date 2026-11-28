@@ -274,18 +274,14 @@ fn channels(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
 }
 
 fn emoji_names(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
-    let custom = fixtures.custom_emoji.keys().map(String::as_str);
-    let standard = emojis::iter().flat_map(|emoji| emoji.shortcodes());
-    let mut found: Vec<_> = custom
-        .chain(standard)
-        .filter_map(|name| Some((rank(name, query)?, name, name)))
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    best(found)
-        .into_iter()
-        .map(|name| Entry::Emoji(name.to_owned()))
-        .collect()
+    crate::emoji::search_autocomplete_shortcodes(
+        query,
+        fixtures.custom_emoji.keys().map(String::as_str),
+        LIMIT,
+    )
+    .into_iter()
+    .map(Entry::Emoji)
+    .collect()
 }
 
 impl Composer {
@@ -642,5 +638,16 @@ mod tests {
             "duplicate custom+standard shortcode must appear once"
         );
         assert!(names.contains(&"smile_custom_xyz"));
+
+        // Typing `:thinking` or `:rofl` suggests Slack's real shortcodes, never GitHub-only ones.
+        let thin: Vec<String> = emoji_names(&fixtures, "thin")
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Emoji(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert!(thin.contains(&"thinking_face".to_owned()));
+        assert!(!thin.contains(&"thinking".to_owned()));
     }
 }

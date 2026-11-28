@@ -1,9 +1,13 @@
-//! The picker's emoji catalog and tabs, and Slack shortcode lookup through the `emojis` crate.
+//! The picker's emoji catalog and tabs, and authoritative Slack (`iamcal/emoji-data`) shortcode
+//! lookup backed by [`super::slack_data`] with `emojis` crate metadata (skin tones, CLDR names,
+//! and GitHub aliases for search/normalization).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use gpui_kit::assets::IconName;
+
+use super::slack_data::{PRIMARY_COUNT, SLACK_EMOJIS};
 
 /// One emoji in the picker's catalog: the Slack shortcode it is named and picked by, and the
 /// `emojis` crate entry it draws as (glyph, CLDR name, skin tones).
@@ -82,12 +86,12 @@ pub(super) const CATALOG: [(Category, &str, &[&str]); 8] = [
         "popcorn", "ice_cream",
     ]),
     (Category::Travel, "Travel & Places", &[
-        "rocket", "airplane", "car", "bus", "train", "bike", "ship", "house", "house_with_garden",
+        "rocket", "airplane", "car", "bus", "train2", "bike", "ship", "house", "house_with_garden",
         "office", "earth_africa", "mountain", "beach_with_umbrella", "world_map", "tent",
         "construction",
     ]),
     (Category::Activity, "Activities", &[
-        "tada", "confetti_ball", "balloon", "gift", "trophy", "medal", "soccer", "basketball",
+        "tada", "confetti_ball", "balloon", "gift", "trophy", "sports_medal", "soccer", "basketball",
         "tennis", "video_game", "dart", "game_die", "art", "guitar", "headphones", "microphone",
         "runner", "bicyclist",
     ]),
@@ -162,22 +166,84 @@ pub(super) const FREQUENT_SEED: &[&str] = &[
 /// Slack's cap on Frequently Used: four rows.
 pub(super) const FREQUENT_MAX: usize = 36;
 
-/// The catalog entry a Slack shortcode denotes, under the catalog's own name: `thumbsup` itself,
-/// or another name for the same emoji (`+1`, `satisfied` for `laughing`).
+/// One searchable entry for composer `:emoji` autocomplete: a valid Slack shortcode, plus any
+/// non-Slack search terms (GitHub shortcodes and normalized CLDR name) on primary entries so
+/// typing `:thinking`, `:rofl`, `:facepalm`, or `:sweden` still finds the emoji while always
+/// displaying and inserting Slack's real shortcode.
+pub(super) struct AutocompleteEntry {
+    pub(super) shortcode: &'static str,
+    pub(super) aliases: Vec<String>,
+}
+
+/// Strip U+FE0F variation selectors so `iamcal/emoji-data` and `emojis` crate glyphs always match
+/// regardless of whether a presentation selector is present.
+fn strip_fe0f(s: &str) -> String {
+    s.chars().filter(|&c| c != '\u{FE0F}').collect()
+}
+
+/// Map every valid Slack (`iamcal/emoji-data`) shortcode -> its exact Unicode glyph.
+fn slack_by_name() -> &'static HashMap<&'static str, &'static str> {
+    static INDEX: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::with_capacity(SLACK_EMOJIS.len());
+        for &(name, glyph) in SLACK_EMOJIS {
+            map.entry(name).or_insert(glyph);
+        }
+        map
+    })
+}
+
+/// Map every Unicode glyph (both exact and with U+FE0F stripped) -> Slack's canonical primary
+/// shortcode (e.g. `"🤔"` -> `"thinking_face"`, `"🤣"` -> `"rolling_on_the_floor_laughing"`).
+fn slack_primary_by_unicode() -> &'static HashMap<String, &'static str> {
+    static INDEX: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::with_capacity(PRIMARY_COUNT * 2);
+        for &(name, glyph) in &SLACK_EMOJIS[..PRIMARY_COUNT] {
+            map.entry(glyph.to_owned()).or_insert(name);
+            let stripped = strip_fe0f(glyph);
+            if stripped != glyph {
+                map.entry(stripped).or_insert(name);
+            }
+        }
+        map
+    })
+}
+
+/// Look up the `emojis` crate metadata record for a Unicode `glyph` (tolerating U+FE0F differences).
+pub(super) fn emoji_for_glyph(glyph: &str) -> Option<&'static emojis::Emoji> {
+    if let Some(e) = emojis::get(glyph) {
+        return Some(e);
+    }
+    let stripped = strip_fe0f(glyph);
+    if stripped != glyph
+        && let Some(e) = emojis::get(&stripped)
+    {
+        return Some(e);
+    }
+    let with_fe0f = format!("{glyph}\u{FE0F}");
+    emojis::get(&with_fe0f)
+}
+
+/// The catalog entry a shortcode denotes, under the catalog's own Slack name: `thumbsup` itself,
+/// or another name for the same emoji (`+1`, `satisfied` for `laughing`, `facepalm` for
+/// `face_palm`).
 pub(super) fn lookup(name: &str) -> Option<&'static Emoji> {
     static INDEX: OnceLock<HashMap<&'static emojis::Emoji, Emoji>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let mut index = HashMap::new();
         for (_, _, list) in CATALOG {
             for &name in list {
-                if let Some(emoji) = unicode_emoji(name) {
+                if let Some(emoji) = slack_emoji(name) {
                     index.insert(emoji, Emoji { name, emoji });
                 }
             }
         }
         index
     });
-    unicode_emoji(name).and_then(|emoji| index.get(emoji))
+    slack_emoji(name)
+        .or_else(|| crate_emoji(name))
+        .and_then(|emoji| index.get(emoji))
 }
 
 /// Standalone Fitzpatrick skin-tone swatch shortcodes (`:skin-tone-2:`..`:skin-tone-6:`).
@@ -188,6 +254,17 @@ pub(super) fn skin_tone_swatch(name: &str) -> Option<&'static str> {
         "skin-tone-4" | "skin_tone_4" => "\u{1F3FD}",
         "skin-tone-5" | "skin_tone_5" => "\u{1F3FE}",
         "skin-tone-6" | "skin_tone_6" => "\u{1F3FF}",
+        _ => return None,
+    })
+}
+
+fn canonical_skin_tone_swatch_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "skin-tone-2" | "skin_tone_2" => "skin-tone-2",
+        "skin-tone-3" | "skin_tone_3" => "skin-tone-3",
+        "skin-tone-4" | "skin_tone_4" => "skin-tone-4",
+        "skin-tone-5" | "skin_tone_5" => "skin-tone-5",
+        "skin-tone-6" | "skin_tone_6" => "skin-tone-6",
         _ => return None,
     })
 }
@@ -216,12 +293,10 @@ fn normalize_cldr_name(name: &str, strip_punct: bool) -> String {
     out
 }
 
-/// Lazily indexed map over every default/untone emoji in `emojis::iter()`, keyed by:
-/// 1. All GitHub shortcodes (`emoji.shortcodes()`) — inserted first so GitHub shortcodes
-///    take precedence on any collision.
-/// 2. Normalized Unicode CLDR names (`emoji.name()`), both separator-normalized and with
-///    `:` / `’` / `'` stripped (e.g. `"briefs"` -> 🩲, `"man_mage"` -> 🧙‍♂️,
-///    `"woman_mage"` -> 🧙‍♀️, `"person_shrugging"` -> 🤷, `"man_gesturing_no"` -> 🙅‍♂️).
+/// Lazily indexed map over every default/untone emoji in `emojis::iter()`, keyed by GitHub
+/// shortcodes and normalized CLDR names — used ONLY to translate non-Slack aliases (like GitHub's
+/// `:thinking:` or `:rofl:`) into canonical Slack shortcodes, never to falsely render non-Slack
+/// shortcodes on incoming Slack messages.
 fn unicode_index() -> &'static HashMap<String, &'static emojis::Emoji> {
     static INDEX: OnceLock<HashMap<String, &'static emojis::Emoji>> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -249,187 +324,80 @@ fn unicode_index() -> &'static HashMap<String, &'static emojis::Emoji> {
     })
 }
 
-/// A GitHub shortcode or a normalized Unicode CLDR name.
+/// A GitHub shortcode or normalized Unicode CLDR name in the `emojis` crate.
 fn crate_emoji(key: &str) -> Option<&'static emojis::Emoji> {
     emojis::get_by_shortcode(key).or_else(|| unicode_index().get(key).copied())
 }
 
-/// A Slack (`iamcal/emoji-data`) name the crate knows: a Slack alias for the crate's own name
-/// first (GitHub gives `train` to the tram car), else a GitHub shortcode, else a normalized
-/// Unicode CLDR name.
-fn lookup_unicode_map(key: &str) -> Option<&'static emojis::Emoji> {
-    slack_alias(key)
-        .and_then(crate_emoji)
-        .or_else(|| crate_emoji(key))
+/// Strictly resolve a valid Slack standard shortcode (`iamcal/emoji-data` + `skin-tone-2..6`)
+/// into its Unicode glyph. Non-Slack GitHub shortcodes like `"thinking"` or `"rofl"` return
+/// `None` so displayed messages match official Slack 1:1.
+pub(super) fn slack_glyph(name: &str) -> Option<&'static str> {
+    skin_tone_swatch(name).or_else(|| slack_by_name().get(name).copied())
 }
 
-/// Slack (`iamcal/emoji-data`) shortcodes the crate spells differently, with the crate's name (a
-/// GitHub shortcode or normalized CLDR name). The catalog's own names are all here, CLDR spellings
-/// included, so the picker resolves without building `unicode_index`.
-fn slack_alias(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "simple_smile" => "slightly_smiling_face",
-        "thumbsup_all" => "+1",
-        "sleuth_or_spy" => "detective",
-        "train" => "train2",
-        "face_palm" => "facepalm",
-        "unicorn_face" => "unicorn",
-        "medal" => "medal_sports",
-        "beach_with_umbrella" => "beach_umbrella",
-        "face_with_raised_eyebrow" => "raised_eyebrow",
-        "face_with_rolling_eyes" => "roll_eyes",
-        "large_green_circle" => "green_circle",
-        "waving_black_flag" => "black_flag",
-        "waving_white_flag" => "white_flag",
-        "rainbow-flag" => "rainbow_flag",
-        "rolling_on_the_floor_laughing" => "rofl",
-        "star-struck" => "star_struck",
-        "thinking_face" => "thinking",
-        "robot_face" => "robot",
-        "spiral_calendar_pad" => "spiral_calendar",
-        "man_in_business_suit_levitating" => "business_suit_levitating",
-        "speaking_head_in_silhouette" => "speaking_head",
-        "female-doctor" | "female_doctor" => "woman_health_worker",
-        "male-doctor" | "male_doctor" => "man_health_worker",
-        "female-office-worker" | "female_office_worker" => "woman_office_worker",
-        "male-office-worker" | "male_office_worker" => "man_office_worker",
-        "female-scientist" | "female_scientist" => "woman_scientist",
-        "male-scientist" | "male_scientist" => "man_scientist",
-        "female-technologist" | "female_technologist" => "woman_technologist",
-        "male-technologist" | "male_technologist" => "man_technologist",
-        "female-teacher" | "female_teacher" => "woman_teacher",
-        "male-teacher" | "male_teacher" => "man_teacher",
-        "female-student" | "female_student" => "woman_student",
-        "male-student" | "male_student" => "man_student",
-        "female-cook" | "female_cook" => "woman_cook",
-        "male-cook" | "male_cook" => "man_cook",
-        "female-artist" | "female_artist" => "woman_artist",
-        "male-artist" | "male_artist" => "man_artist",
-        "female-pilot" | "female_pilot" => "woman_pilot",
-        "male-pilot" | "male_pilot" => "man_pilot",
-        "female-astronaut" | "female_astronaut" => "woman_astronaut",
-        "male-astronaut" | "male_astronaut" => "man_astronaut",
-        "female-firefighter" | "female_firefighter" => "woman_firefighter",
-        "male-firefighter" | "male_firefighter" => "man_firefighter",
-        "female-judge" | "female_judge" => "woman_judge",
-        "male-judge" | "male_judge" => "man_judge",
-        "female-mechanic" | "female_mechanic" => "woman_mechanic",
-        "male-mechanic" | "male_mechanic" => "man_mechanic",
-        "female-farmer" | "female_farmer" => "woman_farmer",
-        "male-farmer" | "male_farmer" => "man_farmer",
-        "female-factory-worker" | "female_factory_worker" => "woman_factory_worker",
-        "male-factory-worker" | "male_factory_worker" => "man_factory_worker",
-        "female-singer" | "female_singer" => "woman_singer",
-        "male-singer" | "male_singer" => "man_singer",
-        "female-guard" | "female_guard" => "woman_guard",
-        "male-guard" | "male_guard" => "man_guard",
-        "female-construction-worker" | "female_construction_worker" => "woman_construction_worker",
-        "male-construction-worker" | "male_construction_worker" => "man_construction_worker",
-        "female-police-officer" | "female_police_officer" => "woman_police_officer",
-        "male-police-officer" | "male_police_officer" => "man_police_officer",
-        "spiral_note_pad" => "spiral_notepad",
-        "knife_fork_plate" => "plate_with_cutlery",
-        "the_horns" => "metal",
-        "spock-hand" | "spock_hand" => "vulcan_salute",
-        "mostly_sunny" => "sun_behind_small_cloud",
-        "barely_sunny" => "sun_behind_large_cloud",
-        "partly_sunny_rain" => "sun_behind_rain_cloud",
-        "lightning_cloud" => "cloud_with_lightning",
-        "snow_cloud" => "cloud_with_snow",
-        "rain_cloud" => "cloud_with_rain",
-        "tornado_cloud" => "tornado",
-        "thunder_cloud_and_rain" => "cloud_with_lightning_and_rain",
-        "smiling_face_with_3_hearts" => "smiling_face_with_three_hearts",
-        "face_with_cowboy_hat" => "cowboy_hat_face",
-        "keycap_star" => "asterisk",
-        "eject" => "eject_button",
-        "black_square_for_stop" => "stop_button",
-        "double_vertical_bar" => "pause_button",
-        "black_circle_for_record" => "record_button",
-        "house_buildings" => "houses",
-        "derelict_house_building" => "derelict_house",
-        "lower_left_ballpoint_pen" => "pen",
-        "lower_left_fountain_pen" => "fountain_pen",
-        "lower_left_paintbrush" => "paintbrush",
-        "lower_left_crayon" => "crayon",
-        "compression" | "compression_clamp" => "clamp",
-        "dagger_knife" => "dagger",
-        "scales" => "balance_scale",
-        "frame_with_picture" => "framed_picture",
-        "three_button_mouse" => "computer_mouse",
-        "white_frowning_face" => "frowning_face",
-        "hugging_face" => "hugs",
-        _ => return None,
+/// Strictly resolve a valid Slack shortcode to its `emojis` crate metadata entry (if present in
+/// `emojis 0.9`).
+pub(super) fn slack_emoji(name: &str) -> Option<&'static emojis::Emoji> {
+    slack_glyph(name).and_then(emoji_for_glyph)
+}
+
+/// Normalize a base emoji name (no `::skin-tone-N` suffix) to a valid Slack shortcode:
+/// - Already-valid Slack shortcodes (including aliases like `thumbsup`, `+1`, `poop`, `flag-us`)
+///   are preserved verbatim.
+/// - Non-Slack GitHub shortcodes and CLDR names (like `thinking`, `rofl`, `facepalm`, `hugs`,
+///   `sweden`, `1st_place_medal`) are mapped via their Unicode glyph to Slack's canonical
+///   primary shortcode (`thinking_face`, `rolling_on_the_floor_laughing`, `face_palm`,
+///   `hugging_face`, `flag-se`, `first_place_medal`).
+pub(super) fn canonical_slack_base(name: &str) -> Option<&'static str> {
+    if let Some(swatch) = canonical_skin_tone_swatch_name(name) {
+        return Some(swatch);
+    }
+    if let Some((&valid, _)) = slack_by_name().get_key_value(name) {
+        return Some(valid);
+    }
+    let emoji = crate_emoji(name).or_else(|| {
+        let underscored = name.replace('-', "_");
+        (underscored != name)
+            .then(|| crate_emoji(&underscored))
+            .flatten()
+    })?;
+    let glyph = emoji.as_str();
+    let by_unicode = slack_primary_by_unicode();
+    by_unicode
+        .get(glyph)
+        .copied()
+        .or_else(|| by_unicode.get(&strip_fe0f(glyph)).copied())
+}
+
+/// Precomputed list of every valid Slack standard shortcode for composer `:emoji` autocomplete,
+/// enriched with GitHub shortcodes & CLDR names as secondary search terms on primary entries.
+pub(super) fn autocomplete_standard_entries() -> &'static [AutocompleteEntry] {
+    static ENTRIES: OnceLock<Vec<AutocompleteEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let slack_names = slack_by_name();
+        let mut entries = Vec::with_capacity(SLACK_EMOJIS.len());
+        for (ix, &(shortcode, glyph)) in SLACK_EMOJIS.iter().enumerate() {
+            let mut aliases = Vec::new();
+            if ix < PRIMARY_COUNT
+                && let Some(emoji) = emoji_for_glyph(glyph)
+            {
+                for gh in emoji.shortcodes() {
+                    if gh != shortcode && !slack_names.contains_key(gh) {
+                        aliases.push(gh.to_owned());
+                    }
+                }
+                let cldr = normalize_cldr_name(emoji.name(), false);
+                if !cldr.is_empty()
+                    && cldr != shortcode
+                    && !slack_names.contains_key(cldr.as_str())
+                    && !aliases.iter().any(|a| a == &cldr)
+                {
+                    aliases.push(cldr);
+                }
+            }
+            entries.push(AutocompleteEntry { shortcode, aliases });
+        }
+        entries
     })
-}
-
-/// Resolve a 2-letter ISO country code (`flag-se` / `flag_se`) into its regional-indicator pair.
-fn regional_flag(code: &str) -> Option<&'static emojis::Emoji> {
-    let bytes = code.as_bytes();
-    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
-        return None;
-    }
-    let a = char::from_u32(0x1F1E6 + u32::from(bytes[0].to_ascii_lowercase() - b'a'))?;
-    let b = char::from_u32(0x1F1E6 + u32::from(bytes[1].to_ascii_lowercase() - b'a'))?;
-    let mut flag = String::with_capacity(8);
-    flag.push(a);
-    flag.push(b);
-    emojis::get(&flag)
-}
-
-/// Every standard emoji Slack names, the catalog's included, resolved through Slack
-/// `iamcal/emoji-data` aliases, GitHub shortcodes, normalized Unicode CLDR names, `flag-XX`
-/// regional indicators, and Slack's gender/prefix conventions (`male_X`, `female_X`, `large_X`,
-/// `family_X`).
-pub(super) fn unicode_emoji(name: &str) -> Option<&'static emojis::Emoji> {
-    if let Some(code) = name
-        .strip_prefix("flag-")
-        .or_else(|| name.strip_prefix("flag_"))
-        && let Some(emoji) = regional_flag(code)
-    {
-        return Some(emoji);
-    }
-    if let Some(emoji) = lookup_unicode_map(name) {
-        return Some(emoji);
-    }
-    let underscored = name.replace('-', "_");
-    if underscored != name
-        && let Some(emoji) = lookup_unicode_map(&underscored)
-    {
-        return Some(emoji);
-    }
-    if let Some(stripped) = underscored.strip_prefix("large_")
-        && let Some(emoji) = lookup_unicode_map(stripped)
-    {
-        return Some(emoji);
-    }
-    if let Some(rest) = underscored.strip_prefix("female_")
-        && let Some(emoji) = lookup_unicode_map(&format!("woman_{rest}"))
-            .or_else(|| lookup_unicode_map(&format!("{rest}_woman")))
-    {
-        return Some(emoji);
-    }
-    if let Some(rest) = underscored.strip_prefix("male_")
-        && let Some(emoji) = lookup_unicode_map(&format!("man_{rest}"))
-            .or_else(|| lookup_unicode_map(&format!("{rest}_man")))
-    {
-        return Some(emoji);
-    }
-    if let Some(rest) = underscored.strip_prefix("man_")
-        && let Some(emoji) = lookup_unicode_map(&format!("{rest}_man"))
-    {
-        return Some(emoji);
-    }
-    if let Some(rest) = underscored.strip_prefix("woman_")
-        && let Some(emoji) = lookup_unicode_map(&format!("{rest}_woman"))
-    {
-        return Some(emoji);
-    }
-    if let Some(rest) = underscored.strip_prefix("person_")
-        && let Some(emoji) =
-            lookup_unicode_map(rest).or_else(|| lookup_unicode_map(&format!("{rest}_person")))
-    {
-        return Some(emoji);
-    }
-    lookup_unicode_map(&format!("family_{underscored}"))
 }

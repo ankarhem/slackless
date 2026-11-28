@@ -163,17 +163,25 @@ impl Composer {
         {
             return false;
         }
-        let Some((len, shortcode)) = crate::emoji::parse_shortcode(&before[open..]) else {
+        let Some((len, raw_shortcode)) = crate::emoji::parse_shortcode(&before[open..]) else {
             return false;
-        };
-        let shown = match crate::emoji::EmojiArt::of(&shortcode, &self.fixtures) {
-            crate::emoji::EmojiArt::Glyph(glyph) => glyph,
-            crate::emoji::EmojiArt::Image(_) => format!(":{shortcode}:"),
-            crate::emoji::EmojiArt::Text(_) => return false,
         };
         if open + len != caret {
             return false;
         }
+        // Custom workspace emoji keep their exact name; otherwise normalize GitHub/CLDR aliases
+        // (e.g. `:thinking:` -> `:thinking_face:`, `:rofl:` -> `:rolling_on_the_floor_laughing:`)
+        // to Slack's canonical shortcode so colleagues on official Slack see the real emoji.
+        let base = raw_shortcode.split("::").next().unwrap_or(&raw_shortcode);
+        let (shortcode, shown) = if self.fixtures.custom_emoji(base).is_some() {
+            (raw_shortcode.clone(), format!(":{raw_shortcode}:"))
+        } else if let Some(canonical) = crate::emoji::canonical_slack_shortcode(&raw_shortcode)
+            && let Some(glyph) = crate::emoji::display_glyph(&canonical)
+        {
+            (canonical, glyph)
+        } else {
+            return false;
+        };
         self.editor
             .place_atom(open..caret, Atom::Emoji(shortcode.into()), &shown);
         true

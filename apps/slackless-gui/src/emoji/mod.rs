@@ -22,6 +22,7 @@ mod catalog;
 mod gifs;
 mod picker;
 mod resolve;
+mod slack_data;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,6 @@ mod tests;
 pub(crate) use gifs::evict_gif_asset;
 pub use picker::{EmojiChoice, EmojiPicker, EmojiPickerEvent, PickerTab};
 pub(crate) use resolve::{
-    EmojiArt, display_glyph, emoji_element, frequent_from_prefs, glyph, parse_shortcode,
-    replace_shortcodes, skin_tone_from_prefs,
+    EmojiArt, canonical_slack_shortcode, display_glyph, emoji_element, frequent_from_prefs, glyph,
+    parse_shortcode, replace_shortcodes, search_autocomplete_shortcodes, skin_tone_from_prefs,
 };

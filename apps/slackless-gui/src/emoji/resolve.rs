@@ -7,7 +7,10 @@ use gpui_kit::gpui::{
 };
 use slackless_core::domain::mrkdwn::replace_shortcodes_with;
 
-use super::catalog::{CATALOG, FREQUENT_MAX, lookup, skin_tone_swatch, unicode_emoji};
+use super::catalog::{
+    CATALOG, FREQUENT_MAX, autocomplete_standard_entries, canonical_slack_base, emoji_for_glyph,
+    lookup, slack_glyph,
+};
 use super::picker::EmojiChoice;
 use crate::blockkit::{Json, serde_json};
 use crate::fixtures::Fixtures;
@@ -49,20 +52,104 @@ fn skin_tone(tone: u8) -> Option<emojis::SkinTone> {
     }
 }
 
-/// The default glyph for a bare shortcode (`palm_tree`, no colons; a skin-tone suffix is
-/// ignored), if it is a standard emoji.
+/// The default glyph for a bare Slack shortcode (`palm_tree`, no colons; a skin-tone suffix is
+/// ignored), if it is a valid Slack standard emoji (`iamcal/emoji-data`).
 pub(crate) fn glyph(shortcode: &str) -> Option<&'static str> {
-    let name = base_name(shortcode);
-    skin_tone_swatch(name).or_else(|| unicode_emoji(name).map(emojis::Emoji::as_str))
+    slack_glyph(base_name(shortcode))
 }
 
-/// The glyph a shortcode displays as, with its `::skin-tone-N` suffix applied.
+/// The glyph a valid Slack shortcode displays as, with its `::skin-tone-N` suffix applied.
+/// Non-Slack GitHub shortcodes (like `thinking` or `rofl`) return `None` so displayed messages
+/// match official Slack 1:1.
 pub(crate) fn display_glyph(shortcode: &str) -> Option<String> {
-    let name = base_name(shortcode);
+    let base = slack_glyph(base_name(shortcode))?;
     let tone = tone_of(shortcode);
-    skin_tone_swatch(name)
-        .or_else(|| unicode_emoji(name).map(|emoji| toned(emoji, tone)))
-        .map(str::to_owned)
+    if tone == 1 {
+        return Some(base.to_owned());
+    }
+    let rendered = emoji_for_glyph(base).map_or(base, |emoji| toned(emoji, tone));
+    Some(rendered.to_owned())
+}
+
+/// Normalize a standard emoji shortcode (preserving any `::skin-tone-N` suffix) into a valid
+/// Slack shortcode. Already-valid Slack shortcodes (`thinking_face`, `thumbsup`, `+1`, `flag-se`)
+/// stay as-is; GitHub/CLDR aliases (`thinking`, `rofl`, `facepalm`, `hugs`, `sweden`) map to
+/// Slack's canonical shortcode (`thinking_face`, `rolling_on_the_floor_laughing`, `face_palm`,
+/// `hugging_face`, `flag-se`).
+pub(crate) fn canonical_slack_shortcode(shortcode: &str) -> Option<String> {
+    let canonical = canonical_slack_base(base_name(shortcode))?;
+    let tone = tone_of(shortcode);
+    if tone == 1 {
+        Some(canonical.to_owned())
+    } else {
+        Some(format!("{canonical}::skin-tone-{tone}"))
+    }
+}
+
+fn autocomplete_rank(name: &str, query: &str) -> Option<u8> {
+    if query.is_empty() || name == query {
+        Some(0)
+    } else if name.starts_with(query) {
+        Some(1)
+    } else if name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(query))
+    {
+        Some(2)
+    } else if name.contains(query) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Rank composer `:emoji` autocomplete suggestions using workspace custom emoji and official
+/// Slack (`iamcal/emoji-data`) shortcodes. Non-Slack GitHub/CLDR aliases (like `thinking`,
+/// `rofl`, `facepalm`, `sweden`) are searched as secondary match keys and emit Slack's canonical
+/// shortcode so outgoing messages always render for colleagues on official Slack.
+pub(crate) fn search_autocomplete_shortcodes<'a>(
+    query: &str,
+    custom: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<String> {
+    let mut best_rank: HashMap<&str, u8> = HashMap::new();
+    let mut record = |shortcode: &'a str, rank: u8| {
+        best_rank
+            .entry(shortcode)
+            .and_modify(|prev| *prev = (*prev).min(rank))
+            .or_insert(rank);
+    };
+
+    for name in custom {
+        if let Some(rank) = autocomplete_rank(name, query) {
+            record(name, rank);
+        }
+    }
+    for entry in autocomplete_standard_entries() {
+        if let Some(rank) = autocomplete_rank(entry.shortcode, query) {
+            record(entry.shortcode, rank);
+        } else if !query.is_empty()
+            && let Some(alias_rank) = entry
+                .aliases
+                .iter()
+                .filter_map(|alias| autocomplete_rank(alias, query))
+                .min()
+        {
+            // Secondary alias match (e.g. `:rofl` -> `rolling_on_the_floor_laughing`):
+            // ranks after direct Slack shortcode matches of the same tier.
+            record(entry.shortcode, alias_rank + 4);
+        }
+    }
+
+    let mut ranked: Vec<(&str, u8)> = best_rank.into_iter().collect();
+    ranked.sort_unstable_by(|(a_name, a_rank), (b_name, b_rank)| {
+        a_rank.cmp(b_rank).then_with(|| a_name.cmp(b_name))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(name, _)| name.to_owned())
+        .collect()
 }
 
 /// One emoji at `size`: the unicode glyph, the workspace custom image, or a literal `:name:`.
