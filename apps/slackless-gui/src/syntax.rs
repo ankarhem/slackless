@@ -29,6 +29,19 @@ pub enum Lang {
     Docker,
     Hcl,
     Graphql,
+    Log,
+    Ini,
+    Proto,
+    Http,
+    Makefile,
+    Nix,
+    PowerShell,
+    Php,
+    Lua,
+    Elixir,
+    Scala,
+    Zig,
+    Nginx,
     Plain,
 }
 
@@ -76,6 +89,19 @@ impl Lang {
         if matches!(base.as_str(), "gemfile" | "rakefile") {
             return Some(Self::Ruby);
         }
+        if matches!(base.as_str(), "makefile" | "gnumakefile" | "justfile") {
+            return Some(Self::Makefile);
+        }
+        if base == "nginx.conf" || base.ends_with(".nginx") {
+            return Some(Self::Nginx);
+        }
+        if base == ".env"
+            || base.starts_with(".env.")
+            || base.ends_with(".env")
+            || matches!(base.as_str(), ".editorconfig" | ".gitconfig")
+        {
+            return Some(Self::Ini);
+        }
         base.rsplit_once('.')
             .and_then(|(_, ext)| Self::from_hint(ext))
     }
@@ -89,7 +115,9 @@ impl Lang {
                 Some(Self::Js)
             }
             "py" | "python" | "py3" => Some(Self::Python),
-            "sh" | "bash" | "zsh" | "shell" | "shellscript" | "console" => Some(Self::Shell),
+            "sh" | "bash" | "zsh" | "fish" | "shell" | "shellscript" | "console" => {
+                Some(Self::Shell)
+            }
             "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => Some(Self::Sql),
             "diff" | "patch" => Some(Self::Diff),
             "cs" | "csharp" | "c#" | "csx" => Some(Self::CSharp),
@@ -108,6 +136,21 @@ impl Lang {
             "dockerfile" | "docker" => Some(Self::Docker),
             "hcl" | "tf" | "tfvars" | "terraform" => Some(Self::Hcl),
             "graphql" | "gql" => Some(Self::Graphql),
+            "log" | "logs" => Some(Self::Log),
+            "ini" | "env" | "dotenv" | "properties" | "conf" | "cfg" | "editorconfig" => {
+                Some(Self::Ini)
+            }
+            "proto" | "protobuf" => Some(Self::Proto),
+            "http" | "rest" => Some(Self::Http),
+            "makefile" | "make" | "mk" | "just" | "justfile" => Some(Self::Makefile),
+            "nix" => Some(Self::Nix),
+            "ps1" | "psm1" | "psd1" | "pwsh" | "powershell" => Some(Self::PowerShell),
+            "php" | "phtml" => Some(Self::Php),
+            "lua" => Some(Self::Lua),
+            "ex" | "exs" | "elixir" => Some(Self::Elixir),
+            "scala" | "sc" => Some(Self::Scala),
+            "zig" => Some(Self::Zig),
+            "nginx" => Some(Self::Nginx),
             _ => None,
         }
     }
@@ -116,6 +159,9 @@ impl Lang {
         let trimmed = sample.trim_start();
         if trimmed.is_empty() {
             return Self::Plain;
+        }
+        if trimmed.starts_with("<?php") {
+            return Self::Php;
         }
         if trimmed.starts_with("<?xml")
             || trimmed.starts_with("<!DOCTYPE")
@@ -148,6 +194,15 @@ impl Lang {
             if interp.starts_with("ruby") {
                 return Self::Ruby;
             }
+            if interp.starts_with("lua") {
+                return Self::Lua;
+            }
+            if interp.starts_with("php") {
+                return Self::Php;
+            }
+            if matches!(interp.as_str(), "pwsh" | "powershell") {
+                return Self::PowerShell;
+            }
             if matches!(
                 interp.as_str(),
                 "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
@@ -162,8 +217,44 @@ impl Lang {
             return Self::Json;
         }
         let first_lines: String = trimmed.lines().take(8).collect::<Vec<_>>().join("\n");
+        if let Some(first_line) = first_lines.lines().next() {
+            let fl = first_line.trim();
+            if fl.starts_with("HTTP/1.")
+                || fl.starts_with("HTTP/2")
+                || (is_http_method_line(fl) && fl.contains(" HTTP/"))
+            {
+                return Self::Http;
+            }
+        }
         if first_lines.contains("#include <") || first_lines.contains("#include \"") {
             return Self::Cpp;
+        }
+        if first_lines.contains("syntax = \"proto")
+            || (first_lines.contains("message ")
+                && first_lines.contains("service ")
+                && first_lines.contains("rpc "))
+        {
+            return Self::Proto;
+        }
+        if first_lines.contains("@import(\"") {
+            return Self::Zig;
+        }
+        if first_lines.starts_with(".PHONY:") {
+            return Self::Makefile;
+        }
+        if first_lines.contains("server {")
+            && (first_lines.contains("listen ")
+                || first_lines.contains("location ")
+                || first_lines.contains("proxy_pass "))
+        {
+            return Self::Nginx;
+        }
+        if first_lines.contains("nixpkgs")
+            && (first_lines.contains("let")
+                || first_lines.contains("mkDerivation")
+                || first_lines.contains("outputs ="))
+        {
+            return Self::Nix;
         }
         if let Some(first_code_line) = first_lines
             .lines()
@@ -196,6 +287,13 @@ impl Lang {
                     || first_lines.contains("public interface ")))
         {
             return Self::CSharp;
+        }
+        if first_lines.contains("case class ")
+            || (first_lines.contains("object ")
+                && first_lines.contains("def ")
+                && first_lines.contains("extends "))
+        {
+            return Self::Scala;
         }
         let pkg_line = first_lines
             .lines()
@@ -248,6 +346,9 @@ impl Lang {
         {
             return Self::Graphql;
         }
+        if first_lines.contains("defmodule ") && first_lines.contains(" do") {
+            return Self::Elixir;
+        }
         if first_lines.contains("require_relative ")
             || (first_lines.contains("def ")
                 && first_lines.lines().any(|l| l.trim() == "end")
@@ -292,6 +393,9 @@ impl Lang {
         }) {
             return Self::Shell;
         }
+        if first_lines.lines().any(looks_like_log_line) {
+            return Self::Log;
+        }
         Self::Plain
     }
 }
@@ -318,6 +422,10 @@ pub fn highlight(lang: Lang, code: &str) -> Vec<(usize, TokenKind)> {
         Lang::Css => highlight_css(code, &mut out),
         Lang::Markdown => highlight_markdown(code, &mut out),
         Lang::Docker => highlight_dockerfile(code, &mut out),
+        Lang::Log => highlight_log(code, &mut out),
+        Lang::Ini => highlight_ini(code, &mut out),
+        Lang::Http => highlight_http(code, &mut out),
+        Lang::Makefile => highlight_makefile(code, &mut out),
         Lang::Rust
         | Lang::Js
         | Lang::Python
@@ -331,7 +439,16 @@ pub fn highlight(lang: Lang, code: &str) -> Vec<(usize, TokenKind)> {
         | Lang::Swift
         | Lang::Ruby
         | Lang::Hcl
-        | Lang::Graphql => {
+        | Lang::Graphql
+        | Lang::Proto
+        | Lang::Nix
+        | Lang::PowerShell
+        | Lang::Php
+        | Lang::Lua
+        | Lang::Elixir
+        | Lang::Scala
+        | Lang::Zig
+        | Lang::Nginx => {
             highlight_code(lang, code, &mut out);
         }
     }
@@ -472,6 +589,21 @@ fn highlight_json(code: &str, out: &mut Vec<(usize, TokenKind)>) {
     let bytes = code.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if code[i..].starts_with("//") {
+            let end = scan_to_eol(bytes, i);
+            push(out, end - i, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if code[i..].starts_with("/*") {
+            let end = code[i + 2..]
+                .find("*/")
+                .map(|off| i + 2 + off + 2)
+                .unwrap_or(bytes.len());
+            push(out, end - i, TokenKind::Comment);
+            i = end;
+            continue;
+        }
         match bytes[i] {
             b'"' => {
                 let start = i;
@@ -1204,11 +1336,528 @@ fn highlight_dockerfile(code: &str, out: &mut Vec<(usize, TokenKind)>) {
     }
 }
 
+fn is_http_method_line(line: &str) -> bool {
+    let Some((method, _)) = line.split_once(' ') else {
+        return false;
+    };
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT"
+    )
+}
+
+fn looks_like_log_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let has_iso_date = bytes.windows(10).any(|w| {
+        w[0].is_ascii_digit()
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && w[3].is_ascii_digit()
+            && w[4] == b'-'
+            && w[5].is_ascii_digit()
+            && w[6].is_ascii_digit()
+            && w[7] == b'-'
+            && w[8].is_ascii_digit()
+            && w[9].is_ascii_digit()
+    });
+    if !has_iso_date {
+        return false;
+    }
+    line.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        matches!(
+            tok.to_ascii_uppercase().as_str(),
+            "ERROR" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE" | "FATAL" | "CRIT"
+        )
+    })
+}
+
+fn scan_iso_timestamp(bytes: &[u8], i: usize) -> Option<usize> {
+    // Matches `YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM]` or `HH:MM:SS[.fff]`.
+    if i + 10 <= bytes.len()
+        && bytes[i].is_ascii_digit()
+        && bytes[i + 1].is_ascii_digit()
+        && bytes[i + 2].is_ascii_digit()
+        && bytes[i + 3].is_ascii_digit()
+        && bytes[i + 4] == b'-'
+        && bytes[i + 5].is_ascii_digit()
+        && bytes[i + 6].is_ascii_digit()
+        && bytes[i + 7] == b'-'
+        && bytes[i + 8].is_ascii_digit()
+        && bytes[i + 9].is_ascii_digit()
+    {
+        let mut j = i + 10;
+        if j + 9 <= bytes.len()
+            && matches!(bytes[j], b'T' | b't' | b' ')
+            && bytes[j + 1].is_ascii_digit()
+            && bytes[j + 2].is_ascii_digit()
+            && bytes[j + 3] == b':'
+            && bytes[j + 4].is_ascii_digit()
+            && bytes[j + 5].is_ascii_digit()
+            && bytes[j + 6] == b':'
+            && bytes[j + 7].is_ascii_digit()
+            && bytes[j + 8].is_ascii_digit()
+        {
+            j += 9;
+            if j < bytes.len() && matches!(bytes[j], b'.' | b',') {
+                let frac_start = j + 1;
+                let mut k = frac_start;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > frac_start {
+                    j = k;
+                }
+            }
+            if j < bytes.len() && matches!(bytes[j], b'Z' | b'z') {
+                j += 1;
+            } else if j + 6 <= bytes.len()
+                && matches!(bytes[j], b'+' | b'-')
+                && bytes[j + 1].is_ascii_digit()
+                && bytes[j + 2].is_ascii_digit()
+                && bytes[j + 3] == b':'
+                && bytes[j + 4].is_ascii_digit()
+                && bytes[j + 5].is_ascii_digit()
+            {
+                j += 6;
+            }
+        }
+        return Some(j);
+    }
+    if i + 8 <= bytes.len()
+        && bytes[i].is_ascii_digit()
+        && bytes[i + 1].is_ascii_digit()
+        && bytes[i + 2] == b':'
+        && bytes[i + 3].is_ascii_digit()
+        && bytes[i + 4].is_ascii_digit()
+        && bytes[i + 5] == b':'
+        && bytes[i + 6].is_ascii_digit()
+        && bytes[i + 7].is_ascii_digit()
+    {
+        let mut j = i + 8;
+        if j < bytes.len() && matches!(bytes[j], b'.' | b',') {
+            let frac_start = j + 1;
+            let mut k = frac_start;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > frac_start {
+                j = k;
+            }
+        }
+        return Some(j);
+    }
+    None
+}
+
+fn highlight_log(code: &str, out: &mut Vec<(usize, TokenKind)>) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit()
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && let Some(end) = scan_iso_timestamp(bytes, i)
+        {
+            push(out, end - i, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            i = scan_quoted(code, i, b);
+            push(out, i - start, TokenKind::String);
+            continue;
+        }
+        if b.is_ascii_digit() && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let start = i;
+            i = scan_number(bytes, i);
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            push(out, i - start, TokenKind::Number);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (is_ident_char(bytes[i]) || matches!(bytes[i], b'-' | b'.')) {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                push(out, i - start, TokenKind::Attr);
+                continue;
+            }
+            let word = &code[start..i];
+            let kind = match word.to_ascii_uppercase().as_str() {
+                "ERROR" | "ERR" | "FATAL" | "PANIC" | "CRIT" | "CRITICAL" => TokenKind::DiffDel,
+                "WARN" | "WARNING" => TokenKind::Tag,
+                "INFO" | "NOTICE" => TokenKind::DiffAdd,
+                "DEBUG" | "TRACE" => TokenKind::Comment,
+                "TRUE" | "FALSE" | "NULL" => TokenKind::Keyword,
+                _ => TokenKind::Plain,
+            };
+            push(out, i - start, kind);
+            continue;
+        }
+        let step = next_char_len(code, i);
+        push(out, step, TokenKind::Plain);
+        i += step;
+    }
+}
+
+fn highlight_ini(code: &str, out: &mut Vec<(usize, TokenKind)>) {
+    for line in code.split_inclusive('\n') {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        push(out, i, TokenKind::Plain);
+        if i >= bytes.len() {
+            continue;
+        }
+        if matches!(bytes[i], b'#' | b';') {
+            let end = scan_to_eol(bytes, i);
+            push(out, end - i, TokenKind::Comment);
+            push(out, bytes.len() - end, TokenKind::Plain);
+            continue;
+        }
+        if bytes[i] == b'[' {
+            push(out, 1, TokenKind::Plain);
+            i += 1;
+            let name_start = i;
+            while i < bytes.len() && bytes[i] != b']' && bytes[i] != b'\n' {
+                i += next_char_len(line, i);
+            }
+            push(out, i - name_start, TokenKind::Tag);
+            push(out, bytes.len() - i, TokenKind::Plain);
+            continue;
+        }
+        if line[i..].starts_with("export ") || line[i..].starts_with("export\t") {
+            push(out, 6, TokenKind::Keyword);
+            i += 6;
+            let ws_start = i;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            push(out, i - ws_start, TokenKind::Plain);
+        }
+        if let Some(eq_off) = line[i..].find('=')
+            && eq_off > 0
+            && !line[i..i + eq_off].contains('\n')
+        {
+            let key_raw = &line[i..i + eq_off];
+            let key_trimmed = key_raw.trim_end();
+            push(out, key_trimmed.len(), TokenKind::Attr);
+            push(out, eq_off - key_trimmed.len() + 1, TokenKind::Plain);
+            i += eq_off + 1;
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+                let end = scan_to_eol(bytes, i);
+                push(out, end - i, TokenKind::Comment);
+                i = end;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                let start = i;
+                i = scan_quoted(line, i, b);
+                push(out, i - start, TokenKind::String);
+                continue;
+            }
+            if b == b'$' {
+                let end = scan_dollar_var(line, i);
+                push(
+                    out,
+                    end - i,
+                    if end - i > 1 {
+                        TokenKind::Attr
+                    } else {
+                        TokenKind::Plain
+                    },
+                );
+                i = end;
+                continue;
+            }
+            if b.is_ascii_digit()
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'=')
+            {
+                let start = i;
+                let end = scan_number(bytes, i);
+                if end >= bytes.len() || bytes[end].is_ascii_whitespace() || bytes[end] == b'#' {
+                    push(out, end - start, TokenKind::Number);
+                    i = end;
+                    continue;
+                }
+            }
+            if b.is_ascii_alphabetic()
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'=')
+            {
+                let start = i;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let at_end = i >= bytes.len() || bytes[i].is_ascii_whitespace() || bytes[i] == b'#';
+                let kind = if at_end
+                    && matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "true" | "false" | "yes" | "no" | "on" | "off"
+                    ) {
+                    TokenKind::Keyword
+                } else {
+                    TokenKind::Plain
+                };
+                push(out, i - start, kind);
+                continue;
+            }
+            let step = next_char_len(line, i);
+            push(out, step, TokenKind::Plain);
+            i += step;
+        }
+    }
+}
+
+fn highlight_http(code: &str, out: &mut Vec<(usize, TokenKind)>) {
+    let mut in_body = false;
+    for line in code.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let eol_len = line.len() - body.len();
+        let trimmed = body.trim();
+
+        if trimmed.starts_with("###") {
+            in_body = false;
+            push(out, body.len(), TokenKind::Comment);
+            push(out, eol_len, TokenKind::Plain);
+            continue;
+        }
+        if in_body {
+            if trimmed.starts_with('<') {
+                highlight_xml(line, out);
+            } else {
+                highlight_json(line, out);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            in_body = true;
+            push(out, line.len(), TokenKind::Plain);
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            push(out, body.len(), TokenKind::Comment);
+            push(out, eol_len, TokenKind::Plain);
+            continue;
+        }
+        if body.starts_with("HTTP/") {
+            let mut i = 0;
+            let bytes = body.as_bytes();
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push(out, i, TokenKind::Type);
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push(out, i - ws_start, TokenKind::Plain);
+            let code_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > code_start {
+                let status_kind = match bytes[code_start] {
+                    b'2' | b'3' => TokenKind::DiffAdd,
+                    b'4' | b'5' => TokenKind::DiffDel,
+                    _ => TokenKind::Number,
+                };
+                push(out, i - code_start, status_kind);
+            }
+            push(out, body.len() - i + eol_len, TokenKind::Plain);
+            continue;
+        }
+        if is_http_method_line(body)
+            && let Some(sp) = body.find(' ')
+        {
+            push(out, sp, TokenKind::Keyword);
+            push(out, 1, TokenKind::Plain);
+            let rest = &body[sp + 1..];
+            if let Some(proto_off) = rest.rfind(" HTTP/") {
+                push(out, proto_off, TokenKind::String);
+                push(out, 1, TokenKind::Plain);
+                push(out, rest.len() - proto_off - 1, TokenKind::Type);
+            } else {
+                push(out, rest.len(), TokenKind::String);
+            }
+            push(out, eol_len, TokenKind::Plain);
+            continue;
+        }
+        if let Some(colon) = body.find(':')
+            && colon > 0
+            && body[..colon]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            push(out, colon, TokenKind::Attr);
+            push(out, 1, TokenKind::Plain);
+            let val = &body[colon + 1..];
+            let ws = val.len() - val.trim_start().len();
+            push(out, ws, TokenKind::Plain);
+            push(out, val.len() - ws, TokenKind::String);
+            push(out, eol_len, TokenKind::Plain);
+            continue;
+        }
+        push(out, line.len(), TokenKind::Plain);
+    }
+}
+
+fn highlight_makefile(code: &str, out: &mut Vec<(usize, TokenKind)>) {
+    for line in code.split_inclusive('\n') {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let indented = !bytes.is_empty() && matches!(bytes[0], b'\t' | b' ');
+        while i < bytes.len() && matches!(bytes[i], b'\t' | b' ') {
+            i += 1;
+        }
+        push(out, i, TokenKind::Plain);
+        if i >= bytes.len() {
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let end = scan_to_eol(bytes, i);
+            push(out, end - i, TokenKind::Comment);
+            push(out, bytes.len() - end, TokenKind::Plain);
+            continue;
+        }
+        if !indented {
+            let word_end = line[i..]
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '=' | '?' | '+'))
+                .map(|off| i + off)
+                .unwrap_or(bytes.len());
+            let first_word = &line[i..word_end];
+            if matches!(
+                first_word,
+                "include"
+                    | "-include"
+                    | "sinclude"
+                    | "export"
+                    | "unexport"
+                    | "override"
+                    | "define"
+                    | "endef"
+                    | "ifeq"
+                    | "ifneq"
+                    | "ifdef"
+                    | "ifndef"
+                    | "else"
+                    | "endif"
+                    | "alias"
+                    | "set"
+                    | "import"
+                    | ".PHONY"
+                    | ".DEFAULT_GOAL"
+                    | ".SUFFIXES"
+            ) {
+                push(out, word_end - i, TokenKind::Keyword);
+                i = word_end;
+            } else if let Some((head_len, kind)) = classify_make_line_head(&line[i..]) {
+                push(out, head_len, kind);
+                i += head_len;
+            }
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                let end = scan_to_eol(bytes, i);
+                push(out, end - i, TokenKind::Comment);
+                i = end;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                let start = i;
+                i = scan_quoted(line, i, b);
+                push(out, i - start, TokenKind::String);
+                continue;
+            }
+            if b == b'$' {
+                let end = scan_make_var(line, i);
+                push(
+                    out,
+                    end - i,
+                    if end - i > 1 {
+                        TokenKind::Attr
+                    } else {
+                        TokenKind::Plain
+                    },
+                );
+                i = end;
+                continue;
+            }
+            if b == b'-'
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'-')
+            {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+                {
+                    i += 1;
+                }
+                push(out, i - start, TokenKind::Type);
+                continue;
+            }
+            let step = next_char_len(line, i);
+            push(out, step, TokenKind::Plain);
+            i += step;
+        }
+    }
+}
+
+fn classify_make_line_head(s: &str) -> Option<(usize, TokenKind)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\n' | b'\r' | b'#') {
+            return None;
+        }
+        if b == b':' {
+            if bytes.get(i + 1) == Some(&b'=') {
+                let trimmed = s[..i].trim_end();
+                return (!trimmed.is_empty()).then_some((trimmed.len(), TokenKind::Attr));
+            }
+            let trimmed = s[..i].trim_end();
+            return (!trimmed.is_empty()).then_some((trimmed.len(), TokenKind::Tag));
+        }
+        if b == b'=' {
+            let lhs = s[..i].trim_end_matches([' ', '\t', '?', '+']);
+            return (!lhs.is_empty()).then_some((lhs.len(), TokenKind::Attr));
+        }
+        i += next_char_len(s, i);
+    }
+    None
+}
+
 fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
     let bytes = code.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+
+        // PHP open/close tags (`<?php`, `?>`).
+        if lang == Lang::Php {
+            if code[i..].starts_with("<?php") {
+                push(out, 5, TokenKind::Tag);
+                i += 5;
+                continue;
+            }
+            if code[i..].starts_with("?>") {
+                push(out, 2, TokenKind::Tag);
+                i += 2;
+                continue;
+            }
+        }
 
         // Line & block comments.
         if matches!(
@@ -1222,6 +1871,10 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
                 | Lang::Kotlin
                 | Lang::Swift
                 | Lang::Hcl
+                | Lang::Proto
+                | Lang::Php
+                | Lang::Scala
+                | Lang::Zig
         ) && code[i..].starts_with("//")
         {
             let end = scan_to_eol(bytes, i);
@@ -1241,6 +1894,10 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
                 | Lang::Kotlin
                 | Lang::Swift
                 | Lang::Hcl
+                | Lang::Proto
+                | Lang::Nix
+                | Lang::Php
+                | Lang::Scala
         ) && code[i..].starts_with("/*")
         {
             let end = code[i + 2..]
@@ -1251,7 +1908,25 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             i = end;
             continue;
         }
-        if lang == Lang::Sql && code[i..].starts_with("--") {
+        if lang == Lang::PowerShell && code[i..].starts_with("<#") {
+            let end = code[i + 2..]
+                .find("#>")
+                .map(|off| i + 2 + off + 2)
+                .unwrap_or(bytes.len());
+            push(out, end - i, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if lang == Lang::Lua && code[i..].starts_with("--[[") {
+            let end = code[i + 4..]
+                .find("]]")
+                .map(|off| i + 4 + off + 2)
+                .unwrap_or(bytes.len());
+            push(out, end - i, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if matches!(lang, Lang::Sql | Lang::Lua) && code[i..].starts_with("--") {
             let end = scan_to_eol(bytes, i);
             push(out, end - i, TokenKind::Comment);
             i = end;
@@ -1259,7 +1934,16 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
         }
         if matches!(
             lang,
-            Lang::Python | Lang::Shell | Lang::Ruby | Lang::Hcl | Lang::Graphql
+            Lang::Python
+                | Lang::Shell
+                | Lang::Ruby
+                | Lang::Hcl
+                | Lang::Graphql
+                | Lang::Nix
+                | Lang::PowerShell
+                | Lang::Php
+                | Lang::Elixir
+                | Lang::Nginx
         ) && b == b'#'
         {
             let end = scan_to_eol(bytes, i);
@@ -1283,10 +1967,17 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             continue;
         }
 
-        // Annotations / attributes / directives (`@Override`, `@State`, `@deprecated`).
+        // Annotations / attributes / builtins / directives (`@Override`, `@import`, `@doc`).
         if matches!(
             lang,
-            Lang::Java | Lang::Kotlin | Lang::Swift | Lang::Python | Lang::Graphql
+            Lang::Java
+                | Lang::Kotlin
+                | Lang::Swift
+                | Lang::Python
+                | Lang::Graphql
+                | Lang::Elixir
+                | Lang::Scala
+                | Lang::Zig
         ) && b == b'@'
             && i + 1 < bytes.len()
             && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
@@ -1300,8 +1991,8 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             continue;
         }
 
-        // Ruby symbols (`:ok`, `:user_id`), excluding `Foo::Bar` and `a:b`.
-        if lang == Lang::Ruby
+        // Ruby symbols & Elixir atoms (`:ok`, `:user_id`), excluding `Foo::Bar` and `a:b`.
+        if matches!(lang, Lang::Ruby | Lang::Elixir)
             && b == b':'
             && (i == 0 || (bytes[i - 1] != b':' && !is_ident_char(bytes[i - 1])))
             && i + 1 < bytes.len()
@@ -1316,10 +2007,24 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             continue;
         }
 
+        // Nix multiline indented strings (`''...''`).
+        if lang == Lang::Nix && code[i..].starts_with("''") {
+            let start = i;
+            i = scan_nix_indented_string(code, i);
+            push(out, i - start, TokenKind::String);
+            continue;
+        }
+
         // Triple-quoted strings / text blocks (`"""..."""`, `'''...'''`).
         if matches!(
             lang,
-            Lang::Python | Lang::Java | Lang::Kotlin | Lang::Swift | Lang::Graphql
+            Lang::Python
+                | Lang::Java
+                | Lang::Kotlin
+                | Lang::Swift
+                | Lang::Graphql
+                | Lang::Elixir
+                | Lang::Scala
         ) && (code[i..].starts_with("\"\"\"")
             || (lang == Lang::Python && code[i..].starts_with("'''")))
         {
@@ -1355,7 +2060,7 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
                     i = end;
                     continue;
                 }
-            } else if !matches!(lang, Lang::Swift | Lang::Hcl | Lang::Graphql) {
+            } else if !matches!(lang, Lang::Swift | Lang::Hcl | Lang::Graphql | Lang::Nix) {
                 let start = i;
                 i = scan_quoted(code, i, b'\'');
                 push(out, i - start, TokenKind::String);
@@ -1363,8 +2068,12 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             }
         }
 
-        // Shell / GraphQL variables ($VAR / ${VAR}) and Shell CLI flags (--flag / -f).
-        if matches!(lang, Lang::Shell | Lang::Graphql) && b == b'$' {
+        // Variables ($VAR / ${VAR}) and CLI/PowerShell flags (--flag / -Flag).
+        if matches!(
+            lang,
+            Lang::Shell | Lang::Graphql | Lang::PowerShell | Lang::Php | Lang::Nginx
+        ) && b == b'$'
+        {
             let end = scan_dollar_var(code, i);
             push(
                 out,
@@ -1378,7 +2087,7 @@ fn highlight_code(lang: Lang, code: &str, out: &mut Vec<(usize, TokenKind)>) {
             i = end;
             continue;
         }
-        if lang == Lang::Shell
+        if matches!(lang, Lang::Shell | Lang::PowerShell)
             && b == b'-'
             && (i == 0 || bytes[i - 1].is_ascii_whitespace())
             && i + 1 < bytes.len()
@@ -2323,8 +3032,579 @@ fn classify_word(lang: Lang, word: &str) -> TokenKind {
                 TokenKind::Plain
             }
         }
+        Lang::Proto => {
+            if matches!(
+                word,
+                "edition"
+                    | "enum"
+                    | "extend"
+                    | "extensions"
+                    | "false"
+                    | "group"
+                    | "import"
+                    | "map"
+                    | "max"
+                    | "message"
+                    | "oneof"
+                    | "option"
+                    | "optional"
+                    | "package"
+                    | "public"
+                    | "repeated"
+                    | "required"
+                    | "reserved"
+                    | "returns"
+                    | "rpc"
+                    | "service"
+                    | "stream"
+                    | "syntax"
+                    | "to"
+                    | "true"
+                    | "weak"
+            ) {
+                TokenKind::Keyword
+            } else if matches!(
+                word,
+                "bool"
+                    | "bytes"
+                    | "double"
+                    | "fixed32"
+                    | "fixed64"
+                    | "float"
+                    | "int32"
+                    | "int64"
+                    | "sfixed32"
+                    | "sfixed64"
+                    | "sint32"
+                    | "sint64"
+                    | "string"
+                    | "uint32"
+                    | "uint64"
+            ) || is_pascal_case(word)
+            {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Nix => {
+            if matches!(
+                word,
+                "assert"
+                    | "builtins"
+                    | "else"
+                    | "false"
+                    | "if"
+                    | "import"
+                    | "in"
+                    | "inherit"
+                    | "let"
+                    | "null"
+                    | "or"
+                    | "rec"
+                    | "then"
+                    | "true"
+                    | "with"
+            ) {
+                TokenKind::Keyword
+            } else if is_pascal_case(word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::PowerShell => {
+            let lower = word.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "begin"
+                    | "break"
+                    | "catch"
+                    | "class"
+                    | "continue"
+                    | "data"
+                    | "do"
+                    | "dynamicparam"
+                    | "else"
+                    | "elseif"
+                    | "end"
+                    | "enum"
+                    | "exit"
+                    | "filter"
+                    | "finally"
+                    | "for"
+                    | "foreach"
+                    | "from"
+                    | "function"
+                    | "if"
+                    | "in"
+                    | "param"
+                    | "process"
+                    | "return"
+                    | "switch"
+                    | "throw"
+                    | "trap"
+                    | "try"
+                    | "until"
+                    | "using"
+                    | "var"
+                    | "while"
+                    | "workflow"
+            ) {
+                TokenKind::Keyword
+            } else if is_pascal_case(word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Php => {
+            if matches!(
+                word,
+                "abstract"
+                    | "and"
+                    | "array"
+                    | "as"
+                    | "break"
+                    | "callable"
+                    | "case"
+                    | "catch"
+                    | "class"
+                    | "clone"
+                    | "const"
+                    | "continue"
+                    | "declare"
+                    | "default"
+                    | "do"
+                    | "echo"
+                    | "else"
+                    | "elseif"
+                    | "empty"
+                    | "enddeclare"
+                    | "endfor"
+                    | "endforeach"
+                    | "endif"
+                    | "endswitch"
+                    | "endwhile"
+                    | "enum"
+                    | "extends"
+                    | "false"
+                    | "final"
+                    | "finally"
+                    | "fn"
+                    | "for"
+                    | "foreach"
+                    | "function"
+                    | "global"
+                    | "goto"
+                    | "if"
+                    | "implements"
+                    | "include"
+                    | "include_once"
+                    | "instanceof"
+                    | "interface"
+                    | "isset"
+                    | "list"
+                    | "match"
+                    | "namespace"
+                    | "new"
+                    | "null"
+                    | "or"
+                    | "print"
+                    | "private"
+                    | "protected"
+                    | "public"
+                    | "readonly"
+                    | "require"
+                    | "require_once"
+                    | "return"
+                    | "static"
+                    | "switch"
+                    | "throw"
+                    | "trait"
+                    | "true"
+                    | "try"
+                    | "unset"
+                    | "use"
+                    | "var"
+                    | "while"
+                    | "xor"
+                    | "yield"
+            ) {
+                TokenKind::Keyword
+            } else if matches!(
+                word,
+                "bool"
+                    | "float"
+                    | "int"
+                    | "iterable"
+                    | "mixed"
+                    | "never"
+                    | "object"
+                    | "parent"
+                    | "self"
+                    | "string"
+                    | "void"
+            ) || is_pascal_case(word)
+            {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Lua => {
+            if matches!(
+                word,
+                "and"
+                    | "break"
+                    | "do"
+                    | "else"
+                    | "elseif"
+                    | "end"
+                    | "false"
+                    | "for"
+                    | "function"
+                    | "goto"
+                    | "if"
+                    | "in"
+                    | "local"
+                    | "nil"
+                    | "not"
+                    | "or"
+                    | "repeat"
+                    | "return"
+                    | "then"
+                    | "true"
+                    | "until"
+                    | "while"
+            ) {
+                TokenKind::Keyword
+            } else if is_pascal_case(word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Elixir => {
+            if matches!(
+                word,
+                "after"
+                    | "and"
+                    | "case"
+                    | "catch"
+                    | "cond"
+                    | "def"
+                    | "defdelegate"
+                    | "defexception"
+                    | "defguard"
+                    | "defguardp"
+                    | "defimpl"
+                    | "defmacro"
+                    | "defmacrop"
+                    | "defmodule"
+                    | "defoverridable"
+                    | "defp"
+                    | "defprotocol"
+                    | "defstruct"
+                    | "do"
+                    | "else"
+                    | "end"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "if"
+                    | "import"
+                    | "in"
+                    | "nil"
+                    | "not"
+                    | "or"
+                    | "quote"
+                    | "raise"
+                    | "receive"
+                    | "require"
+                    | "rescue"
+                    | "super"
+                    | "throw"
+                    | "true"
+                    | "try"
+                    | "unless"
+                    | "unquote"
+                    | "use"
+                    | "when"
+                    | "with"
+            ) {
+                TokenKind::Keyword
+            } else if is_pascal_case(word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Scala => {
+            if matches!(
+                word,
+                "abstract"
+                    | "case"
+                    | "catch"
+                    | "class"
+                    | "def"
+                    | "derives"
+                    | "do"
+                    | "else"
+                    | "end"
+                    | "enum"
+                    | "export"
+                    | "extends"
+                    | "extension"
+                    | "false"
+                    | "final"
+                    | "finally"
+                    | "for"
+                    | "forSome"
+                    | "given"
+                    | "if"
+                    | "implicit"
+                    | "import"
+                    | "inline"
+                    | "lazy"
+                    | "match"
+                    | "new"
+                    | "null"
+                    | "object"
+                    | "opaque"
+                    | "open"
+                    | "override"
+                    | "package"
+                    | "private"
+                    | "protected"
+                    | "return"
+                    | "sealed"
+                    | "super"
+                    | "then"
+                    | "this"
+                    | "throw"
+                    | "trait"
+                    | "transparent"
+                    | "true"
+                    | "try"
+                    | "type"
+                    | "using"
+                    | "val"
+                    | "var"
+                    | "while"
+                    | "with"
+                    | "yield"
+            ) {
+                TokenKind::Keyword
+            } else if is_pascal_case(word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Zig => {
+            if matches!(
+                word,
+                "addrspace"
+                    | "align"
+                    | "allowzero"
+                    | "and"
+                    | "anyframe"
+                    | "asm"
+                    | "async"
+                    | "await"
+                    | "break"
+                    | "callconv"
+                    | "catch"
+                    | "comptime"
+                    | "const"
+                    | "continue"
+                    | "defer"
+                    | "else"
+                    | "enum"
+                    | "errdefer"
+                    | "error"
+                    | "export"
+                    | "extern"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "if"
+                    | "inline"
+                    | "linksection"
+                    | "noalias"
+                    | "noinline"
+                    | "nosuspend"
+                    | "null"
+                    | "opaque"
+                    | "or"
+                    | "orelse"
+                    | "packed"
+                    | "pub"
+                    | "resume"
+                    | "return"
+                    | "struct"
+                    | "suspend"
+                    | "switch"
+                    | "test"
+                    | "threadlocal"
+                    | "true"
+                    | "try"
+                    | "undefined"
+                    | "union"
+                    | "unreachable"
+                    | "usingnamespace"
+                    | "var"
+                    | "volatile"
+                    | "while"
+            ) {
+                TokenKind::Keyword
+            } else if matches!(
+                word,
+                "anyerror"
+                    | "anyopaque"
+                    | "anytype"
+                    | "bool"
+                    | "c_char"
+                    | "c_int"
+                    | "c_long"
+                    | "c_longdouble"
+                    | "c_longlong"
+                    | "c_short"
+                    | "c_uint"
+                    | "c_ulong"
+                    | "c_ulonglong"
+                    | "c_ushort"
+                    | "comptime_float"
+                    | "comptime_int"
+                    | "f16"
+                    | "f32"
+                    | "f64"
+                    | "f80"
+                    | "f128"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "noreturn"
+                    | "type"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "void"
+            ) || is_pascal_case(word)
+            {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            }
+        }
+        Lang::Nginx => {
+            if matches!(
+                word,
+                "access_log"
+                    | "add_header"
+                    | "break"
+                    | "client_max_body_size"
+                    | "error_log"
+                    | "error_page"
+                    | "events"
+                    | "fastcgi_pass"
+                    | "geo"
+                    | "gzip"
+                    | "gzip_types"
+                    | "http"
+                    | "if"
+                    | "include"
+                    | "index"
+                    | "keepalive_timeout"
+                    | "limit_req"
+                    | "limit_req_zone"
+                    | "listen"
+                    | "location"
+                    | "mail"
+                    | "map"
+                    | "off"
+                    | "on"
+                    | "proxy_http_version"
+                    | "proxy_pass"
+                    | "proxy_redirect"
+                    | "proxy_set_header"
+                    | "return"
+                    | "rewrite"
+                    | "root"
+                    | "server"
+                    | "server_name"
+                    | "set"
+                    | "ssl_certificate"
+                    | "ssl_certificate_key"
+                    | "ssl_protocols"
+                    | "stream"
+                    | "try_files"
+                    | "types"
+                    | "upstream"
+                    | "worker_connections"
+                    | "worker_processes"
+            ) {
+                TokenKind::Keyword
+            } else {
+                TokenKind::Plain
+            }
+        }
         _ => TokenKind::Plain,
     }
+}
+
+fn scan_nix_indented_string(code: &str, i: usize) -> usize {
+    let bytes = code.as_bytes();
+    let mut j = i + 2;
+    while j < bytes.len() {
+        if code[j..].starts_with("''") {
+            let next = bytes.get(j + 2).copied();
+            if matches!(next, Some(b'\'' | b'$')) {
+                j += 3;
+                continue;
+            }
+            if next == Some(b'\\') {
+                j += 3;
+                if j < bytes.len() {
+                    j += next_char_len(code, j);
+                }
+                continue;
+            }
+            return j + 2;
+        }
+        j += next_char_len(code, j);
+    }
+    bytes.len()
+}
+
+fn scan_make_var(code: &str, i: usize) -> usize {
+    let bytes = code.as_bytes();
+    if i + 1 >= bytes.len() {
+        return i + 1;
+    }
+    let next = bytes[i + 1];
+    if next == b'(' || next == b'{' {
+        let close = if next == b'(' { b')' } else { b'}' };
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != close && bytes[j] != b'\n' {
+            j += next_char_len(code, j);
+        }
+        if j < bytes.len() && bytes[j] == close {
+            j += 1;
+        }
+        return j;
+    }
+    if matches!(next, b'@' | b'<' | b'^' | b'*' | b'+' | b'?') || is_ident_char(next) {
+        return i + 2;
+    }
+    i + 1
 }
 
 fn is_pascal_case(word: &str) -> bool {
@@ -2538,6 +3818,19 @@ mod tests {
         assert_eq!(Lang::detect(Some("dockerfile"), None, ""), Lang::Docker);
         assert_eq!(Lang::detect(Some("terraform"), None, ""), Lang::Hcl);
         assert_eq!(Lang::detect(Some("gql"), None, ""), Lang::Graphql);
+        assert_eq!(Lang::detect(Some("log"), None, ""), Lang::Log);
+        assert_eq!(Lang::detect(Some("dotenv"), None, ""), Lang::Ini);
+        assert_eq!(Lang::detect(Some("protobuf"), None, ""), Lang::Proto);
+        assert_eq!(Lang::detect(Some("http"), None, ""), Lang::Http);
+        assert_eq!(Lang::detect(Some("justfile"), None, ""), Lang::Makefile);
+        assert_eq!(Lang::detect(Some("nix"), None, ""), Lang::Nix);
+        assert_eq!(Lang::detect(Some("pwsh"), None, ""), Lang::PowerShell);
+        assert_eq!(Lang::detect(Some("php"), None, ""), Lang::Php);
+        assert_eq!(Lang::detect(Some("lua"), None, ""), Lang::Lua);
+        assert_eq!(Lang::detect(Some("elixir"), None, ""), Lang::Elixir);
+        assert_eq!(Lang::detect(Some("scala"), None, ""), Lang::Scala);
+        assert_eq!(Lang::detect(Some("zig"), None, ""), Lang::Zig);
+        assert_eq!(Lang::detect(Some("nginx"), None, ""), Lang::Nginx);
 
         // Filename detection including extensionless & multi-part names.
         assert_eq!(Lang::detect(None, Some("deploy.sh"), ""), Lang::Shell);
@@ -2562,6 +3855,24 @@ mod tests {
         assert_eq!(
             Lang::detect(None, Some("schema.graphql"), ""),
             Lang::Graphql
+        );
+        assert_eq!(Lang::detect(None, Some("server.log"), ""), Lang::Log);
+        assert_eq!(Lang::detect(None, Some(".env.local"), ""), Lang::Ini);
+        assert_eq!(Lang::detect(None, Some(".editorconfig"), ""), Lang::Ini);
+        assert_eq!(Lang::detect(None, Some("order.proto"), ""), Lang::Proto);
+        assert_eq!(Lang::detect(None, Some("api.http"), ""), Lang::Http);
+        assert_eq!(Lang::detect(None, Some("Makefile"), ""), Lang::Makefile);
+        assert_eq!(Lang::detect(None, Some("Justfile"), ""), Lang::Makefile);
+        assert_eq!(Lang::detect(None, Some("flake.nix"), ""), Lang::Nix);
+        assert_eq!(Lang::detect(None, Some("deploy.ps1"), ""), Lang::PowerShell);
+        assert_eq!(Lang::detect(None, Some("index.php"), ""), Lang::Php);
+        assert_eq!(Lang::detect(None, Some("init.lua"), ""), Lang::Lua);
+        assert_eq!(Lang::detect(None, Some("router.ex"), ""), Lang::Elixir);
+        assert_eq!(Lang::detect(None, Some("Main.scala"), ""), Lang::Scala);
+        assert_eq!(Lang::detect(None, Some("build.zig"), ""), Lang::Zig);
+        assert_eq!(
+            Lang::detect(None, Some("/etc/nginx/nginx.conf"), ""),
+            Lang::Nginx
         );
 
         // Content sniffing.
@@ -2626,6 +3937,75 @@ mod tests {
             ),
             Lang::Graphql
         );
+        assert_eq!(Lang::detect(None, None, "<?php\necho $name;\n"), Lang::Php);
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "const std = @import(\"std\");\npub fn main() !void {}"
+            ),
+            Lang::Zig
+        );
+        assert_eq!(
+            Lang::detect(None, None, "defmodule App do\n  def run, do: :ok\nend"),
+            Lang::Elixir
+        );
+        assert_eq!(
+            Lang::detect(None, None, "case class Order(id: Int)\n"),
+            Lang::Scala
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "syntax = \"proto3\";\nmessage User { string id = 1; }"
+            ),
+            Lang::Proto
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "GET /v1/orders HTTP/1.1\nAuthorization: Bearer tok\n"
+            ),
+            Lang::Http
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "HTTP/1.1 200 OK\nContent-Type: application/json\n"
+            ),
+            Lang::Http
+        );
+        assert_eq!(
+            Lang::detect(None, None, ".PHONY: test\ntest:\n\tcargo test\n"),
+            Lang::Makefile
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "server {\n  listen 443 ssl;\n  proxy_pass http://app;\n}"
+            ),
+            Lang::Nginx
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "{ pkgs ? import <nixpkgs> {} }:\nlet x = 1; in x"
+            ),
+            Lang::Nix
+        );
+        assert_eq!(
+            Lang::detect(
+                None,
+                None,
+                "2026-11-28T14:08:36Z ERROR request failed status=500"
+            ),
+            Lang::Log
+        );
     }
 
     #[test]
@@ -2637,7 +4017,7 @@ mod tests {
             ),
             (
                 Lang::Json,
-                "{\"name\": \"日本語\", \"count\": 42, \"ok\": true}",
+                "// café\n{\"name\": \"日本語\", \"count\": 42, \"ok\": true}",
             ),
             (
                 Lang::Rust,
@@ -2713,6 +4093,58 @@ mod tests {
                 Lang::Graphql,
                 "# café\nquery GetUser($id: ID!) @cached {\n  user(id: $id) { name }\n}",
             ),
+            (
+                Lang::Log,
+                "2026-11-28T14:08:36.123Z ERROR failed café status=502 latency=42ms",
+            ),
+            (
+                Lang::Ini,
+                "# café\n[database]\nexport HOST=localhost\nPORT=5432\nDEBUG=true",
+            ),
+            (
+                Lang::Proto,
+                "// café\nsyntax = \"proto3\";\nmessage Order { repeated string items = 1; int64 total = 2; }",
+            ),
+            (
+                Lang::Http,
+                "POST /v1/café HTTP/1.1\nContent-Type: application/json\n\n{\"ok\": true}",
+            ),
+            (
+                Lang::Makefile,
+                ".PHONY: build\n# café\nAPP := slackless\nbuild:\n\tcargo build --release $(APP)",
+            ),
+            (
+                Lang::Nix,
+                "# café\nlet msg = ''hello '''café'''; in { inherit msg; ok = true; }",
+            ),
+            (
+                Lang::PowerShell,
+                "<# café #>\nfunction Invoke-Sync { param($Path) Get-ChildItem -Recurse $Path }",
+            ),
+            (
+                Lang::Php,
+                "<?php\n// café\nclass Order { public function total(int $n): int { return $n; } }\n?>",
+            ),
+            (
+                Lang::Lua,
+                "--[[ café ]]\nlocal function add(a, b)\n  return a + b\nend",
+            ),
+            (
+                Lang::Elixir,
+                "# café\ndefmodule App do\n  @vsn 1\n  def ok, do: {:ok, \"café\"}\nend",
+            ),
+            (
+                Lang::Scala,
+                "@deprecated\ncase class Order(id: Int, note: String = \"café\")",
+            ),
+            (
+                Lang::Zig,
+                "// café\nconst std = @import(\"std\");\npub fn add(a: u32, b: u32) u32 { return a + b; }",
+            ),
+            (
+                Lang::Nginx,
+                "# café\nserver {\n  listen 443;\n  proxy_pass http://$upstream;\n}",
+            ),
             (Lang::Plain, "plain café text"),
         ];
         for (lang, code) in samples {
@@ -2740,6 +4172,14 @@ mod tests {
         assert_eq!(
             Lang::detect(None, None, "#!/usr/local/share/bin/ruby\nputs 1"),
             Lang::Ruby
+        );
+        assert_eq!(
+            Lang::detect(None, None, "#!/usr/bin/env lua\nprint(1)"),
+            Lang::Lua
+        );
+        assert_eq!(
+            Lang::detect(None, None, "#!/usr/bin/env pwsh\nWrite-Host 1"),
+            Lang::PowerShell
         );
         // Path containing "share" must NOT falsely match "sh".
         assert_eq!(
@@ -2809,10 +4249,52 @@ mod tests {
             Lang::Docker,
             Lang::Hcl,
             Lang::Graphql,
+            Lang::Log,
+            Lang::Ini,
+            Lang::Proto,
+            Lang::Http,
+            Lang::Makefile,
+            Lang::Nix,
+            Lang::PowerShell,
+            Lang::Php,
+            Lang::Lua,
+            Lang::Elixir,
+            Lang::Scala,
+            Lang::Zig,
+            Lang::Nginx,
         ] {
             for hostile in [
-                "", "'", "'\\", "\"", "\"\"\"é", "`é", "<", "<!--", "$é", "\\é", "/*", "1e+", "@é",
-                "#é", ":é", "[é", "[[é", "--é", "!imp", "**é", "[a](é", "---é", "&é", "*é",
+                "",
+                "'",
+                "'\\",
+                "''\\é",
+                "\"",
+                "\"\"\"é",
+                "`é",
+                "<",
+                "<#é",
+                "<!--",
+                "$é",
+                "$(é",
+                "\\é",
+                "/*",
+                "--[[é",
+                "1e+",
+                "@é",
+                "#é",
+                ":é",
+                "[é",
+                "[[é",
+                "--é",
+                "!imp",
+                "**é",
+                "[a](é",
+                "---é",
+                "&é",
+                "*é",
+                "HTTP/",
+                "GET ",
+                "2026-11-28T",
             ] {
                 let _ = assert_covers(lang, hostile);
             }
@@ -2833,6 +4315,11 @@ mod tests {
                 })
                 .collect()
         }
+
+        let jsonc = slices(Lang::Json, "// note\n/* blk */ {\"ok\": true}");
+        assert!(jsonc.contains(&("// note", TokenKind::Comment)));
+        assert!(jsonc.contains(&("/* blk */", TokenKind::Comment)));
+        assert!(jsonc.contains(&("\"ok\"", TokenKind::Attr)));
 
         let yaml = slices(Lang::Yaml, "name: \"app\"\nenabled: true\nref: *base\n");
         assert!(yaml.contains(&("name", TokenKind::Attr)));
@@ -2879,6 +4366,41 @@ mod tests {
         assert!(docker.contains(&("--from", TokenKind::Type)));
         assert!(docker.contains(&("$SRC", TokenKind::Attr)));
 
+        let log = slices(
+            Lang::Log,
+            "2026-11-28T14:08:36Z ERROR WARN INFO status=500\n",
+        );
+        assert!(log.contains(&("2026-11-28T14:08:36Z", TokenKind::Comment)));
+        assert!(log.contains(&("ERROR", TokenKind::DiffDel)));
+        assert!(log.contains(&("WARN", TokenKind::Tag)));
+        assert!(log.contains(&("INFO", TokenKind::DiffAdd)));
+        assert!(log.contains(&("status", TokenKind::Attr)));
+        assert!(log.contains(&("500", TokenKind::Number)));
+
+        let ini = slices(Lang::Ini, "[core]\nexport DEBUG=true\nPORT=8080\n");
+        assert!(ini.contains(&("core", TokenKind::Tag)));
+        assert!(ini.contains(&("export", TokenKind::Keyword)));
+        assert!(ini.contains(&("DEBUG", TokenKind::Attr)));
+        assert!(ini.contains(&("true", TokenKind::Keyword)));
+        assert!(ini.contains(&("8080", TokenKind::Number)));
+
+        let http = slices(
+            Lang::Http,
+            "GET /v1/items HTTP/1.1\nAccept: application/json\n\n{\"ok\": true}\n###\nHTTP/1.1 404 Not Found\n",
+        );
+        assert!(http.contains(&("GET", TokenKind::Keyword)));
+        assert!(http.contains(&("/v1/items", TokenKind::String)));
+        assert!(http.contains(&("HTTP/1.1", TokenKind::Type)));
+        assert!(http.contains(&("Accept", TokenKind::Attr)));
+        assert!(http.contains(&("\"ok\"", TokenKind::Attr)));
+        assert!(http.contains(&("404", TokenKind::DiffDel)));
+
+        let make = slices(Lang::Makefile, "APP := foo\nbuild: deps\n\t$(APP) --ok\n");
+        assert!(make.contains(&("APP", TokenKind::Attr)));
+        assert!(make.contains(&("build", TokenKind::Tag)));
+        assert!(make.contains(&("$(APP)", TokenKind::Attr)));
+        assert!(make.contains(&("--ok", TokenKind::Type)));
+
         // Ruby: `:ok` is a symbol (`Attr`), whereas `Foo::Bar` keeps `Bar` as a `Type`.
         let ruby = slices(Lang::Ruby, "Foo::Bar.call(:ok)");
         assert!(ruby.contains(&("Bar", TokenKind::Type)));
@@ -2894,5 +4416,24 @@ mod tests {
         assert!(gql.contains(&("$id", TokenKind::Attr)));
         assert!(gql.contains(&("ID", TokenKind::Type)));
         assert!(gql.contains(&("@live", TokenKind::Attr)));
+
+        let php = slices(Lang::Php, "<?php echo $msg; ?>");
+        assert!(php.contains(&("<?php", TokenKind::Tag)));
+        assert!(php.contains(&("echo", TokenKind::Keyword)));
+        assert!(php.contains(&("$msg", TokenKind::Attr)));
+        assert!(php.contains(&("?>", TokenKind::Tag)));
+
+        let zig = slices(
+            Lang::Zig,
+            "const std = @import(\"std\"); comptime x: u32 = 1;",
+        );
+        assert!(zig.contains(&("@import", TokenKind::Attr)));
+        assert!(zig.contains(&("comptime", TokenKind::Keyword)));
+        assert!(zig.contains(&("u32", TokenKind::Type)));
+
+        let nix = slices(Lang::Nix, "let s = ''a ''' b''; in s");
+        assert!(nix.contains(&("let", TokenKind::Keyword)));
+        assert!(nix.contains(&("''a ''' b''", TokenKind::String)));
+        assert!(nix.contains(&("in", TokenKind::Keyword)));
     }
 }
