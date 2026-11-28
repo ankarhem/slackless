@@ -315,6 +315,8 @@ impl Preferences {
             let menu = v_flex()
                 .id(SharedString::from(format!("{id}-menu")))
                 .w(px(width))
+                .max_h(px(280.))
+                .overflow_y_scroll()
                 .p_1()
                 .gap_0p5()
                 .rounded_md()

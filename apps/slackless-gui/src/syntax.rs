@@ -89,11 +89,24 @@ impl Lang {
         if let Some(first_line) = trimmed.lines().next()
             && let Some(rest) = first_line.strip_prefix("#!")
         {
-            if rest.contains("python") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let interp = match parts.as_slice() {
+                [cmd, arg, ..] if cmd.ends_with("/env") || *cmd == "env" => *arg,
+                [cmd, ..] => cmd.rsplit('/').next().unwrap_or(cmd),
+                [] => "",
+            };
+            let interp = interp.to_ascii_lowercase();
+            if interp.starts_with("python") {
                 return Self::Python;
             }
-            if rest.contains("sh") || rest.contains("bash") || rest.contains("zsh") {
+            if matches!(
+                interp.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+            ) {
                 return Self::Shell;
+            }
+            if matches!(interp.as_str(), "node" | "nodejs" | "deno" | "bun") {
+                return Self::Js;
             }
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('[')) && trimmed.contains("\":") {
@@ -115,7 +128,22 @@ impl Lang {
         {
             return Self::Sql;
         }
-        if trimmed.lines().any(|l| {
+        if first_lines.contains("def ") && first_lines.contains(':') {
+            return Self::Python;
+        }
+        if (first_lines.contains("const ")
+            || first_lines.contains("function ")
+            || first_lines.contains("interface ")
+            || first_lines.contains("export default ")
+            || first_lines.contains("export const ")
+            || first_lines.contains("export function "))
+            && (first_lines.contains("=>")
+                || first_lines.contains('{')
+                || first_lines.contains(';'))
+        {
+            return Self::Js;
+        }
+        if first_lines.lines().any(|l| {
             let l = l.trim_start();
             l.starts_with("$ ")
                 || l.starts_with("cargo ")
@@ -127,16 +155,6 @@ impl Lang {
                 || l.starts_with("kubectl ")
         }) {
             return Self::Shell;
-        }
-        if first_lines.contains("def ") && first_lines.contains(':') {
-            return Self::Python;
-        }
-        if (first_lines.contains("const ")
-            || first_lines.contains("function ")
-            || first_lines.contains("interface "))
-            && (first_lines.contains("=>") || first_lines.contains('{'))
-        {
-            return Self::Js;
         }
         Self::Plain
     }
@@ -182,7 +200,7 @@ fn push(out: &mut Vec<(usize, TokenKind)>, len: usize, kind: TokenKind) {
 fn highlight_diff(code: &str, out: &mut Vec<(usize, TokenKind)>) {
     for line in code.split_inclusive('\n') {
         let kind =
-            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
+            if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff ") {
                 TokenKind::Keyword
             } else if line.starts_with("@@") {
                 TokenKind::DiffHunk
@@ -816,8 +834,12 @@ fn scan_rust_char_or_lifetime(code: &str, i: usize) -> Option<usize> {
         return None;
     }
     if bytes[i + 1] == b'\\' {
-        // Escaped char literal like `'\n'` or `'\u{1234}'`.
+        // Escaped char literal like `'\''`, `'\\'`, `'\n'`, or `'\u{1234}'`.
         let mut j = i + 2;
+        if j < bytes.len() && bytes[j] != b'\n' {
+            // Always consume the first escaped character (so `'\''` doesn't terminate early).
+            j += next_char_len(code, j);
+        }
         while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
             j += next_char_len(code, j);
         }
@@ -858,6 +880,19 @@ fn scan_number(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
             i += 1;
+        }
+    }
+    // Scientific notation exponent: e.g. `1e10`, `1.5e-3`, `2E+5`.
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp = i + 1;
+        if exp < bytes.len() && matches!(bytes[exp], b'+' | b'-') {
+            exp += 1;
+        }
+        if exp < bytes.len() && bytes[exp].is_ascii_digit() {
+            i = exp + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
         }
     }
     i
@@ -948,6 +983,70 @@ mod tests {
                     spans.iter().any(|&(_, k)| k != TokenKind::Plain),
                     "expected non-plain tokens for {lang:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn detection_and_tokenizers_handle_esm_shebangs_escaped_chars_diffs_and_scientific_numbers() {
+        // ESM/TS `export const` must detect as JS, not Shell.
+        assert_eq!(
+            Lang::detect(None, None, "export const greet = (x: string) => x;\n"),
+            Lang::Js
+        );
+        assert_eq!(
+            Lang::detect(None, None, "#!/usr/bin/env node\nconsole.log(1);"),
+            Lang::Js
+        );
+        // Path containing "share" must NOT falsely match "sh".
+        assert_eq!(
+            Lang::detect(None, None, "#!/usr/local/share/bin/ruby\nputs 1"),
+            Lang::Plain
+        );
+
+        // Rust escaped quote char literal `'\''` must tokenize as a single 4-byte String span.
+        let spans = assert_covers(Lang::Rust, "let q = '\\'';");
+        assert!(
+            spans
+                .iter()
+                .any(|&(len, k)| k == TokenKind::String && len == 4),
+            "escaped quote literal must be 4 bytes: {spans:?}"
+        );
+
+        // Diff `---verbose` and `+++i` stay DiffDel / DiffAdd, while `--- a/f` is Keyword.
+        let diff = "--- a/f\n+++ b/f\n---verbose\n+++i\n";
+        let dsp = assert_covers(Lang::Diff, diff);
+        assert_eq!(
+            dsp,
+            vec![
+                (16, TokenKind::Keyword), // "--- a/f\n+++ b/f\n"
+                (11, TokenKind::DiffDel), // "---verbose\n"
+                (5, TokenKind::DiffAdd),  // "+++i\n"
+            ]
+        );
+
+        // Scientific notation stays one single Number token.
+        let num_spans = assert_covers(Lang::Json, r#"{"a": 1.5e-3, "b": 2E+5}"#);
+        let nums: Vec<usize> = num_spans
+            .iter()
+            .filter_map(|&(len, k)| (k == TokenKind::Number).then_some(len))
+            .collect();
+        assert_eq!(nums, vec![6, 4]);
+
+        // Adversarial boundary sweep across every Lang with lone openers & multi-byte UTF-8.
+        for lang in [
+            Lang::Plain,
+            Lang::Rust,
+            Lang::Js,
+            Lang::Python,
+            Lang::Shell,
+            Lang::Sql,
+            Lang::Json,
+            Lang::Xml,
+            Lang::Diff,
+        ] {
+            for hostile in ["", "'", "'\\", "\"", "<", "<!--", "$é", "\\é", "/*", "1e+"] {
+                let _ = assert_covers(lang, hostile);
             }
         }
     }

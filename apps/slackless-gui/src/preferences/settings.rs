@@ -679,30 +679,51 @@ impl Default for Settings {
 
 impl Settings {
     /// Whether the notification schedule lets notifications through now (always without
-    /// one): inside its hours, on its days ("Custom" days count as every day here).
+    /// one): inside its hours, on its configured days.
     pub fn notifications_allowed_now(&self) -> bool {
+        let local = time::now_epoch_secs() + crate::messages::local_offset_now();
+        self.notifications_allowed_at(local)
+    }
+
+    /// Deterministic notification schedule check for a local Unix timestamp (`local_epoch_secs`).
+    pub(crate) fn notifications_allowed_at(&self, local_epoch_secs: i64) -> bool {
         if !self.schedule_enabled {
             return true;
         }
-        let utc = time::now_epoch_secs();
-        let local = utc + crate::messages::local_offset_now();
-        let hour = (local.rem_euclid(86_400) / 3_600) as usize;
+        let hour = (local_epoch_secs.rem_euclid(86_400) / 3_600) as usize;
         // 1970-01-01 was a Thursday; 0 is Sunday.
-        let weekday = (local.div_euclid(86_400) + 4).rem_euclid(7) as usize;
+        let weekday = (local_epoch_secs.div_euclid(86_400) + 4).rem_euclid(7) as usize;
+        let start = if self.schedule_start < HOURS.len() {
+            self.schedule_start
+        } else {
+            9
+        };
+        let end = if self.schedule_end < HOURS.len() {
+            self.schedule_end
+        } else {
+            18
+        };
+        // For overnight windows (`start > end`), the post-midnight tail (`hour < end`) belongs to
+        // yesterday's scheduled day (e.g. Friday 22:00 – Saturday 06:00 uses Friday's weekday).
+        let (in_hours, effective_weekday) = if start == end {
+            (true, weekday)
+        } else if start < end {
+            ((start..end).contains(&hour), weekday)
+        } else if hour >= start {
+            (true, weekday)
+        } else if hour < end {
+            (true, (weekday + 6) % 7)
+        } else {
+            (false, weekday)
+        };
         let on_day = match self.schedule_days {
             0 => true,
-            1 => (1..=5).contains(&weekday),
-            _ => self
+            2 => self
                 .schedule_custom_days
-                .get(weekday)
+                .get(effective_weekday)
                 .copied()
                 .unwrap_or(true),
-        };
-        let (start, end) = (self.schedule_start, self.schedule_end);
-        let in_hours = if start <= end {
-            (start..end).contains(&hour)
-        } else {
-            hour >= start || hour < end
+            _ => (1..=5).contains(&effective_weekday),
         };
         on_day && in_hours
     }
@@ -712,14 +733,17 @@ impl Settings {
         if self.vip_users.trim().is_empty() {
             return false;
         }
+        let uid_lower = user_id.to_lowercase();
+        let name_lower = name.to_lowercase();
+        let display_lower = display_name.to_lowercase();
         self.vip_users
             .split([',', '\n'])
-            .map(|entry| entry.trim().trim_start_matches('@'))
+            .map(|entry| entry.trim().trim_start_matches('@').trim().to_lowercase())
             .filter(|entry| !entry.is_empty())
             .any(|vip| {
-                vip.eq_ignore_ascii_case(user_id)
-                    || (!name.is_empty() && vip.eq_ignore_ascii_case(name))
-                    || (!display_name.is_empty() && vip.eq_ignore_ascii_case(display_name))
+                vip == uid_lower
+                    || (!name_lower.is_empty() && vip == name_lower)
+                    || (!display_lower.is_empty() && vip == display_lower)
             })
     }
 
@@ -728,10 +752,17 @@ impl Settings {
         if !self.urgent_dm_override || !is_dm {
             return false;
         }
-        let lower = text.to_ascii_lowercase();
+        let trimmed = text.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.contains("not urgent") {
+            return false;
+        }
         lower.contains("[urgent]")
             || lower.contains("urgent:")
             || lower.starts_with("urgent ")
+            || lower.starts_with("urgent!")
+            || lower.starts_with("urgent\n")
+            || lower == "urgent"
             || text.contains('\u{1F6A8}')
             || lower.contains(":rotating_light:")
     }
@@ -890,7 +921,9 @@ pub fn format_cross_workspace_summary(workspaces: &[(String, u32, bool)]) -> Str
     if workspaces.is_empty() {
         return "No workspaces signed in.".to_owned();
     }
-    let total_mentions: u32 = workspaces.iter().map(|(_, m, _)| *m).sum();
+    let total_mentions: u32 = workspaces
+        .iter()
+        .fold(0u32, |acc, (_, m, _)| acc.saturating_add(*m));
     let unread_ws = workspaces.iter().filter(|(_, m, u)| *m > 0 || *u).count();
     if total_mentions == 0 && unread_ws == 0 {
         return format!(

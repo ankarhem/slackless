@@ -99,7 +99,7 @@ pub fn set_display_prefs(settings: &Settings, cx: &mut App) {
         .keywords
         .split([',', '\n'])
         .map(|k| k.trim().to_lowercase())
-        .filter(|k| k.len() >= 2)
+        .filter(|k| k.chars().count() >= 2)
         .collect();
     let keywords_changed = cx
         .try_global::<KeywordPrefs>()
@@ -118,7 +118,7 @@ pub fn set_display_prefs(settings: &Settings, cx: &mut App) {
     if reactions_changed {
         cx.set_global(QuickReactionPrefs(reactions));
     }
-    if display_changed {
+    if display_changed || keywords_changed || reactions_changed {
         cx.refresh_windows();
     }
 }

@@ -506,3 +506,120 @@ fn preferences_smart_rule_crud_validation_and_catchup_mark(cx: &mut gpui::TestAp
         })
         .expect("window update");
 }
+
+#[test]
+fn notification_schedule_overnight_bounds_vip_urgent_and_summary_edge_cases() {
+    // 2026-06-12 is Friday (weekday=5), 2026-06-13 is Saturday (6), 2026-06-14 is Sunday (0),
+    // 2026-06-15 is Monday (1).
+    let local_ts = |y: i64, m: u32, d: u32, h: i64| {
+        slackless_core::types::time::days_from_civil(y, m, d) * 86_400 + h * 3_600
+    };
+
+    // 1. Overnight weekday schedule 22:00 -> 06:00.
+    let overnight = Settings {
+        schedule_enabled: true,
+        schedule_days: 1, // Weekdays
+        schedule_start: 22,
+        schedule_end: 6,
+        ..Default::default()
+    };
+    assert!(overnight.notifications_allowed_at(local_ts(2026, 6, 12, 23))); // Fri 23:00
+    assert!(
+        overnight.notifications_allowed_at(local_ts(2026, 6, 13, 2)),
+        "Sat 02:00 belongs to Friday night's active weekday window"
+    );
+    assert!(!overnight.notifications_allowed_at(local_ts(2026, 6, 14, 23))); // Sun 23:00
+    assert!(
+        !overnight.notifications_allowed_at(local_ts(2026, 6, 15, 2)),
+        "Mon 02:00 belongs to Sunday night's disabled window"
+    );
+    assert!(overnight.notifications_allowed_at(local_ts(2026, 6, 15, 22))); // Mon 22:00
+
+    // 2. start == end is a 24h window on active days; out-of-bounds indices fall back safely.
+    let full_day = Settings {
+        schedule_enabled: true,
+        schedule_days: 999, // falls back to Weekdays
+        schedule_start: 9,
+        schedule_end: 9,
+        ..Default::default()
+    };
+    assert!(full_day.notifications_allowed_at(local_ts(2026, 6, 15, 3)));
+    assert!(!full_day.notifications_allowed_at(local_ts(2026, 6, 14, 12)));
+
+    let corrupted_hours = Settings {
+        schedule_enabled: true,
+        schedule_days: 0,
+        schedule_start: 99,
+        schedule_end: 1234,
+        ..Default::default()
+    };
+    // Falls back to 9..18 instead of permanently silencing notifications.
+    assert!(corrupted_hours.notifications_allowed_at(local_ts(2026, 6, 15, 12)));
+    assert!(!corrupted_hours.notifications_allowed_at(local_ts(2026, 6, 15, 20)));
+
+    // 3. VIP matching handles `@ space` and non-ASCII case folding.
+    let vip = Settings {
+        vip_users: "@ ada, @ÅSA\nU999".into(),
+        ..Default::default()
+    };
+    assert!(vip.is_vip("U1", "ada", "Ada"));
+    assert!(vip.is_vip("U2", "asa", "åsa"));
+    assert!(vip.is_vip("U999", "bot", "Bot"));
+    assert!(!vip.is_vip("U3", "bob", "Bob"));
+
+    // 4. Urgent DM breakthrough handles leading whitespace/punctuation and rejects "not urgent".
+    let urgent = Settings {
+        urgent_dm_override: true,
+        ..Default::default()
+    };
+    assert!(urgent.is_urgent_dm_breakthrough(true, "  urgent! prod is down"));
+    assert!(urgent.is_urgent_dm_breakthrough(true, "  urgent please call"));
+    assert!(!urgent.is_urgent_dm_breakthrough(true, "not urgent: fyi"));
+    assert!(!urgent.is_urgent_dm_breakthrough(false, "urgent: channel msg"));
+
+    // 5. Cross-workspace summary never panics on u32::MAX mention sum.
+    let sum =
+        format_cross_workspace_summary(&[("A".into(), u32::MAX, true), ("B".into(), 10, true)]);
+    assert!(sum.contains("2 workspaces:"));
+}
+
+#[gpui::test]
+fn set_display_prefs_filters_keywords_by_char_count_and_navigation_dedups_corrupted_order(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        let s = Settings {
+            keywords: "é, 🔥, x, ok, deploy".into(),
+            ..Default::default()
+        };
+        set_display_prefs(&s, cx);
+        // Single-char UTF-8 ("é", "🔥") must be filtered out just like single-char ASCII ("x").
+        assert!(!matches_highlight_keyword("café", cx));
+        assert!(!matches_highlight_keyword("🔥", cx));
+        assert!(matches_highlight_keyword("ready to deploy now", cx));
+    });
+
+    // Corrupted duplicate/out-of-range nav_order renders cleanly without duplicate element IDs.
+    let mut prefs_slot = None;
+    let win = cx.add_window(|window, cx| {
+        let prefs = Preferences::new(window, cx);
+        prefs.update(cx, |p, cx| {
+            p.settings.nav_order = [0, 0, 2, 99, 100];
+            p.show(Section::Navigation, cx);
+        });
+        prefs_slot = Some(prefs.clone());
+        gpui_kit::base::Root::new(prefs, window, cx)
+    });
+    let prefs = prefs_slot.unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        prefs.read_with(cx, |p, _| {
+            let mut sorted = p.settings.nav_order;
+            sorted.sort();
+            assert_eq!(sorted, [0, 1, 2, 3, 4]);
+        });
+    });
+}

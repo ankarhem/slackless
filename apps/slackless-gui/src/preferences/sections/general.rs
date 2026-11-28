@@ -4,6 +4,26 @@ use super::*;
 
 impl Preferences {
     pub(super) fn navigation(&mut self, cx: &mut Context<Self>) -> Div {
+        // Normalize corrupted/duplicate nav_order so every slot appears exactly once with unique IDs.
+        let mut seen = [false; 5];
+        let mut normalized = [0usize; 5];
+        let mut n = 0usize;
+        for &slot in &self.settings.nav_order {
+            if let Some(flag) = seen.get_mut(slot)
+                && !*flag
+            {
+                *flag = true;
+                normalized[n] = slot;
+                n += 1;
+            }
+        }
+        for (slot, used) in seen.iter().enumerate() {
+            if !used && n < 5 {
+                normalized[n] = slot;
+                n += 1;
+            }
+        }
+        self.settings.nav_order = normalized;
         let order = self.settings.nav_order;
         let rows: Vec<Div> = order
             .iter()

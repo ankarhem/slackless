@@ -94,10 +94,16 @@ fn chrome_state(cx: &App) -> ThemeChrome {
 }
 
 /// Whether the sidebar and window chrome currently have a dark surface (either Dark mode,
-/// any tinted named/custom theme, or Darker sidebars in Light mode).
+/// any dark tinted named/custom theme, or Darker sidebars in Light mode).
 pub fn sidebar_is_dark(cx: &App) -> bool {
     let chrome = chrome_state(cx);
-    cx.theme().mode.is_dark() || chrome.palette != Palette::Default || chrome.darker_sidebars
+    if cx.theme().mode.is_dark() || chrome.darker_sidebars {
+        return true;
+    }
+    match chrome.palette.colors() {
+        Some((sidebar_hex, _)) => !is_light_hex(sidebar_hex),
+        None => false,
+    }
 }
 
 /// The palettes slackless ships.
@@ -293,7 +299,8 @@ impl Palette {
     /// Slack's `sidebar_theme` pref value: the theme names Slack's own picker stores, without
     /// the `_theme` suffix. Themes slackless does not ship a palette for keep the default look.
     fn from_slack(name: &str) -> Self {
-        match name.strip_suffix("_theme").unwrap_or(name) {
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.strip_suffix("_theme").unwrap_or(&lower) {
             "aubergine" => Palette::Aubergine,
             "clementine" => Palette::Clementine,
             "banana" => Palette::Banana,
@@ -340,10 +347,18 @@ impl Palette {
 /// tinted like Slack itself; `None` when the pref is absent. Light, dark or system is not a
 /// workspace pref: Slack keeps its Color Mode on the client, and so does slackless.
 pub fn palette_from_prefs(prefs: &serde_json::Value) -> Option<Palette> {
-    prefs
+    let raw = prefs
         .get("sidebar_theme")
-        .and_then(|value| value.as_str())
-        .map(Palette::from_slack)
+        .and_then(|value| value.as_str())?;
+    if raw.trim().eq_ignore_ascii_case("custom_theme")
+        && let Some(custom) = prefs
+            .get("sidebar_theme_custom_values")
+            .and_then(|v| v.as_str())
+        && let Some((sidebar, accent)) = parse_slack_theme_string(custom)
+    {
+        return Some(Palette::CustomHex { sidebar, accent });
+    }
+    Some(Palette::from_slack(raw))
 }
 
 /// Sidebar swatches offered by the custom theme builder.
@@ -357,11 +372,12 @@ pub const CUSTOM_ACCENTS: [u32; 6] = [
 
 /// Parse a `#RRGGBB` or `RRGGBB` hex color string into a 24-bit RGB integer (`F-SHELL-077`).
 pub fn parse_hex_rgb(input: &str) -> Option<u32> {
-    let trimmed = input.trim().trim_start_matches('#');
-    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let trimmed = input.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(trimmed, 16).ok()
+    u32::from_str_radix(hex, 16).ok()
 }
 
 /// Format a 24-bit RGB integer as `#RRGGBB`.
@@ -371,7 +387,8 @@ pub fn format_hex_rgb(rgb: u32) -> String {
 
 /// Parse a Slack shareable / legacy comma-separated hex theme string (`F-SHELL-078`, `F-SHELL-079`)
 /// into `(sidebar, accent)` RGB values. Accepts Slack's classic 8- or 10-color format
-/// (`column_bg,menu_bg,active_item,active_item_text,hover_item,text_color,active_presence,mention_badge[,top_nav_bg,top_nav_text]`)
+/// (`column_bg,menu_bg,active_item,active_item_text,hover_item,text_color,active_presence,mention_badge[,top_nav_bg,top_nav_text]`),
+/// Slack's modern 4-color custom theme (`system_nav,selected_items,presence,notifications`),
 /// as well as a shorthand 2-color `sidebar,accent` string.
 pub fn parse_slack_theme_string(input: &str) -> Option<(u32, u32)> {
     let colors: Vec<u32> = input
@@ -382,6 +399,8 @@ pub fn parse_slack_theme_string(input: &str) -> Option<(u32, u32)> {
         .collect::<Option<Vec<_>>>()?;
     match colors.as_slice() {
         [sidebar, accent] => Some((*sidebar, *accent)),
+        // Modern 4-color Slack theme: [system_nav, selected_items, presence, notifications]
+        [sidebar, accent, _, _] => Some((*sidebar, *accent)),
         [sidebar, _, accent, ..] => Some((*sidebar, *accent)),
         _ => None,
     }
@@ -392,7 +411,7 @@ pub fn format_slack_theme_string(palette: Palette, dark: bool) -> String {
     let (sidebar, accent) = palette.rgb_pair().unwrap_or(if dark {
         (0x13_18_1D, 0x05_66_96)
     } else {
-        (0x3F_0E_40, 0x11_64_A3)
+        (0xEB_F0_F5, 0x11_64_A3)
     });
     let sb = format_hex_rgb(sidebar);
     let ac = format_hex_rgb(accent);
@@ -404,14 +423,17 @@ pub fn swatch_color(hex: u32) -> Hsla {
     color(hex)
 }
 
-/// Pick a legible foreground (`#1D1C1D` vs `#FFFFFF`) for a hex accent fill using relative
-/// sRGB luminance so bright accents like Banana stay high-contrast everywhere.
-fn contrasting_foreground(hex: u32) -> Hsla {
+fn is_light_hex(hex: u32) -> bool {
     let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
-    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if luma > 0.58 {
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.58
+}
+
+/// Pick a legible foreground (`#1D1C1D` vs `#FFFFFF`) for a hex accent fill using relative
+/// sRGB luminance so bright accents like Banana stay high-contrast everywhere.
+fn contrasting_foreground(hex: u32) -> Hsla {
+    if is_light_hex(hex) {
         color(0x1D_1C_1D)
     } else {
         color(0xFF_FF_FF)
@@ -453,16 +475,40 @@ fn tint(palette: Palette, dark: bool, darker_sidebars: bool, theme: &mut Theme) 
         theme.sidebar_border = theme.sidebar.blend(color(0xFF_FF_FF).opacity(0.12));
     } else {
         // Light mode shows the full signature Slack sidebar color with a slightly deeper chrome
-        // band behind the title bar and workspace rail.
+        // band behind the title bar and workspace rail. Compute legible foreground contrast so
+        // light custom hex sidebars (e.g. `#F5F5F5`) never render white-on-white.
+        let light_sidebar = !darker_sidebars && is_light_hex(sidebar_hex);
         theme.sidebar = if darker_sidebars {
             base.blend(color(0x0B_0D_10).opacity(0.32))
         } else {
             base
         };
-        theme.title_bar = theme.sidebar.blend(color(0x00_00_00).opacity(0.22));
-        theme.title_bar_border = theme.title_bar.blend(color(0x00_00_00).opacity(0.25));
-        theme.sidebar_foreground = color(0xF2_F2_F2);
-        theme.sidebar_border = theme.sidebar.blend(color(0xFF_FF_FF).opacity(0.15));
+        theme.title_bar = theme
+            .sidebar
+            .blend(color(0x00_00_00).opacity(if light_sidebar { 0.08 } else { 0.22 }));
+        theme.title_bar_border = theme
+            .title_bar
+            .blend(color(0x00_00_00).opacity(if light_sidebar { 0.12 } else { 0.25 }));
+        theme.sidebar_foreground = if light_sidebar {
+            color(0x1D_1C_1D)
+        } else {
+            color(0xF2_F2_F2)
+        };
+        theme.sidebar_border = if light_sidebar {
+            theme.sidebar.blend(color(0x00_00_00).opacity(0.12))
+        } else {
+            theme.sidebar.blend(color(0xFF_FF_FF).opacity(0.15))
+        };
+        theme.sidebar_accent = accent;
+        theme.sidebar_accent_foreground = accent_fg;
+        theme.sidebar_primary = if light_sidebar {
+            color(0x1D_1C_1D)
+        } else {
+            color(0xFF_FF_FF)
+        };
+        theme.sidebar_primary_foreground = theme.sidebar;
+        theme.ring = accent;
+        return;
     }
     theme.sidebar_accent = accent;
     theme.sidebar_accent_foreground = accent_fg;
@@ -1148,5 +1194,54 @@ mod tests {
             parse_slack_theme_string(&exported),
             Some((0x11_22_33, 0x44_55_66))
         );
+
+        // Reject double `#` prefixes.
+        assert_eq!(parse_hex_rgb("##3F0E40"), None);
+        // Modern 4-color Slack theme puts selected_items accent at index 1, not index 2 (presence).
+        assert_eq!(
+            parse_slack_theme_string("#1A1D21,#1264A3,#2BAC76,#CD2553"),
+            Some((0x1A_1D_21, 0x12_64_A3))
+        );
+        // Light Default exports Light Default sidebar (#EBF0F5), not dark Aubergine.
+        assert!(format_slack_theme_string(Palette::Default, false).starts_with("#EBF0F5,"));
+        // Case-insensitive Slack prefs & custom_theme support.
+        assert_eq!(
+            palette_from_prefs(&json!({ "sidebar_theme": "  AUBERGINE_theme " })),
+            Some(Palette::Aubergine)
+        );
+        assert_eq!(
+            palette_from_prefs(&json!({
+                "sidebar_theme": "custom_theme",
+                "sidebar_theme_custom_values": "#F8F8FA,#1164A3,#2BAC76,#CD2553"
+            })),
+            Some(Palette::CustomHex {
+                sidebar: 0xF8_F8_FA,
+                accent: 0x11_64_A3
+            })
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn light_custom_hex_sidebar_keeps_dark_foreground_and_sidebar_is_dark_false(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+            let light_custom = Palette::CustomHex {
+                sidebar: 0xF5_F5_F5,
+                accent: 0x11_64_A3,
+            };
+            activate_with(SlackTheme::Light, light_custom, false, false, false, cx);
+            assert!(
+                !sidebar_is_dark(cx),
+                "light #F5F5F5 CustomHex sidebar must not report sidebar_is_dark=true"
+            );
+            assert!(
+                cx.theme().sidebar_foreground.l < 0.3,
+                "light CustomHex sidebar must use dark foreground text, got l={}",
+                cx.theme().sidebar_foreground.l
+            );
+        });
     }
 }

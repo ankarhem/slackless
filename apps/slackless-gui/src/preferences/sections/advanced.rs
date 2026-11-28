@@ -628,7 +628,8 @@ impl Preferences {
     fn network_diagnostics_group(&mut self, cx: &mut Context<Self>) -> Div {
         let m = self.metrics();
         let theme = cx.theme();
-        let dot_color = if self.settings.net_log_enabled {
+        let capturing = self.settings.net_log_enabled || self.settings.debug_logging;
+        let dot_color = if capturing {
             theme.success
         } else {
             theme.muted_foreground
@@ -646,7 +647,7 @@ impl Preferences {
         let net_log_card = self.status_card(
             super::StatusCard {
                 dot_color,
-                title: if self.settings.net_log_enabled {
+                title: if capturing {
                     "Capturing requests"
                 } else {
                     "Capture paused"
