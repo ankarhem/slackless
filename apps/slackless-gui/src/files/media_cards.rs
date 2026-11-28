@@ -1064,7 +1064,8 @@ impl RenderOnce for VideoFrame {
                 frame = frame.child(
                     crate::media::Picture::new(poster)
                         .fit(ObjectFit::Contain)
-                        .radius(px(8.)),
+                        .radius(px(8.))
+                        .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref())),
                 );
             }
             let mut play_circle = div()

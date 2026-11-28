@@ -703,6 +703,33 @@ fn recent_channel_history_cache_avoids_blank_flash_on_switch(cx: &mut TestAppCon
                     list.message_by_ts(&c2, &m2.ts, cx).map(|m| m.text),
                     Some("channel 2 msg".to_owned())
                 );
+
+                // Speculative `warm_history` populates an inactive channel silently without
+                // disturbing the active channel, and switching to it hits frame 0 immediately.
+                let c3 = ChannelId::from("C_PREFETCH_3");
+                let m3 = Message {
+                    ts: Ts::from("1700000003.000100"),
+                    text: "prefetched msg".into(),
+                    ..Default::default()
+                };
+                assert!(!list.has_cached(&c3));
+                list.warm_history(c3.clone(), vec![m3.clone()]);
+                assert!(list.has_cached(&c3));
+                assert_eq!(list.data.read(cx).messages[0].ts, m1.ts);
+
+                // Warming an already-cached or active channel does not overwrite existing entries.
+                let stale = Message {
+                    ts: Ts::from("1700000099.000100"),
+                    text: "stale".into(),
+                    ..Default::default()
+                };
+                list.warm_history(c1.clone(), vec![stale.clone()]);
+                list.warm_history(c3.clone(), vec![stale]);
+                assert_eq!(list.data.read(cx).messages[0].ts, m1.ts);
+
+                list.set_conversation(c3, cx);
+                assert_eq!(list.data.read(cx).messages.len(), 1);
+                assert_eq!(list.data.read(cx).messages[0].ts, m3.ts);
             });
         });
     });

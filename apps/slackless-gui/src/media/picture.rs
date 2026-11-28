@@ -1,13 +1,109 @@
-//! Shared-clock animated image element ([`Picture`]) for GIF attachments and custom emoji.
+//! Shared-clock animated image element ([`Picture`]) for GIF attachments and custom emoji,
+//! plus instant `thumb_tiny` base64 blur placeholders while remote images load.
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Corners, EntityId, Global, ImageSource, ImgResourceLoader, IntoElement,
-    ObjectFit, Pixels, RenderImage, RenderOnce, Styled as _, StyledImage as _, Window, canvas, img,
-    px,
+    AnyElement, App, Corners, EntityId, Global, Image, ImageSource, ImgResourceLoader, IntoElement,
+    ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Styled as _, StyledImage as _,
+    Window, canvas, div, img, px,
 };
+
+/// Decode a standard or URL-safe Base64 string (ignoring ASCII whitespace, tolerant of optional
+/// missing `=` padding). Returns `None` on invalid bytes or impossible 1-char trailing groups.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    if bits == 6 {
+        return None;
+    }
+    Some(out)
+}
+
+fn thumb_tiny_hash(raw: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Decode Slack's inline `thumb_tiny` Base64 blur placeholder into a GPUI [`ImageSource`],
+/// cached in a bounded thread-local LRU so repeated renders never re-decode Base64.
+/// Accepts raw Base64 or a `data:image/...;base64,...` URI and sniffs JPEG/PNG/WebP/GIF magic
+/// bytes via [`super::clipboard::detect_image_format`].
+pub fn thumb_tiny_source(raw: Option<&str>) -> Option<ImageSource> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    struct Entry {
+        hash: u64,
+        raw: String,
+        image: Option<Arc<Image>>,
+    }
+    thread_local! {
+        static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+    const MAX_ENTRIES: usize = 64;
+    // Cap decoded placeholder payload at 64 KiB (Slack's `thumb_tiny` is typically <2 KiB).
+    const MAX_RAW_LEN: usize = 96 * 1024;
+    if raw.len() > MAX_RAW_LEN {
+        return None;
+    }
+
+    let hash = thumb_tiny_hash(raw);
+    let image = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|e| e.hash == hash && e.raw == raw) {
+            let entry = cache.remove(pos);
+            let img = entry.image.clone();
+            cache.push(entry);
+            return img;
+        }
+        let payload = raw
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+            .unwrap_or(raw);
+        let decoded = decode_base64(payload).and_then(|bytes| {
+            let format = super::clipboard::detect_image_format(&bytes)?;
+            Some(Arc::new(Image::from_bytes(format, bytes)))
+        });
+        if cache.len() >= MAX_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(Entry {
+            hash,
+            raw: raw.to_owned(),
+            image: decoded.clone(),
+        });
+        decoded
+    });
+    image.map(ImageSource::Image)
+}
 
 /// An image filling its parent; an animated one (a GIF, an animated custom emoji) plays at
 /// its own frame delays. GPUI's animated `img` asks for a frame every vsync, redrawing the
@@ -22,6 +118,7 @@ pub struct Picture {
     source: ImageSource,
     fit: ObjectFit,
     radius: Pixels,
+    placeholder: Option<ImageSource>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
 }
 
@@ -55,6 +152,7 @@ impl Picture {
             source: source.into(),
             fit: ObjectFit::Contain,
             radius: px(0.),
+            placeholder: None,
             fallback: None,
         }
     }
@@ -69,6 +167,13 @@ impl Picture {
         self
     }
 
+    /// Low-resolution inline preview (e.g. Slack's `thumb_tiny`) painted on frame 0 while a
+    /// remote `ImageSource::Resource` is still downloading/decoding.
+    pub fn placeholder(mut self, placeholder: Option<ImageSource>) -> Self {
+        self.placeholder = placeholder;
+        self
+    }
+
     /// What shows when the image fails to load.
     pub fn fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
         self.fallback = Some(Box::new(fallback));
@@ -78,15 +183,50 @@ impl Picture {
 
 impl RenderOnce for Picture {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let resource_state = match &self.source {
+            ImageSource::Resource(resource) => {
+                Some(window.use_asset::<ImgResourceLoader>(resource, cx))
+            }
+            _ => None,
+        };
+        let is_loading = matches!(resource_state, Some(None));
         let loaded = match &self.source {
-            ImageSource::Resource(resource) => window
-                .use_asset::<ImgResourceLoader>(resource, cx)
-                .and_then(Result::ok),
+            ImageSource::Resource(_) => resource_state.and_then(|s| s.and_then(Result::ok)),
             ImageSource::Render(data) => Some(data.clone()),
             _ => None,
         };
         // Still images, and any image while it loads or fails, stay GPUI's own img.
         let Some(data) = loaded.filter(|data| data.frame_count() > 1) else {
+            if is_loading && let Some(placeholder) = self.placeholder {
+                let placeholder_fit = match &self.fit {
+                    ObjectFit::Fill => ObjectFit::Fill,
+                    ObjectFit::Contain => ObjectFit::Contain,
+                    ObjectFit::Cover => ObjectFit::Cover,
+                    ObjectFit::ScaleDown => ObjectFit::ScaleDown,
+                    ObjectFit::None => ObjectFit::None,
+                };
+                return div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        img(placeholder)
+                            .size_full()
+                            .object_fit(placeholder_fit)
+                            .rounded(self.radius),
+                    )
+                    .child(
+                        img(self.source)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(self.fit)
+                            .rounded(self.radius)
+                            .when_some(self.fallback, |image, fallback| {
+                                image.with_fallback(fallback)
+                            }),
+                    )
+                    .into_any_element();
+            }
             return img(self.source)
                 .size_full()
                 .object_fit(self.fit)
@@ -247,5 +387,53 @@ mod tests {
             frame_at(&img, Duration::from_millis(310)),
             (0, Duration::from_millis(90))
         );
+    }
+
+    #[test]
+    fn decode_base64_and_thumb_tiny_source_decode_sniff_and_cache() {
+        // Standard, URL-safe, unpadded, and whitespace-tolerant Base64.
+        assert_eq!(
+            decode_base64("aGVsbG8=").as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(
+            decode_base64("aGVs bG8\n").as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(decode_base64("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        // Invalid characters or impossible 1-char trailing group return None.
+        assert_eq!(decode_base64("!!!"), None);
+        assert_eq!(decode_base64("A"), None);
+
+        // Raw JPEG bytes (`FF D8 FF E0 ...`) -> ImageFormat::Jpeg, cached by Arc identity.
+        let jpeg_b64 = "/9j/4AAQSkZJRg==";
+        let first = thumb_tiny_source(Some(jpeg_b64)).expect("valid jpeg thumb_tiny");
+        let second = thumb_tiny_source(Some(jpeg_b64)).expect("cached jpeg thumb_tiny");
+        match (&first, &second) {
+            (ImageSource::Image(a), ImageSource::Image(b)) => {
+                assert_eq!(a.format, gpui_kit::gpui::ImageFormat::Jpeg);
+                assert!(
+                    Arc::ptr_eq(a, b),
+                    "thumb_tiny LRU should reuse decoded Arc<Image>"
+                );
+            }
+            _ => panic!("expected ImageSource::Image"),
+        }
+
+        // `data:image/png;base64,...` URI prefix -> ImageFormat::Png.
+        let png_uri = "data:image/png;base64,iVBORw0KGgo=";
+        match thumb_tiny_source(Some(png_uri)) {
+            Some(ImageSource::Image(img)) => {
+                assert_eq!(img.format, gpui_kit::gpui::ImageFormat::Png);
+            }
+            _ => panic!("expected Png ImageSource"),
+        }
+
+        // Empty, non-image bytes, or oversized strings safely return None.
+        assert!(thumb_tiny_source(None).is_none());
+        assert!(thumb_tiny_source(Some("   ")).is_none());
+        assert!(thumb_tiny_source(Some("aGVsbG8=")).is_none());
+        let huge = "A".repeat(100 * 1024);
+        assert!(thumb_tiny_source(Some(&huge)).is_none());
     }
 }

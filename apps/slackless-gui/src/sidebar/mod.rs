@@ -170,6 +170,8 @@ pub struct Sidebar {
     pub(super) self_state: SelfState,
     /// The pointer is over the focus button / the focus card.
     pub(super) focus_hover: (bool, bool),
+    /// Debounced hover-prefetch timer for inactive conversation rows (dropping cancels it).
+    pub(super) hover_prefetch: Option<Task<()>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -284,6 +286,7 @@ impl Sidebar {
                 vip_users: String::new(),
                 self_state: SelfState::default(),
                 focus_hover: (false, false),
+                hover_prefetch: None,
                 _subscriptions: subscriptions,
             }
         })
@@ -528,9 +531,35 @@ impl Sidebar {
     }
 
     pub(crate) fn select_row(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        self.hover_prefetch = None;
         self.selected = id.clone();
         cx.emit(SidebarEvent::SelectConversation(id));
         cx.notify();
+    }
+
+    /// Debounce pointer hover on an inactive conversation row (75ms) before asking the root
+    /// to speculatively warm its local history page and author avatars off the UI thread.
+    pub(super) fn schedule_hover_prefetch(
+        &mut self,
+        channel: ChannelId,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered || self.fixtures.sample || channel == self.selected {
+            self.hover_prefetch = None;
+            return;
+        }
+        self.hover_prefetch = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(75))
+                .await;
+            let _ = this.update(cx, |sidebar, cx| {
+                sidebar.hover_prefetch = None;
+                if sidebar.selected != channel {
+                    cx.emit(SidebarEvent::PrefetchConversation(channel));
+                }
+            });
+        }));
     }
 
     /// The rail destination the list column shows.

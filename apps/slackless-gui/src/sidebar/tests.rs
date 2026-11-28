@@ -921,3 +921,57 @@ fn sidebar_home_prefs_separate_private_dedup_step_and_custom_nav_order(
         assert_eq!(s.active_nav(), NavItem::Home);
     });
 }
+
+#[gpui::test]
+fn sidebar_hover_prefetch_debounces_and_skips_selected_channel(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx = Arc::new(fx);
+    let sel = ChannelId::from("C_SEL");
+    let c1 = ChannelId::from("C_HOVER_1");
+    let c2 = ChannelId::from("C_HOVER_2");
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_sel = sel.clone();
+    let (_root, cx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx.clone(), init_sel.clone(), window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().unwrap();
+
+    let prefetched = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+    let prefetched_sub = prefetched.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, event, _| {
+            if let SidebarEvent::PrefetchConversation(ch) = event {
+                prefetched_sub.borrow_mut().push(ch.clone());
+            }
+        })
+        .detach();
+    });
+
+    sidebar.update(cx, |s, cx| {
+        // Hovering the already-selected channel never schedules a prefetch.
+        s.schedule_hover_prefetch(sel.clone(), true, cx);
+        // Sweeping c1 -> c2 cancels c1 so only c2 fires after 75ms.
+        s.schedule_hover_prefetch(c1.clone(), true, cx);
+        s.schedule_hover_prefetch(c2.clone(), true, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(90));
+    cx.run_until_parked();
+    assert_eq!(*prefetched.borrow(), vec![c2.clone()]);
+
+    // Leaving before the debounce window expires cancels the pending prefetch.
+    sidebar.update(cx, |s, cx| {
+        s.schedule_hover_prefetch(c1.clone(), true, cx);
+        s.schedule_hover_prefetch(c1, false, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(90));
+    cx.run_until_parked();
+    assert_eq!(*prefetched.borrow(), vec![c2]);
+}

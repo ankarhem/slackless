@@ -1025,7 +1025,6 @@ impl Sidebar {
             .text_color(color.opacity(0.8));
         row = if shared {
             // The tooltip centers on the name itself, so the name shrinks to its text.
-            let hovered_id = id.clone();
             let connect_indicator = if let Some(first_org) = shared_teams.first() {
                 h_flex()
                     .flex_none()
@@ -1059,9 +1058,6 @@ impl Sidebar {
                     )
                     .child(connect_indicator),
             )
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                this.hover_shared_row(&hovered_id, *hovered, cx);
-            }))
         } else if org_shared_internal {
             row.child(
                 h_flex()
@@ -1206,18 +1202,25 @@ impl Sidebar {
         // Right-click: the row's own menu (details, copy, move, notify, leave), gathered from
         // the sidebar as it opens.
         let (menu_id, menu_section) = (id.clone(), section.map(|section| section.id.clone()));
+        let hover_id = id.clone();
         let this = cx.entity().downgrade();
-        row.on_click(cx.listener(move |this, _, _, cx| this.select_row(id.clone(), cx)))
-            .context_menu(move |menu, window, cx| {
-                let Some(input) = this.upgrade().and_then(|sidebar| {
-                    sidebar
-                        .read(cx)
-                        .channel_menu_input(&menu_id, menu_section.as_deref())
-                }) else {
-                    return menu;
-                };
-                channel_menu(menu, input, &this, window, cx)
-            })
+        row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if shared {
+                this.hover_shared_row(&hover_id, *hovered, cx);
+            }
+            this.schedule_hover_prefetch(hover_id.clone(), *hovered, cx);
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.select_row(id.clone(), cx)))
+        .context_menu(move |menu, window, cx| {
+            let Some(input) = this.upgrade().and_then(|sidebar| {
+                sidebar
+                    .read(cx)
+                    .channel_menu_input(&menu_id, menu_section.as_deref())
+            }) else {
+                return menu;
+            };
+            channel_menu(menu, input, &this, window, cx)
+        })
     }
 
     /// One row menu's whole input, gathered as the menu opens: the label, the workspace's

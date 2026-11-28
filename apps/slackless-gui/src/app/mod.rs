@@ -870,6 +870,9 @@ pub struct App {
     reload_generation: u64,
     /// Debounced store reload handle; replacing cancels pending reads during hydration bursts.
     reload_task: gpui::Task<()>,
+    /// Speculative hover / Quick-Switcher channel prefetch currently in flight.
+    prefetch_channel: Option<ChannelId>,
+    prefetch_task: gpui::Task<()>,
     /// Places navigated away from, newest last (Slack's back arrow, Cmd+[, mouse Back).
     back: Vec<NavPlace>,
     /// Places stepped back from, newest last (the forward arrow, Cmd+], mouse Forward).

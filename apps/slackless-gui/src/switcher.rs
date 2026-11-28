@@ -39,6 +39,9 @@ pub enum SwitcherEvent {
     OpenUser(UserId),
     /// Ask the live backend for remote `edgeapi` people & channel matches.
     SearchRemote(String),
+    /// The highlighted or hovered switcher row points at a joined conversation; speculatively
+    /// warm its local history & author avatars before Enter/click lands.
+    Prefetch(ChannelId),
 }
 
 #[derive(Clone)]
@@ -111,6 +114,8 @@ pub struct QuickSwitcher {
     remote_channels: Vec<Conversation>,
     remote_users: Vec<User>,
     remote_debounce: Option<Task<()>>,
+    prefetch_debounce: Option<Task<()>>,
+    last_prefetched: Option<ChannelId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -135,6 +140,7 @@ impl QuickSwitcher {
                     InputEvent::Change => {
                         this.set_query(input.read(cx).value().trim().to_lowercase());
                         this.schedule_remote_search(cx);
+                        this.schedule_selected_prefetch(cx);
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => this.confirm(cx),
@@ -154,6 +160,8 @@ impl QuickSwitcher {
                 remote_channels: Vec::new(),
                 remote_users: Vec::new(),
                 remote_debounce: None,
+                prefetch_debounce: None,
+                last_prefetched: None,
                 _subscriptions: subscriptions,
             }
         })
@@ -211,11 +219,47 @@ impl QuickSwitcher {
         self.remote_channels.clear();
         self.remote_users.clear();
         self.remote_debounce = None;
+        self.prefetch_debounce = None;
+        self.last_prefetched = None;
         self.input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus_handle(cx).focus(window, cx);
         });
+        self.schedule_selected_prefetch(cx);
         cx.notify();
+    }
+
+    /// Debounce speculative history prefetch (60ms) for the currently highlighted channel row.
+    fn schedule_selected_prefetch(&mut self, cx: &mut Context<Self>) {
+        if self.fixtures.sample {
+            self.prefetch_debounce = None;
+            return;
+        }
+        let matches = self.matches();
+        let idx = self.clamped_selected(matches.len());
+        match matches.get(idx) {
+            Some((Target::Channel(channel), _)) => {
+                self.schedule_channel_prefetch(channel.clone(), cx)
+            }
+            _ => self.prefetch_debounce = None,
+        }
+    }
+
+    fn schedule_channel_prefetch(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
+        if self.fixtures.sample || self.last_prefetched.as_ref() == Some(&channel) {
+            self.prefetch_debounce = None;
+            return;
+        }
+        self.prefetch_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = this.update(cx, |switcher, cx| {
+                switcher.prefetch_debounce = None;
+                switcher.last_prefetched = Some(channel.clone());
+                cx.emit(SwitcherEvent::Prefetch(channel));
+            });
+        }));
     }
 
     fn schedule_remote_search(&mut self, cx: &mut Context<Self>) {
@@ -398,6 +442,7 @@ impl QuickSwitcher {
             "up" => self.selected = (cur + count - 1) % count,
             _ => return,
         }
+        self.schedule_selected_prefetch(cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -564,6 +609,10 @@ impl Render for QuickSwitcher {
                     ),
                 };
                 let target_clone = target.clone();
+                let hover_channel = match target {
+                    Target::Channel(ch) => Some(ch.clone()),
+                    _ => None,
+                };
                 h_flex()
                     .id(("switcher-row", ix))
                     .items_center()
@@ -574,6 +623,13 @@ impl Render for QuickSwitcher {
                     .cursor_pointer()
                     .when(on, |row| row.bg(active).text_color(active_fg))
                     .when(!on, |row| row.hover(|el| el.bg(hover)))
+                    .when_some(hover_channel, |row, ch| {
+                        row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.schedule_channel_prefetch(ch.clone(), cx);
+                            }
+                        }))
+                    })
                     .child(leading)
                     .child(
                         div()
@@ -846,7 +902,7 @@ mod tests {
                 SwitcherEvent::OpenRemoteChannel(c) => {
                     opened_sub.borrow_mut().push(format!("rch:{}", c.id))
                 }
-                SwitcherEvent::SearchRemote(_) => {}
+                SwitcherEvent::SearchRemote(_) | SwitcherEvent::Prefetch(_) => {}
             })
             .detach();
         });
@@ -932,5 +988,52 @@ mod tests {
             1,
             "clamped confirm must emit Open for the last visible row"
         );
+    }
+
+    #[gpui::test]
+    fn quick_switcher_emits_debounced_prefetch_for_highlighted_live_channel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let entity = QuickSwitcher::new(fx.clone(), window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().unwrap();
+        let prefetched = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let prefetched_sub = prefetched.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&switcher, move |_, event, _| {
+                if let SwitcherEvent::Prefetch(ch) = event {
+                    prefetched_sub.borrow_mut().push(ch.clone());
+                }
+            })
+            .detach();
+        });
+
+        let c_first = ChannelId::from("C_FIRST");
+        let c_second = ChannelId::from("C_SECOND");
+        switcher.update(cx, |s, cx| {
+            // Rapidly switching hover cancels the first timer so only the final channel emits.
+            s.schedule_channel_prefetch(c_first.clone(), cx);
+            s.schedule_channel_prefetch(c_second.clone(), cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        assert_eq!(*prefetched.borrow(), vec![c_second.clone()]);
+
+        // Repeating the exact same channel is deduplicated via `last_prefetched`.
+        switcher.update(cx, |s, cx| {
+            s.schedule_channel_prefetch(c_second, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        assert_eq!(prefetched.borrow().len(), 1);
     }
 }

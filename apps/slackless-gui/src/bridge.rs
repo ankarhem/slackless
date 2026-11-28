@@ -794,6 +794,21 @@ impl CoreBridge {
         })
     }
 
+    /// Synchronous read of one thread's stored history (root + replies, oldest first) on the
+    /// read-only WAL connection for frame-0 seeding when opening an uncached thread.
+    pub fn thread_sync(&self, channel: &ChannelId, thread_ts: &Ts) -> Vec<Message> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let Some(store) = self.read_store().and_then(|s| s.lock().ok()) else {
+            return Vec::new();
+        };
+        match store.thread_replies(&session.team_id, channel, thread_ts) {
+            Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Live mode: a read of one thread's stored history (root + replies, oldest first)
     /// to run off the UI thread. Locally preserved deleted messages are tagged with
     /// [`DELETED_EXTRA_KEY`] so the thread panel can show a minimal toggle row or expand them.
@@ -817,6 +832,12 @@ impl CoreBridge {
                 }
             }
         })
+    }
+
+    /// Live mode: clone of this workspace's authenticated HTTP fetcher (for speculative media
+    /// pre-warming). `None` offline.
+    pub fn fetcher(&self) -> Option<slackless_core::Fetcher> {
+        self.fetcher.clone()
     }
 
     /// Forward a command to the core. Offline, commands are dropped by design.
@@ -1357,5 +1378,40 @@ mod tests {
         );
         assert_eq!(bridge.section_prefs(), Some(section_prefs));
         assert_eq!(CHANNEL_COUNTS_CACHE.read(&local), Some((members, apps)));
+    }
+
+    #[test]
+    fn thread_sync_reads_archived_root_and_replies_immediately_from_wal() {
+        let bridge = memory_bridge();
+        let team = bridge.team_id().unwrap().clone();
+        let ch = ChannelId::from("C1");
+        let root_ts = Ts::from("1700001000.000100");
+        let reply_ts = Ts::from("1700001001.000200");
+        let root = Message {
+            ts: root_ts.clone(),
+            text: "thread root".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        };
+        let reply = Message {
+            ts: reply_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            text: "first reply".into(),
+            ..Default::default()
+        };
+        {
+            let mut store = bridge.store().unwrap().lock().unwrap();
+            store.upsert_message(&team, &ch, &root).unwrap();
+            store.upsert_message(&team, &ch, &reply).unwrap();
+        }
+
+        let msgs = bridge.thread_sync(&ch, &root_ts);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].ts, root_ts);
+        assert_eq!(msgs[1].ts, reply_ts);
+        assert_eq!(msgs[1].text, "first reply");
+
+        // Offline bridge cleanly returns an empty Vec.
+        assert!(CoreBridge::offline().thread_sync(&ch, &root_ts).is_empty());
     }
 }

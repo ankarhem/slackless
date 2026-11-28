@@ -2082,6 +2082,8 @@ impl App {
                 thread_generation: 0,
                 reload_generation: 0,
                 reload_task: gpui::Task::ready(()),
+                prefetch_channel: None,
+                prefetch_task: gpui::Task::ready(()),
                 open_members: None,
                 members_hover: (false, false),
                 channel_people: None,

@@ -51,6 +51,9 @@ pub(super) fn subscribe_workspace(
             window,
             |this: &mut App, _, event: &SidebarEvent, window, cx| match event {
                 SidebarEvent::SelectConversation(channel) => this.select(channel.clone(), cx),
+                SidebarEvent::PrefetchConversation(channel) => {
+                    this.prefetch_conversation(channel.clone(), cx);
+                }
                 SidebarEvent::BrowseChannels => this.open_browser(window, cx),
                 SidebarEvent::CreateChannel => this.open_create_channel(window, cx),
                 SidebarEvent::SwitchWorkspace(position) => {
@@ -638,6 +641,9 @@ pub(super) fn subscribe_workspace(
                     this.bridge.send(CollabCommand::QuickSwitchSearch {
                         query: query.clone(),
                     });
+                }
+                SwitcherEvent::Prefetch(channel) => {
+                    this.prefetch_conversation(channel.clone(), cx);
                 }
             },
         ),

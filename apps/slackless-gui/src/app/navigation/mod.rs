@@ -62,9 +62,22 @@ impl App {
             .read(cx)
             .message_by_ts(&channel, &thread_ts, cx)
             .or_else(|| self.unreads.read(cx).message_by_ts(&channel, &thread_ts));
+        let thread_warm = self.thread.read(cx).has_cached(&channel, &thread_ts);
         self.thread.update(cx, |panel, cx| {
             panel.open(channel.clone(), thread_ts.clone(), seed_root, cx)
         });
+        // Seed frame 0 synchronously from the read-only WAL store (<1ms) when the thread isn't
+        // already in `ThreadPanel`'s 16-thread LRU so opening a previously archived thread shows
+        // replies immediately with zero loading flash while `OpenThread` refreshes from Slack.
+        if !thread_warm {
+            let cached_thread = self.bridge.thread_sync(&channel, &thread_ts);
+            if !cached_thread.is_empty() {
+                self.resolve_named_users(&cached_thread);
+                self.thread.update(cx, |panel, cx| {
+                    panel.set_thread(channel.clone(), thread_ts.clone(), cached_thread, cx)
+                });
+            }
+        }
         self.sync_thread_bar(cx);
         // Live mode: show the stored thread now, then fetch its full history from Slack
         // (fixture mode: both are no-ops and the panel keeps its fixture content).
@@ -682,22 +695,29 @@ impl App {
             .send(ChannelCommand::CloseConversation(self.channel.clone()));
         self.bridge
             .send(ChannelCommand::OpenConversation(channel.clone()));
+        if self.prefetch_channel.as_ref() == Some(&channel) {
+            self.prefetch_channel = None;
+            self.prefetch_task = gpui::Task::ready(());
+        }
+        let channel_warm = self.messages.read(cx).has_cached(&channel);
         self.messages
             .update(cx, |list, cx| list.set_conversation(channel.clone(), cx));
-        // Seed frame 0 immediately from the read-only WAL SQLite cache (<1ms) so switching to a
-        // prefetched unread channel shows the newest messages instantly without waiting for an
-        // async executor hop or HTTP round-trip; `load_history` then fills the full 500-msg page
-        // and updates read state.
-        let cached_page = self.bridge.history_sync(&channel);
-        if !cached_page.is_empty() {
-            self.resolve_named_users(&cached_page);
-            let mark_read_mode = self.preferences.read(cx).settings().mark_read;
-            self.messages.update(cx, |list, cx| {
-                list.set_history(channel.clone(), cached_page, cx);
-                if mark_read_mode == 0 {
-                    list.scroll_to_unread_once(cx);
-                }
-            });
+        // Seed frame 0 immediately from the read-only WAL SQLite cache (<1ms) only when the
+        // channel isn't already warm in `MessageList`'s LRU (either recently visited or
+        // speculatively prefetched on hover/Cmd+K), avoiding redundant UI-thread SQLite reads.
+        // `load_history` then fills/refreshes the full 500-msg page and updates read state.
+        if !channel_warm {
+            let cached_page = self.bridge.history_sync(&channel);
+            if !cached_page.is_empty() {
+                self.resolve_named_users(&cached_page);
+                let mark_read_mode = self.preferences.read(cx).settings().mark_read;
+                self.messages.update(cx, |list, cx| {
+                    list.set_history(channel.clone(), cached_page, cx);
+                    if mark_read_mode == 0 {
+                        list.scroll_to_unread_once(cx);
+                    }
+                });
+            }
         }
         self.load_history(&channel, cx);
         self.channel = channel;
@@ -730,6 +750,67 @@ impl App {
         cx.notify();
         self.update_menus(cx);
         self.show_typing(cx);
+    }
+
+    /// Speculatively warm an inactive channel's local SQLite history page into `MessageList`'s
+    /// LRU and kick off author avatar fetches off the UI thread (triggered by sidebar hover or
+    /// Quick-Switcher highlight). Never repaints the active channel or blocks the UI thread.
+    pub(in crate::app) fn prefetch_conversation(
+        &mut self,
+        channel: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fixtures.sample
+            || channel == self.channel
+            || self.messages.read(cx).has_cached(&channel)
+            || self.prefetch_channel.as_ref() == Some(&channel)
+        {
+            return;
+        }
+        let Some(read) = self.bridge.history(channel.clone(), None) else {
+            return;
+        };
+        let fetcher = self.bridge.fetcher();
+        let epoch = self.workspace_epoch;
+        self.prefetch_channel = Some(channel.clone());
+        self.prefetch_task = cx.spawn(async move |this, cx| {
+            let history = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.prefetch_channel.as_ref() == Some(&channel) {
+                    app.prefetch_channel = None;
+                }
+                if app.workspace_epoch != epoch || app.channel == channel || history.is_empty() {
+                    return;
+                }
+                app.resolve_named_users(&history);
+                // Pre-warm up to 8 recent authors' avatars in the Fetcher LRU / disk cache so
+                // clicking into the channel paints photos immediately.
+                if let Some(fetcher) = fetcher {
+                    let mut seen_urls = HashSet::new();
+                    let urls: Vec<String> = history
+                        .iter()
+                        .rev()
+                        .filter_map(|m| m.user.as_ref())
+                        .filter_map(|uid| app.fixtures.user(uid))
+                        .filter_map(|u| crate::avatars::photo_url(&u.profile, 36.))
+                        .filter(|url| seen_urls.insert((*url).to_owned()))
+                        .take(8)
+                        .map(str::to_owned)
+                        .collect();
+                    if !urls.is_empty() {
+                        cx.background_executor()
+                            .spawn(async move {
+                                for url in urls {
+                                    let _ = fetcher.get(url).await;
+                                }
+                            })
+                            .detach();
+                    }
+                }
+                app.messages
+                    .update(cx, |list, _| list.warm_history(channel, history));
+            });
+        });
     }
 
     /// Slack's Opt+Up/Down (any row) and Opt+Shift+Up/Down (unread rows): open the sidebar

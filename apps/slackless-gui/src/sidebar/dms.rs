@@ -193,6 +193,7 @@ impl Sidebar {
             .map(|message| list_stamp(&message.ts))
             .unwrap_or_default();
         let id = dm.id.clone();
+        let hover_id = id.clone();
         h_flex()
             .id(SharedString::from(format!("dm-{id}")))
             .px_2()
@@ -204,6 +205,9 @@ impl Sidebar {
             // Like Slack, the selected row keeps its colour under the pointer.
             .when(selected, |row| row.bg(selected_bg))
             .when(!selected, |row| row.hover(|row| row.bg(hover)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.schedule_hover_prefetch(hover_id.clone(), *hovered, cx);
+            }))
             .child(conversation_avatar(&self.fixtures, dm, 36., ring, cx))
             .child(
                 v_flex()

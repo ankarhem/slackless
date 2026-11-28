@@ -31,7 +31,7 @@ pub use pdf::{
     evict_viewer_pdf_pages, pdf_cache_usage, request_pdf_inline_thumb, store_cached_pdf_page,
 };
 pub(crate) use pdf::{evict_pdf_image, fetch_and_render_pdf_page};
-pub use picture::Picture;
+pub use picture::{Picture, thumb_tiny_source};
 #[cfg(test)]
 pub(crate) use video_player::seed_inline_video_for_test;
 pub use video_player::{

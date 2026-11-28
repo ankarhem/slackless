@@ -245,7 +245,8 @@ fn image_tile(
         .child(
             crate::media::Picture::new(image.source.clone())
                 .fit(ObjectFit::Cover)
-                .radius(px(8.)),
+                .radius(px(8.))
+                .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref())),
         )
         .children(download_button(file, group, cx))
         .context_menu(move |menu, _, _| {
@@ -353,7 +354,11 @@ pub(super) fn image_attachment(
         )
         .child(
             frame
-                .child(crate::media::Picture::new(image).radius(px(8.)))
+                .child(
+                    crate::media::Picture::new(image)
+                        .radius(px(8.))
+                        .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref())),
+                )
                 .children(download_button(file, group, cx))
                 .context_menu(move |menu, _, _| {
                     crate::media::image_context_menu(

@@ -283,7 +283,10 @@ impl RenderOnce for PdfPreviewCard {
                         .child(
                             crate::media::Picture::new(src)
                                 .fit(ObjectFit::Contain)
-                                .radius(px(0.)),
+                                .radius(px(0.))
+                                .placeholder(crate::media::thumb_tiny_source(
+                                    file.thumb_tiny.as_deref(),
+                                )),
                         )
                         .child(
                             div()

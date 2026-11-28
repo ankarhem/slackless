@@ -473,6 +473,12 @@ impl ThreadPanel {
         self.thread.clone()
     }
 
+    /// Whether `(channel, thread_ts)` is already warm in the in-memory recent-thread LRU cache.
+    pub fn has_cached(&self, channel: &ChannelId, thread_ts: &Ts) -> bool {
+        self.cache
+            .contains_key(&(channel.clone(), thread_ts.clone()))
+    }
+
     #[cfg(test)]
     pub fn reply_count_for_test(&self) -> usize {
         self.replies.len()

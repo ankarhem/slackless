@@ -170,7 +170,7 @@ pub fn with_external_badge(
 }
 
 /// The profile image for an avatar `size` points wide, at twice that for Retina.
-fn photo_url(profile: &Profile, size: f32) -> Option<&str> {
+pub(crate) fn photo_url(profile: &Profile, size: f32) -> Option<&str> {
     let candidates = if size > 96. {
         [&profile.image_512, &profile.image_1024, &profile.image_192]
     } else if size > 24. {

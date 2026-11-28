@@ -8,6 +8,9 @@ use crate::files_page::FilesSection;
 
 pub enum SidebarEvent {
     SelectConversation(ChannelId),
+    /// The pointer lingered over an inactive conversation row; speculatively warm its local
+    /// history & author avatars off the UI thread so clicking renders on frame 0.
+    PrefetchConversation(ChannelId),
     /// The "Add channels" row: open the channel browser.
     BrowseChannels,
     /// Create a new public or private channel (`conversations.create`).

@@ -345,10 +345,10 @@ fn collect_channel_media_urls(messages: &[Rc<Message>]) -> Vec<String> {
     urls
 }
 
-/// Maximum number of recently visited channels kept warm in [`MessageList`] so switching
-/// back to a recent channel renders on frame 0 without flashing an empty transcript while
-/// SQLite refreshes in the background.
-const HISTORY_CACHE_CHANNELS: usize = 4;
+/// Maximum number of recently visited or speculatively prefetched channels kept warm in
+/// [`MessageList`] so switching to a recent or hovered channel renders on frame 0 without
+/// blocking the UI thread on SQLite or flashing an empty transcript.
+const HISTORY_CACHE_CHANNELS: usize = 16;
 
 pub struct MessageList {
     fixtures: Arc<Fixtures>,
@@ -552,6 +552,26 @@ impl MessageList {
                 self.messages.remove(&oldest);
             }
         }
+    }
+
+    /// Whether `channel` is already warm in the in-memory recent-channel LRU cache.
+    pub fn has_cached(&self, channel: &ChannelId) -> bool {
+        !self.fixtures.sample && self.messages.contains_key(channel)
+    }
+
+    /// Speculatively insert a background-prefetched `history` page for an inactive `channel`
+    /// into the LRU cache without touching the currently visible transcript or repainting.
+    pub fn warm_history(&mut self, channel: ChannelId, history: Vec<Message>) {
+        if self.fixtures.sample
+            || channel == self.channel
+            || history.is_empty()
+            || self.messages.contains_key(&channel)
+        {
+            return;
+        }
+        self.messages
+            .insert(channel.clone(), history.into_iter().map(Rc::new).collect());
+        self.touch_cache(&channel);
     }
 
     /// Return the newest `huddle_thread` message ts in the current conversation (falling back
