@@ -27,8 +27,7 @@ use objc2_web_kit::{
 use slackless_types::net::redact_url;
 
 use super::{
-    SignInRequest, WebviewCapture, capture_script, capture_sessions, is_slack_cookie_domain,
-    is_slack_https_url, user_agent,
+    SignInRequest, WebviewCapture, capture_script, capture_sessions, is_slack_https_url, user_agent,
 };
 use crate::error::{AuthError, Result};
 use crate::session::Session;
