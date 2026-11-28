@@ -11,6 +11,8 @@ use crate::url::ConnectParams;
 
 /// Default capacity of the bounded outgoing command channel.
 const DEFAULT_COMMAND_BUFFER: usize = 256;
+/// Default timeout for completing the websocket upgrade handshake.
+const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default timeout for writing a single websocket frame.
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval between app-level `ping` frames.
@@ -41,6 +43,7 @@ pub struct RtmConfig {
     pub(crate) healthy_after: Duration,
     pub(crate) event_buffer: usize,
     pub(crate) command_buffer: usize,
+    pub(crate) dial_timeout: Duration,
     pub(crate) write_timeout: Duration,
 }
 
@@ -57,6 +60,7 @@ impl fmt::Debug for RtmConfig {
             .field("healthy_after", &self.healthy_after)
             .field("event_buffer", &self.event_buffer)
             .field("command_buffer", &self.command_buffer)
+            .field("dial_timeout", &self.dial_timeout)
             .field("write_timeout", &self.write_timeout)
             .finish()
     }
@@ -75,6 +79,7 @@ impl RtmConfig {
             healthy_after: HEALTHY_AFTER,
             event_buffer: EVENT_BUFFER,
             command_buffer: DEFAULT_COMMAND_BUFFER,
+            dial_timeout: DEFAULT_DIAL_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
         }
     }

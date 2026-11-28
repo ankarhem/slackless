@@ -74,11 +74,11 @@ impl SlackApi {
     pub async fn rooms_get_link(&self, channel_id: &ChannelId) -> Result<Option<String>> {
         let params = vec![("channel_id", channel_id.to_string())];
         let wire: RoomsGetLinkWire = self.call(method::ROOMS_GET_LINK, params).await?.data;
-        Ok(wire
-            .link
-            .or(wire.huddle_link)
-            .or(wire.url)
-            .filter(|s| !s.is_empty()))
+        let non_empty =
+            |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        Ok(non_empty(wire.link)
+            .or_else(|| non_empty(wire.huddle_link))
+            .or_else(|| non_empty(wire.url)))
     }
 
     /// `screenhero.rooms.rename`: set or clear the live huddle's topic (`F-COLLAB-016`).

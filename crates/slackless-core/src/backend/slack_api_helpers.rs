@@ -120,7 +120,11 @@ pub(super) async fn set_pinned(
 }
 
 pub(super) async fn create_canvas(api: &SlackApi, channel: ChannelId) -> api::Result<String> {
-    Ok(api.conversations_canvases_create(&channel).await?.canvas_id)
+    let id = api.conversations_canvases_create(&channel).await?.canvas_id;
+    if id.trim().is_empty() {
+        return Err(api::ApiError::Slack("missing_canvas_id".to_owned()));
+    }
+    Ok(id)
 }
 
 pub(super) async fn edge_search(
@@ -156,7 +160,9 @@ pub(super) async fn load_app_home(
     channel: ChannelId,
 ) -> api::Result<api::AppHomeResponse> {
     let home = api.conversations_app_home(&channel).await?;
-    if let Err(err) = api.apps_home_dispatch_open_event(&channel).await {
+    if home.home_tab_enabled
+        && let Err(err) = api.apps_home_dispatch_open_event(&channel).await
+    {
         if err.is_auth_expired() {
             return Err(err);
         }
@@ -170,9 +176,15 @@ pub(super) async fn rooms_get_link(
     workspace: TeamId,
     channel: ChannelId,
 ) -> api::Result<String> {
-    Ok(SlackApi::rooms_get_link(api, &channel)
-        .await?
-        .unwrap_or_else(|| {
-            crate::types::net::huddle_fallback_url(workspace.as_str(), channel.as_str())
-        }))
+    let link = match SlackApi::rooms_get_link(api, &channel).await {
+        Ok(link) => link,
+        Err(err) if err.is_auth_expired() => return Err(err),
+        Err(err) => {
+            tracing::debug!(%channel, %err, "rooms.getLink failed; using fallback URL");
+            None
+        }
+    };
+    Ok(link.unwrap_or_else(|| {
+        crate::types::net::huddle_fallback_url(workspace.as_str(), channel.as_str())
+    }))
 }

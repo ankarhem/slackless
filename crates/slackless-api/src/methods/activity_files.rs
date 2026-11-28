@@ -236,7 +236,7 @@ impl SlackApi {
         ];
         params.extend(
             self.draft_token(draft)
-                .await
+                .await?
                 .map(|ts| ("client_last_updated_ts", ts)),
         );
         let raw: Value = self.call(method::DRAFTS_UPDATE, params).await?.data;
@@ -255,20 +255,24 @@ impl SlackApi {
         ];
         params.extend(
             self.draft_token(draft)
-                .await
+                .await?
                 .map(|ts| ("client_last_updated_ts", ts)),
         );
         self.call_ok(method::DRAFTS_DELETE, params).await
     }
 
     /// `draft`'s conflict token: the one its last write returned, else the one `drafts.list`
-    /// shows (none when that lookup fails).
-    async fn draft_token(&self, draft: &DraftHandle) -> Option<String> {
+    /// shows (propagates auth expiry; returns `Ok(None)` on non-auth lookup failure).
+    async fn draft_token(&self, draft: &DraftHandle) -> Result<Option<String>> {
         if let Some(ts) = &draft.last_updated_ts {
-            return Some(ts.clone());
+            return Ok(Some(ts.clone()));
         }
-        let raw = self.drafts_list_raw().await.ok()?;
-        find_draft_last_updated_ts(&raw, &draft.id)
+        let raw = match self.drafts_list_raw().await {
+            Ok(raw) => raw,
+            Err(err) if err.is_auth_expired() => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        Ok(find_draft_last_updated_ts(&raw, &draft.id))
     }
 
     /// One page of `files.list`: the files matching `filter`, newest first. A `channel`
@@ -361,6 +365,9 @@ impl SlackApi {
         content: Option<&MessageContent>,
         files: &[UploadFile],
     ) -> Result<Vec<File>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut completed = Vec::with_capacity(files.len());
         for file in files {
             if file.bytes.is_empty() {

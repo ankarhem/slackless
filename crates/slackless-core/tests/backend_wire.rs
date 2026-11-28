@@ -203,7 +203,11 @@ async fn load_app_home_and_rooms_get_link_handle_fallbacks_and_auth_expiry() {
         .mount(&server)
         .await;
     let home = api.load_app_home(ChannelId::from("D0APP")).await.unwrap();
-    assert!(home.home_view.is_some() || home.home_tab_enabled || !home.home_tab_enabled);
+    assert!(home.home_tab_enabled, "home_tab_enabled must parse as true");
+    assert!(
+        home.messages_tab_enabled,
+        "messages_tab_enabled must parse as true"
+    );
 
     // 3. `load_app_home`: MUST propagate `AuthExpired` from `apps.home.dispatchOpenEvent`!
     Mock::given(method("POST"))
@@ -291,6 +295,9 @@ async fn load_app_home_and_rooms_get_link_handle_fallbacks_and_auth_expiry() {
 
     Mock::given(method("POST"))
         .and(path("/api/users.channelSections.channels.bulkUpdate"))
+        .and(body_string_contains("L0NEW"))
+        .and(body_string_contains("L0OLD"))
+        .and(body_string_contains("C0ENG"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
         .expect(1)
         .mount(&server)
@@ -426,4 +433,204 @@ async fn edge_search_handles_full_partial_both_fail_and_auth_expired() {
             .unwrap_err();
         assert!(err.is_auth_expired(), "expected AuthExpired, got {err:?}");
     }
+
+    // 6. Dual failure (500 + AuthExpired) MUST prioritize AuthExpired over the 500 error.
+    let (server, api) = mock_api().await;
+    let api = api
+        .with_edge_base(&format!("{}/cache/", server.uri()))
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/cache/T0EDGE/users/search"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/cache/T0EDGE/channels/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "token_revoked"
+        })))
+        .mount(&server)
+        .await;
+    let err = api
+        .edge_search(team.clone(), "eng".into())
+        .await
+        .unwrap_err();
+    assert!(
+        err.is_auth_expired(),
+        "AuthExpired on channels must win over 500 on users, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn backend_adapters_cover_rooms_link_fallback_canvas_validation_empty_upload_and_draft_auth()
+{
+    let (server, api) = mock_api().await;
+
+    // 1. `rooms_get_link`: empty `link: ""` must fall through to `huddle_link` (and trim).
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.getLink"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "link": "",
+            "huddle_link": "  https://app.slack.com/huddle/T1/C1  "
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let link = HuddleBackend::rooms_get_link(&api, TeamId::from("T1"), ChannelId::from("C1"))
+        .await
+        .unwrap();
+    assert_eq!(link, "https://app.slack.com/huddle/T1/C1");
+
+    // 2. `rooms_get_link`: non-auth Slack error falls back to canonical URL; AuthExpired propagates.
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.getLink"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "room_not_found"
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let fallback = HuddleBackend::rooms_get_link(&api, TeamId::from("T1"), ChannelId::from("C2"))
+        .await
+        .unwrap();
+    assert!(fallback.contains("T1") && fallback.contains("C2"));
+
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.getLink"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "invalid_auth"
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = HuddleBackend::rooms_get_link(&api, TeamId::from("T1"), ChannelId::from("C2"))
+        .await
+        .unwrap_err();
+    assert!(err.is_auth_expired());
+
+    // 3. `load_app_home`: when `home_tab_enabled` is false, does NOT call `apps.home.dispatchOpenEvent`.
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "channel": { "id": "D0NOHOME", "is_im": true },
+            "app_home": { "home_tab_enabled": false, "messages_tab_enabled": true }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/apps.home.dispatchOpenEvent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let no_home = api
+        .load_app_home(ChannelId::from("D0NOHOME"))
+        .await
+        .unwrap();
+    assert!(!no_home.home_tab_enabled);
+    assert!(no_home.messages_tab_enabled);
+
+    // 4. `create_canvas`: rejects empty/missing `canvas_id` instead of returning `Ok("")`.
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.canvases.create"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = api
+        .create_canvas(ChannelId::from("C0EMPTY"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("missing_canvas_id"));
+
+    // 5. `upload_files` with empty slice makes zero HTTP requests and returns empty Vec.
+    Mock::given(method("POST"))
+        .and(path("/api/files.completeUploadExternal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let uploaded = FilesBackend::upload_files(&api, ChannelId::from("C1"), None, None, Vec::new())
+        .await
+        .unwrap();
+    assert!(uploaded.is_empty());
+
+    // 6. `drafts_delete` propagates `AuthExpired` from `draft_token()` lookup (`drafts.list`).
+    Mock::given(method("POST"))
+        .and(path("/api/drafts.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "token_revoked"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/drafts.delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let err = api
+        .drafts_delete(&slackless_core::api::DraftHandle {
+            id: "Dr01".into(),
+            last_updated_ts: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.is_auth_expired());
+
+    // 7. `channel_memberships` paginates across cursors and `latest_message` returns None on empty.
+    Mock::given(method("POST"))
+        .and(path("/api/users.conversations"))
+        .and(body_string_contains("cursor=page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "channels": [{ "id": "C2", "name": "two", "is_channel": true, "is_member": true }],
+            "response_metadata": { "next_cursor": "" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/users.conversations"))
+        .and(body_string_contains("limit=1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "channels": [{ "id": "C1", "name": "one", "is_channel": true, "is_member": true }],
+            "response_metadata": { "next_cursor": "page2" }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let all = api.channel_memberships().await.unwrap();
+    assert_eq!(all.len(), 2);
+
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.history"))
+        .and(body_string_contains("channel=C_EMPTY"))
+        .and(body_string_contains("limit=1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "messages": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        api.latest_message(ChannelId::from("C_EMPTY"))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

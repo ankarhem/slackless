@@ -1105,12 +1105,17 @@ async fn blackholed_socket_missed_pongs_do_not_reset_backoff() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    // Accept two WS upgrades without ever answering pings (or even sending hello).
+    // Accept two WS upgrades, send `hello` so `hello_at.is_some()`, then blackhole all pings
+    // (even sending unparseable text frames that must NOT advance `last_rx` past `healthy_after`).
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (s, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
-            while ws.next().await.is_some() {}
+            ws.send(Message::text(r#"{"type":"hello"}"#)).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {
+                // Send unparseable garbage while pings go unanswered; must never reset backoff.
+                let _ = ws.send(Message::text("not-valid-json")).await;
+            }
         }
     });
 
@@ -1242,4 +1247,251 @@ async fn close_unblocks_driver_when_event_channel_is_full_during_emit() {
         .await
         .expect("close() must unblock Driver::emit even when event_rx is full and not dropped")
         .unwrap();
+}
+
+#[tokio::test]
+async fn dropping_all_client_handles_before_spawn_exits_with_disconnected_and_zero_dials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-drop-pre"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    // Drop the only handle without calling `close()`.
+    drop(client);
+    let drv = tokio::spawn(driver);
+
+    assert!(matches!(
+        next_event(&mut rx).await,
+        RtmEvent::State(ConnectionState::Disconnected { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(2), drv)
+        .await
+        .expect("driver exits immediately when handles were already dropped")
+        .unwrap();
+    // No TCP connection should ever have been dialed.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn dropping_event_rx_stops_driver_promptly_in_dial_wait_and_idle_session() {
+    // 1. Hung dial (TCP accepts and never answers HTTP upgrade).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _accept_hung = tokio::spawn(async move {
+        let (_s, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-drop-dial"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.dial_timeout = Duration::from_secs(10);
+    let (_client, rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(rx);
+    tokio::time::timeout(Duration::from_millis(500), drv)
+        .await
+        .expect("dropping event_rx must abort hung dial promptly")
+        .unwrap();
+
+    // 2. Long backoff `wait()` after failed dial.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-drop-wait"));
+    cfg.base_url = format!("ws://{closed_addr}/link/");
+    cfg.backoff = Backoff {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(30),
+    };
+    let (_client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+    // Wait until Reconnecting is emitted (driver is now inside `wait(30s)`).
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Reconnecting { .. })
+        ) {
+            break;
+        }
+    }
+    drop(rx);
+    tokio::time::timeout(Duration::from_millis(500), drv)
+        .await
+        .expect("dropping event_rx must exit long backoff wait promptly")
+        .unwrap();
+
+    // 3. Idle `session()` with `pending.is_empty()` and long ping interval.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _idle_server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        ws.send(Message::text(r#"{"type":"hello"}"#)).await.unwrap();
+        while ws.next().await.is_some() {}
+    });
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-drop-sess"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.ping_interval = Duration::from_secs(30);
+    let (_client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::Event(SlackEvent::Hello(_))
+        ) {
+            break;
+        }
+    }
+    drop(rx);
+    tokio::time::timeout(Duration::from_millis(500), drv)
+        .await
+        .expect("dropping event_rx must exit idle session promptly")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dial_timeout_triggers_reconnect_and_pre_hello_presence_sub_sends_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. First connection stalls handshake past dial_timeout.
+        let (stalled, _) = listener.accept().await.unwrap();
+        // Keep socket open until second connection succeeds.
+        let (s2, _) = listener.accept().await.unwrap();
+        drop(stalled);
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        // Delay `hello` slightly so client's `presence_sub` arrives in `session()` pre-hello.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        // Collect frames sent by client for 120ms and verify presence_sub is sent exactly once.
+        let mut presence_frames = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws2.next()).await {
+            if let Message::Text(txt) = msg
+                && txt.contains("\"presence_sub\"")
+            {
+                presence_frames += 1;
+            }
+        }
+        presence_frames
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-dial-to"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.dial_timeout = Duration::from_millis(50);
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut saw_timeout_reason = false;
+    let mut connected = false;
+    for _ in 0..10 {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Reconnecting { reason, .. }) => {
+                if reason.contains("handshake timed out") {
+                    saw_timeout_reason = true;
+                    // Queue presence_sub right as the second dial/session starts.
+                    client.presence_sub(vec![UserId::from("U1")]).unwrap();
+                }
+            }
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                connected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_timeout_reason, "expected handshake timeout reason");
+    assert!(connected, "expected recovery after dial timeout");
+
+    let count = server.await.unwrap();
+    assert_eq!(
+        count, 1,
+        "pre-hello presence_sub must be sent exactly once (after hello), not duplicated"
+    );
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+}
+
+#[tokio::test]
+async fn inband_401_on_reconnect_url_falls_back_to_base_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Initial connection delivers reconnect_url then goodbye.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        ws1.send(Message::text(format!(
+            r#"{{"type":"reconnect_url","url":"ws://{addr}/inband401"}}"#
+        )))
+        .await
+        .unwrap();
+        ws1.send(Message::text(r#"{"type":"goodbye"}"#))
+            .await
+            .unwrap();
+        drop(ws1);
+
+        // 2. reconnect_url upgrades WS then sends in-band 401 before hello.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(
+            r#"{"type":"error","error":{"code":401,"msg":"expired reconnect url"}}"#,
+        ))
+        .await
+        .unwrap();
+        drop(ws2);
+
+        // 3. Fallback dial to base_url succeeds!
+        let (s3, _) = listener.accept().await.unwrap();
+        let mut ws3 = tokio_tungstenite::accept_async(s3).await.unwrap();
+        ws3.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws3.next().await;
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-inband401"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut connected = 0;
+    for _ in 0..20 {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                connected += 1;
+                if connected == 2 {
+                    break;
+                }
+            }
+            RtmEvent::State(ConnectionState::Disconnected { reason }) => {
+                panic!(
+                    "in-band 401 on reconnect_url must fall back to base_url, not stop: {reason}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(connected, 2);
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
 }

@@ -79,10 +79,15 @@ fn remember(presence_sub: &mut Option<Vec<UserId>>, frame: &Outgoing) {
 }
 
 impl Driver {
+    /// True once `RtmClient::close()` has been called OR all `RtmClient` handles were dropped.
+    fn is_client_closed(&mut self) -> bool {
+        *self.close.borrow_and_update() || self.close.has_changed().is_err()
+    }
+
     pub(crate) async fn run(mut self) {
         let mut attempt: u32 = 0;
         loop {
-            if *self.close.borrow_and_update() {
+            if self.is_client_closed() {
                 self.emit_terminal("closed by client".into()).await;
                 return;
             }
@@ -90,13 +95,13 @@ impl Driver {
                 .emit(RtmEvent::State(ConnectionState::Connecting))
                 .await
             {
-                if *self.close.borrow_and_update() {
+                if self.is_client_closed() {
                     self.emit_terminal("closed by client".into()).await;
                 }
                 return;
             }
             let (reason, healthy) = match self.dial().await {
-                Ok(socket) => self.session(socket).await,
+                Ok((socket, used_reconnect_url)) => self.session(socket, used_reconnect_url).await,
                 Err(end) => (end, false),
             };
             let reason = match reason {
@@ -117,7 +122,7 @@ impl Driver {
                 reason,
             };
             if !self.emit(RtmEvent::State(state)).await {
-                if *self.close.borrow_and_update() {
+                if self.is_client_closed() {
                     self.emit_terminal("closed by client".into()).await;
                 }
                 return;
@@ -129,7 +134,7 @@ impl Driver {
         }
     }
 
-    /// Sleeps for the backoff delay while still honoring `close`. Sends are dropped.
+    /// Sleeps for the backoff delay while still honoring `close` and dropped receivers. Sends are dropped.
     async fn wait(&mut self, delay: Duration) -> Result<(), End> {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
@@ -139,6 +144,9 @@ impl Driver {
                 () = wait_for_close(&mut self.close) => {
                     return Err(End::Stop("closed by client".into()));
                 }
+                () = self.events.closed() => {
+                    return Err(End::Stop("event receiver dropped".into()));
+                }
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed by client".into())),
                     Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
@@ -147,7 +155,7 @@ impl Driver {
         }
     }
 
-    async fn dial(&mut self) -> Result<Socket, End> {
+    async fn dial(&mut self) -> Result<(Socket, bool), End> {
         // A server-provided reconnect URL is tried once; a failure or untrusted host falls back to a fresh URL.
         let (url, used_reconnect_url) = match self.reconnect_url.take() {
             Some(url) if is_trusted_cookie_host(&self.config.base_url, &url) => (url, true),
@@ -177,7 +185,7 @@ impl Driver {
             Err(e) => return Err(End::Stop(format!("invalid handshake request: {e}"))),
         };
         let mut dial_fut = Box::pin(tokio::time::timeout(
-            Duration::from_secs(20),
+            self.config.dial_timeout,
             tokio_tungstenite::connect_async_tls_with_config(
                 request,
                 None,
@@ -194,17 +202,17 @@ impl Driver {
                 () = wait_for_close(&mut self.close) => {
                     return Err(End::Stop("closed during dial".into()));
                 }
+                () = self.events.closed() => {
+                    return Err(End::Stop("event receiver dropped".into()));
+                }
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed during dial".into())),
-                    Some(Command::Send(Outgoing::PresenceSub(ids))) => {
-                        self.presence_sub = Some(ids);
-                    }
-                    Some(Command::Send(_)) => {}
+                    Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
                 },
             }
         };
         match result {
-            Ok((socket, _response)) => Ok(socket),
+            Ok((socket, _response)) => Ok((socket, used_reconnect_url)),
             Err(tungstenite::Error::Http(response))
                 if matches!(
                     response.status(),
@@ -249,9 +257,10 @@ impl Driver {
         Ok(request)
     }
 
-    async fn session(&mut self, socket: Socket) -> (End, bool) {
+    async fn session(&mut self, socket: Socket, used_reconnect_url: bool) -> (End, bool) {
         let (mut sink, mut stream) = socket.split();
-        let period = self.config.ping_interval;
+        let period = self.config.ping_interval.max(Duration::from_millis(1));
+        let max_missed_pongs = self.config.max_missed_pongs.max(1);
         let mut ping = tokio::time::interval_at(Instant::now() + period, period);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut unanswered: u32 = 0;
@@ -280,10 +289,7 @@ impl Driver {
                     let text = match frame {
                         None => return (End::Lost("socket closed".into()), is_healthy(hello_at, last_rx, unanswered)),
                         Some(Err(e)) => return (End::Lost(e.to_string()), is_healthy(hello_at, last_rx, unanswered)),
-                        Some(Ok(Message::Text(text))) => {
-                            last_rx = Some(Instant::now());
-                            text
-                        }
+                        Some(Ok(Message::Text(text))) => text,
                         Some(Ok(Message::Close(close))) => {
                             let msg = match close {
                                 Some(c) => format!("closed by server: {} {}", c.code, c.reason),
@@ -305,12 +311,17 @@ impl Driver {
                     let mut resubscribe = None;
                     match &event {
                         SlackEvent::Hello(hello) => {
-                            hello_at = Some(Instant::now());
+                            let now = Instant::now();
+                            hello_at = Some(now);
+                            last_rx = Some(now);
                             let state = ConnectionState::Connected { fast_reconnect: hello.fast_reconnect };
                             self.pending.push_back(RtmEvent::State(state));
                             resubscribe = self.presence_sub.clone().map(Outgoing::PresenceSub);
                         }
-                        SlackEvent::Pong(_) => unanswered = 0,
+                        SlackEvent::Pong(_) => {
+                            unanswered = 0;
+                            last_rx = Some(Instant::now());
+                        }
                         SlackEvent::ReconnectUrl(r) => {
                             if is_trusted_cookie_host(&self.config.base_url, &r.url) {
                                 self.reconnect_url = Some(r.url.clone());
@@ -326,11 +337,20 @@ impl Driver {
                         SlackEvent::Error(e) => match e.error.code {
                             Some(ERROR_URL_EXPIRED) => self.reconnect_url = None,
                             Some(ERROR_INVALID_AUTH) => {
-                                end = Some(End::Stop(format!("invalid auth: {}", e.error.msg.as_deref().unwrap_or_default())));
+                                let msg = format!("invalid auth: {}", e.error.msg.as_deref().unwrap_or_default());
+                                if used_reconnect_url && hello_at.is_none() {
+                                    // Expired single-use reconnect_url rejected in-band: fall back to base_url.
+                                    end = Some(End::Lost(msg));
+                                } else {
+                                    end = Some(End::Stop(msg));
+                                }
                             }
                             _ => {}
                         },
                         _ => {}
+                    }
+                    if unanswered == 0 && !matches!(event, SlackEvent::Hello(_) | SlackEvent::Pong(_)) {
+                        last_rx = Some(Instant::now());
                     }
                     self.pending.push_back(RtmEvent::Event(event));
                     if let Some(end) = end {
@@ -348,8 +368,13 @@ impl Driver {
                     permit.send(event);
                     continue;
                 }
+                () = self.events.closed(), if self.pending.is_empty() => {
+                    let close_timeout = self.config.write_timeout.min(Duration::from_secs(2));
+                    let _ = tokio::time::timeout(close_timeout, sink.send(Message::Close(None))).await;
+                    return (End::Stop("event receiver dropped".into()), false);
+                }
                 _ = ping.tick() => {
-                    if unanswered >= self.config.max_missed_pongs {
+                    if unanswered >= max_missed_pongs {
                         return (
                             End::Lost(format!("{unanswered} pings unanswered")),
                             is_healthy(hello_at, last_rx, unanswered),
@@ -371,18 +396,28 @@ impl Driver {
                     }
                     Some(Command::Send(frame)) => {
                         remember(&mut self.presence_sub, &frame);
+                        if hello_at.is_none() {
+                            continue;
+                        }
                         frame
                     }
                 },
             };
             let id = self.next_id;
             self.next_id += 1;
-            match tokio::time::timeout(
-                self.config.write_timeout,
-                sink.send(Message::text(outgoing.encode(id))),
-            )
-            .await
-            {
+            let send_res = tokio::select! {
+                res = tokio::time::timeout(
+                    self.config.write_timeout,
+                    sink.send(Message::text(outgoing.encode(id))),
+                ) => res,
+                () = wait_for_close(&mut self.close) => {
+                    return (End::Stop("closed by client".into()), false);
+                }
+                () = self.events.closed() => {
+                    return (End::Stop("event receiver dropped".into()), false);
+                }
+            };
+            match send_res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     return (
@@ -403,13 +438,16 @@ impl Driver {
     /// Forwards `event` to the caller after the events the last session left pending; `false`
     /// when the receiver is gone or the client closed while blocked on a full channel.
     async fn emit(&mut self, event: RtmEvent) -> bool {
-        while let Some(pending) = self.pending.pop_front() {
+        while !self.pending.is_empty() {
             tokio::select! {
-                res = self.events.send(pending) => {
-                    if res.is_err() {
-                        return false;
+                res = self.events.reserve() => match res {
+                    Ok(permit) => {
+                        if let Some(pending) = self.pending.pop_front() {
+                            permit.send(pending);
+                        }
                     }
-                }
+                    Err(_) => return false,
+                },
                 () = wait_for_close(&mut self.close) => return false,
             }
         }
