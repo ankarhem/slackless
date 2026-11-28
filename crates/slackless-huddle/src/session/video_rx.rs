@@ -219,6 +219,14 @@ pub(super) fn spawn_video_decoder_thread(
                     Ok(Some(pkt)) => pkt,
                     Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
+                        if shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if clear_decoders.swap(false, Ordering::Relaxed) {
+                            stop_all(&mut workers, &mut retiring);
+                            unsupported_video_ssrcs.clear();
+                            perf.set_rx_decoders(0);
+                        }
                         let now = Instant::now();
                         sweep_idle_and_reap(&mut workers, &mut retiring, now);
                         next_sweep = now + sweep_interval;

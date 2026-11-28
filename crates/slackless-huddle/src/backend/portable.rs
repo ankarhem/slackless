@@ -86,7 +86,9 @@ impl SoftwareScreenShare {
                 let mut logged_first_frame = false;
                 let mut last_err_log: Option<Instant> = None;
                 let mut last_hash: Option<u64> = None;
-                let mut last_sent = Instant::now() - Duration::from_secs(10);
+                let mut last_sent = Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now);
                 let frame_interval = Duration::from_millis(50); // 20 fps deadline-paced
                 let mut next_tick = Instant::now();
 

@@ -82,6 +82,9 @@ impl LoudnessNormalizer {
 
 #[inline]
 pub(super) fn soft_limit_sample(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     const KNEE: f32 = 0.80;
     const HEADROOM: f32 = 0.18;
     let abs_x = x.abs();
@@ -250,8 +253,16 @@ pub fn compute_rms_mono(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
-    (sum_sq / samples.len() as f32).sqrt().clamp(0.0, 1.0)
+    let sum_sq: f32 = samples
+        .iter()
+        .map(|&s| if s.is_finite() { s * s } else { 0.0 })
+        .sum();
+    let rms = (sum_sq / samples.len() as f32).sqrt();
+    if rms.is_finite() {
+        rms.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Zero-allocation interleaved RMS computation safe for real-time audio callbacks.

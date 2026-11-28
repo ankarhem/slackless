@@ -92,7 +92,7 @@ mod imp {
             }
             return Err(HuddleError::Video(format!(
                 "failed to render PDF page {} of {}",
-                page_index + 1,
+                u64::from(page_index) + 1,
                 path.display()
             )));
         }

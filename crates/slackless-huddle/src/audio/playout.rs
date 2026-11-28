@@ -539,6 +539,9 @@ impl PlayoutRing {
             0 => f32::from_bits(self.last_sample_bits.load(Ordering::Relaxed)),
             n => out[n - 1],
         };
+        if !last.is_finite() {
+            last = 0.0;
+        }
         if got < out.len() {
             // The playout thread fell behind: decay from the last sample instead of stepping to
             // zero, which would click.
@@ -593,4 +596,28 @@ pub(crate) fn service(
         produced += 1;
     }
     produced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::dsp::{compute_rms_mono, soft_limit_sample};
+
+    #[test]
+    fn playout_ring_underrun_decay_and_dsp_reject_non_finite_samples() {
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(soft_limit_sample(f32::INFINITY), 0.0);
+        assert_eq!(
+            compute_rms_mono(&[f32::NAN, 0.5, f32::INFINITY]),
+            (0.25_f32 / 3.0).sqrt()
+        );
+
+        let ring = PlayoutRing::new();
+        ring.ring.push_slice(&[f32::NAN]);
+        let mut out = [0.0f32; 8];
+        ring.render(&mut out);
+        // After a NaN sample, underrun decay must clamp cleanly to finite 0.0 (never latch NaN).
+        assert!(out[1..].iter().all(|s| s.is_finite() && *s == 0.0));
+        assert_eq!(ring.underruns(), 1);
+    }
 }

@@ -69,6 +69,24 @@ pub fn locate() -> Result<PathBuf, String> {
     ))
 }
 
+fn is_compatible_onnx_version(version: &str, required_minor: u32) -> bool {
+    let mut parts = version.trim().split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor_raw) = parts.next() else {
+        return false;
+    };
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let Ok(minor) = minor_digits.parse::<u32>() else {
+        return false;
+    };
+    major > 1 || (major == 1 && minor >= required_minor)
+}
+
 /// Check that `path` is an ONNX Runtime new enough for `ort`, before `ort` sees it.
 ///
 /// `ort` 2.0.0-rc.12 hangs forever instead of returning when its own load fails: building its
@@ -88,18 +106,22 @@ fn probe(path: &Path) -> Result<(), String> {
             .map_err(|err| unusable(&err))?()
     };
     // SAFETY: a non-null `OrtApiBase` is a static table inside `library`, which is still loaded;
-    // `GetVersionString` returns a static NUL-terminated string, copied before `library` drops.
+    // `GetVersionString` returns a static NUL-terminated string (checked for null before reading).
     let version = unsafe { base.as_ref() }
-        .map(|base| unsafe { CStr::from_ptr((base.GetVersionString)()) })
+        .and_then(|base| {
+            // SAFETY: `GetVersionString` is a static C function pointer in the loaded ONNX Runtime table.
+            let ptr = unsafe { (base.GetVersionString)() };
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: `ptr` is non-null and points to a static NUL-terminated version string in `library`.
+                Some(unsafe { CStr::from_ptr(ptr) })
+            }
+        })
         .ok_or_else(|| unusable(&"it returned no API"))?
         .to_string_lossy()
         .into_owned();
-    let minor = version
-        .split('.')
-        .nth(1)
-        .and_then(|minor| minor.parse::<u32>().ok())
-        .unwrap_or(0);
-    if minor < ort::MINOR_VERSION {
+    if !is_compatible_onnx_version(&version, ort::MINOR_VERSION) {
         return Err(unusable(&format_args!(
             "it is version {version}, but 1.{} or newer is required",
             ort::MINOR_VERSION
@@ -133,6 +155,18 @@ pub fn ensure_loaded() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onnx_version_compatibility_checks_major_and_prerelease_suffixes() {
+        assert!(is_compatible_onnx_version("1.20.0", 20));
+        assert!(is_compatible_onnx_version("1.24.1", 20));
+        assert!(is_compatible_onnx_version("1.20-rc1", 20));
+        assert!(is_compatible_onnx_version("2.0.0", 20));
+        assert!(!is_compatible_onnx_version("1.19.2", 20));
+        assert!(!is_compatible_onnx_version("0.99.0", 20));
+        assert!(!is_compatible_onnx_version("", 20));
+        assert!(!is_compatible_onnx_version("invalid", 20));
+    }
 
     #[cfg(unix)]
     #[test]

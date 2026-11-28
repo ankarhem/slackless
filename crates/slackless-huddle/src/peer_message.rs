@@ -339,11 +339,16 @@ pub fn is_kick_notification_for_self(
     let Some(kick) = msg.kick_notification else {
         return false;
     };
-    let Some(target) = kick.kicked_user_id.as_deref() else {
+    let Some(target) = kick
+        .kicked_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
     };
-    target == self_user.as_str()
-        || target == self_attendee_id
+    (!self_user.as_str().is_empty() && target == self_user.as_str())
+        || (!self_attendee_id.is_empty() && target == self_attendee_id)
         || parse_external_user_id(target).as_ref() == Some(self_user)
 }
 
@@ -371,12 +376,21 @@ pub fn decode_chime_transcript_frame(raw: &[u8], now_ms: u64) -> Vec<HuddleDataE
                     let best_identified = res
                         .language_identification
                         .iter()
+                        .filter(|entry| entry.score.is_none_or(|s| s.is_finite()))
                         .max_by(|a, b| a.score.unwrap_or(0.0).total_cmp(&b.score.unwrap_or(0.0)))
-                        .and_then(|entry| entry.language_code.as_deref());
-                    let lang = crate::transcribe::normalize_lang_tag(
-                        res.language_code.as_deref().or(best_identified),
-                    )
-                    .or_else(|| crate::transcribe::detect_spoken_lang(text).map(str::to_owned));
+                        .and_then(|entry| entry.language_code.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let explicit_lang = res
+                        .language_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let lang =
+                        crate::transcribe::normalize_lang_tag(explicit_lang.or(best_identified))
+                            .or_else(|| {
+                                crate::transcribe::detect_spoken_lang(text).map(str::to_owned)
+                            });
                     out.push(HuddleDataEvent::Caption {
                         user: speaker,
                         text: text.to_owned(),
@@ -756,5 +770,78 @@ mod tests {
 
         // Corrupt protobuf -> empty.
         assert!(decode_chime_transcript_frame(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 1).is_empty());
+    }
+
+    #[test]
+    fn kick_notification_and_transcript_language_handle_empty_and_nan_scores() {
+        let me = UserId::from("U0ME");
+        let kick_bytes = |target: Option<&str>| {
+            PeerMessage {
+                kick_notification: Some(peer_message::KickNotification {
+                    kicked_user_id: target.map(str::to_owned),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("U0ME")),
+            &me,
+            "att-1"
+        ));
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("att-1")),
+            &me,
+            "att-1"
+        ));
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("T1-R1-U0ME")),
+            &me,
+            "att-1"
+        ));
+        assert!(!is_kick_notification_for_self(
+            &kick_bytes(Some("U0OTHER")),
+            &me,
+            "att-1"
+        ));
+        // Empty target must never match even if self_attendee_id is empty.
+        assert!(!is_kick_notification_for_self(
+            &kick_bytes(Some("")),
+            &UserId::from(""),
+            ""
+        ));
+
+        // Empty `language_code` falls through to `language_identification`, ignoring NaN scores.
+        let frame = SdkTranscriptFrame {
+            events: vec![SdkTranscriptEvent {
+                event: Some(TranscriptEventKind::Transcript(SdkTranscript {
+                    results: vec![SdkTranscriptResult {
+                        is_partial: Some(false),
+                        language_code: Some("  ".into()),
+                        language_identification: vec![
+                            crate::proto::SdkTranscriptLanguageWithScore {
+                                language_code: Some("fr-FR".into()),
+                                score: Some(f64::NAN),
+                            },
+                            crate::proto::SdkTranscriptLanguageWithScore {
+                                language_code: Some("sv-SE".into()),
+                                score: Some(0.92),
+                            },
+                        ],
+                        alternatives: vec![SdkTranscriptAlternative {
+                            transcript: Some("Hej allihopa".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                })),
+            }],
+        };
+        let evs = decode_chime_transcript_frame(&frame.encode_to_vec(), 99);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            HuddleDataEvent::Caption { lang: Some(l), .. } if l == "sv"
+        ));
     }
 }

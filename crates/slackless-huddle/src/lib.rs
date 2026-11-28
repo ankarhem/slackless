@@ -394,6 +394,10 @@ impl HuddleHandle {
             return;
         }
         let notified = self.done.notified();
+        tokio::pin!(notified);
+        // Register the waiter BEFORE re-checking `finished` so a concurrent `notify_waiters()`
+        // from `SessionDoneGuard::drop` can never be missed.
+        notified.as_mut().enable();
         if self.finished.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -404,5 +408,47 @@ impl HuddleHandle {
 impl Drop for HuddleHandle {
     fn drop(&mut self) {
         let _ = self.tx.send(HuddleControl::Leave);
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn huddle_handle_leave_and_wait_wakes_immediately_and_drop_sends_leave() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let handle = HuddleHandle::new(tx, Arc::clone(&finished), Arc::clone(&done));
+
+        let fin_bg = Arc::clone(&finished);
+        let done_bg = Arc::clone(&done);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            fin_bg.store(true, Ordering::Release);
+            done_bg.notify_waiters();
+        });
+
+        let started = std::time::Instant::now();
+        handle.leave_and_wait(Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "leave_and_wait must wake promptly on notify_waiters"
+        );
+        assert!(matches!(rx.try_recv(), Ok(HuddleControl::Leave)));
+
+        // Already-finished handle returns immediately without waiting for timeout.
+        let started2 = std::time::Instant::now();
+        handle.leave_and_wait(Duration::from_secs(5)).await;
+        assert!(started2.elapsed() < Duration::from_millis(200));
+        assert!(matches!(rx.try_recv(), Ok(HuddleControl::Leave)));
+
+        // Dropping the handle also dispatches `HuddleControl::Leave`.
+        drop(handle);
+        assert!(matches!(rx.try_recv(), Ok(HuddleControl::Leave)));
     }
 }

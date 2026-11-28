@@ -12,7 +12,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// GUI/CLI read-modify-write sequences cannot clobber each other's updates. Drop the returned
 /// file handle to release the lock.
 pub(crate) fn lock_private_file(target: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = lock_file_path(target);

@@ -94,14 +94,22 @@ impl State {
             return;
         }
         // `d` is HttpOnly on `.slack.com`: only the cookie store has it. The store holds every
-        // site's cookies, so only a Slack domain's `d` will do.
-        let d_cookie = cookies
+        // site's cookies, so only a non-empty Slack domain `d` cookie will do.
+        let owned: Vec<(String, String, String)> = cookies
             .iter()
-            .find(|cookie| {
-                cookie.name().to_string() == "d"
-                    && is_slack_cookie_domain(&cookie.domain().to_string())
+            .map(|cookie| {
+                (
+                    cookie.name().to_string(),
+                    cookie.domain().to_string(),
+                    cookie.value().to_string(),
+                )
             })
-            .map(|cookie| cookie.value().to_string());
+            .collect();
+        let d_cookie = super::select_d_cookie(
+            owned
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.as_str(), v.as_str())),
+        );
         let Some(d_cookie) = d_cookie else {
             if !self.reported_missing_cookie.replace(true) {
                 tracing::warn!(
@@ -116,6 +124,9 @@ impl State {
         }) {
             // Not signed in to a workspace yet: the page posts again every second.
             Ok(sessions) if sessions.is_empty() => {}
+            Err(AuthError::Json(err)) => {
+                tracing::debug!(error = %err, "ignoring transient malformed localConfig_v2 during sign-in");
+            }
             captured => self.finish(captured, mtm),
         }
     }
@@ -234,7 +245,7 @@ define_class!(
             let allowed = !download
                 && url
                     .and_then(|url| url.absoluteString())
-                    .is_some_and(|url| !url.to_string().starts_with("slack:"));
+                    .is_some_and(|url| super::is_allowed_navigation_url(&url.to_string()));
             decision.call((if allowed {
                 WKNavigationActionPolicy::Allow
             } else {

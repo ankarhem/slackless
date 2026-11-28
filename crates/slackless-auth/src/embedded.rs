@@ -145,8 +145,43 @@ fn is_slack_https_url(raw: &str) -> bool {
         url.scheme() == "https"
             && url.username().is_empty()
             && url.password().is_none()
-            && url.host_str().is_some_and(is_trusted_slack_host)
+            && url.port().is_none()
+            && url
+                .host_str()
+                .is_some_and(|h| !h.starts_with('.') && is_trusted_slack_host(h))
     })
+}
+
+/// Whether the embedded sign-in webview may navigate to `url`: blocks `slack:` deep links
+/// (case-insensitively) so the launcher never hands off the session to the desktop Slack app.
+#[cfg(any(test, feature = "webview"))]
+pub(crate) fn is_allowed_navigation_url(url: &str) -> bool {
+    !url.trim_start().to_ascii_lowercase().starts_with("slack:")
+}
+
+/// Pick the best non-empty Slack `d` session cookie from `(name, domain, value)` entries,
+/// preferring an `xoxd-`-prefixed value over any other non-empty cookie.
+#[cfg(any(test, feature = "webview"))]
+pub(crate) fn select_d_cookie<'a>(
+    cookies: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for (name, domain, value) in cookies {
+        if name != "d" || !is_slack_cookie_domain(domain) {
+            continue;
+        }
+        let v = value.trim();
+        if v.is_empty() {
+            continue;
+        }
+        if v.starts_with("xoxd-") {
+            return Some(v.to_owned());
+        }
+        if fallback.is_none() {
+            fallback = Some(v.to_owned());
+        }
+    }
+    fallback
 }
 
 /// `acme` -> `https://acme.slack.com/`; Grid `acme.enterprise` -> `https://acme.enterprise.slack.com/`;
@@ -157,29 +192,29 @@ fn domain_url(domain: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("HTTPS://")
-        || trimmed.starts_with("HTTP://")
-    {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
         let parsed = Url::parse(trimmed).ok()?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
+        if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
             return None;
         }
         let host = parsed.host_str()?;
-        return is_trusted_slack_host(host).then(|| format!("https://{host}/"));
+        return (!host.starts_with('.') && is_trusted_slack_host(host))
+            .then(|| format!("https://{host}/"));
     }
-    // Bare workspace subdomain or `*.slack.com` host: reject paths, userinfo, ports, or whitespace.
+    // Bare workspace subdomain or `*.slack.com` host: reject paths, userinfo, ports, or invalid labels.
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
         || trimmed.starts_with('.')
         || trimmed.ends_with('.')
         || trimmed.contains("..")
+        || trimmed
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
     {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
     if lower == "slack.com" || lower.ends_with(".slack.com") {
         Some(format!("https://{trimmed}/"))
     } else {
@@ -284,7 +319,7 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
         .with_user_agent(user_agent())
         .with_initialization_script(&script)
         // The launcher page opens `slack://` links: never hand the session to the desktop app.
-        .with_navigation_handler(|url| !url.starts_with("slack:"))
+        .with_navigation_handler(|url| is_allowed_navigation_url(&url))
         .with_ipc_handler(move |message| {
             // The capture script runs on every page the window visits (navigation stays open for
             // SSO), so only a Slack page may hand over the config its session is built from.
@@ -322,15 +357,10 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
             Event::UserEvent(Signal::LocalConfig(local_config_v2)) => {
                 // `d` is HttpOnly on `.slack.com`: only the cookie store has it. wry's
                 // `cookies_for_url` keeps exact-host matches only, so filter the whole store.
-                let d_cookie = webview
-                    .cookies()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|cookie| {
-                        cookie.name() == "d"
-                            && cookie.domain().is_some_and(is_slack_cookie_domain)
-                    })
-                    .map(|cookie| cookie.value().to_owned());
+                let cookies = webview.cookies().unwrap_or_default();
+                let d_cookie = select_d_cookie(cookies.iter().filter_map(|cookie| {
+                    Some((cookie.name(), cookie.domain()?, cookie.value()))
+                }));
                 let Some(d_cookie) = d_cookie else {
                     if !reported_missing_cookie {
                         reported_missing_cookie = true;
@@ -345,6 +375,9 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
                     d_cookie,
                 }) {
                     Ok(sessions) if sessions.is_empty() => {}
+                    Err(AuthError::Json(err)) => {
+                        tracing::debug!(error = %err, "ignoring transient malformed localConfig_v2 during sign-in");
+                    }
                     captured => {
                         outcome = captured;
                         *control_flow = ControlFlow::Exit;
@@ -556,5 +589,42 @@ mod tests {
 
         let script = capture_script();
         assert!(script.contains(APP_CLIENT_URL), "{script}");
+    }
+
+    #[test]
+    fn cookie_selection_navigation_filter_and_url_hardening_reject_edge_cases() {
+        // `select_d_cookie` skips empty cookies and foreign domains, and prefers `xoxd-`.
+        assert_eq!(
+            select_d_cookie([
+                ("d", ".slack.com", ""),
+                ("d", "evil.com", "xoxd-evil"),
+                ("other", ".slack.com", "xoxd-other"),
+                ("d", ".slack.com", "stale-non-xoxd"),
+                ("d", "app.slack.com", "xoxd-real-token"),
+            ])
+            .as_deref(),
+            Some("xoxd-real-token")
+        );
+        assert_eq!(select_d_cookie([("d", ".slack.com", "   ")]), None);
+
+        // Navigation filter blocks `slack:` case-insensitively.
+        assert!(!is_allowed_navigation_url("slack://open"));
+        assert!(!is_allowed_navigation_url("SLACK://channel?id=C1"));
+        assert!(!is_allowed_navigation_url("  Slack://user"));
+        assert!(is_allowed_navigation_url("https://acme.slack.com/"));
+
+        // `is_slack_https_url` rejects leading-dot hosts and non-default ports.
+        assert!(!is_slack_https_url("https://.slack.com/"));
+        assert!(!is_slack_https_url("https://acme.slack.com:8443/"));
+        assert!(is_slack_https_url("https://acme.slack.com/"));
+
+        // `domain_url` handles mixed-case scheme and rejects leading/trailing hyphen labels.
+        assert_eq!(
+            domain_url("Https://acme.slack.com/client").as_deref(),
+            Some("https://acme.slack.com/")
+        );
+        assert_eq!(domain_url("-acme"), None);
+        assert_eq!(domain_url("acme-"), None);
+        assert_eq!(domain_url("a.-b"), None);
     }
 }

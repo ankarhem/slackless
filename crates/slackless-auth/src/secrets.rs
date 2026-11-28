@@ -65,7 +65,17 @@ impl SecretStore {
             self.keychain.set(
                 account,
                 &encode_envelope(trimmed).expect("one string always serializes"),
-            )
+            )?;
+            // Remove any legacy plaintext entry for `account` so it cannot linger on disk or
+            // resurface if the Keychain item is later deleted.
+            if self.path.exists() {
+                let _lock = crate::private_file::lock_private_file(&self.path)?;
+                let mut map = self.read_file_map()?;
+                if map.remove(account).is_some() {
+                    self.write_file_map(&map)?;
+                }
+            }
+            Ok(())
         } else {
             let _lock = crate::private_file::lock_private_file(&self.path)?;
             let mut map = self.read_file_map()?;
@@ -117,7 +127,7 @@ impl SecretStore {
     }
 
     fn write_file_map(&self, map: &BTreeMap<String, String>) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(map)?;
@@ -206,5 +216,37 @@ mod tests {
 
         store.delete(AI_SUMMARY_API_KEY_ACCOUNT).expect("delete");
         assert_eq!(store.get(AI_SUMMARY_API_KEY_ACCOUNT).expect("get"), None);
+    }
+
+    #[test]
+    fn keychain_mode_set_purges_legacy_plaintext_entry_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secrets.json");
+
+        // First write a legacy plaintext entry in disk-only mode.
+        let disk_store = SecretStore::with_path(&path);
+        disk_store
+            .set(AI_SUMMARY_API_KEY_ACCOUNT, "sk-old-plaintext")
+            .expect("disk set");
+        assert!(path.exists());
+
+        // Switching to Keychain mode and updating the secret must purge the old plaintext entry
+        // so deleting the Keychain item later does NOT resurrect `sk-old-plaintext`.
+        let kc = Arc::new(MockKeychain::default());
+        let kc_store = SecretStore::with_keychain(&path, kc.clone());
+        kc_store
+            .set(AI_SUMMARY_API_KEY_ACCOUNT, "sk-new-keychain")
+            .expect("kc set");
+        assert_eq!(
+            disk_store
+                .get(AI_SUMMARY_API_KEY_ACCOUNT)
+                .expect("disk get"),
+            None,
+            "legacy plaintext entry must be purged once migrated to Keychain"
+        );
+        assert_eq!(
+            kc_store.get(AI_SUMMARY_API_KEY_ACCOUNT).expect("kc get"),
+            Some("sk-new-keychain".to_owned())
+        );
     }
 }

@@ -61,10 +61,34 @@ pub fn filter_udp_turn_uris(uris: &[String]) -> Vec<String> {
     uris.iter()
         .filter(|u| {
             let lower = u.to_ascii_lowercase();
-            lower.starts_with("turn:") && !lower.contains("transport=tcp")
+            if !lower.starts_with("turn:") {
+                return false;
+            }
+            match lower.split_once('?') {
+                Some((_, query)) => query
+                    .split('&')
+                    .filter_map(|kv| kv.strip_prefix("transport="))
+                    .all(|val| val == "udp"),
+                None => true,
+            }
         })
         .cloned()
         .collect()
+}
+
+fn turn_uri_host(uri: &str) -> Option<&str> {
+    let rest = uri
+        .split_once("://")
+        .map(|(_, after)| after)
+        .or_else(|| uri.strip_prefix("turn:"))
+        .or_else(|| uri.strip_prefix("turns:"))?;
+    let authority = rest.split(['?', '/']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()
+    } else {
+        host_port.split(':').next()
+    }
 }
 
 /// Select UDP bind addresses for TURN allocation: bind loopback for local test TURN servers and
@@ -72,10 +96,10 @@ pub fn filter_udp_turn_uris(uris: &[String]) -> Vec<String> {
 fn udp_bind_addrs_for_turn(udp_uris: &[String]) -> Vec<String> {
     let uses_loopback = udp_uris.iter().any(|u| {
         let lower = u.to_ascii_lowercase();
-        lower.contains("://127.0.0.1")
-            || lower.starts_with("turn:127.0.0.1")
-            || lower.starts_with("turn:localhost")
-            || lower.starts_with("turn:[::1]")
+        matches!(
+            turn_uri_host(&lower),
+            Some("127.0.0.1" | "localhost" | "::1")
+        )
     });
     if uses_loopback {
         vec!["127.0.0.1:0".to_owned()]
@@ -253,7 +277,7 @@ pub(crate) fn classify_rtcp_video_feedback(
     {
         Some(VideoSenderFeedback::ForceKeyframe)
     } else if let Some(remb) = any.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
-        if remb.bitrate.is_nan() {
+        if !remb.bitrate.is_finite() {
             return None;
         }
         let bps = remb.bitrate.clamp(100_000.0, 10_000_000.0) as u32;
@@ -1509,5 +1533,66 @@ mod tests {
 
         peer.close().await;
         server.abort();
+    }
+
+    #[test]
+    fn turn_uri_filtering_loopback_host_detection_and_remb_non_finite_guards() {
+        let uris = vec![
+            "turn:edge.chime.aws:3478?transport=udp".to_owned(),
+            "turn:edge.chime.aws:3478".to_owned(),
+            "turn:edge.chime.aws:443?transport=tcp".to_owned(),
+            "turn:edge.chime.aws:443?transport=tls".to_owned(),
+            "turns:edge.chime.aws:443?transport=tcp".to_owned(),
+        ];
+        let udp = filter_udp_turn_uris(&uris);
+        assert_eq!(
+            udp,
+            vec![
+                "turn:edge.chime.aws:3478?transport=udp",
+                "turn:edge.chime.aws:3478",
+            ]
+        );
+
+        // Exact loopback hosts bind 127.0.0.1:0, while lookalike prefixes like 127.0.0.10 or
+        // localhost.example.com must bind wildcard 0.0.0.0:0.
+        assert_eq!(
+            udp_bind_addrs_for_turn(&["turn:127.0.0.1:3478?transport=udp".into()]),
+            vec!["127.0.0.1:0"]
+        );
+        assert_eq!(
+            udp_bind_addrs_for_turn(&["turn:localhost:3478".into()]),
+            vec!["127.0.0.1:0"]
+        );
+        assert_eq!(
+            udp_bind_addrs_for_turn(&["turn:[::1]:3478".into()]),
+            vec!["127.0.0.1:0"]
+        );
+        assert_eq!(
+            udp_bind_addrs_for_turn(&["turn:127.0.0.10:3478?transport=udp".into()]),
+            vec!["0.0.0.0:0"]
+        );
+        assert_eq!(
+            udp_bind_addrs_for_turn(&["turn:localhost.example.com:3478".into()]),
+            vec!["0.0.0.0:0"]
+        );
+
+        // REMB rejects NaN and +/-Infinity instead of clamping Infinity to 10 Mbps.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let remb = ReceiverEstimatedMaximumBitrate {
+                sender_ssrc: 1,
+                bitrate: bad,
+                ssrcs: vec![2],
+            };
+            assert!(classify_rtcp_video_feedback(&remb).is_none());
+        }
+        let valid = ReceiverEstimatedMaximumBitrate {
+            sender_ssrc: 1,
+            bitrate: 50_000.0,
+            ssrcs: vec![2],
+        };
+        assert_eq!(
+            classify_rtcp_video_feedback(&valid),
+            Some(VideoSenderFeedback::TargetBitrateBps(100_000))
+        );
     }
 }

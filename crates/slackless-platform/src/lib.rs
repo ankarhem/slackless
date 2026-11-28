@@ -90,10 +90,30 @@ mod unix_termination {
     static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
     static INSTALL_ONCE: Once = Once::new();
 
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        unsafe { libc::__error() }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        unsafe { libc::__errno_location() }
+    }
+
     extern "C" fn handle_signal(sig: libc::c_int) {
-        // Async-signal-safe self-pipe write only; SA_RESETHAND already restores SIG_DFL
-        // so a second SIGTERM/SIGINT terminates cleanly.
-        let fd = WRITE_FD.load(Ordering::Relaxed);
+        // Save and restore `errno` so an interrupted syscall on any thread never observes a
+        // clobbered `errno` from our pipe write.
+        let saved_errno = unsafe { *errno_ptr() };
+        // Reset BOTH SIGTERM and SIGINT to SIG_DFL so a second signal (even cross-signal,
+        // e.g. SIGTERM followed by SIGINT) always triggers OS default termination.
+        unsafe {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&raw mut dfl.sa_mask);
+            libc::sigaction(libc::SIGTERM, &raw const dfl, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &raw const dfl, std::ptr::null_mut());
+        }
+        let fd = WRITE_FD.load(Ordering::Acquire);
         if fd >= 0 {
             let byte: u8 = sig as u8;
             // SAFETY: `write` is async-signal-safe, `fd` is a valid non-blocking pipe write end,
@@ -101,6 +121,9 @@ mod unix_termination {
             unsafe {
                 let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
             }
+        }
+        unsafe {
+            *errno_ptr() = saved_errno;
         }
     }
 
@@ -139,17 +162,8 @@ mod unix_termination {
 
             WRITE_FD.store(write_fd, Ordering::Release);
 
-            // SAFETY: `sigaction` is a C POD struct zero-initialized before setting fields;
-            // `handle_signal` has the required `extern "C" fn(c_int)` ABI.
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
-                sa.sa_flags = libc::SA_RESETHAND;
-                libc::sigemptyset(&raw mut sa.sa_mask);
-                libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
-                libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
-            }
-
+            // Spawn the reader thread BEFORE installing signal handlers so a spawn failure
+            // cannot leave a dangling handler pointing at closed descriptors.
             let spawned = std::thread::Builder::new()
                 .name("slackless-signal".into())
                 .spawn(move || {
@@ -183,6 +197,18 @@ mod unix_termination {
                     libc::close(read_fd);
                     libc::close(write_fd);
                 }
+                return;
+            }
+
+            // SAFETY: `sigaction` is a C POD struct zero-initialized before setting fields;
+            // `handle_signal` has the required `extern "C" fn(c_int)` ABI.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+                sa.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&raw mut sa.sa_mask);
+                libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+                libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
             }
         });
     }
@@ -390,5 +416,16 @@ mod tests {
         let noop_platform: Box<dyn DesktopPlatform> = Box::new(noop());
         assert_eq!(noop_platform.take_status_bar_action(), None);
         assert!(noop_platform.check_spelling("helo", None).is_empty());
+    }
+
+    #[test]
+    fn platform_error_and_status_bar_types_format_and_default_cleanly() {
+        let err = PlatformError::BadLink("ftp://example.com".into());
+        assert_eq!(
+            err.to_string(),
+            "not a recognized deep link: ftp://example.com"
+        );
+        assert_eq!(StatusBarState::default(), StatusBarState::default());
+        assert_ne!(StatusBarAction::ShowWindow, StatusBarAction::Quit);
     }
 }
