@@ -1186,7 +1186,7 @@ impl McpServer {
                 .filter_map(|ws| self.archive_path_for(&ws).map(|path| (ws, path)))
                 .collect();
             let results = search_all_in_archives(&archives, &parsed, ranking, limit)?;
-            let (json, _) = search_all_document(query.as_str(), None, ranking, &results);
+            let (json, _) = search_all_document(query.as_str(), true, None, ranking, &results);
             return Ok(tool_ok(&json));
         }
 

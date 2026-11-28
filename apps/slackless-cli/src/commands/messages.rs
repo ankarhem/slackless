@@ -38,7 +38,11 @@ use crate::{Ctx, emit_payload, fail, run_local};
 pub(crate) fn all_archives(sessions: &[Session]) -> Vec<(TeamId, PathBuf)> {
     all_workspace_ids(sessions, archive::stored_team_ids())
         .into_iter()
-        .filter_map(|ws| archive::store_path(&ws).map(|path| (ws, path)))
+        .filter_map(|ws| {
+            archive::store_path(&ws)
+                .filter(|path| path.is_file())
+                .map(|path| (ws, path))
+        })
         .collect()
 }
 
@@ -165,8 +169,16 @@ fn unified_hit_human_line(hit: &UnifiedSearchHit) -> String {
     )
 }
 
-fn format_unified_markdown_export(query: &str, hits: &[UnifiedSearchHit]) -> String {
-    let mut out = format!("# Search (all workspaces): {query}\n\n");
+fn format_unified_markdown_export(
+    query: &str,
+    all_workspaces: bool,
+    hits: &[UnifiedSearchHit],
+) -> String {
+    let mut out = if all_workspaces {
+        format!("# Search (all workspaces): {query}\n\n")
+    } else {
+        format!("# Search: {query}\n\n")
+    };
     for hit in hits {
         let ws = hit
             .workspace_name
@@ -204,10 +216,11 @@ fn format_unified_markdown_export(query: &str, hits: &[UnifiedSearchHit]) -> Str
     out
 }
 
-/// The all-workspace search document both surfaces return (plus `mode` and `model` for a
+/// The unified search document both surfaces return (plus `mode` and `model` for a
 /// semantic search), with the tab-separated lines.
 pub(crate) fn search_all_document(
     query: &str,
+    all_workspaces: bool,
     semantic: Option<(&str, &str)>,
     sort: SearchSort,
     results: &UnifiedSearchResults,
@@ -225,7 +238,7 @@ pub(crate) fn search_all_document(
     let json_rows: Vec<serde_json::Value> = results.hits.iter().map(unified_hit_to_json).collect();
     let mut json = serde_json::json!({
         "query": query,
-        "all_workspaces": true,
+        "all_workspaces": all_workspaces,
         "workspaces_searched": searched,
         "workspaces": workspaces_meta,
         "sort": sort_name(sort),
@@ -324,10 +337,10 @@ pub(crate) fn cmd_search_all_in_archives(
     let mut parsed = SearchQuery::parse(query);
     parsed.filters.include_deleted = opts.include_deleted;
     let results = search_all_in_archives(archives, &parsed, opts.sort, opts.limit)?;
-    let payload = search_all_document(query, None, opts.sort, &results);
+    let payload = search_all_document(query, true, None, opts.sort, &results);
     let hits = &results.hits;
     if export_search_if_asked(ctx, opts.format, opts.out, hits.len(), &payload.0, || {
-        format_unified_markdown_export(query, hits)
+        format_unified_markdown_export(query, true, hits)
     })? {
         return Ok(ExitCode::SUCCESS);
     }
@@ -517,13 +530,14 @@ pub(crate) fn cmd_search_semantic_in_archives(
     )?;
     let payload = search_all_document(
         query,
+        opts.all_workspaces,
         Some((opts.mode.as_str(), embedder.model_id())),
         opts.sort,
         &results,
     );
     let hits = &results.hits;
     if export_search_if_asked(ctx, opts.format, opts.out, hits.len(), &payload.0, || {
-        format_unified_markdown_export(query, hits)
+        format_unified_markdown_export(query, opts.all_workspaces, hits)
     })? {
         return Ok(ExitCode::SUCCESS);
     }
@@ -706,6 +720,7 @@ pub(crate) async fn live_thread_read(
     let target = (limit.max(1)) as usize;
     let fetched_at = now_epoch_secs();
     let mut collected = Vec::new();
+    let mut seen_ts = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = std::collections::HashSet::new();
     for _ in 0..100 {
@@ -731,7 +746,13 @@ pub(crate) async fn live_thread_read(
             },
             "replies",
         );
-        collected.extend(page.items);
+        // Slack includes the thread root message on every paginated `conversations.replies` page;
+        // deduplicate by `ts` so page 2+ neither inserts duplicate roots nor drops trailing replies.
+        for msg in page.items {
+            if seen_ts.insert(msg.ts.clone()) {
+                collected.push(msg);
+            }
+        }
         if collected.len() >= target {
             collected.truncate(target);
             break;
@@ -965,6 +986,14 @@ pub(crate) fn cmd_export(
     workspace: Option<&TeamId>,
     opts: ExportCmdOpts<'_>,
 ) -> Result<ExitCode> {
+    if opts.channel.is_none() && opts.transcript_file_id.is_none() && opts.huddle_call_id.is_none()
+    {
+        return Ok(fail(
+            ctx,
+            "invalid_args",
+            "provide a <CHANNEL> (optionally with --thread <TS>), or pass --transcript <FILE_ID> or --huddle <CALL_ID>",
+        ));
+    }
     run_local(
         ctx,
         workspace,

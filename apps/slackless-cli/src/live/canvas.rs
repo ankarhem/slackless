@@ -272,10 +272,16 @@ pub(crate) fn parse_canvas_share_target(
                 .filter(|t| !t.is_empty())
             {
                 let id = resolve_ch(token);
+                if id.as_str().trim().is_empty() {
+                    return Err(format!("invalid empty --channel target `{token}`"));
+                }
                 if seen.insert(id.clone()) {
                     resolved.push(id);
                 }
             }
+        }
+        if resolved.is_empty() {
+            return Err("--channel value cannot be empty".to_owned());
         }
         Ok(CanvasShareTarget::Channels(resolved))
     } else {
@@ -287,7 +293,12 @@ pub(crate) fn parse_canvas_share_target(
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
             {
-                let (_, parsed_users) = domain_canvas::parse_share_targets(token);
+                let (parsed_channels, parsed_users) = domain_canvas::parse_share_targets(token);
+                if !parsed_channels.is_empty() && parsed_users.is_empty() {
+                    return Err(format!(
+                        "`{token}` looks like a channel ID; pass it with --channel instead of --user"
+                    ));
+                }
                 if !parsed_users.is_empty() {
                     for id in parsed_users {
                         if seen.insert(id.clone()) {
@@ -295,12 +306,19 @@ pub(crate) fn parse_canvas_share_target(
                         }
                     }
                 } else {
-                    let id = UserId::from(token.trim_start_matches('@').to_owned());
+                    let stripped = token.trim_start_matches('@').trim();
+                    if stripped.is_empty() {
+                        return Err(format!("invalid empty --user target `{token}`"));
+                    }
+                    let id = UserId::from(stripped.to_owned());
                     if seen.insert(id.clone()) {
                         resolved.push(id);
                     }
                 }
             }
+        }
+        if resolved.is_empty() {
+            return Err("--user value cannot be empty".to_owned());
         }
         Ok(CanvasShareTarget::Users(resolved))
     }

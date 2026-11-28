@@ -215,6 +215,7 @@ pub(crate) struct ScheduleArgs {
 #[derive(Args)]
 pub(crate) struct ExportArgs {
     /// Channel id, #name, or @handle (required unless `--transcript` or `--huddle` is set).
+    #[arg(conflicts_with_all = ["transcript", "huddle"])]
     pub(crate) channel: Option<String>,
     /// Export a single thread (root + replies) by its root `ts` inside `channel`.
     #[arg(long, value_name = "TS", conflicts_with_all = ["transcript", "huddle"])]

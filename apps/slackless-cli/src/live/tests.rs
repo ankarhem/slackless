@@ -1651,3 +1651,35 @@ fn format_backfill_output_aggregates_channels_and_threads() {
     let (_, human) = format_backfill_output(&ws, false, &[]);
     assert_eq!(human, "no channels found to backfill in workspace T1\n");
 }
+
+#[test]
+fn canvas_share_rejects_delimiter_only_empty_ids_and_channel_id_as_user() {
+    let resolve = |raw: &str| ChannelId::from(raw.trim_start_matches('#').to_owned());
+    assert!(parse_canvas_share_target(&[",".to_owned()], &[], resolve).is_err());
+    assert!(parse_canvas_share_target(&["#".to_owned()], &[], resolve).is_err());
+    assert!(parse_canvas_share_target(&[], &[" , ; ".to_owned()], resolve).is_err());
+    assert!(parse_canvas_share_target(&[], &["@".to_owned()], resolve).is_err());
+    assert!(
+        parse_canvas_share_target(&[], &["C01ENG".to_owned()], resolve).is_err(),
+        "channel ID passed to --user must be rejected"
+    );
+}
+
+#[test]
+fn sanitize_download_name_handles_empty_name_and_blocks_file_id_path_traversal() {
+    use crate::live::files::sanitize_download_name;
+
+    assert_eq!(
+        sanitize_download_name("F123", Some(""), Some("report.pdf")),
+        "report.pdf",
+        "empty name must fall back to title"
+    );
+    let safe = sanitize_download_name("../../evil", Some(".."), None);
+    assert!(!safe.contains('/'));
+    assert!(!safe.contains(".."));
+    assert!(safe.ends_with(".bin"));
+    assert_eq!(
+        sanitize_download_name("///...", Some("..."), Some("   ")),
+        "download.bin"
+    );
+}

@@ -98,12 +98,33 @@ pub(crate) fn sanitize_download_name(
     name: Option<&str>,
     title: Option<&str>,
 ) -> String {
-    let fallback_name = name.or(title).unwrap_or(file_id);
-    Path::new(fallback_name)
-        .file_name()
-        .map(|s| s.to_string_lossy().trim_start_matches('.').to_owned())
+    let has_explicit = name.is_some() || title.is_some();
+    let candidate = name
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{file_id}.bin"))
+        .or_else(|| title.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(raw) = candidate
+        && let Some(clean) = Path::new(raw)
+            .file_name()
+            .map(|s| s.to_string_lossy().trim_start_matches('.').to_owned())
+            .filter(|s| !s.is_empty())
+    {
+        return clean;
+    }
+    let safe_id: String = file_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "download"
+    } else {
+        safe_id.as_str()
+    };
+    if has_explicit || safe_id.is_empty() {
+        format!("{stem}.bin")
+    } else {
+        stem.to_owned()
+    }
 }
 
 /// Creates an empty file named `name` in `dir` to download into, numbering the name like a

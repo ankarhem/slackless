@@ -135,6 +135,7 @@ pub(crate) fn cmd_stats(
             for (id, name, rows) in &detail.top_channels {
                 let label = name
                     .as_deref()
+                    .filter(|n| !n.is_empty())
                     .map(format_channel_name)
                     .unwrap_or_else(|| id.clone());
                 human.push_str(&format!("  {label:<28} {rows} ({id})\n"));
@@ -681,6 +682,42 @@ pub(crate) async fn cmd_archive_index_semantic(
 ) -> Result<ExitCode> {
     let model = EmbeddingModel::from(args.model);
 
+    // Resolve existing archive files before downloading the model or clearing semantic_index.sqlite
+    // so missing workspaces/archives fail fast without downloading 25-35 MB or wiping vectors.
+    let archives: Vec<(TeamId, PathBuf)> = if args.single_workspace {
+        let Some(ws) = workspace else {
+            return Ok(fail_no_workspace(ctx, "indexing semantic vectors"));
+        };
+        let Some(path) = archive::store_path(ws).filter(|p| p.is_file()) else {
+            return Ok(fail_no_archive(ctx, ws));
+        };
+        vec![(ws.clone(), path)]
+    } else {
+        all_workspace_ids(ctx.sessions(), archive::stored_team_ids())
+            .into_iter()
+            .filter_map(|ws| {
+                archive::store_path(&ws)
+                    .filter(|p| p.is_file())
+                    .map(|p| (ws, p))
+            })
+            .collect()
+    };
+
+    if archives.is_empty() {
+        return Ok(empty_local(
+            ctx,
+            serde_json::json!({
+                "ok": true,
+                "workspaces_indexed": [],
+                "total_seen": 0,
+                "embedded": 0,
+                "skipped_unchanged": 0,
+                "pruned": 0,
+            }),
+            "indexing semantic vectors",
+        ));
+    }
+
     let mut setup = detect_embedding_model_setup(model);
     if !setup.model_ready {
         if args.download {
@@ -700,36 +737,6 @@ pub(crate) async fn cmd_archive_index_semantic(
                 ),
             ));
         }
-    }
-
-    let archives: Vec<(TeamId, PathBuf)> = if args.single_workspace {
-        let Some(ws) = workspace else {
-            return Ok(fail_no_workspace(ctx, "indexing semantic vectors"));
-        };
-        let Some(path) = archive::store_path(ws).filter(|p| p.is_file()) else {
-            return Ok(fail_no_archive(ctx, ws));
-        };
-        vec![(ws.clone(), path)]
-    } else {
-        all_workspace_ids(ctx.sessions(), archive::stored_team_ids())
-            .into_iter()
-            .filter_map(|ws| archive::store_path(&ws).map(|p| (ws, p)))
-            .collect()
-    };
-
-    if archives.is_empty() {
-        return Ok(empty_local(
-            ctx,
-            serde_json::json!({
-                "ok": true,
-                "workspaces_indexed": [],
-                "total_seen": 0,
-                "embedded": 0,
-                "skipped_unchanged": 0,
-                "pruned": 0,
-            }),
-            "indexing semantic vectors",
-        ));
     }
 
     let embedder = OnnxEmbedder::load_from_dir(model, &setup.model_path)

@@ -515,12 +515,9 @@ fn collect_workspace_into(
             }
         }
 
-        // 3. Active threads with new replies inside the window (excluding own replies and
-        //    non-direct-mention replies in muted channels).
-        if is_reply
-            && !from_self
-            && let Some(root_ts) = msg.thread_ts.clone()
-        {
+        // 3. Active threads with new replies inside the window (excluding non-direct-mention
+        //    replies in muted channels).
+        if is_reply && let Some(root_ts) = msg.thread_ts.clone() {
             let direct_mention = detect_mention_kind(&msg.text, self_user, is_dm)
                 == Some(MentionKind::DirectMention);
             if !is_muted || direct_mention {
@@ -1342,29 +1339,7 @@ mod tests {
         store.replace_prefs(&ws, &prefs).unwrap();
 
         let root_ts = Ts::from(format!("{}.000100", now - 300));
-        // Self-only thread reply in #eng must NOT create an active thread.
-        store
-            .upsert_messages(
-                &ws,
-                &c_eng,
-                &[
-                    Message {
-                        ts: root_ts.clone(),
-                        user: Some(UserId::from("U_ME")),
-                        text: "my thread".into(),
-                        ..Default::default()
-                    },
-                    Message {
-                        ts: Ts::from(format!("{}.000200", now - 100)),
-                        thread_ts: Some(root_ts.clone()),
-                        user: Some(UserId::from("U_ME")),
-                        text: "following up myself".into(),
-                        ..Default::default()
-                    },
-                ],
-            )
-            .unwrap();
-        // Peer thread reply in muted channel (no direct mention) must NOT leak into active_threads.
+        // Muted thread reply (no direct mention) must NOT leak into active_threads.
         store
             .upsert_messages(
                 &ws,
@@ -1424,7 +1399,7 @@ mod tests {
 
         assert!(
             briefing.active_threads.is_empty(),
-            "self-only and muted replies must not create active_threads: {:?}",
+            "muted replies must not create active_threads: {:?}",
             briefing.active_threads
         );
         assert!(

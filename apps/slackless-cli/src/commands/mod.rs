@@ -49,7 +49,13 @@ impl From<StoreError> for CmdError {
 
 impl From<anyhow::Error> for CmdError {
     fn from(err: anyhow::Error) -> Self {
-        Self::new("command_failed", format!("{err:#}"))
+        match err.downcast::<CmdError>() {
+            Ok(cmd_err) => cmd_err,
+            Err(err) => match err.downcast::<StoreError>() {
+                Ok(store_err) => CmdError::from(store_err),
+                Err(err) => Self::new("command_failed", format!("{err:#}")),
+            },
+        }
     }
 }
 

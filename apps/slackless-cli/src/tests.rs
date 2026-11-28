@@ -2265,3 +2265,122 @@ fn json_flag_with_out_file_preserves_requested_markdown_export_format() {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn cmd_error_from_anyhow_preserves_store_error_and_export_validates_args() {
+    use crate::commands::CmdError;
+    use crate::commands::messages::{ExportCmdOpts, cmd_export, search_all_document};
+    use slackless_core::search::UnifiedSearchResults;
+    use slackless_core::store::SearchSort;
+    use std::process::ExitCode;
+
+    // 1. `CmdError::from(anyhow::Error)` preserves inner `CmdError` code instead of rewriting to
+    //    `"command_failed"`.
+    let wrapped: anyhow::Error = CmdError::store("corrupt db", "reading").into();
+    let recovered = CmdError::from(wrapped);
+    assert_eq!(recovered.code, "store_error");
+    assert!(recovered.message.contains("corrupt db"));
+
+    // 2. `ExportArgs` rejects conflicting `<CHANNEL>` with `--transcript` or `--huddle`.
+    assert!(Cli::try_parse_from(["slackless", "export", "#eng", "--transcript", "F1"]).is_err());
+    assert!(Cli::try_parse_from(["slackless", "export", "#eng", "--huddle", "R1"]).is_err());
+
+    // 3. `cmd_export` fails with `invalid_args` (non-zero) even when no workspace is configured.
+    let code = cmd_export(
+        &crate::Ctx::new(true, None),
+        None,
+        ExportCmdOpts {
+            channel: None,
+            thread_ts: None,
+            transcript_file_id: None,
+            huddle_call_id: None,
+            include_threads: false,
+            include_deleted: false,
+            format: ExportFormat::Md,
+            limit: 50,
+            out: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, ExitCode::FAILURE);
+
+    // 4. `search_all_document` reflects `all_workspaces: false` for single-workspace semantic/hybrid.
+    let empty_results = UnifiedSearchResults {
+        hits: Vec::new(),
+        workspaces_searched: vec![(
+            slackless_core::types::TeamId::from("T1"),
+            Some("Acme".into()),
+        )],
+    };
+    let (single_json, _) = search_all_document(
+        "deploy",
+        false,
+        Some(("hybrid", "model-x")),
+        SearchSort::Relevant,
+        &empty_results,
+    );
+    assert_eq!(single_json["all_workspaces"], false);
+    assert_eq!(single_json["mode"], "hybrid");
+}
+
+#[tokio::test]
+async fn live_thread_read_deduplicates_repeated_root_across_pages_without_dropping_replies() {
+    use crate::commands::messages::live_thread_read;
+    use slackless_core::api::SlackApi;
+    use slackless_core::types::{TeamId, Ts};
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    // Page 2 (mounted first with higher specificity): Slack repeats root + reply 2.
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.replies"))
+        .and(body_string_contains("cursor=page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                { "ts": "1700000001.000000", "thread_ts": "1700000001.000000", "text": "root" },
+                { "ts": "1700000003.000000", "thread_ts": "1700000001.000000", "text": "reply-2" }
+            ],
+            "response_metadata": { "next_cursor": "" }
+        })))
+        .mount(&server)
+        .await;
+    // Page 1: root + reply 1, with next_cursor.
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                { "ts": "1700000001.000000", "thread_ts": "1700000001.000000", "text": "root" },
+                { "ts": "1700000002.000000", "thread_ts": "1700000001.000000", "text": "reply-1" }
+            ],
+            "response_metadata": { "next_cursor": "page2" }
+        })))
+        .mount(&server)
+        .await;
+
+    let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test").unwrap();
+    let ws = TeamId::from("T1");
+    let mut no_archive = Err("no archive".to_owned());
+    let read = live_thread_read(
+        &api,
+        &ws,
+        &mut no_archive,
+        "C1",
+        &Ts::from("1700000001.000000"),
+        3,
+    )
+    .await
+    .unwrap();
+    let texts: Vec<&str> = read
+        .messages
+        .iter()
+        .map(|m| m.message.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["root", "reply-1", "reply-2"],
+        "repeated thread root on page 2 must be deduplicated without dropping reply-2"
+    );
+}

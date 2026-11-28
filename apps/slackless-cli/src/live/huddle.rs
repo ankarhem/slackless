@@ -349,11 +349,14 @@ pub async fn run_huddle_join(
                         if snap.phase == HuddlePhase::Connected && !sent_connected_actions {
                             sent_connected_actions = true;
                             if let Some(emoji) = &args.react {
-                                handle.send(HuddleControl::SendReaction {
-                                    emoji: emoji.clone(),
-                                    kind: HuddleReactionKind::Standard,
-                                    emoji_url: None,
-                                });
+                                let normalized = emoji.trim().trim_matches(':');
+                                if !normalized.is_empty() {
+                                    handle.send(HuddleControl::SendReaction {
+                                        emoji: normalized.to_owned(),
+                                        kind: HuddleReactionKind::Standard,
+                                        emoji_url: None,
+                                    });
+                                }
                             }
                             if args.camera {
                                 handle.send(HuddleControl::SetCamera {
@@ -438,15 +441,54 @@ pub async fn run_huddle_join(
         }
     }
 
-    // Drain briefly so Chime receives the LEAVE frame before process exit, printing final stats.
+    // Drain briefly so Chime receives the LEAVE frame and any final VAD-flushed local captions
+    // land in SQLite and stdout before process exit.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while let Some(upd) = upd_rx.recv().await {
-            if let HuddleUpdate::State(snap) = upd {
-                let (json, human) = format_huddle_state(&display, &snap, false);
-                output::emit(ctx.json, &json, &human);
-                if snap.phase == HuddlePhase::Idle {
-                    break;
+            match upd {
+                HuddleUpdate::State(snap) => {
+                    let (json, human) = format_huddle_state(&display, &snap, false);
+                    output::emit(ctx.json, &json, &human);
+                    if snap.phase == HuddlePhase::Idle {
+                        break;
+                    }
                 }
+                HuddleUpdate::DataEvent(ev) => {
+                    if let HuddleDataEvent::Caption {
+                        ref user,
+                        ref text,
+                        is_partial,
+                        at_ms,
+                        ref lang,
+                    } = ev
+                        && let Some(trimmed) = deduper.accept(user, text, is_partial, at_ms)
+                        && let Some(archive) = archive.as_mut()
+                    {
+                        let seg_at_ms = resolve_segment_at_ms(at_ms);
+                        let seg = slackless_core::store::NewHuddleTranscriptSegment {
+                            channel: &channel,
+                            call_id: &call_id,
+                            thread_root_ts: thread_root_ts.as_ref(),
+                            speaker_id: Some(user),
+                            lang: lang.as_deref(),
+                            source: provider.source_tag(),
+                            text: &trimmed,
+                            at_ms: seg_at_ms,
+                        };
+                        if let Err(err) = archive
+                            .store_mut()
+                            .insert_huddle_transcript_segment(&session.workspace, &seg)
+                            && !std::mem::replace(&mut transcript_store_failed, true)
+                        {
+                            eprintln!(
+                                "slackless: could not store huddle transcript lines ({err}); later failures are not reported"
+                            );
+                        }
+                    }
+                    let (json, human) = format_huddle_data_event(&display, &ev);
+                    output::emit(ctx.json, &json, &human);
+                }
+                _ => {}
             }
         }
     })
@@ -468,7 +510,12 @@ fn empty_transcripts_json(args: &HuddleTranscriptsArgs) -> serde_json::Value {
 /// `huddle transcripts [channel] [--search QUERY] [--lang sv|en] [--call-id ID] [--format md|json] [--limit N]`:
 /// offline query, full-text FTS5 search, and export over locally archived text-only huddle transcripts.
 pub fn run_huddle_transcripts(ctx: &Ctx, args: HuddleTranscriptsArgs) -> Result<ExitCode> {
+    let want_json = ctx.json || matches!(args.format, Some(ExportFormat::Json));
     let Some(workspace) = ctx.workspace().cloned() else {
+        if want_json {
+            output::emit_json(&empty_transcripts_json(&args));
+            return Ok(ExitCode::SUCCESS);
+        }
         return Ok(output::empty_local(
             ctx,
             empty_transcripts_json(&args),
@@ -478,7 +525,7 @@ pub fn run_huddle_transcripts(ctx: &Ctx, args: HuddleTranscriptsArgs) -> Result<
     let archive = match Archive::open(&workspace) {
         Ok(Some(archive)) => archive,
         Ok(None) => {
-            if ctx.json {
+            if want_json {
                 output::emit_json(&empty_transcripts_json(&args));
             } else {
                 output::archive_hint(&workspace);
