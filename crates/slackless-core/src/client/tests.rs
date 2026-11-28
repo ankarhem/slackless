@@ -119,6 +119,10 @@ struct FakeState {
     user_info_calls: Vec<UserId>,
     /// `users.info` answers' organizations by user; others answer without one.
     user_teams: HashMap<UserId, TeamId>,
+    /// `users.info` answers' `profile.team` overrides (for testing `effective_team_id`).
+    user_profile_teams: HashMap<UserId, TeamId>,
+    fail_files_favorites: bool,
+    fail_gifs: bool,
     leave_calls: Vec<ChannelId>,
     /// `conversations.setTopic` asks: (channel, topic).
     topic_calls: Vec<(ChannelId, String)>,
@@ -1415,9 +1419,14 @@ impl crate::backend::UsersBackend for FakeBackend {
     async fn user_info(&self, user: UserId) -> api::Result<User> {
         let mut state = self.state.lock().unwrap();
         state.user_info_calls.push(user.clone());
+        let profile_team = state.user_profile_teams.get(&user).cloned();
         Ok(User {
             name: format!("ext-{}", user.as_str()),
             team_id: state.user_teams.get(&user).cloned(),
+            profile: slackless_types::Profile {
+                team: profile_team,
+                ..Default::default()
+            },
             id: user,
             ..Default::default()
         })
@@ -1643,6 +1652,9 @@ impl crate::backend::FilesBackend for FakeBackend {
         if state.auth_expired_collab {
             return Err(ApiError::AuthExpired("token_revoked".into()));
         }
+        if state.fail_files_favorites {
+            return Err(ApiError::Slack("internal_error".into()));
+        }
         Ok(state.files_favorites.clone())
     }
 
@@ -1728,7 +1740,11 @@ impl crate::backend::CollabBackend for FakeBackend {
     }
 
     async fn gif_search(&self, query: String, _limit: u32) -> api::Result<Vec<api::GifItem>> {
-        self.state.lock().unwrap().gif_search_calls.push(query);
+        let mut state = self.state.lock().unwrap();
+        state.gif_search_calls.push(query);
+        if state.fail_gifs {
+            return Err(ApiError::Slack("gif_backend_down".into()));
+        }
         Ok(vec![api::GifItem {
             id: "g2".into(),
             title: "cats".into(),
@@ -9448,5 +9464,221 @@ async fn create_channel_with_purpose_merges_fields_and_update_profile_syncs_real
         Some("Alice Updated"),
         "top-level user.real_name must stay in sync with profile.real_name"
     );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnect_flushes_both_persisted_sqlite_and_in_memory_offline_mutations() {
+    let fake = FakeBackend::default();
+    fake.state.lock().unwrap().mark_read_ok = true;
+    let (store, events, _rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+
+    // Pre-seed a stranded persisted offline mutation in SQLite (e.g. from a prior failed flush).
+    let older = super::QueuedMutation::MarkRead {
+        channel: c1(),
+        ts: Ts::from("1700000100.000100"),
+    };
+    store
+        .lock()
+        .unwrap()
+        .enqueue_offline(&ws, &serde_json::to_string(&older).unwrap())
+        .unwrap();
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Go offline and queue a second mutation in-memory + SQLite.
+    core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+        reason: "net".into(),
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ChannelId::from("C2"),
+        ts: Ts::from("1700000200.000100"),
+    }))
+    .await;
+
+    // Reconnect: BOTH the pre-existing SQLite row AND the newly queued row must flush FIFO.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("both persisted and in-memory offline marks flushed", || {
+        fake.state.lock().unwrap().mark_calls.len() == 2
+            && store.lock().unwrap().list_offline(&ws).unwrap().is_empty()
+    })
+    .await;
+    let calls = fake.state.lock().unwrap().mark_calls.clone();
+    assert_eq!(calls[0], (c1(), Ts::from("1700000100.000100")));
+    assert_eq!(
+        calls[1],
+        (ChannelId::from("C2"), Ts::from("1700000200.000100"))
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn hydrate_persists_membership_channels_missing_from_boot_and_skips_preview_for_unread_dm() {
+    let fake = FakeBackend::default();
+    let dm_id = ChannelId::from("D_UNREAD");
+    let boot_omitted = ChannelId::from("C_ONLY_MEMBERSHIPS");
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.dms = vec![Conversation {
+            id: dm_id.clone(),
+            is_im: true,
+            is_open: true,
+            user: Some(UserId::from("U_PEER")),
+            ..Default::default()
+        }];
+        st.memberships = vec![boot_omitted.clone()];
+        st.counts = ClientCounts {
+            ims: vec![api::ConversationCounts {
+                id: dm_id.clone(),
+                has_unreads: true,
+                mention_count: 1,
+                latest: Some(Ts::from("1700000500.000100")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        st.recent_by_channel.insert(
+            dm_id.clone(),
+            vec![
+                Message {
+                    ts: Ts::from("1700000400.000100"),
+                    text: "older unread".into(),
+                    ..Default::default()
+                },
+                Message {
+                    ts: Ts::from("1700000500.000100"),
+                    text: "latest unread".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+    }
+    let (store, events, _rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.spawn_hydrate();
+    wait_until("unread DM prefetched and membership channel stored", || {
+        let s = store.lock().unwrap();
+        let has_ch = s
+            .conversation(&ws, &boot_omitted)
+            .unwrap()
+            .is_some_and(|c| c.is_member);
+        let dm_msgs = s.channel_history(&ws, &dm_id, None, 10).unwrap().len();
+        has_ch && dm_msgs == 2
+    })
+    .await;
+    assert!(
+        !fake.state.lock().unwrap().latest_calls.contains(&dm_id),
+        "unread DM queued for full recent_history prefetch must not also race with latest_message preview"
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn collab_error_resilience_and_profile_team_resolution() {
+    let fake = FakeBackend::default();
+    let ext_user = UserId::from("U_EXT_PROF");
+    let ext_team = TeamId::from("T_EXT_PROF");
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.fail_gifs = true;
+        st.fail_info = true;
+        st.fail_files_favorites = true;
+        st.user_profile_teams
+            .insert(ext_user.clone(), ext_team.clone());
+        st.teams.insert(
+            ext_team.clone(),
+            Team {
+                id: ext_team.clone(),
+                name: "Profile Org".into(),
+                domain: "profile-org".into(),
+                ..Default::default()
+            },
+        );
+    }
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. `search_gifs` error still emits empty `GifResults` before reporting error so UI stops loading.
+    core.handle(Command::Collab(CollabCommand::SearchGifs {
+        query: "cats".into(),
+    }))
+    .await;
+    let mut saw_empty_gifs = false;
+    let mut saw_error = false;
+    for _ in 0..4 {
+        match next(&mut rx).await {
+            Event::GifResults { query, gifs } if query == "cats" && gifs.is_empty() => {
+                saw_empty_gifs = true;
+            }
+            Event::Error(msg) if msg.contains("gif.search") => saw_error = true,
+            _ => {}
+        }
+        if saw_empty_gifs && saw_error {
+            break;
+        }
+    }
+    assert!(saw_empty_gifs && saw_error);
+
+    // 2. `create_channel_canvas` emits `ChannelCanvasCreated` even when follow-up `conversation_info` fails.
+    core.handle(Command::Collab(CollabCommand::CreateChannelCanvas(c1())))
+        .await;
+    loop {
+        if matches!(next(&mut rx).await, Event::ChannelCanvasCreated { channel, .. } if channel == c1())
+        {
+            break;
+        }
+    }
+
+    // 3. `LoadFilesExtras` partial failure emits Error instead of empty `FilesExtrasLoaded`.
+    core.handle(Command::Collab(CollabCommand::LoadFilesExtras))
+        .await;
+    let ev = next(&mut rx).await;
+    assert!(
+        matches!(ev, Event::Error(_)),
+        "partial files extras failure must report Error instead of wiping UI with empty vecs, got {ev:?}"
+    );
+
+    // 4. `resolve_users` resolves external team from `profile.team` via `effective_team_id()`.
+    core.handle(Command::Workspace(WorkspaceCommand::ResolveUsers(vec![
+        ext_user.clone(),
+    ])))
+    .await;
+    wait_until("profile.team resolved via team.info", || {
+        fake.state
+            .lock()
+            .unwrap()
+            .team_info_calls
+            .contains(&ext_team)
+    })
+    .await;
     core.shutdown().await;
 }

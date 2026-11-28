@@ -39,49 +39,47 @@ impl<B: Backend> Core<B> {
                                 prefetch_targets(ctx, targets, true).await
                             });
                         }
-                        let mut drained_ids: HashSet<i64> = HashSet::new();
-                        if !self.offline_queue.is_empty() {
-                            let queued: Vec<(i64, QueuedMutation)> =
-                                self.offline_queue.drain(..).collect();
-                            drained_ids.extend(queued.iter().map(|(id, _)| *id));
+                        let in_mem: Vec<(i64, QueuedMutation)> =
+                            self.offline_queue.drain(..).collect();
+                        let drained_ids: HashSet<i64> = in_mem.iter().map(|(id, _)| *id).collect();
+                        if !in_mem.is_empty() {
                             self.events.emit(Event::OfflineQueueChanged(0));
-                            self.flush_queued_mutations_sequentially(queued);
-                        } else {
-                            // Recover any persisted `offline_queue` rows left behind by an earlier
-                            // failed/AuthExpired flush without yielding before `Event::Connection`.
-                            let ctx = self.ctx();
-                            let stealth_mode = Arc::clone(&self.stealth_mode);
-                            let tasks = self.tasks.clone();
-                            self.tasks.spawn(async move {
-                                let ws = ctx.workspace.clone();
-                                let Ok(rows) =
-                                    with_store(&ctx.store, move |s| s.list_offline(&ws)).await
-                                else {
-                                    return;
-                                };
-                                let queued: Vec<(i64, QueuedMutation)> = rows
-                                    .into_iter()
-                                    .filter(|(id, _)| !drained_ids.contains(id))
-                                    .filter_map(|(id, payload)| {
-                                        serde_json::from_str::<QueuedMutation>(&payload)
-                                            .ok()
-                                            .map(|m| (id, m))
-                                    })
-                                    .collect();
-                                if !queued.is_empty() {
-                                    ctx.events.emit(Event::OfflineQueueChanged(0));
-                                    tasks.spawn(async move {
-                                        Self::run_queued_mutations_batch(
-                                            ctx,
-                                            stealth_mode,
-                                            queued,
-                                            false,
-                                        )
-                                        .await;
-                                    });
-                                }
-                            });
                         }
+                        // Recover any persisted `offline_queue` rows left behind by an earlier
+                        // failed/AuthExpired flush and merge them ahead of newly drained rows so
+                        // older SQLite rows are never stranded behind new offline mutations.
+                        let ctx = self.ctx();
+                        let stealth_mode = Arc::clone(&self.stealth_mode);
+                        let emitted_zero = !in_mem.is_empty();
+                        self.tasks.spawn(async move {
+                            let ws = ctx.workspace.clone();
+                            let mut combined: Vec<(i64, QueuedMutation)> =
+                                match with_store(&ctx.store, move |s| s.list_offline(&ws)).await {
+                                    Ok(rows) => rows
+                                        .into_iter()
+                                        .filter(|(id, _)| !drained_ids.contains(id))
+                                        .filter_map(|(id, payload)| {
+                                            serde_json::from_str::<QueuedMutation>(&payload)
+                                                .ok()
+                                                .map(|m| (id, m))
+                                        })
+                                        .collect(),
+                                    Err(_) => Vec::new(),
+                                };
+                            combined.extend(in_mem);
+                            if !combined.is_empty() {
+                                if !emitted_zero {
+                                    ctx.events.emit(Event::OfflineQueueChanged(0));
+                                }
+                                Self::run_queued_mutations_batch(
+                                    ctx,
+                                    stealth_mode,
+                                    combined,
+                                    false,
+                                )
+                                .await;
+                            }
+                        });
                         self.outbox_retry.reset();
                         self.flush_outbox();
                     }
@@ -348,45 +346,54 @@ impl<B: Backend> Core<B> {
                 }
             }
             let is_shared_channel = fresh.is_external_connect() || fresh.is_org_shared;
-            if let Ok(listed) = ctx.backend.conversation_members(channel.clone()).await {
-                let ws2 = ctx.workspace.clone();
-                let (counts, teams, listed) = with_store(&ctx.store, move |s| {
-                    let counts = s.member_counts(&ws2, &listed)?;
-                    let teams = if is_shared_channel {
-                        s.member_team_ids(&ws2, &listed)?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((counts, teams, listed))
-                })
-                .await?;
-                fresh.num_members = Some(counts.humans);
-                num_apps = Some(counts.apps);
-                for team in teams {
-                    if team != ctx.workspace && !external_teams.contains(&team) {
-                        external_teams.push(team);
+            match ctx.backend.conversation_members(channel.clone()).await {
+                Ok(listed) => {
+                    let ws2 = ctx.workspace.clone();
+                    let (counts, teams, listed) = with_store(&ctx.store, move |s| {
+                        let counts = s.member_counts(&ws2, &listed)?;
+                        let teams = if is_shared_channel {
+                            s.member_team_ids(&ws2, &listed)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((counts, teams, listed))
+                    })
+                    .await?;
+                    fresh.num_members = Some(counts.humans);
+                    num_apps = Some(counts.apps);
+                    for team in teams {
+                        if team != ctx.workspace && !external_teams.contains(&team) {
+                            external_teams.push(team);
+                        }
                     }
+                    members = listed;
                 }
-                members = listed;
+                Err(e) if e.is_auth_expired() => return Err(e.into()),
+                Err(e) => tracing::debug!(%channel, %e, "conversation_members failed"),
             }
             // Enrich connected organization records via `conversations.teamConnections` when
             // available; non-fatal if Slack restricts or omits it on the current workspace.
             let mut resolved_conn_teams = Vec::new();
-            if fresh.is_external_connect()
-                && let Ok(conns) = ctx.backend.team_connections(channel.clone()).await
-            {
-                for team in conns
-                    .connections
-                    .into_iter()
-                    .chain(conns.pending_connections)
-                {
-                    if !team.id.as_str().is_empty() {
-                        external_teams.retain(|id| id != &team.id);
-                        resolved_conn_teams.push(team);
+            if fresh.is_external_connect() {
+                match ctx.backend.team_connections(channel.clone()).await {
+                    Ok(conns) => {
+                        for team in conns
+                            .connections
+                            .into_iter()
+                            .chain(conns.pending_connections)
+                        {
+                            if !team.id.as_str().is_empty() {
+                                external_teams.retain(|id| id != &team.id);
+                                resolved_conn_teams.push(team);
+                            }
+                        }
                     }
+                    Err(e) if e.is_auth_expired() => return Err(e.into()),
+                    Err(e) => tracing::debug!(%channel, %e, "team_connections failed"),
                 }
             }
             let num_members = fresh.num_members;
+            let resolved_any_conn_team = !resolved_conn_teams.is_empty();
             let ws2 = ctx.workspace.clone();
             with_store(&ctx.store, move |s| {
                 s.merge_conversation(&ws2, &fresh)?;
@@ -404,6 +411,8 @@ impl<B: Backend> Core<B> {
             });
             if !external_teams.is_empty() {
                 resolve_teams(ctx, teams_asked, external_teams).await;
+            } else if resolved_any_conn_team {
+                ctx.events.emit(Event::SidebarChanged);
             }
             Ok(())
         });
@@ -500,7 +509,7 @@ impl<B: Backend> Core<B> {
             let ids = users.iter().map(|user| user.id.clone()).collect();
             let teams: Vec<TeamId> = users
                 .iter()
-                .filter_map(|user| user.team_id.clone())
+                .filter_map(|user| user.effective_team_id().cloned())
                 .filter(|team| *team != ctx.workspace)
                 .collect();
             let ws2 = ctx.workspace.clone();
@@ -580,7 +589,16 @@ impl<B: Backend> Core<B> {
                     ctx.events.emit(Event::Error(format!("presence_sub: {e}")));
                 }
             }
-            let presence = ctx.backend.user_presence(peer.clone()).await?;
+            let presence = match ctx.backend.user_presence(peer.clone()).await {
+                Ok(presence) => presence,
+                Err(e) => {
+                    watched
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .retain(|u| u != &peer);
+                    return Err(e.into());
+                }
+            };
             ctx.events.emit(Event::Presence {
                 users: vec![peer],
                 presence: presence.presence,

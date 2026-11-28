@@ -83,13 +83,25 @@ impl<B: Backend> Core<B> {
         };
         self.spawn(method, async move {
             let trimmed = query.trim().to_owned();
-            let gifs = if trimmed.is_empty() {
-                ctx.backend.gif_featured(24).await?
+            let res = if trimmed.is_empty() {
+                ctx.backend.gif_featured(24).await
             } else {
-                ctx.backend.gif_search(trimmed, 24).await?
+                ctx.backend.gif_search(trimmed, 24).await
             };
-            ctx.events.emit(Event::GifResults { query, gifs });
-            Ok(())
+            match res {
+                Ok(gifs) => {
+                    ctx.events.emit(Event::GifResults { query, gifs });
+                    Ok(())
+                }
+                Err(e) => {
+                    // Always emit an empty result so the GIF picker clears its loading spinner.
+                    ctx.events.emit(Event::GifResults {
+                        query,
+                        gifs: Vec::new(),
+                    });
+                    Err(e.into())
+                }
+            }
         });
     }
 
@@ -191,11 +203,24 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         self.spawn("conversations.canvases.create", async move {
             let canvas_id = ctx.backend.create_canvas(channel.clone()).await?;
-            // Refresh the stored conversation so `properties.canvas` lands.
-            let fresh = ctx.backend.conversation_info(channel.clone()).await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &fresh)).await?;
-            ctx.events.emit(Event::Conversations(vec![channel.clone()]));
+            // Refresh the stored conversation so `properties.canvas` lands; if the follow-up
+            // refresh fails transiently, still announce `ChannelCanvasCreated` since Slack has
+            // already created the canvas.
+            match ctx.backend.conversation_info(channel.clone()).await {
+                Ok(fresh) => {
+                    let ws = ctx.workspace.clone();
+                    with_store(&ctx.store, move |s| s.merge_conversation(&ws, &fresh)).await?;
+                    ctx.events.emit(Event::Conversations(vec![channel.clone()]));
+                }
+                Err(e) if e.is_auth_expired() => {
+                    ctx.events
+                        .emit(Event::ChannelCanvasCreated { channel, canvas_id });
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    tracing::warn!(%channel, %canvas_id, %e, "post-create conversation_info failed");
+                }
+            }
             ctx.events
                 .emit(Event::ChannelCanvasCreated { channel, canvas_id });
             Ok(())
@@ -921,7 +946,8 @@ async fn reload_files_extras<B: Backend>(backend: &B, events: &Emitter) -> Resul
         backend.files_collections_list(),
         backend.files_recently_deleted(),
     );
-    for err in [
+    let mut first_err: Option<ApiError> = None;
+    for res in [
         favorites.as_ref().err(),
         collections.as_ref().err(),
         deleted.as_ref().err(),
@@ -929,9 +955,15 @@ async fn reload_files_extras<B: Backend>(backend: &B, events: &Emitter) -> Resul
     .into_iter()
     .flatten()
     {
-        if let ApiError::AuthExpired(code) = err {
+        if let ApiError::AuthExpired(code) = res {
             return Err(ApiError::AuthExpired(code.clone()).into());
         }
+        if first_err.is_none() {
+            first_err = Some(ApiError::Slack(res.to_string()));
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err.into());
     }
     events.emit(Event::FilesExtrasLoaded {
         favorites: favorites.unwrap_or_default(),

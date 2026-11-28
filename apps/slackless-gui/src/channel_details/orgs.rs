@@ -287,7 +287,7 @@ pub(crate) fn orgs<'a>(
     for member in members.iter().filter(|member| is_listed(member, &profiles)) {
         let team = profiles
             .get(member)
-            .and_then(|user| user.team_id.as_ref())
+            .and_then(|user| user.effective_team_id())
             .unwrap_or(own);
         match counts.iter_mut().find(|(id, _)| *id == team) {
             Some(entry) => entry.1 += 1,

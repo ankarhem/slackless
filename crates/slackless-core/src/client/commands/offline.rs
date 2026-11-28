@@ -807,15 +807,6 @@ impl<B: Backend> Core<B> {
         self.events.emit(Event::OfflineQueueChanged(remaining));
     }
 
-    /// Execute a batch of persisted offline mutations strictly sequentially (FIFO), deleting each
-    /// SQLite row on success or emitting [`Event::OfflineMutationFailed`] on failure.
-    pub(in crate::client) fn flush_queued_mutations_sequentially(
-        &self,
-        queued: Vec<(i64, QueuedMutation)>,
-    ) {
-        self.spawn_queued_mutations_batch(queued, false);
-    }
-
     fn spawn_queued_mutations_batch(
         &self,
         queued: Vec<(i64, QueuedMutation)>,

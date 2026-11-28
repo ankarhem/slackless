@@ -254,6 +254,9 @@ impl ChannelDetails {
 
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
+        self.local_name = None;
+        self.local_topic = None;
+        self.local_purpose = None;
         self.rebuild();
         cx.notify();
     }
@@ -322,13 +325,17 @@ impl ChannelDetails {
         self.rows = rows;
         let shared = fixtures
             .conversation(&self.channel)
-            .is_some_and(|c| c.is_ext_shared || c.is_shared);
+            .is_some_and(|c| c.is_external_connect() || c.is_shared || c.is_org_shared);
         self.orgs = if shared {
             orgs(&own, &self.members, fixtures.people(), &fixtures.teams)
         } else {
             Vec::new()
         };
-        self.filter_choices = Arc::new(filter_choices(&fixtures, &self.rows));
+        let choices = filter_choices(&fixtures, &self.rows);
+        if !choices.iter().any(|c| c.filter == self.member_filter) {
+            self.member_filter = MemberFilter::All;
+        }
+        self.filter_choices = Arc::new(choices);
     }
 
     /// What the Members tab says instead of rows: the load in flight, its failure, a channel

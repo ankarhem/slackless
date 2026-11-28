@@ -184,22 +184,23 @@ pub(crate) fn derive_user_profile(
     let name = user
         .map(|user| fixtures.name_of(user).to_owned())
         .unwrap_or_else(|| user_id.as_str().to_owned());
-    let pronouns = loaded_pronouns
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            user.and_then(|u| u.profile.pronouns.as_deref())
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            fixtures
-                .profile_extras
-                .get(user_id)
-                .and_then(|extras| extras.pronouns.clone())
-        });
+    let pronouns = match loaded_pronouns {
+        Some(p) => {
+            let trimmed = p.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => user
+            .and_then(|u| u.profile.pronouns.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                fixtures
+                    .profile_extras
+                    .get(user_id)
+                    .and_then(|extras| extras.pronouns.clone())
+            }),
+    };
     let title = user
         .and_then(|user| user.profile.title.clone())
         .filter(|title| !title.is_empty());
@@ -209,29 +210,34 @@ pub(crate) fn derive_user_profile(
         matches!(fixtures.presence(user_id), Some(Presence::Away) | None)
     };
     let active = user.filter(|user| !user.deleted).map(|_| !away);
+    let now = now_secs();
     let status = if is_self {
-        self_state.status.as_ref().map(|status| DerivedStatus {
-            emoji: status.emoji.trim_matches(':').to_owned(),
-            text: status.text.clone(),
-            source: status.source,
-            expiration: status.expiration,
-        })
+        self_state
+            .status
+            .as_ref()
+            .filter(|status| status.expiration.is_none_or(|end| end == 0 || end > now))
+            .map(|status| DerivedStatus {
+                emoji: status.emoji.trim_matches(':').to_owned(),
+                text: status.text.clone(),
+                source: status.source,
+                expiration: status.expiration.filter(|&ts| ts > 0),
+            })
     } else {
         user.and_then(|user| {
             let profile = &user.profile;
             let unexpired = profile
                 .status_expiration
-                .is_none_or(|end| end == 0 || end > now_secs());
-            let text = profile.status_text.clone().filter(|text| !text.is_empty());
-            if let Some(text) = text {
-                let emoji = profile
-                    .status_emoji
-                    .clone()
-                    .unwrap_or_default()
-                    .trim_matches(':')
-                    .to_owned();
+                .is_none_or(|end| end == 0 || end > now);
+            let text = profile.status_text.clone().unwrap_or_default();
+            let emoji = profile
+                .status_emoji
+                .clone()
+                .unwrap_or_default()
+                .trim_matches(':')
+                .to_owned();
+            if unexpired && (!text.is_empty() || !emoji.is_empty()) {
                 let source = crate::status::infer_profile_status_source(profile, &emoji, &text);
-                unexpired.then(|| DerivedStatus {
+                Some(DerivedStatus {
                     emoji,
                     text,
                     source,
@@ -239,7 +245,7 @@ pub(crate) fn derive_user_profile(
                 })
             } else if profile.huddle_state.as_deref() == Some("in_a_huddle") {
                 let exp = profile.huddle_state_expiration_ts.filter(|&ts| ts > 0);
-                exp.is_none_or(|ts| ts > now_secs()).then(|| DerivedStatus {
+                exp.is_none_or(|ts| ts > now).then(|| DerivedStatus {
                     emoji: "headphones".to_owned(),
                     text: "In a huddle".to_owned(),
                     source: crate::status::StatusSource::Huddle,
@@ -429,7 +435,7 @@ impl Render for ProfilePanel {
             &self.fixtures,
             &self.self_state,
             &user.id,
-            loaded.and_then(|p| p.pronouns.as_deref()),
+            loaded.map(|p| p.pronouns.as_deref().unwrap_or("")),
         );
         let is_self = derived.is_self;
         let is_bot = derived.is_bot;
@@ -448,8 +454,8 @@ impl Render for ProfilePanel {
             })
             .unwrap_or_default();
         let custom_fields: Vec<(String, String)> = match loaded {
-            Some(p) if !p.fields.is_empty() => p.fields.clone(),
-            _ => extras.map(|e| e.fields.clone()).unwrap_or_default(),
+            Some(p) => p.fields.clone(),
+            None => extras.map(|e| e.fields.clone()).unwrap_or_default(),
         };
         // The name messages show the person by (full or display name, per the workspace).
         let name = derived.name;
@@ -845,5 +851,100 @@ impl Render for ProfilePanel {
             .bg(background)
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use slackless_core::types::{Profile, User};
+
+    use super::*;
+
+    #[test]
+    fn derive_user_profile_handles_expired_status_huddle_fallback_emoji_only_and_cleared_pronouns()
+    {
+        let mut fixtures = crate::fixtures::load();
+        let me = fixtures.self_user.clone();
+        let peer = UserId::from("U_PEER");
+        let emoji_peer = UserId::from("U_EMOJI");
+        let gone = UserId::from("U_GONE");
+        let future = now_secs() + 3_600;
+        let past = now_secs() - 60;
+
+        fixtures.users_mut().extend([
+            User {
+                id: peer.clone(),
+                name: "peer".into(),
+                real_name: Some("Peer Example".into()),
+                profile: Profile {
+                    pronouns: Some("they/them".into()),
+                    status_text: Some("Old meeting".into()),
+                    status_emoji: Some(":calendar:".into()),
+                    status_expiration: Some(past),
+                    huddle_state: Some("in_a_huddle".into()),
+                    huddle_state_expiration_ts: Some(future),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: emoji_peer.clone(),
+                name: "emo".into(),
+                profile: Profile {
+                    status_text: Some(String::new()),
+                    status_emoji: Some(":palm_tree:".into()),
+                    status_expiration: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: gone.clone(),
+                name: "gone".into(),
+                deleted: true,
+                ..Default::default()
+            },
+        ]);
+
+        // 1. Expired custom status must fall through to active huddle status.
+        let self_state = SelfState {
+            status: Some(crate::status::UserStatus {
+                emoji: ":coffee:".into(),
+                text: "Expired break".into(),
+                clear_after: 0,
+                pause: false,
+                expiration: Some(past),
+                source: crate::status::StatusSource::Manual,
+            }),
+            ..Default::default()
+        };
+        let d_peer = derive_user_profile(&fixtures, &self_state, &peer, None);
+        let st = d_peer
+            .status
+            .expect("expired custom status must fall back to active huddle");
+        assert_eq!(st.emoji, "headphones");
+        assert_eq!(st.text, "In a huddle");
+        assert_eq!(d_peer.pronouns.as_deref(), Some("they/them"));
+
+        // 2. Explicit empty loaded_pronouns (`Some("")`) must NOT resurrect stale fixture pronouns.
+        let d_cleared = derive_user_profile(&fixtures, &self_state, &peer, Some(""));
+        assert_eq!(d_cleared.pronouns, None);
+
+        // 3. Emoji-only status is preserved when unexpired.
+        let d_emoji = derive_user_profile(&fixtures, &self_state, &emoji_peer, None);
+        let st_emoji = d_emoji.status.expect("emoji-only status must be kept");
+        assert_eq!(st_emoji.emoji, "palm_tree");
+        assert_eq!(st_emoji.text, "");
+
+        // 4. Expired self status is omitted.
+        let d_self = derive_user_profile(&fixtures, &self_state, &me, None);
+        assert!(d_self.is_self);
+        assert!(d_self.status.is_none());
+        assert!(!d_self.can_message);
+
+        // 5. Deactivated user cannot be messaged and has `active == None`.
+        let d_gone = derive_user_profile(&fixtures, &self_state, &gone, None);
+        assert_eq!(d_gone.active, None);
+        assert!(!d_gone.can_message);
     }
 }

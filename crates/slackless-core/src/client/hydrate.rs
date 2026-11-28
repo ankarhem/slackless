@@ -177,9 +177,20 @@ async fn run_hydrate<B: Backend>(
     match members_res {
         Ok(members) => {
             let ws = ctx.workspace.clone();
-            let ids = members.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-            let flipped =
-                with_store(&ctx.store, move |s| s.set_channel_memberships(&ws, &ids)).await;
+            let flipped = with_store(&ctx.store, move |s| {
+                // Ensure any joined channel returned by `users.conversations` that `client.userBoot`
+                // omitted (or when `user_boot` failed) is inserted before updating memberships.
+                let mut ids = Vec::with_capacity(members.len());
+                for mut conv in members {
+                    ids.push(conv.id.clone());
+                    if s.conversation(&ws, &conv.id)?.is_none() {
+                        conv.is_member = true;
+                        s.upsert_conversation(&ws, &conv)?;
+                    }
+                }
+                s.set_channel_memberships(&ws, &ids)
+            })
+            .await;
             match flipped {
                 Ok(flipped) if !flipped.is_empty() => {
                     ctx.events.emit(Event::Conversations(flipped));
@@ -207,9 +218,18 @@ async fn run_hydrate<B: Backend>(
         }
         Err(e) => ctx.events.report("users.list", e.into()),
     }
+    let mut prefetched_channels: HashSet<ChannelId> = HashSet::new();
     match counts_res {
         Ok(counts) => {
-            spawn_prefetch_unreads(&tasks, ctx.clone(), &counts);
+            let targets = select_prefetch_targets(&counts);
+            prefetched_channels.extend(targets.iter().map(|(id, _)| id.clone()));
+            if !targets.is_empty() {
+                let events = ctx.events.clone();
+                let ctx_pre = ctx.clone();
+                spawn_tracked(&tasks, &events, "unread prefetch", async move {
+                    prefetch_targets(ctx_pre, targets, false).await
+                });
+            }
             ctx.events.emit(Event::Counts(Box::new(counts)));
         }
         Err(e) => ctx.events.report("client.counts", e.into()),
@@ -265,7 +285,7 @@ async fn run_hydrate<B: Backend>(
             resolve_teams(ctx_teams, teams_asked, boot_external_teams).await;
         });
     }
-    spawn_fetch_dm_previews(&tasks, ctx.clone());
+    spawn_fetch_dm_previews(&tasks, ctx.clone(), prefetched_channels);
     // The Activity badges need the feed's unread state; last, so the boot's own events
     // keep their order. The boot fetch skips the `messages.list` hydration (the view
     // asks for it with bodies when it opens).
@@ -328,22 +348,11 @@ fn spawn_fetch_activity<B: Backend>(
     });
 }
 
-fn spawn_prefetch_unreads<B: Backend>(
+fn spawn_fetch_dm_previews<B: Backend>(
     tasks: &TaskTracker,
     ctx: TaskCtx<B>,
-    counts: &crate::api::ClientCounts,
+    skip_channels: HashSet<ChannelId>,
 ) {
-    let targets = select_prefetch_targets(counts);
-    if targets.is_empty() {
-        return;
-    }
-    let events = ctx.events.clone();
-    spawn_tracked(tasks, &events, "unread prefetch", async move {
-        prefetch_targets(ctx, targets, false).await
-    });
-}
-
-fn spawn_fetch_dm_previews<B: Backend>(tasks: &TaskTracker, ctx: TaskCtx<B>) {
     let events = ctx.events.clone();
     spawn_tracked(tasks, &events, "dm previews", async move {
         let ws2 = ctx.workspace.clone();
@@ -351,7 +360,9 @@ fn spawn_fetch_dm_previews<B: Backend>(tasks: &TaskTracker, ctx: TaskCtx<B>) {
         let dms: Vec<ChannelId> = conversations
             .iter()
             .filter(|c| {
-                matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim) && c.is_open
+                matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim)
+                    && c.is_open
+                    && !skip_channels.contains(&c.id)
             })
             .map(|c| c.id.clone())
             .collect();

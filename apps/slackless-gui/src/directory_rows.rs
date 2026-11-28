@@ -244,6 +244,7 @@ pub(super) fn usergroups(
     fixtures: &Fixtures,
     disabled_overrides: &HashMap<UsergroupId, Usergroup>,
     edit_overrides: &HashMap<UsergroupId, UsergroupLocalEdit>,
+    enabled_overrides: &HashSet<UsergroupId>,
     needle: &str,
     include_disabled: bool,
 ) -> (Vec<Usergroup>, usize) {
@@ -258,7 +259,9 @@ pub(super) fn usergroups(
     for raw in &fixtures.usergroups {
         seen.insert(raw.id.clone());
         let mut group = raw.clone();
-        if disabled_overrides.contains_key(&group.id) && group.date_delete == 0 {
+        if enabled_overrides.contains(&group.id) {
+            group.date_delete = 0;
+        } else if disabled_overrides.contains_key(&group.id) && group.date_delete == 0 {
             group.date_delete = 1;
         }
         if let Some(edit) = edit_overrides.get(&group.id) {
@@ -721,10 +724,17 @@ mod tests {
 
         let empty_disabled = HashMap::new();
         let empty_edits = HashMap::new();
+        let empty_enabled = HashSet::new();
 
         // Active-only by default, but still reports total disabled count.
-        let (active_only, disabled_count) =
-            usergroups(&fx, &empty_disabled, &empty_edits, "", false);
+        let (active_only, disabled_count) = usergroups(
+            &fx,
+            &empty_disabled,
+            &empty_edits,
+            &empty_enabled,
+            "",
+            false,
+        );
         assert_eq!(disabled_count, 1);
         assert_eq!(
             active_only
@@ -736,7 +746,7 @@ mod tests {
 
         // Including disabled places active groups first, then disabled groups by handle.
         let (with_disabled, disabled_count) =
-            usergroups(&fx, &empty_disabled, &empty_edits, "", true);
+            usergroups(&fx, &empty_disabled, &empty_edits, &empty_enabled, "", true);
         assert_eq!(disabled_count, 1);
         assert_eq!(
             with_disabled
@@ -752,7 +762,14 @@ mod tests {
             UsergroupId::from("S3"),
             sample_group("S3", "Design", "design", 1),
         );
-        let (filtered, disabled_count) = usergroups(&fx, &local_disabled, &empty_edits, "", false);
+        let (filtered, disabled_count) = usergroups(
+            &fx,
+            &local_disabled,
+            &empty_edits,
+            &empty_enabled,
+            "",
+            false,
+        );
         assert_eq!(disabled_count, 2);
         assert_eq!(
             filtered
@@ -763,8 +780,14 @@ mod tests {
         );
 
         // Search needle filters both active and disabled groups cleanly.
-        let (searched, disabled_count) =
-            usergroups(&fx, &local_disabled, &empty_edits, "des", true);
+        let (searched, disabled_count) = usergroups(
+            &fx,
+            &local_disabled,
+            &empty_edits,
+            &empty_enabled,
+            "des",
+            true,
+        );
         assert_eq!(disabled_count, 1);
         assert_eq!(searched.len(), 1);
         assert_eq!(searched[0].id, UsergroupId::from("S3"));

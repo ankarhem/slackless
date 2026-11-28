@@ -119,6 +119,8 @@ struct UsergroupLiveState {
     disabled_groups: HashMap<slackless_core::types::TeamId, HashMap<UsergroupId, Usergroup>>,
     /// Optimistic detail edits applied locally before the next `usergroups.list` round-trip.
     edited_groups: HashMap<slackless_core::types::TeamId, HashMap<UsergroupId, UsergroupLocalEdit>>,
+    /// Groups re-enabled locally before the next `usergroups.list` round-trip (overrides fixture `date_delete > 0`).
+    enabled_groups: HashMap<slackless_core::types::TeamId, HashSet<UsergroupId>>,
 }
 
 impl Global for UsergroupLiveState {}
@@ -160,27 +162,32 @@ pub(crate) fn record_usergroup_disabled(
     if group.date_delete == 0 {
         group.date_delete = 1;
     }
-    ensure_live_state(cx)
+    let state = ensure_live_state(cx);
+    if let Some(enabled) = state.enabled_groups.get_mut(&workspace) {
+        enabled.remove(&group.id);
+    }
+    state
         .disabled_groups
         .entry(workspace)
         .or_default()
         .insert(group.id.clone(), group);
 }
 
-/// Clear any local disabled override when a group is re-enabled in `workspace`.
+/// Clear any local disabled override and mark `id` active locally when a group is re-enabled in `workspace`.
 pub(crate) fn record_usergroup_enabled(
     workspace: &slackless_core::types::TeamId,
     id: &UsergroupId,
     cx: &mut App,
 ) {
-    if cx.has_global::<UsergroupLiveState>()
-        && let Some(ws_map) = cx
-            .global_mut::<UsergroupLiveState>()
-            .disabled_groups
-            .get_mut(workspace)
-    {
+    let state = ensure_live_state(cx);
+    if let Some(ws_map) = state.disabled_groups.get_mut(workspace) {
         ws_map.remove(id);
     }
+    state
+        .enabled_groups
+        .entry(workspace.clone())
+        .or_default()
+        .insert(id.clone());
 }
 
 /// Record an optimistic detail edit (`name`, `handle`, `description`) for instant feedback in `workspace`.
@@ -224,11 +231,15 @@ pub(crate) fn reconcile_usergroups_from_server(
         let state = cx.global_mut::<UsergroupLiveState>();
         let mut disabled = state.disabled_groups.get_mut(workspace);
         let mut edited = state.edited_groups.get_mut(workspace);
+        let mut enabled = state.enabled_groups.get_mut(workspace);
         for group in groups {
-            if !group.is_deleted()
-                && let Some(map) = disabled.as_mut()
-            {
-                map.remove(&group.id);
+            if !group.is_deleted() {
+                if let Some(map) = disabled.as_mut() {
+                    map.remove(&group.id);
+                }
+                if let Some(set) = enabled.as_mut() {
+                    set.remove(&group.id);
+                }
             }
             if let Some(map) = edited.as_mut() {
                 map.remove(&group.id);
@@ -240,16 +251,20 @@ pub(crate) fn reconcile_usergroups_from_server(
 /// The active tab's matches, computed when the tab, the query, the "Show disabled" toggle,
 /// the workspace data or the session's user-group overrides change (a counts-only snapshot
 /// shares the data, so it keeps the matches); rows render from it each frame.
+/// The user-group overrides the list was computed with.
+type UsergroupOverrides = (
+    HashMap<UsergroupId, Usergroup>,
+    HashMap<UsergroupId, UsergroupLocalEdit>,
+    HashSet<UsergroupId>,
+);
+
 struct DirectoryMemo {
     tab: DirectoryTab,
     needle: String,
     show_disabled: bool,
     fixtures: Arc<Fixtures>,
     /// The user-group overrides the list was computed with.
-    overrides: Option<(
-        HashMap<UsergroupId, Usergroup>,
-        HashMap<UsergroupId, UsergroupLocalEdit>,
-    )>,
+    overrides: Option<UsergroupOverrides>,
     list: TabList,
     /// Disabled groups the User groups tab's query matched (its summary line).
     disabled_count: usize,
@@ -264,10 +279,7 @@ enum TabList {
 fn live_overrides(
     workspace: &slackless_core::types::TeamId,
     cx: &App,
-) -> Option<(
-    HashMap<UsergroupId, Usergroup>,
-    HashMap<UsergroupId, UsergroupLocalEdit>,
-)> {
+) -> Option<UsergroupOverrides> {
     cx.try_global::<UsergroupLiveState>().map(|s| {
         (
             s.disabled_groups
@@ -275,6 +287,7 @@ fn live_overrides(
                 .cloned()
                 .unwrap_or_default(),
             s.edited_groups.get(workspace).cloned().unwrap_or_default(),
+            s.enabled_groups.get(workspace).cloned().unwrap_or_default(),
         )
     })
 }
@@ -327,7 +340,12 @@ impl DirectoryView {
     }
 
     /// Live refresh: search the directory in `fixtures`, keeping the typed filter.
+    /// Clears session-local `joined` overrides when the snapshot data changes (e.g. workspace
+    /// switch or live membership reload) so leaving a channel never stays stuck as "Joined".
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        if !self.fixtures.shares_data(&fixtures) {
+            self.joined.clear();
+        }
         self.fixtures = fixtures;
         cx.notify();
     }
@@ -346,20 +364,13 @@ impl DirectoryView {
                 && memo.needle == needle
                 && memo.show_disabled == self.show_disabled_groups
                 && memo.fixtures.shares_data(&self.fixtures)
-                && overrides
-                    .as_ref()
-                    .map(|(disabled, edited)| (disabled, edited))
-                    == memo
-                        .overrides
-                        .as_ref()
-                        .map(|(disabled, edited)| (disabled, edited))
+                && overrides == memo.overrides
         });
         if !up_to_date {
-            let (disabled, edited) = overrides
-                .as_ref()
-                .map_or((HashMap::new(), HashMap::new()), |(disabled, edited)| {
-                    (disabled.clone(), edited.clone())
-                });
+            let (disabled, edited, enabled) = overrides.as_ref().map_or(
+                (HashMap::new(), HashMap::new(), HashSet::new()),
+                |(disabled, edited, enabled)| (disabled.clone(), edited.clone(), enabled.clone()),
+            );
             let fixtures = self.fixtures.clone();
             let (list, disabled_count) = match self.tab {
                 DirectoryTab::People => (TabList::People(people(&fixtures, &needle)), 0),
@@ -371,6 +382,7 @@ impl DirectoryView {
                         &fixtures,
                         &disabled,
                         &edited,
+                        &enabled,
                         &needle,
                         self.show_disabled_groups,
                     );
@@ -743,4 +755,122 @@ fn open_new_usergroup_dialog(
                 ),
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use slackless_core::types::{Conversation, Profile, Team, TeamId, User, Usergroup};
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn directory_usergroup_overrides_reenable_fixture_disabled_and_prune_joined_on_refresh(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let ws1 = TeamId::from("T1");
+        let ws2 = TeamId::from("T2");
+        let g_disabled = Usergroup {
+            id: UsergroupId::from("S_DIS"),
+            handle: "legacy".into(),
+            name: "Legacy Team".into(),
+            date_delete: 1_700_000_000,
+            ..Default::default()
+        };
+        let g_active = Usergroup {
+            id: UsergroupId::from("S_ACT"),
+            handle: "infra".into(),
+            name: "Infra".into(),
+            date_delete: 0,
+            ..Default::default()
+        };
+
+        let mut fx = crate::fixtures::load();
+        fx.teams = vec![Team {
+            id: ws1.clone(),
+            name: "One".into(),
+            domain: "one".into(),
+            ..Default::default()
+        }];
+        fx.set_rail_workspaces(fx.teams.clone());
+        fx.usergroups = vec![g_disabled.clone(), g_active.clone()];
+        let c_unjoined = ChannelId::from("C_DIR_ONLY");
+        fx.directory.push(Conversation {
+            id: c_unjoined.clone(),
+            name: Some("dir-only".into()),
+            is_channel: true,
+            is_member: false,
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: UserId::from("U_SEARCH"),
+            name: "sara".into(),
+            real_name: Some("Sara Search".into()),
+            profile: Profile {
+                title: Some("Staff Reliability Engineer".into()),
+                email: Some("sara@acme.test".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // 1. `people()` matches title/email and `filter_channels()` includes directory channels.
+        assert!(people(&fx, "reliability").contains(&UserId::from("U_SEARCH")));
+        assert!(people(&fx, "sara@acme.test").contains(&UserId::from("U_SEARCH")));
+        assert!(
+            filter_channels(&fx, "dir-only")
+                .iter()
+                .any(|c| c.id == c_unjoined)
+        );
+
+        // 2. Re-enabling a fixture-disabled group (`date_delete > 0`) makes it active immediately,
+        //    and disabling in ws2 never leaks into ws1.
+        cx.update(|cx| {
+            record_usergroup_enabled(&ws1, &g_disabled.id, cx);
+            record_usergroup_disabled(ws2.clone(), g_active.clone(), cx);
+            let (disabled, edited, enabled) = live_overrides(&ws1, cx).unwrap();
+            let (groups, disabled_count) = usergroups(&fx, &disabled, &edited, &enabled, "", false);
+            assert_eq!(disabled_count, 0);
+            assert!(
+                groups
+                    .iter()
+                    .any(|g| g.id == g_disabled.id && g.date_delete == 0),
+                "re-enabled fixture-disabled group must immediately become active"
+            );
+            assert!(
+                groups
+                    .iter()
+                    .any(|g| g.id == g_active.id && g.date_delete == 0),
+                "disabling S_ACT in ws2 must not affect ws1"
+            );
+
+            // Reconciling from server clears local enabled/disabled overrides.
+            let mut active_from_server = g_disabled.clone();
+            active_from_server.date_delete = 0;
+            reconcile_usergroups_from_server(&ws1, &[active_from_server], cx);
+            let (_, _, enabled_after) = live_overrides(&ws1, cx).unwrap();
+            assert!(!enabled_after.contains(&g_disabled.id));
+        });
+
+        // 3. `DirectoryView::set_fixtures` clears session-local `joined` when snapshot data changes
+        //    so a channel later left never stays stuck as "Joined".
+        let fx_arc = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = DirectoryView::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().unwrap();
+        view.update(vcx, |v, cx| {
+            v.join(c_unjoined.clone(), cx);
+            assert!(v.joined.contains(&c_unjoined));
+
+            // Fresh snapshot with distinct data (e.g. after leaving the channel) clears `joined`.
+            let next_fx = Arc::new(crate::fixtures::load());
+            v.set_fixtures(next_fx, cx);
+            assert!(!v.joined.contains(&c_unjoined));
+        });
+    }
 }

@@ -175,3 +175,114 @@ fn filter_choices_follow_slacks_order_and_counts() {
         .collect();
     assert_eq!(labels, ["All", "Channel Managers", "Members", "Guests"]);
 }
+
+#[test]
+fn orgs_count_external_member_via_profile_team_and_normalize_channel_slug() {
+    let own = TeamId::from("T0ACME");
+    let members = [UserId::from("U1"), UserId::from("UE_PROFILE")];
+    let users = [
+        user("U1", Some("T0ACME")),
+        User {
+            id: UserId::from("UE_PROFILE"),
+            team_id: None,
+            profile: slackless_core::types::Profile {
+                team: Some(TeamId::from("T0ZETA")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ];
+    let teams = vec![team("T0ACME", "Acme"), team("T0ZETA", "Zeta")];
+    let lines = orgs(&own, &members, users.iter(), &teams);
+    let summary: Vec<(&str, u32)> = lines
+        .iter()
+        .map(|l| (l.team.name.as_str(), l.members))
+        .collect();
+    assert_eq!(summary, [("Acme", 1), ("Zeta", 1)]);
+
+    assert_eq!(
+        normalize_channel_slug("#My New--Channel! "),
+        "my-new-channel"
+    );
+    assert_eq!(normalize_channel_slug("---"), "");
+    assert_eq!(normalize_channel_slug(&"a".repeat(100)).len(), 80);
+}
+
+#[gpui_kit::gpui::test]
+fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let mut fixtures = crate::fixtures::load();
+    let ch = ChannelId::from("C_CONN");
+    let other_ch = ChannelId::from("C_OTHER");
+    let u_own = UserId::from("U_OWN");
+    let u_ext = UserId::from("U_EXT");
+    fixtures.teams = vec![team("T0ACME", "Acme"), team("T0ZETA", "Zeta")];
+    fixtures.set_rail_workspaces(vec![team("T0ACME", "Acme")]);
+    fixtures.users_mut().extend([
+        User {
+            id: u_own.clone(),
+            name: "own".into(),
+            team_id: Some(TeamId::from("T0ACME")),
+            ..Default::default()
+        },
+        User {
+            id: u_ext.clone(),
+            name: "ext".into(),
+            team_id: Some(TeamId::from("T0ZETA")),
+            ..Default::default()
+        },
+    ]);
+    fixtures.channels.push(slackless_core::types::Conversation {
+        id: ch.clone(),
+        name: Some("connect".into()),
+        is_channel: true,
+        is_member: true,
+        connected_team_ids: vec![TeamId::from("T0ZETA")],
+        ..Default::default()
+    });
+    let fx = Arc::new(fixtures);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = ChannelDetails::new(fx.clone(), window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let details = mounted.borrow_mut().take().unwrap();
+
+    details.update(vcx, |d, cx| {
+        d.open(
+            Arc::clone(&d.fixtures),
+            ch.clone(),
+            vec![u_own.clone(), u_ext.clone()],
+            false,
+            DetailsTab::Members,
+            cx,
+        );
+        // `connected_team_ids` alone triggers org breakdown (`is_external_connect()`).
+        assert_eq!(d.orgs.len(), 2);
+
+        // Select external org filter, then remove external member -> must reset filter to All.
+        d.member_filter = MemberFilter::Team(Some(TeamId::from("T0ZETA")));
+        d.set_conversation_info(&other_ch, vec![], cx);
+        assert_eq!(d.members.len(), 2, "other channel info must be ignored");
+
+        d.set_conversation_info(&ch, vec![u_own.clone()], cx);
+        assert_eq!(
+            d.member_filter,
+            MemberFilter::All,
+            "vanished org choice must reset member_filter to All"
+        );
+
+        // Optimistic local overrides are cleared on `set_fixtures` refresh.
+        d.local_name = Some("renamed".into());
+        d.local_topic = Some("new topic".into());
+        d.local_purpose = Some("new purpose".into());
+        d.set_fixtures(Arc::clone(&d.fixtures), cx);
+        assert!(d.local_name.is_none());
+        assert!(d.local_topic.is_none());
+        assert!(d.local_purpose.is_none());
+    });
+}
