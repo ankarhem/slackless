@@ -63,19 +63,31 @@ impl SendLater {
 
     /// Pure local-timezone schedule calculation with an explicit UTC offset in seconds.
     pub fn at_with_offset(self, now: u64, offset_secs: i64) -> u64 {
-        let local_now = now as i64 + offset_secs;
+        match self {
+            SendLater::InThirtyMinutes => return now.saturating_add(HOUR / 2),
+            SendLater::InOneHour => return now.saturating_add(HOUR),
+            _ => {}
+        }
+        let local_now = i64::try_from(now)
+            .unwrap_or(i64::MAX)
+            .saturating_add(offset_secs);
         let today = local_now.div_euclid(DAY as i64);
         let local_target = match self {
-            SendLater::InThirtyMinutes => return now + HOUR / 2,
-            SendLater::InOneHour => return now + HOUR,
-            SendLater::TomorrowMorning => (today + 1) * DAY as i64 + 9 * HOUR as i64,
+            SendLater::TomorrowMorning => today
+                .saturating_add(1)
+                .saturating_mul(DAY as i64)
+                .saturating_add(9 * HOUR as i64),
             SendLater::NextMonday => {
                 // Day 0 (1970-01-01) was a Thursday; Monday = 0.
-                let weekday = (today + 3).rem_euclid(7);
-                (today + 7 - weekday) * DAY as i64 + 9 * HOUR as i64
+                let weekday = (today.rem_euclid(7) + 3) % 7;
+                today
+                    .saturating_add(7 - weekday)
+                    .saturating_mul(DAY as i64)
+                    .saturating_add(9 * HOUR as i64)
             }
+            SendLater::InThirtyMinutes | SendLater::InOneHour => unreachable!(),
         };
-        (local_target - offset_secs).max(0) as u64
+        local_target.saturating_sub(offset_secs).max(0) as u64
     }
 }
 
@@ -87,13 +99,17 @@ pub fn when_label(at: u64, now: u64) -> String {
 /// Pure local-timezone label formatter with an explicit UTC offset in seconds.
 pub fn when_label_with_offset(at: u64, now: u64, offset_secs: i64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let local_at = at as i64 + offset_secs;
-    let local_now = now as i64 + offset_secs;
+    let local_at = i64::try_from(at)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_secs);
+    let local_now = i64::try_from(now)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_secs);
     let day = local_at.div_euclid(DAY as i64);
     let today = local_now.div_euclid(DAY as i64);
     let secs_in_day = local_at.rem_euclid(DAY as i64) as u64;
     let clock = format!("{:02}:{:02}", secs_in_day / HOUR, (secs_in_day % HOUR) / 60);
-    let date = match day - today {
+    let date = match day.saturating_sub(today) {
         0 => "Today".to_owned(),
         1 => "Tomorrow".to_owned(),
         -1 => "Yesterday".to_owned(),
@@ -275,16 +291,30 @@ impl DraftsView {
         }
     }
 
-    /// Replace `workspace`'s scheduled list with Slack's authoritative
-    /// `chat.scheduledMessages.list` entries, sorted earliest first.
+    /// Replace `workspace`'s confirmed scheduled list with Slack's authoritative
+    /// `chat.scheduledMessages.list` entries, sorted earliest first, while preserving any
+    /// in-flight optimistic (`id.is_none()`) entries not yet echoed by the server.
     pub fn set_remote_scheduled(
         &mut self,
         workspace: usize,
-        mut entries: Vec<Entry>,
+        entries: Vec<Entry>,
         cx: &mut Context<Self>,
     ) {
-        self.scheduled.retain(|e| e.workspace != workspace);
-        entries.sort_by_key(|e| e.at);
+        self.scheduled.retain(|e| {
+            if e.workspace != workspace {
+                return true;
+            }
+            if e.id.is_some() {
+                return false;
+            }
+            // Keep optimistic entries unless the server already returned a matching scheduled item.
+            !entries.iter().any(|remote| {
+                remote.channel == e.channel
+                    && remote.at == e.at
+                    && remote.thread_ts == e.thread_ts
+                    && remote.text == e.text
+            })
+        });
         self.scheduled.extend(entries);
         self.scheduled.sort_by_key(|e| e.at);
         cx.notify();
@@ -292,31 +322,112 @@ impl DraftsView {
 
     pub fn record_sent(&mut self, entry: Entry, cx: &mut Context<Self>) {
         self.sent.insert(0, entry);
+        cap_sent_per_workspace(&mut self.sent, 100);
         cx.notify();
     }
 
     /// Merge persisted recent sent messages from the local SQLite store for `workspace`,
-    /// deduplicating against in-session entries and sorting newest first.
+    /// deduplicating against in-session entries and sorting newest first (capped per workspace).
     pub fn set_stored_sent(
         &mut self,
-        workspace: usize,
+        _workspace: usize,
         stored: Vec<Entry>,
         cx: &mut Context<Self>,
     ) {
         for entry in stored {
             let duplicate = self.sent.iter().any(|existing| {
-                existing.workspace == workspace
+                existing.workspace == entry.workspace
                     && existing.channel == entry.channel
-                    && existing.text == entry.text
                     && existing.at.abs_diff(entry.at) <= 5
+                    && (existing.text == entry.text
+                        || (existing.thread_ts == entry.thread_ts
+                            && slackless_core::domain::mrkdwn::mrkdwn_to_plain(&existing.text)
+                                == slackless_core::domain::mrkdwn::mrkdwn_to_plain(&entry.text)))
             });
             if !duplicate {
                 self.sent.push(entry);
             }
         }
         self.sent.sort_by_key(|a| std::cmp::Reverse(a.at));
-        self.sent.truncate(100);
+        cap_sent_per_workspace(&mut self.sent, 100);
         cx.notify();
+    }
+
+    fn delete_draft(
+        &mut self,
+        workspace: usize,
+        channel: &ChannelId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(pos) = self
+            .drafts
+            .iter()
+            .position(|e| e.workspace == workspace && e.channel == *channel)
+        {
+            self.drafts.remove(pos);
+            cx.emit(DraftsEvent::Deleted {
+                workspace,
+                channel: channel.clone(),
+            });
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_matching_scheduled(
+        &mut self,
+        workspace: usize,
+        channel: &ChannelId,
+        at: u64,
+        id: Option<&str>,
+        thread_ts: Option<&slackless_core::types::Ts>,
+        text: &str,
+    ) -> Option<Entry> {
+        let pos = self.scheduled.iter().position(|e| {
+            e.workspace == workspace
+                && e.channel == *channel
+                && e.at == at
+                && e.id.as_deref() == id
+                && e.thread_ts.as_ref() == thread_ts
+                && e.text == text
+        })?;
+        Some(self.scheduled.remove(pos))
+    }
+
+    fn send_scheduled_now(&mut self, target: &Entry, cx: &mut Context<Self>) -> bool {
+        if let Some(entry) = self.take_matching_scheduled(
+            target.workspace,
+            &target.channel,
+            target.at,
+            target.id.as_deref(),
+            target.thread_ts.as_ref(),
+            &target.text,
+        ) {
+            cx.emit(DraftsEvent::SendNow(entry));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_scheduled_entry(&mut self, target: &Entry, cx: &mut Context<Self>) -> bool {
+        if let Some(entry) = self.take_matching_scheduled(
+            target.workspace,
+            &target.channel,
+            target.at,
+            target.id.as_deref(),
+            target.thread_ts.as_ref(),
+            &target.text,
+        ) {
+            cx.emit(DraftsEvent::CancelScheduled(entry));
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn show(&mut self, tab: DraftsTab, cx: &mut Context<Self>) {
@@ -393,8 +504,8 @@ impl Render for DraftsView {
                     _ => when_label(entry.at, now),
                 };
                 let (workspace, channel) = (entry.workspace, entry.channel.clone());
-                let entry_id = entry.id.clone();
-                let entry_at = entry.at;
+                let entry_for_send = entry.clone();
+                let entry_for_cancel = entry.clone();
                 let actions = match tab {
                     DraftsTab::Drafts => {
                         let del_ch = channel.clone();
@@ -405,61 +516,33 @@ impl Render for DraftsView {
                                 .icon(IconName::Trash)
                                 .tooltip("Delete draft")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(pos) = this.drafts.iter().position(|e| {
-                                        e.workspace == workspace && e.channel == del_ch
-                                    }) {
-                                        this.drafts.remove(pos);
-                                        cx.emit(DraftsEvent::Deleted {
-                                            workspace,
-                                            channel: del_ch.clone(),
-                                        });
-                                        cx.notify();
-                                    }
+                                    cx.stop_propagation();
+                                    this.delete_draft(workspace, &del_ch, cx);
                                 })),
                         )
                     }
-                    DraftsTab::Scheduled => {
-                        let (send_id, send_ch) = (entry_id.clone(), channel.clone());
-                        let (cancel_id, cancel_ch) = (entry_id, channel.clone());
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(("scheduled-send", ix))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Send now")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(pos) = this.scheduled.iter().position(|e| {
-                                            e.workspace == workspace
-                                                && e.channel == send_ch
-                                                && e.at == entry_at
-                                                && e.id == send_id
-                                        }) {
-                                            let entry = this.scheduled.remove(pos);
-                                            cx.emit(DraftsEvent::SendNow(entry));
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(("scheduled-cancel", ix))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(pos) = this.scheduled.iter().position(|e| {
-                                            e.workspace == workspace
-                                                && e.channel == cancel_ch
-                                                && e.at == entry_at
-                                                && e.id == cancel_id
-                                        }) {
-                                            let entry = this.scheduled.remove(pos);
-                                            cx.emit(DraftsEvent::CancelScheduled(entry));
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                    }
+                    DraftsTab::Scheduled => h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("scheduled-send", ix))
+                                .ghost()
+                                .with_size(Size::Small)
+                                .label("Send now")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.send_scheduled_now(&entry_for_send, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("scheduled-cancel", ix))
+                                .ghost()
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_scheduled_entry(&entry_for_cancel, cx);
+                                })),
+                        ),
                     DraftsTab::Sent => h_flex(),
                 };
                 h_flex()
@@ -570,6 +653,21 @@ impl Render for DraftsView {
                     .children(empty),
             )
     }
+}
+
+/// Keep at most `limit` newest entries per workspace (assuming `entries` is sorted newest-first)
+/// so one active workspace never evicts another workspace's sent history.
+fn cap_sent_per_workspace(entries: &mut Vec<Entry>, limit: usize) {
+    let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    entries.retain(|entry| {
+        let count = counts.entry(entry.workspace).or_insert(0);
+        if *count < limit {
+            *count += 1;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 #[cfg(test)]
@@ -738,5 +836,106 @@ mod tests {
             let texts: Vec<&str> = v.sent.iter().map(|e| e.text.as_str()).collect();
             assert_eq!(texts, vec!["newer", "hello", "older"]);
         });
+    }
+
+    #[gpui::test]
+    fn drafts_view_preserves_optimistic_scheduled_disambiguates_same_at_and_caps_sent_per_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(DraftsView::new);
+        let c1 = ChannelId::from("C1");
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let events_sub = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| match event {
+                DraftsEvent::SendNow(e) => events_sub.borrow_mut().push(format!("send:{}", e.text)),
+                DraftsEvent::CancelScheduled(e) => {
+                    events_sub.borrow_mut().push(format!("cancel:{}", e.text))
+                }
+                DraftsEvent::Deleted { channel, .. } => {
+                    events_sub.borrow_mut().push(format!("del:{}", channel))
+                }
+                DraftsEvent::Open { channel, .. } => {
+                    events_sub.borrow_mut().push(format!("open:{}", channel))
+                }
+                DraftsEvent::Close => {}
+            })
+            .detach();
+        });
+
+        let mk = |ws, text: &str, at, id: Option<&str>| Entry {
+            id: id.map(str::to_owned),
+            workspace: ws,
+            channel: c1.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: text.into(),
+            at,
+        };
+
+        // 1. Two scheduled messages sharing the exact same (workspace, channel, at, id: None)
+        //    must target the exact chosen entry on Cancel / Send now.
+        let first = mk(0, "morning standup", 5_000, None);
+        let second = mk(0, "afternoon demo", 5_000, None);
+        view.update(cx, |v, cx| {
+            v.schedule(first.clone(), cx);
+            v.schedule(second.clone(), cx);
+            assert!(v.cancel_scheduled_entry(&second, cx));
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.scheduled.len(), 1);
+            assert_eq!(v.scheduled[0].text, "morning standup");
+        });
+
+        // 2. `set_remote_scheduled` must preserve in-flight optimistic (`id: None`) entries
+        //    not yet returned by Slack while replacing stale confirmed ones.
+        view.update(cx, |v, cx| {
+            v.set_remote_scheduled(0, vec![mk(0, "from slack", 4_000, Some("Q1"))], cx);
+        });
+        view.read_with(cx, |v, _| {
+            let texts: Vec<&str> = v.scheduled.iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(texts, vec!["from slack", "morning standup"]);
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.send_scheduled_now(&first, cx));
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "cancel:afternoon demo".to_owned(),
+                "send:morning standup".to_owned()
+            ]
+        );
+
+        // 3. Sent dedup handles formatted mrkdwn vs plain text and caps per workspace (never
+        //    evicting workspace 1 when workspace 0 has 100+ sent rows).
+        view.update(cx, |v, cx| {
+            v.record_sent(mk(0, "Hey *team*", 2_000, None), cx);
+            v.set_stored_sent(0, vec![mk(0, "Hey team", 2_002, None)], cx);
+            assert_eq!(v.sent.len(), 1, "formatted vs plain text must dedup");
+            v.record_sent(mk(1, "ws1 oldest", 10, None), cx);
+            for i in 0..110u64 {
+                v.record_sent(mk(0, &format!("ws0 msg {i}"), 3_000 + i, None), cx);
+            }
+        });
+        view.read_with(cx, |v, _| {
+            let ws0 = v.sent.iter().filter(|e| e.workspace == 0).count();
+            let ws1 = v.sent.iter().filter(|e| e.workspace == 1).count();
+            assert_eq!(ws0, 100);
+            assert_eq!(
+                ws1, 1,
+                "workspace 0 cap must not evict workspace 1 sent rows"
+            );
+        });
+    }
+
+    #[test]
+    fn send_later_and_when_label_never_overflow_on_extreme_timestamps() {
+        let _ = SendLater::InThirtyMinutes.at_with_offset(u64::MAX, 3_600);
+        let _ = SendLater::InOneHour.at_with_offset(u64::MAX, -18_000);
+        let _ = SendLater::TomorrowMorning.at_with_offset(u64::MAX, 3_600);
+        let _ = SendLater::NextMonday.at_with_offset(u64::MAX, -18_000);
+        let label = when_label_with_offset(u64::MAX, 0, 3_600);
+        assert!(!label.is_empty());
     }
 }

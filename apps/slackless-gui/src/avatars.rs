@@ -85,6 +85,15 @@ pub fn user_chip(fixtures: &Fixtures, user: &UserId, size: f32) -> Div {
     }
 }
 
+/// Avatar for a [`slackless_core::types::User`] record directly (e.g. remote Edge search results
+/// not yet present in [`Fixtures`]).
+pub fn user_object_chip(user: &slackless_core::types::User, name: &str, size: f32) -> Div {
+    match photo_url(&user.profile, size) {
+        Some(url) => photo(url, user.id.as_str(), size),
+        None => initials_chip(user.id.as_str(), name, size),
+    }
+}
+
 /// A message author's avatar: the user's photo, else the bot's icon, else an initials chip.
 pub fn author_avatar(
     fixtures: &Fixtures,

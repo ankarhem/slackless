@@ -34,7 +34,7 @@ use gpui_kit::gpui::{
 use slackless_core::api::{ActivityEntry, ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
 use slackless_core::types::{ChannelId, Message, Ts, UserId};
 
-use crate::avatars::author_avatar;
+use crate::avatars::{author_avatar, user_chip};
 use crate::emoji;
 use crate::fixtures::Fixtures;
 use crate::messages::{day_label, list_stamp, memoized_preview, render_preview};
@@ -130,8 +130,10 @@ struct Item {
     channel: ChannelId,
     /// Thread root, for thread rows (opens the thread panel).
     thread_ts: Option<Ts>,
-    /// When the row's message happened (the stamp and the day grouping).
+    /// When the row's message happened (the stamp).
     ts: Ts,
+    /// When the activity entry landed in the feed (sorting and day grouping).
+    feed_ts: Ts,
     /// The `activity.markRead` handles; `None` for fixture rows (nothing to mark).
     entry: Option<ActivityEntry>,
     /// Who the row is about (the mentioning author, the reactor).
@@ -148,6 +150,55 @@ struct Item {
     count: u32,
     /// The message the row points at: the avatar/name source, and the live body.
     message: Option<Message>,
+}
+
+/// Stable per-row identity so rows sharing `(channel, ts, thread_ts)` (e.g. multiple reactions
+/// on the same message, or a mention + thread reply) never collide on click or mark-read.
+#[derive(Clone, PartialEq, Eq)]
+struct ItemId {
+    entry_key: Option<String>,
+    kind: ActivityKind,
+    channel: ChannelId,
+    ts: Ts,
+    thread_ts: Option<Ts>,
+    actor: Option<UserId>,
+    reaction: Option<String>,
+}
+
+impl Item {
+    fn id(&self) -> ItemId {
+        ItemId {
+            entry_key: self.entry.as_ref().map(|e| e.key.clone()),
+            kind: self.kind,
+            channel: self.channel.clone(),
+            ts: self.ts.clone(),
+            thread_ts: self.thread_ts.clone(),
+            actor: self.actor.clone(),
+            reaction: self.reaction.clone(),
+        }
+    }
+
+    /// The body text rendered for the row (live rows store it on `message.text`, fixture rows
+    /// on `text`).
+    fn body(&self) -> &str {
+        self.message
+            .as_ref()
+            .filter(|message| !message.text.is_empty())
+            .map_or(self.text.as_str(), |message| message.text.as_str())
+    }
+
+    /// The user responsible for this activity row. For reactions, `message.user` is the author of
+    /// the reacted-to message (typically self), so the reactor (`self.actor`) must take priority.
+    fn actor_user(&self) -> Option<&UserId> {
+        if self.kind == ActivityKind::Reaction {
+            self.actor.as_ref()
+        } else {
+            self.message
+                .as_ref()
+                .and_then(|message| message.user.as_ref())
+                .or(self.actor.as_ref())
+        }
+    }
 }
 
 pub enum ActivityEvent {
@@ -204,8 +255,18 @@ impl ActivityFeed {
         let vips = Vips::parse(&vip_users);
         if self.vips != vips {
             self.vips = vips;
+            self.clamp_selection();
             cx.notify();
         }
+    }
+
+    fn clamp_selection(&mut self) {
+        let count = self.visible().len();
+        self.selected = if count == 0 {
+            None
+        } else {
+            self.selected.map(|pos| pos.min(count - 1))
+        };
     }
 
     /// Snapshot of currently visible items for a popped-out Activity window (`F-SHELL-149`).
@@ -214,16 +275,12 @@ impl ActivityFeed {
             .into_iter()
             .map(|ix| {
                 let item = &self.items[ix];
-                let title = item
-                    .actor
-                    .as_ref()
-                    .and_then(|id| self.fixtures.user(id))
-                    .map(|u| self.fixtures.name_of(u).to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| item.actor_label.clone());
+                let title = self.actor_name(item).to_string();
+                let body_text = item.body();
                 let body = match &item.reaction {
-                    Some(emoji) => format!(":{emoji}: {}", item.text),
-                    None => item.text.clone(),
+                    Some(emoji) if body_text.is_empty() => format!(":{emoji}:"),
+                    Some(emoji) => format!(":{emoji}: {body_text}"),
+                    None => body_text.to_owned(),
                 };
                 let place = self
                     .fixtures
@@ -249,8 +306,9 @@ impl ActivityFeed {
             self.selected = None;
             return;
         }
-        let next = match self.selected {
-            Some(pos) if forward => (pos + 1).min(vis.len() - 1),
+        let last = vis.len() - 1;
+        let next = match self.selected.map(|pos| pos.min(last)) {
+            Some(pos) if forward => (pos + 1).min(last),
             Some(pos) => pos.saturating_sub(1),
             None => 0,
         };
@@ -261,7 +319,11 @@ impl ActivityFeed {
     /// Open the currently keyboard-selected Activity item (`Enter`).
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let vis = self.visible();
-        if let Some(pos) = self.selected
+        if vis.is_empty() {
+            self.selected = None;
+            return;
+        }
+        if let Some(pos) = self.selected.map(|pos| pos.min(vis.len() - 1))
             && let Some(&ix) = vis.get(pos)
         {
             self.open(ix, cx);
@@ -274,6 +336,7 @@ impl ActivityFeed {
         self.fixtures = fixtures;
         if self.fixtures.sample {
             self.items = fixture_items(&self.fixtures);
+            self.clamp_selection();
         }
         cx.notify();
     }
@@ -293,10 +356,13 @@ impl ActivityFeed {
     }
 
     /// A live fetch started; only the first page shows a loading state (refreshes keep the
-    /// rows visible).
+    /// rows visible, while clearing any prior failure banner on Retry).
     pub fn start_loading(&mut self, cx: &mut Context<Self>) {
         if self.items.is_empty() {
             self.load = Load::Loading;
+            cx.notify();
+        } else if matches!(self.load, Load::Failed(_)) {
+            self.load = Load::Idle;
             cx.notify();
         }
     }
@@ -308,10 +374,13 @@ impl ActivityFeed {
             .into_iter()
             .map(|item| from_remote(item, &self.fixtures))
             .collect();
-        // The page arrives newest-first; sort defensively, then cap.
-        self.items.sort_by(|a, b| b.ts.cmp(&a.ts));
+        // Sort newest-first by feed timestamp (so fresh reactions on older messages surface at the
+        // top instead of getting buried or truncated), breaking ties by message timestamp.
+        self.items
+            .sort_by(|a, b| b.feed_ts.cmp(&a.feed_ts).then_with(|| b.ts.cmp(&a.ts)));
         self.items.truncate(MAX_ITEMS);
         self.load = Load::Idle;
+        self.clamp_selection();
         cx.notify();
     }
 
@@ -332,42 +401,31 @@ impl ActivityFeed {
         if self.filter == Filter::Vips {
             rows.retain(|&ix| {
                 let item = &self.items[ix];
-                item.message
-                    .as_ref()
-                    .and_then(|message| message.user.as_ref())
-                    .or(item.actor.as_ref())
+                item.actor_user()
                     .is_some_and(|user| self.vips.includes(user, &self.fixtures))
             });
         }
         rows
     }
 
-    fn item_index(&self, channel: &ChannelId, ts: &Ts, thread_ts: Option<&Ts>) -> Option<usize> {
-        self.items.iter().position(|item| {
-            item.channel == *channel && item.ts == *ts && item.thread_ts.as_ref() == thread_ts
-        })
+    fn item_index(&self, target: &ItemId) -> Option<usize> {
+        if let Some(key) = &target.entry_key {
+            return self
+                .items
+                .iter()
+                .position(|item| item.entry.as_ref().is_some_and(|e| e.key == *key));
+        }
+        self.items.iter().position(|item| item.id() == *target)
     }
 
-    fn toggle_read_by_id(
-        &mut self,
-        channel: &ChannelId,
-        ts: &Ts,
-        thread_ts: Option<&Ts>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ix) = self.item_index(channel, ts, thread_ts) {
+    fn toggle_read_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.item_index(target) {
             self.toggle_read(ix, cx);
         }
     }
 
-    fn open_by_id(
-        &mut self,
-        channel: &ChannelId,
-        ts: &Ts,
-        thread_ts: Option<&Ts>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ix) = self.item_index(channel, ts, thread_ts) {
+    fn open_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.item_index(target) {
             self.open(ix, cx);
         }
     }
@@ -384,6 +442,7 @@ impl ActivityFeed {
                 read,
             });
         }
+        self.clamp_selection();
         cx.notify();
     }
 
@@ -398,33 +457,37 @@ impl ActivityFeed {
         };
         let was_unread = item.unread;
         item.unread = false;
+        let channel = item.channel.clone();
+        let thread_ts = item.thread_ts.clone();
         if was_unread && let Some(entry) = item.entry.clone() {
             cx.emit(ActivityEvent::Mark {
                 entries: vec![entry],
                 read: true,
             });
         }
-        cx.emit(ActivityEvent::Open {
-            channel: item.channel.clone(),
-            thread_ts: item.thread_ts.clone(),
-        });
+        cx.emit(ActivityEvent::Open { channel, thread_ts });
+        self.clamp_selection();
         cx.notify();
     }
 
-    /// The row's display name: the bot's label, the author's profile, the actor, or the
-    /// fixture-provided label.
+    /// The row's display name: for reactions, the reactor's label/profile; otherwise the bot's
+    /// label, the author's profile, the actor, or the fixture-provided label.
     fn actor_name<'a>(&'a self, item: &'a Item) -> SharedString {
+        if item.kind == ActivityKind::Reaction {
+            if !item.actor_label.is_empty() {
+                return SharedString::from(item.actor_label.clone());
+            }
+            if let Some(user) = item.actor.as_ref() {
+                return SharedString::from(self.fixtures.user_name(user).to_owned());
+            }
+            return SharedString::from(String::new());
+        }
         if let Some(name) = item.message.as_ref().and_then(|m| m.username.as_deref())
             && !name.is_empty()
         {
             return SharedString::from(name.to_owned());
         }
-        if let Some(user) = item
-            .message
-            .as_ref()
-            .and_then(|m| m.user.as_ref())
-            .or(item.actor.as_ref())
-        {
+        if let Some(user) = item.actor_user() {
             return SharedString::from(self.fixtures.user_name(user).to_owned());
         }
         SharedString::from(item.actor_label.clone())
@@ -453,11 +516,23 @@ impl ActivityFeed {
             .map(|user| user.as_str().to_owned())
             .unwrap_or_else(|| item.channel.to_string());
         let fallback = Message::default();
-        let body = item
-            .message
-            .as_ref()
-            .filter(|message| !message.text.is_empty())
-            .map_or(item.text.as_str(), |message| message.text.as_str());
+        let avatar = if item.kind == ActivityKind::Reaction {
+            if let Some(actor) = item.actor.as_ref() {
+                user_chip(&self.fixtures, actor, 36.)
+            } else {
+                author_avatar(&self.fixtures, &fallback, &avatar_key, &name, 36.)
+            }
+        } else {
+            author_avatar(
+                &self.fixtures,
+                item.message.as_ref().unwrap_or(&fallback),
+                &avatar_key,
+                &name,
+                36.,
+            )
+        };
+        let body = item.body();
+        let row_id = item.id();
         let group = SharedString::from(format!("activity-group-{ix}"));
         let ring = cx.theme().ring;
         h_flex()
@@ -475,13 +550,7 @@ impl ActivityFeed {
             })
             .cursor_pointer()
             .hover(|row| row.bg(hover))
-            .child(author_avatar(
-                &self.fixtures,
-                item.message.as_ref().unwrap_or(&fallback),
-                &avatar_key,
-                &name,
-                36.,
-            ))
+            .child(avatar)
             .child(
                 v_flex()
                     .flex_1()
@@ -527,33 +596,18 @@ impl ActivityFeed {
                     .child(context_line(item, dim, cx)),
             )
             .child(self.row_edge(ix, unread, cx))
-            .on_click({
-                let (ch, ts, thread_ts) = (
-                    item.channel.clone(),
-                    item.ts.clone(),
-                    item.thread_ts.clone(),
-                );
-                cx.listener(move |this, _, _, cx| {
-                    this.open_by_id(&ch, &ts, thread_ts.as_ref(), cx);
-                })
-            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_by_id(&row_id, cx);
+            }))
     }
 
     /// The row's right edge: the unread pill (or dot) and the hover action bar.
     fn row_edge(&self, ix: usize, unread: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (badge_bg, badge_fg) = crate::theme::mention_badge(cx);
-        // Slack counts an unread item as at least one.
+        // Slack counts an unread item as at least one; read items never show the unread pill.
         let item = &self.items[ix];
-        let (row_ch, row_ts, row_thread_ts) = (
-            item.channel.clone(),
-            item.ts.clone(),
-            item.thread_ts.clone(),
-        );
-        let count = if unread {
-            item.count.max(1)
-        } else {
-            item.count
-        };
+        let row_id = item.id();
+        let count = unread_badge_count(unread, item.count);
         v_flex()
             .flex_none()
             .items_end()
@@ -594,12 +648,7 @@ impl ActivityFeed {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_read_by_id(
-                                    &row_ch,
-                                    &row_ts,
-                                    row_thread_ts.as_ref(),
-                                    cx,
-                                );
+                                this.toggle_read_by_id(&row_id, cx);
                             })),
                     ),
             )
@@ -642,6 +691,7 @@ impl ActivityFeed {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = filter;
+                        this.selected = None;
                         cx.notify();
                     }))
             }))
@@ -671,6 +721,7 @@ impl ActivityFeed {
                 .child("Unreads")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.unreads_only = !this.unreads_only;
+                    this.selected = None;
                     cx.notify();
                 })),
         )
@@ -831,6 +882,11 @@ fn context_line(item: &Item, dim: Hsla, cx: &App) -> impl IntoElement {
     }
 }
 
+/// Effective unread pill count for a row: at least 1 when unread, always 0 when read.
+fn unread_badge_count(unread: bool, item_count: u32) -> u32 {
+    if unread { item_count.max(1) } else { 0 }
+}
+
 /// The VIP colleagues the VIPs tab keeps rows by (`F-SHELL-061`): ids, handles or display
 /// names, one per comma or line, `@` optional, any case. Parsed once when the preference
 /// changes, not per row and frame.
@@ -841,7 +897,7 @@ impl Vips {
     fn parse(list: &str) -> Self {
         Self(
             list.split([',', '\n'])
-                .map(|entry| entry.trim().trim_start_matches('@').to_ascii_lowercase())
+                .map(|entry| entry.trim().trim_start_matches('@').to_lowercase())
                 .filter(|entry| !entry.is_empty())
                 .collect(),
         )
@@ -857,7 +913,7 @@ impl Vips {
         ]
         .into_iter()
         .flatten()
-        .any(|name| self.0.contains(&name.to_ascii_lowercase()))
+        .any(|name| self.0.contains(&name.to_lowercase()))
     }
 }
 
@@ -876,7 +932,7 @@ fn visible(items: &[Item], filter: Filter, unreads_only: bool) -> Vec<usize> {
 fn day_groups(items: &[Item], visible: &[usize]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for &ix in visible {
-        let label = day_label(&items[ix].ts);
+        let label = day_label(&items[ix].feed_ts);
         match groups.last_mut() {
             Some((known, rows)) if *known == label => rows.push(ix),
             _ => groups.push((label, vec![ix])),
@@ -909,11 +965,17 @@ fn from_remote(item: ActivityItem, fixtures: &Fixtures) -> Item {
     };
     let reaction = item.reaction.as_ref().map(|reaction| reaction.name.clone());
     let entry = (!item.key.is_empty()).then(|| item.entry());
+    let feed_ts = if item.feed_ts.as_str().is_empty() {
+        item.ts.clone()
+    } else {
+        item.feed_ts
+    };
     Item {
         kind: item.kind,
         channel: item.channel,
         thread_ts: item.thread_ts,
         ts: item.ts,
+        feed_ts,
         entry,
         actor: item.actor,
         actor_label: String::new(),
@@ -958,6 +1020,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     channel: conversation.id.clone(),
                     thread_ts: None,
                     ts: message.ts.clone(),
+                    feed_ts: message.ts.clone(),
                     entry: None,
                     actor: message.user.clone(),
                     actor_label: name(message),
@@ -981,7 +1044,9 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             if from_me && !reactors.is_empty() {
                 let newest = message
                     .reactions
-                    .last()
+                    .iter()
+                    .rev()
+                    .find(|reaction| reaction.users.iter().any(|u| *u != *me))
                     .map(|reaction| reaction.name.as_str())
                     .unwrap_or("");
                 let mut names: Vec<String> = Vec::new();
@@ -996,6 +1061,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     channel: conversation.id.clone(),
                     thread_ts: None,
                     ts: message.ts.clone(),
+                    feed_ts: message.ts.clone(),
                     entry: None,
                     actor: reactors.first().map(|user| (*user).clone()),
                     actor_label: names.join(", "),
@@ -1034,6 +1100,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             channel: channel.clone(),
             thread_ts: Some(root_ts.clone()),
             ts: latest.ts.clone(),
+            feed_ts: latest.ts.clone(),
             entry: None,
             actor: latest.user.clone(),
             actor_label: name(latest),
@@ -1060,6 +1127,7 @@ mod tests {
             channel: ChannelId::from("C1"),
             thread_ts: None,
             ts: Ts::from(ts),
+            feed_ts: Ts::from(ts),
             entry: None,
             actor: None,
             actor_label: String::new(),
@@ -1164,5 +1232,189 @@ mod tests {
         assert_eq!(groups.len(), 2, "two calendar days");
         assert_eq!(groups[0].1, vec![0], "the newest day first");
         assert_eq!(groups[1].1, vec![1, 2], "same-day rows share a header");
+    }
+
+    #[test]
+    fn vips_handle_non_ascii_and_unread_badge_clears_when_read() {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.users_mut().push(slackless_core::types::User {
+            id: UserId::from("U0ASA"),
+            name: "asa".to_owned(),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Åsa Lind".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let vips = Vips::parse("åsa lind");
+        assert!(vips.includes(&UserId::from("U0ASA"), &fixtures));
+        assert_eq!(unread_badge_count(true, 0), 1);
+        assert_eq!(unread_badge_count(true, 3), 3);
+        assert_eq!(unread_badge_count(false, 3), 0);
+        assert_eq!(unread_badge_count(false, 1), 0);
+    }
+
+    #[gpui::test]
+    fn live_activity_reactions_popout_dedup_sorting_and_selection_invariants(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        let me = fixtures.self_user.clone();
+        let alice = UserId::from("U0TEST_ALICE");
+        let bob = UserId::from("U0TEST_BOB");
+        fixtures.users_mut().push(slackless_core::types::User {
+            id: alice.clone(),
+            name: "alice_test".to_owned(),
+            real_name: Some("Alice".to_owned()),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Alice".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fixtures.users_mut().push(slackless_core::types::User {
+            id: bob.clone(),
+            name: "bob_test".to_owned(),
+            real_name: Some("Bob".to_owned()),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Bob".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let feed = cx.update(|cx| ActivityFeed::new(Arc::new(fixtures), cx));
+        let marked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, bool)>::new()));
+        let marked_sub = marked.clone();
+        cx.update(|cx| {
+            cx.subscribe(&feed, move |_, event, _| {
+                if let ActivityEvent::Mark { entries, read } = event {
+                    for e in entries {
+                        marked_sub.borrow_mut().push((e.key.clone(), *read));
+                    }
+                }
+            })
+            .detach();
+        });
+
+        let c1 = ChannelId::from("C0GEN");
+        let remote = SlackFeed {
+            items: vec![
+                // Older message reacted to recently -> feed_ts is newest, so it must sort first.
+                ActivityItem {
+                    kind: ActivityKind::Reaction,
+                    unread: true,
+                    feed_ts: Ts::from("1795176500.000100"),
+                    key: "react-alice".into(),
+                    channel: c1.clone(),
+                    thread_ts: None,
+                    ts: Ts::from(DAY_ONE),
+                    actor: Some(alice.clone()),
+                    reaction: Some(slackless_core::api::ActivityReaction {
+                        name: "thumbsup".into(),
+                        user: Some(alice.clone()),
+                    }),
+                    count: 1,
+                    message: Some(Message {
+                        ts: Ts::from(DAY_ONE),
+                        user: Some(me.clone()),
+                        text: "my ship announcement".into(),
+                        ..Default::default()
+                    }),
+                },
+                // Second reaction on the EXACT same (channel, ts, thread_ts) by a different actor.
+                ActivityItem {
+                    kind: ActivityKind::Reaction,
+                    unread: true,
+                    feed_ts: Ts::from("1795176400.000100"),
+                    key: "react-bob".into(),
+                    channel: c1.clone(),
+                    thread_ts: None,
+                    ts: Ts::from(DAY_ONE),
+                    actor: Some(bob.clone()),
+                    reaction: Some(slackless_core::api::ActivityReaction {
+                        name: "tada".into(),
+                        user: Some(bob.clone()),
+                    }),
+                    count: 1,
+                    message: Some(Message {
+                        ts: Ts::from(DAY_ONE),
+                        user: Some(me.clone()),
+                        text: "my ship announcement".into(),
+                        ..Default::default()
+                    }),
+                },
+                // Mention with older feed_ts than the fresh reaction above.
+                ActivityItem {
+                    kind: ActivityKind::Mention,
+                    unread: false,
+                    feed_ts: Ts::from(DAY_ONE_LATER),
+                    key: "mention-bob".into(),
+                    channel: c1.clone(),
+                    thread_ts: None,
+                    ts: Ts::from(DAY_ONE_LATER),
+                    actor: Some(bob.clone()),
+                    reaction: None,
+                    count: 0,
+                    message: Some(Message {
+                        ts: Ts::from(DAY_ONE_LATER),
+                        user: Some(bob.clone()),
+                        text: "ping <@U0ME>".into(),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            next_cursor: None,
+        };
+
+        feed.update(cx, |f, cx| {
+            f.show_remote(remote, cx);
+            // Sorted by feed_ts descending (fresh reaction on old message first).
+            assert_eq!(f.items[0].entry.as_ref().unwrap().key, "react-alice");
+            assert_eq!(f.items[1].entry.as_ref().unwrap().key, "react-bob");
+            assert_eq!(f.items[2].entry.as_ref().unwrap().key, "mention-bob");
+
+            // Reaction row names the reactor ("Alice"), NOT self ("Sam").
+            assert_eq!(f.actor_name(&f.items[0]), "Alice");
+            assert_eq!(f.actor_name(&f.items[1]), "Bob");
+
+            // VIP filter evaluates reaction against reactor (Alice), NOT message.user (self).
+            f.set_vip_users("alice".into(), cx);
+            f.filter = Filter::Vips;
+            assert_eq!(f.visible(), vec![0]);
+
+            // Popout snapshot includes hydrated live message text, not empty `item.text`.
+            f.filter = Filter::All;
+            let popout = f.snapshot_for_popout();
+            assert_eq!(popout[0].title, "Alice");
+            assert_eq!(popout[0].body, ":thumbsup: my ship announcement");
+            assert_eq!(popout[2].body, "ping <@U0ME>");
+
+            // Duplicate (channel, ts, thread_ts) items resolve to their exact row by entry.key.
+            let bob_id = f.items[1].id();
+            f.toggle_read_by_id(&bob_id, cx);
+            assert!(f.items[0].unread, "alice reaction must stay unread");
+            assert!(!f.items[1].unread, "bob reaction must toggle to read");
+            assert_eq!(unread_badge_count(f.items[1].unread, f.items[1].count), 0);
+
+            // Selection clamps cleanly when list shrinks under filter/unreads changes.
+            f.selected = Some(2);
+            f.unreads_only = true;
+            f.step(false, cx);
+            assert_eq!(f.selected, Some(0));
+
+            // Retry (`start_loading`) clears Load::Failed even when items are non-empty.
+            f.show_error("timeout", cx);
+            assert!(matches!(f.load, Load::Failed(_)));
+            f.start_loading(cx);
+            assert!(matches!(f.load, Load::Idle));
+        });
+
+        assert_eq!(
+            *marked.borrow(),
+            vec![("react-bob".to_owned(), true)],
+            "Mark event must carry bob's exact entry key"
+        );
     }
 }

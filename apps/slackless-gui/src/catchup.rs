@@ -115,6 +115,7 @@ impl CatchUpView {
     }
 
     pub fn select_scope(&mut self, all_workspaces: bool, cx: &mut Context<Self>) {
+        let all_workspaces = all_workspaces && self.multi_workspace_available;
         if self.all_workspaces != all_workspaces {
             self.all_workspaces = all_workspaces;
             cx.emit(CatchUpEvent::ScopeChanged);
@@ -132,6 +133,9 @@ impl CatchUpView {
     }
 
     fn format_relative(ts_secs: i64, now_secs: i64) -> String {
+        if ts_secs <= 0 {
+            return String::new();
+        }
         let delta = now_secs.saturating_sub(ts_secs).max(0);
         if delta < 60 {
             "just now".to_owned()
@@ -596,15 +600,25 @@ impl Render for CatchUpView {
         } else {
             format!("{} workspaces", self.briefing.workspaces.len())
         };
-        let subtitle = format!(
-            "{} \u{00B7} {} \u{00B7} {} mentions, {} unread channels, {} threads, {} transcripts",
-            ws_summary,
-            self.window.label(),
-            self.briefing.mentions.len(),
-            self.briefing.unread_channels.len(),
-            self.briefing.active_threads.len(),
-            self.briefing.transcripts.len(),
-        );
+        let subtitle = if self.loading {
+            format!(
+                "{} \u{00B7} {} \u{00B7} Refreshing…",
+                ws_summary,
+                self.window.label()
+            )
+        } else if self.error.is_some() {
+            format!("{} \u{00B7} {}", ws_summary, self.window.label())
+        } else {
+            format!(
+                "{} \u{00B7} {} \u{00B7} {} mentions, {} unread channels, {} threads, {} transcripts",
+                ws_summary,
+                self.briefing.window.label(),
+                self.briefing.mentions.len(),
+                self.briefing.unread_channels.len(),
+                self.briefing.active_threads.len(),
+                self.briefing.transcripts.len(),
+            )
+        };
 
         let window_buttons = [
             (
@@ -678,8 +692,10 @@ impl Render for CatchUpView {
                                     .icon(IconName::Sparkles)
                                     .label("Summarize")
                                     .tooltip("Summarize Catch-Up briefing")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(CatchUpEvent::Summarize);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.loading && this.error.is_none() {
+                                            cx.emit(CatchUpEvent::Summarize);
+                                        }
                                     })),
                             )
                             .child(
@@ -1050,5 +1066,44 @@ mod tests {
             *events.borrow(),
             vec!["window:Last 7d".to_owned(), "scope:true".to_owned()]
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn catchup_view_guards_single_workspace_scope_and_formats_relative_boundaries(
+        cx: &mut TestAppContext,
+    ) {
+        let now = 1_750_000_000;
+        assert_eq!(CatchUpView::format_relative(0, now), "");
+        assert_eq!(CatchUpView::format_relative(-10, now), "");
+        assert_eq!(CatchUpView::format_relative(now + 30, now), "just now");
+        assert_eq!(CatchUpView::format_relative(now, now), "just now");
+        assert_eq!(CatchUpView::format_relative(now - 59, now), "just now");
+        assert_eq!(CatchUpView::format_relative(now - 60, now), "1m ago");
+        assert_eq!(CatchUpView::format_relative(now - 3_599, now), "59m ago");
+        assert_eq!(CatchUpView::format_relative(now - 3_600, now), "1h ago");
+        assert_eq!(CatchUpView::format_relative(now - 86_399, now), "23h ago");
+        assert_eq!(CatchUpView::format_relative(now - 86_400, now), "1d ago");
+
+        let view = cx.update(CatchUpView::new);
+        view.update(cx, |v, cx| {
+            // Single-workspace mode ignores `select_scope(true)`.
+            v.select_scope(true, cx);
+            assert!(!v.all_workspaces());
+
+            // Enabling then disabling multi-workspace resets `all_workspaces` back to false.
+            v.set_multi_workspace_available(true, cx);
+            v.select_scope(true, cx);
+            assert!(v.all_workspaces());
+            v.set_multi_workspace_available(false, cx);
+            assert!(!v.all_workspaces());
+
+            // `set_loading(true)` clears any previous error; `set_error` stops loading.
+            v.set_error("disk locked".into(), cx);
+            assert!(!v.loading);
+            assert_eq!(v.error.as_deref(), Some("disk locked"));
+            v.set_loading(true, cx);
+            assert!(v.loading);
+            assert!(v.error.is_none());
+        });
     }
 }

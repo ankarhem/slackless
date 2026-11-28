@@ -290,9 +290,13 @@ impl QuickSwitcher {
             .enumerate()
             .filter(|(_, c)| !q.is_empty() || c.group != 2)
             .filter_map(|(ix, c)| {
-                let tier = match_tier(q, &c.sort_key[c.name_at..])
-                    .or_else(|| c.handle.as_deref().and_then(|handle| match_tier(q, handle)))
-                    .or_else(|| c.remote.then_some(3))?;
+                let name_tier = match_tier(q, &c.sort_key[c.name_at..]);
+                let handle_tier = c.handle.as_deref().and_then(|handle| match_tier(q, handle));
+                let tier = match (name_tier, handle_tier) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+                .or_else(|| c.remote.then_some(3))?;
                 let frecency = match &c.pick {
                     Pick::Conversation(id) => u32::MAX - self.frecency_score(id),
                     _ => u32::MAX,
@@ -332,8 +336,14 @@ impl QuickSwitcher {
                 .iter()
                 .any(|dm| dm.user.as_ref() == Some(&u.id))
         };
+        let mut seen_users = HashSet::new();
         let people = (self.remote_users.iter().enumerate())
-            .filter(|(_, u)| !u.deleted && !with_dm(u) && self.fixtures.user(&u.id).is_none())
+            .filter(|(_, u)| {
+                !u.deleted
+                    && !with_dm(u)
+                    && self.fixtures.user(&u.id).is_none()
+                    && seen_users.insert(&u.id)
+            })
             .map(|(ix, u)| {
                 let name = self.fixtures.name_of(u).to_owned();
                 Candidate::new(Pick::RemoteUser(ix), name, Some(u.name.as_str()), 3, true)
@@ -358,8 +368,14 @@ impl QuickSwitcher {
         })
     }
 
+    fn clamped_selected(&self, count: usize) -> usize {
+        self.selected.min(count.saturating_sub(1))
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        let Some((target, _)) = self.matches().get(self.selected).cloned() else {
+        let matches = self.matches();
+        let idx = self.clamped_selected(matches.len());
+        let Some((target, _)) = matches.get(idx).cloned() else {
             return;
         };
         match target {
@@ -372,9 +388,14 @@ impl QuickSwitcher {
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let count = self.matches().len();
+        if count == 0 {
+            self.selected = 0;
+            return;
+        }
+        let cur = self.clamped_selected(count);
         match event.keystroke.key.as_str() {
-            "down" if count > 0 => self.selected = (self.selected + 1) % count,
-            "up" if count > 0 => self.selected = (self.selected + count - 1) % count,
+            "down" => self.selected = (cur + 1) % count,
+            "up" => self.selected = (cur + count - 1) % count,
             _ => return,
         }
         cx.stop_propagation();
@@ -537,9 +558,10 @@ impl Render for QuickSwitcher {
                         };
                         (user_chip(&self.fixtures, user, 20.), kind)
                     }
-                    Target::RemoteUser(user) => {
-                        (user_chip(&self.fixtures, &user.id, 20.), "Person")
-                    }
+                    Target::RemoteUser(user) => (
+                        crate::avatars::user_object_chip(user, self.fixtures.name_of(user), 20.),
+                        "Person",
+                    ),
                 };
                 let target_clone = target.clone();
                 h_flex()
@@ -761,5 +783,154 @@ mod tests {
             s.set_fixtures(Arc::new(next), cx);
             assert!(channel_ids(s).iter().any(|id| id == "C_NEW"));
         });
+    }
+
+    #[gpui::test]
+    fn quick_switcher_clamps_selection_ranks_best_handle_tier_and_dedups_remote_users(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        fixtures.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_TOP"),
+                name: Some("topic-bot".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_CAFE"),
+                name: Some("café-lounge".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ];
+        fixtures.dms.clear();
+        fixtures.directory = vec![Conversation {
+            id: ChannelId::from("C_DIR"),
+            name: Some("unjoined-dir".into()),
+            is_channel: true,
+            is_member: false,
+            ..Default::default()
+        }];
+        fixtures.users_mut().clear();
+        fixtures.users_mut().push(User {
+            id: UserId::from("U_CHRIS"),
+            name: "top".into(),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Christopher".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(fixtures);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let entity = QuickSwitcher::new(fixtures.clone(), window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().unwrap();
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let opened_sub = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&switcher, move |_, event, _| match event {
+                SwitcherEvent::Open(ch) => opened_sub.borrow_mut().push(format!("ch:{ch}")),
+                SwitcherEvent::OpenUser(u) => opened_sub.borrow_mut().push(format!("u:{u}")),
+                SwitcherEvent::OpenRemoteChannel(c) => {
+                    opened_sub.borrow_mut().push(format!("rch:{}", c.id))
+                }
+                SwitcherEvent::SearchRemote(_) => {}
+            })
+            .detach();
+        });
+
+        switcher.update(cx, |s, cx| {
+            // Empty query hides unjoined directory channels (`group == 2`).
+            assert!(
+                s.matches()
+                    .iter()
+                    .all(|(t, _)| !matches!(t, Target::RemoteChannel(_)))
+            );
+
+            // Query "top": Christopher has exact handle "top" (tier 0), which must beat
+            // substring display-name match (tier 3) and outrank prefix channel "topic-bot" (tier 1).
+            s.set_query("top".into());
+            let top_matches = s.matches();
+            assert!(
+                matches!(&top_matches[0].0, Target::User(u) if u.as_str() == "U_CHRIS"),
+                "exact handle match must beat prefix channel match: {:?}",
+                top_matches.iter().map(|(_, l)| l).collect::<Vec<_>>()
+            );
+
+            // Duplicate remote users are deduplicated, deleted ones excluded.
+            let remote_u = User {
+                id: UserId::from("U_REM"),
+                name: "topper".into(),
+                profile: slackless_core::types::Profile {
+                    display_name: Some("Topper".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let deleted_u = User {
+                id: UserId::from("U_DEL"),
+                name: "topdel".into(),
+                deleted: true,
+                ..Default::default()
+            };
+            s.set_remote_results(
+                "top",
+                EdgeSearchResults {
+                    channels: Vec::new(),
+                    users: vec![remote_u.clone(), remote_u, deleted_u],
+                },
+                cx,
+            );
+            let rem_count = s
+                .matches()
+                .iter()
+                .filter(|(t, _)| matches!(t, Target::RemoteUser(u) if u.id.as_str() == "U_REM"))
+                .count();
+            assert_eq!(rem_count, 1);
+            assert!(
+                s.matches()
+                    .iter()
+                    .all(|(t, _)| !matches!(t, Target::RemoteUser(u) if u.id.as_str() == "U_DEL"))
+            );
+
+            // Shrinking results while `selected` is past the end must still confirm the clamped
+            // visibly highlighted last row instead of silently doing nothing.
+            s.selected = 10;
+            s.set_fixtures(Arc::clone(&s.fixtures), cx);
+            s.confirm(cx);
+
+            // Non-empty UTF-8 query matches multi-byte channel name without panicking.
+            s.set_query("café".into());
+            assert!(
+                s.matches()
+                    .iter()
+                    .any(|(t, _)| matches!(t, Target::Channel(c) if c.as_str() == "C_CAFE"))
+            );
+            // Non-empty query surfaces unjoined directory channels.
+            s.set_query("unjoined".into());
+            assert!(
+                s.matches().iter().any(
+                    |(t, _)| matches!(t, Target::RemoteChannel(c) if c.id.as_str() == "C_DIR")
+                )
+            );
+        });
+
+        assert_eq!(
+            opened.borrow().len(),
+            1,
+            "clamped confirm must emit Open for the last visible row"
+        );
     }
 }

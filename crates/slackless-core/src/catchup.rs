@@ -51,7 +51,8 @@ impl CatchUpWindow {
     pub fn cutoff_secs(self, now_secs: i64, last_visit_secs: Option<i64>) -> i64 {
         match self {
             Self::SinceLastVisit => last_visit_secs
-                .filter(|&v| v > 0 && v <= now_secs)
+                .filter(|&v| v > 0)
+                .map(|v| v.min(now_secs))
                 .unwrap_or_else(|| now_secs.saturating_sub(86_400)),
             Self::Last24h => now_secs.saturating_sub(86_400),
             Self::Last7d => now_secs.saturating_sub(7 * 86_400),
@@ -437,6 +438,10 @@ fn collect_workspace_into(
         let conv = conversations.get(&stored.channel);
         let is_dm =
             conv.is_some_and(|c| matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim));
+        // Skip archived conversations and cached previews of unjoined non-DM channels.
+        if conv.is_some_and(|c| c.is_archived || (!is_dm && !c.is_member)) {
+            continue;
+        }
         let is_muted = levels.get(&stored.channel) == Some(&NotifyLevel::Muted);
         let is_reply = msg.thread_ts.as_ref().is_some_and(|tts| *tts != msg.ts);
         let is_broadcast = msg.subtype == Some(MessageSubtype::ThreadBroadcast);
@@ -510,20 +515,28 @@ fn collect_workspace_into(
             }
         }
 
-        // 3. Active threads with new replies inside the window.
-        if is_reply && let Some(root_ts) = msg.thread_ts.clone() {
-            thread_aggs
-                .entry((stored.channel.clone(), root_ts))
-                .and_modify(|agg| {
-                    agg.new_reply_count = agg.new_reply_count.saturating_add(1);
-                    if msg.ts > agg.latest_reply.message.ts {
-                        agg.latest_reply = stored.clone();
-                    }
-                })
-                .or_insert_with(|| ThreadAgg {
-                    new_reply_count: 1,
-                    latest_reply: stored.clone(),
-                });
+        // 3. Active threads with new replies inside the window (excluding own replies and
+        //    non-direct-mention replies in muted channels).
+        if is_reply
+            && !from_self
+            && let Some(root_ts) = msg.thread_ts.clone()
+        {
+            let direct_mention = detect_mention_kind(&msg.text, self_user, is_dm)
+                == Some(MentionKind::DirectMention);
+            if !is_muted || direct_mention {
+                thread_aggs
+                    .entry((stored.channel.clone(), root_ts))
+                    .and_modify(|agg| {
+                        agg.new_reply_count = agg.new_reply_count.saturating_add(1);
+                        if msg.ts > agg.latest_reply.message.ts {
+                            agg.latest_reply = stored.clone();
+                        }
+                    })
+                    .or_insert_with(|| ThreadAgg {
+                        new_reply_count: 1,
+                        latest_reply: stored.clone(),
+                    });
+            }
         }
     }
 
@@ -667,12 +680,14 @@ fn sort_and_cap_briefing(briefing: &mut CatchUpBriefing, limit: usize) {
             .cmp(&a.mention_count)
             .then_with(|| b.message_count.cmp(&a.message_count))
             .then_with(|| b.latest_at.cmp(&a.latest_at))
+            .then_with(|| b.latest_ts.cmp(&a.latest_ts))
     });
     briefing.unread_channels.truncate(limit);
 
     briefing.active_threads.sort_by(|a, b| {
         b.latest_reply_at
             .cmp(&a.latest_reply_at)
+            .then_with(|| b.latest_reply_ts.cmp(&a.latest_reply_ts))
             .then_with(|| b.new_reply_count.cmp(&a.new_reply_count))
     });
     briefing.active_threads.truncate(limit);
@@ -716,12 +731,19 @@ fn format_channel_label(
             .user
             .as_ref()
             .and_then(|u| users.get(u))
+            .filter(|name| !name.is_empty())
             .map(|name| format!("@{name}"))
-            .or_else(|| c.name.as_ref().map(|n| format!("@{n}")))
+            .or_else(|| {
+                c.name
+                    .as_ref()
+                    .filter(|n| !n.is_empty())
+                    .map(|n| format!("@{n}"))
+            })
             .unwrap_or_else(|| channel.to_string()),
         Some(c) => c
             .name
             .as_ref()
+            .filter(|n| !n.is_empty())
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| channel.to_string()),
         None => channel.to_string(),
@@ -1245,5 +1267,174 @@ mod tests {
             "muted broadcasts and muted DMs must not leak into unread_channels: {:?}",
             briefing.unread_channels
         );
+    }
+
+    #[test]
+    fn catchup_filters_muted_self_archived_unjoined_and_handles_clock_skew_and_utf8() {
+        // 1. SinceLastVisit backward clock skew clamps to now_secs instead of falling back 24h.
+        let now = 1_700_005_000;
+        assert_eq!(
+            CatchUpWindow::SinceLastVisit.cutoff_secs(now, Some(now + 120)),
+            now
+        );
+        assert_eq!(
+            CatchUpWindow::SinceLastVisit.cutoff_secs(now, Some(0)),
+            now - 86_400
+        );
+        assert_eq!(
+            CatchUpWindow::SinceLastVisit.cutoff_secs(now, Some(-5)),
+            now - 86_400
+        );
+
+        let mut store = Store::open_in_memory().unwrap();
+        let ws = TeamId::from("T1");
+        let c_eng = ChannelId::from("C_ENG");
+        let c_muted = ChannelId::from("C_MUTED");
+        let c_arch = ChannelId::from("C_ARCH");
+        let c_unjoined = ChannelId::from("C_UNJOINED");
+        let c_empty_name = ChannelId::from("C_EMPTY");
+
+        for conv in [
+            Conversation {
+                id: c_eng.clone(),
+                name: Some("eng".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_muted.clone(),
+                name: Some("muted".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_arch.clone(),
+                name: Some("archived".into()),
+                is_channel: true,
+                is_member: true,
+                is_archived: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_unjoined.clone(),
+                name: Some("preview".into()),
+                is_channel: true,
+                is_member: false,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_empty_name.clone(),
+                name: Some(String::new()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ] {
+            store.upsert_conversation(&ws, &conv).unwrap();
+        }
+        let prefs = serde_json::json!({
+            "all_notifications_prefs": serde_json::json!({
+                "channels": { "C_MUTED": { "muted": true } }
+            }).to_string()
+        });
+        store.replace_prefs(&ws, &prefs).unwrap();
+
+        let root_ts = Ts::from(format!("{}.000100", now - 300));
+        // Self-only thread reply in #eng must NOT create an active thread.
+        store
+            .upsert_messages(
+                &ws,
+                &c_eng,
+                &[
+                    Message {
+                        ts: root_ts.clone(),
+                        user: Some(UserId::from("U_ME")),
+                        text: "my thread".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000200", now - 100)),
+                        thread_ts: Some(root_ts.clone()),
+                        user: Some(UserId::from("U_ME")),
+                        text: "following up myself".into(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        // Peer thread reply in muted channel (no direct mention) must NOT leak into active_threads.
+        store
+            .upsert_messages(
+                &ws,
+                &c_muted,
+                &[Message {
+                    ts: Ts::from(format!("{}.000200", now - 90)),
+                    thread_ts: Some(root_ts.clone()),
+                    user: Some(UserId::from("U_ALICE")),
+                    text: "muted thread chatter".into(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        // Messages in archived & unjoined channels must NOT appear in any section.
+        for ch in [&c_arch, &c_unjoined] {
+            store
+                .upsert_messages(
+                    &ws,
+                    ch,
+                    &[Message {
+                        ts: Ts::from(format!("{}.000200", now - 80)),
+                        user: Some(UserId::from("U_ALICE")),
+                        text: "<@U_ME> ping in excluded channel".into(),
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+        }
+        // Empty-name joined channel falls back to its ID (not "#") and handles multi-byte UTF-8.
+        let long_utf8 = "Åäö 🚀 ".repeat(40);
+        store
+            .upsert_messages(
+                &ws,
+                &c_empty_name,
+                &[Message {
+                    ts: Ts::from(format!("{}.000200", now - 70)),
+                    user: Some(UserId::from("U_ALICE")),
+                    text: long_utf8,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        let target = WorkspaceCatchUpTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            self_user: Some(UserId::from("U_ME")),
+            store: Arc::new(Mutex::new(store)),
+        };
+        let briefing = build_catchup_across_stores(
+            &[target],
+            CatchUpWindow::Last24h,
+            now,
+            DEFAULT_CATCHUP_LIMIT,
+        )
+        .unwrap();
+
+        assert!(
+            briefing.active_threads.is_empty(),
+            "self-only and muted replies must not create active_threads: {:?}",
+            briefing.active_threads
+        );
+        assert!(
+            briefing.mentions.is_empty(),
+            "archived & unjoined mentions must be excluded: {:?}",
+            briefing.mentions
+        );
+        assert_eq!(briefing.unread_channels.len(), 1);
+        assert_eq!(briefing.unread_channels[0].channel, c_empty_name);
+        assert_eq!(briefing.unread_channels[0].channel_label, "C_EMPTY");
+        assert!(!briefing.unread_channels[0].excerpts[0].text.is_empty());
     }
 }
