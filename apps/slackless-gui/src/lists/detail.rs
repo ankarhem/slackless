@@ -89,6 +89,8 @@ pub(super) fn render_live_detail_drawer(
                                                     |s| {
                                                         s.archived_rows.insert(rid.clone());
                                                         s.selected_record_id = None;
+                                                        s.editing_cell = None;
+                                                        s.comment_input = None;
                                                     },
                                                     window,
                                                     cx,
@@ -107,7 +109,11 @@ pub(super) fn render_live_detail_drawer(
                                             .on_click(move |_, window, cx| {
                                                 mutate_panel(
                                                     &key_del,
-                                                    |s| s.selected_record_id = None,
+                                                    |s| {
+                                                        s.selected_record_id = None;
+                                                        s.editing_cell = None;
+                                                        s.comment_input = None;
+                                                    },
                                                     window,
                                                     cx,
                                                 );
@@ -126,6 +132,7 @@ pub(super) fn render_live_detail_drawer(
                                                 |s| {
                                                     s.selected_record_id = None;
                                                     s.editing_cell = None;
+                                                    s.comment_input = None;
                                                 },
                                                 window,
                                                 cx,
@@ -169,15 +176,26 @@ pub(super) fn render_live_detail_drawer(
                                 .into_any_element()
                         }
                         "select" | "multi_select" if !col.choices.is_empty() => {
+                            let is_multi = col.kind == "multi_select";
                             let current = match val {
                                 Some(SlackListCellValue::Select(opts)) => opts.clone(),
                                 _ => Vec::new(),
                             };
-                            let current_label = current
-                                .first()
-                                .and_then(|v| col.choices.iter().find(|c| c.value == *v))
-                                .map(|c| c.label.clone())
-                                .unwrap_or_else(|| "Select…".to_owned());
+                            let current_label = if current.is_empty() {
+                                "Select…".to_owned()
+                            } else {
+                                current
+                                    .iter()
+                                    .map(|v| {
+                                        col.choices
+                                            .iter()
+                                            .find(|c| c.value == *v)
+                                            .map(|c| c.label.as_str())
+                                            .unwrap_or(v.as_str())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
                             let choices = col.choices.clone();
                             Button::new(SharedString::from(format!("list-det-sel-{col_ix}")))
                                 .outline()
@@ -190,17 +208,35 @@ pub(super) fn render_live_detail_drawer(
                                         let cid = col_id.clone();
                                         let opt_val = ch.value.clone();
                                         let checked = current.contains(&opt_val);
+                                        let cur_snapshot = current.clone();
                                         menu = menu.item(
                                             PopupMenuItem::new(ch.label.clone())
                                                 .checked(checked)
                                                 .on_click(move |_, window, cx| {
+                                                    let next_value = if is_multi {
+                                                        let mut next = cur_snapshot.clone();
+                                                        if checked {
+                                                            next.retain(|v| v != &opt_val);
+                                                        } else {
+                                                            next.push(opt_val.clone());
+                                                        }
+                                                        if next.is_empty() {
+                                                            ListCellInputValue::Clear
+                                                        } else {
+                                                            ListCellInputValue::Select(next)
+                                                        }
+                                                    } else if checked {
+                                                        ListCellInputValue::Clear
+                                                    } else {
+                                                        ListCellInputValue::Select(vec![
+                                                            opt_val.clone(),
+                                                        ])
+                                                    };
                                                     cb(
                                                         rid.clone(),
                                                         ListCellInput {
                                                             column_id: cid.clone(),
-                                                            value: ListCellInputValue::Select(
-                                                                vec![opt_val.clone()],
-                                                            ),
+                                                            value: next_value,
                                                         },
                                                         window,
                                                         cx,
@@ -269,7 +305,11 @@ pub(super) fn render_live_detail_drawer(
                         }
                         kind if !matches!(
                             kind,
-                            "created_by" | "last_edited_by" | "created_time" | "last_edited_time"
+                            "created_by"
+                                | "last_edited_by"
+                                | "created_time"
+                                | "last_edited_time"
+                                | "vote"
                         ) =>
                         {
                             let editing_this =
@@ -327,16 +367,25 @@ pub(super) fn render_live_detail_drawer(
                                                             }
                                                         }
                                                         "number" | "rating" | "currency" => {
-                                                            if let Ok(n) = raw.parse::<f64>() {
+                                                            if raw.is_empty() {
+                                                                ListCellInputValue::Clear
+                                                            } else if let Ok(n) = raw.parse::<f64>()
+                                                            {
                                                                 ListCellInputValue::Number(vec![n])
                                                             } else {
                                                                 ListCellInputValue::Text(raw)
                                                             }
                                                         }
-                                                        "link" => ListCellInputValue::Link {
-                                                            url: raw,
-                                                            display_name: None,
-                                                        },
+                                                        "link" => {
+                                                            if raw.is_empty() {
+                                                                ListCellInputValue::Clear
+                                                            } else {
+                                                                ListCellInputValue::Link {
+                                                                    url: raw,
+                                                                    display_name: None,
+                                                                }
+                                                            }
+                                                        }
                                                         _ => ListCellInputValue::Text(raw),
                                                     };
                                                     mutate_panel(
@@ -477,7 +526,7 @@ pub(super) fn render_live_detail_drawer(
                             .bg(theme.secondary.opacity(0.35))
                             .when(sub_archived, |r| r.opacity(0.55))
                             .child(div().flex_1().min_w_0().text_xs().child(sub_label))
-                            .when(!sub_archived, |r| {
+                            .when(!sub_archived && actions.on_archive_item.is_some(), |r| {
                                 r.child(
                                     Button::new(SharedString::from(format!(
                                         "list-det-subtask-arch-{sub_ix}"

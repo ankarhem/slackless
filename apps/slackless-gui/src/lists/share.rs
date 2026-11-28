@@ -24,6 +24,22 @@ use slackless_core::types::{ChannelId, UserId};
 use super::{ListActions, ListPanelState, list_meta, mutate_panel};
 use crate::fixtures::Fixtures;
 
+/// Append `token` to a comma-separated share-target field without exact-token duplication
+/// (avoids false substring matches like `#C01` matching `#C010`).
+pub(super) fn append_share_target_token(current: &str, token: &str) -> String {
+    let cur = current.trim();
+    if cur.is_empty() {
+        return token.to_owned();
+    }
+    if cur
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|part| !part.is_empty() && part.eq_ignore_ascii_case(token))
+    {
+        return cur.to_owned();
+    }
+    format!("{cur}, {token}")
+}
+
 /// Callback invoked when granting/updating list access (`CollabCommand::SetListAccess`).
 pub type ListAccessSetFn = Rc<dyn Fn(ListShareAccessRequest, &mut Window, &mut App)>;
 /// Callback invoked when revoking list access (`CollabCommand::DeleteListAccess`).
@@ -397,14 +413,7 @@ fn render_share_tab(
                 .label(label)
                 .on_click(move |_, window, cx| {
                     inp.update(cx, |st, cx| {
-                        let cur = st.value().trim().to_owned();
-                        let next = if cur.is_empty() {
-                            token.clone()
-                        } else if cur.contains(&token) {
-                            cur
-                        } else {
-                            format!("{cur}, {token}")
-                        };
+                        let next = append_share_target_token(&st.value(), &token);
                         st.set_value(next, window, cx);
                     });
                 }),
@@ -422,14 +431,7 @@ fn render_share_tab(
                 .label(label)
                 .on_click(move |_, window, cx| {
                     inp.update(cx, |st, cx| {
-                        let cur = st.value().trim().to_owned();
-                        let next = if cur.is_empty() {
-                            token.clone()
-                        } else if cur.contains(&token) {
-                            cur
-                        } else {
-                            format!("{cur}, {token}")
-                        };
+                        let next = append_share_target_token(&st.value(), &token);
                         st.set_value(next, window, cx);
                     });
                 }),

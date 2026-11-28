@@ -98,7 +98,10 @@ pub(crate) fn group_live_rows(
         .collect();
     let mut uncategorized = Vec::new();
     for &row_ix in visible_indices {
-        let val = row_cell(&data.rows[row_ix], group_col);
+        let Some(row) = data.rows.get(row_ix) else {
+            continue;
+        };
+        let val = row_cell(row, group_col);
         let first_opt = match val {
             Some(SlackListCellValue::Select(opts)) => opts.first().map(String::as_str),
             _ => None,
@@ -245,6 +248,8 @@ pub(super) fn render_live_list(
                                 s.selected_record_id = Some(rec_id);
                                 opened = true;
                             }
+                            s.editing_cell = None;
+                            s.comment_input = None;
                         },
                         window,
                         cx,
@@ -311,8 +316,8 @@ pub(super) fn render_live_list(
                 )
             },
         );
-        // Inline archive button on subtask rows (`F-COLLAB-256`).
-        if is_subtask && !is_archived {
+        // Inline archive button on subtask rows (`F-COLLAB-256`), hidden on read-only lists.
+        if is_subtask && !is_archived && actions.on_archive_item.is_some() {
             let key_sub = list_key.clone();
             let sub_id = rec.id.clone();
             let on_arch = actions.on_archive_item.clone();
@@ -418,14 +423,26 @@ pub(super) fn render_live_list(
                                     .cursor_pointer()
                                     .hover(move |c| c.bg(card_hover))
                                     .on_click(move |_, window, cx| {
+                                        let mut opened = false;
                                         let rec_id = rec_id_card.clone();
                                         mutate_panel(
                                             &key_click,
-                                            |s| s.selected_record_id = Some(rec_id),
+                                            |s| {
+                                                if s.selected_record_id.as_deref()
+                                                    == Some(rec_id.as_str())
+                                                {
+                                                    s.selected_record_id = None;
+                                                } else {
+                                                    s.selected_record_id = Some(rec_id);
+                                                    opened = true;
+                                                }
+                                                s.editing_cell = None;
+                                                s.comment_input = None;
+                                            },
                                             window,
                                             cx,
                                         );
-                                        if let Some(cb) = &load_comments_card {
+                                        if opened && let Some(cb) = &load_comments_card {
                                             cb(rec_id_card.clone(), window, cx);
                                         }
                                     })
@@ -541,7 +558,7 @@ pub(super) fn render_live_list(
         .size_full()
         .child(
             div()
-                .id("list-scroll")
+                .id(SharedString::from(format!("list-scroll-{list_key}")))
                 .flex_1()
                 .min_w_0()
                 .h_full()

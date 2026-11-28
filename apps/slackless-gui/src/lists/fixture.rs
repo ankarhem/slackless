@@ -14,8 +14,19 @@ const FIXTURE_LIST_KEY: &str = "fixture";
 /// Pre-select a record in the sample fixture list by its record ID (e.g., when navigating from
 /// a list item thread card in Threads view).
 pub fn select_fixture_record(record_id: &str, cx: &mut App) {
-    let data = sample_list_data();
+    let data = panel_state(FIXTURE_LIST_KEY, cx)
+        .fixture_data
+        .unwrap_or_else(sample_list_data);
     select_list_record(FIXTURE_LIST_KEY, record_id, &data, cx);
+}
+
+pub(super) fn next_fixture_row_id(rows: &[SlackListRow]) -> String {
+    let max_n = rows
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("fix_")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("fix_{}", max_n.max(rows.len()) + 1)
 }
 
 fn sample_list_data() -> SlackListData {
@@ -169,7 +180,7 @@ fn fixture_users_snapshot() -> &'static Fixtures {
     })
 }
 
-fn cell_input_to_value(value: ListCellInputValue) -> SlackListCellValue {
+pub(super) fn cell_input_to_value(value: ListCellInputValue) -> SlackListCellValue {
     match value {
         ListCellInputValue::Text(s) => SlackListCellValue::Text(s),
         ListCellInputValue::Checkbox(b) => SlackListCellValue::Checkbox(b),
@@ -204,7 +215,7 @@ pub fn list_view(cx: &App) -> Stateful<Div> {
             FIXTURE_LIST_KEY,
             |s| {
                 let list = s.fixture_data.get_or_insert_with(sample_list_data);
-                let next_id = format!("fix_{}", list.rows.len() + 1);
+                let next_id = next_fixture_row_id(&list.rows);
                 let mut map = HashMap::from([
                     (
                         "col_status".to_owned(),

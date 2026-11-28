@@ -621,3 +621,107 @@ fn list_share_drawer_and_ui_store_round_trip(cx: &mut gpui::TestAppContext) {
         }
     });
 }
+
+#[test]
+fn numeric_sorting_fixture_ids_share_tokens_and_oob_grouping_hold_invariants() {
+    let fixtures = crate::fixtures::load();
+    let data = SlackListData {
+        file_id: "F_NUM".into(),
+        title: "Scores".into(),
+        description: String::new(),
+        columns: vec![
+            SlackListColumn {
+                id: "C_NUM".into(),
+                key: "score".into(),
+                name: "Score".into(),
+                kind: "number".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_SEL".into(),
+                key: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                is_primary: false,
+                choices: vec![SlackListChoice {
+                    value: "open".into(),
+                    label: "Open".into(),
+                    color: "blue".into(),
+                }],
+            },
+        ],
+        rows: vec![
+            SlackListRow {
+                id: "fix_1".into(),
+                cells: HashMap::from([("C_NUM".into(), SlackListCellValue::Number("100".into()))]),
+            },
+            SlackListRow {
+                id: "fix_2".into(),
+                cells: HashMap::from([("C_NUM".into(), SlackListCellValue::Number("2".into()))]),
+            },
+            SlackListRow {
+                id: "fix_5".into(),
+                cells: HashMap::from([("C_NUM".into(), SlackListCellValue::Number("10".into()))]),
+            },
+            SlackListRow {
+                id: "fix_3".into(),
+                cells: HashMap::from([("C_NUM".into(), SlackListCellValue::Number("-5".into()))]),
+            },
+        ],
+    };
+
+    // Numeric sorting orders -5 < 2 < 10 < 100 (not lexicographical "10", "100", "2").
+    assert_eq!(
+        filter_and_sort_rows(&data, &fixtures, "", Some((0, true))),
+        vec![3, 1, 2, 0]
+    );
+    assert_eq!(
+        filter_and_sort_rows(&data, &fixtures, "", Some((0, false))),
+        vec![0, 2, 1, 3]
+    );
+
+    // `next_fixture_row_id` never collides with existing `fix_5` even when len == 4.
+    assert_eq!(fixture::next_fixture_row_id(&data.rows), "fix_6");
+
+    // `group_live_rows` ignores out-of-bounds indices without panicking.
+    let lanes = group_live_rows(&data, &[0, 99]);
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[1].0, "Uncategorized");
+    assert_eq!(lanes[1].2, vec![0]);
+
+    // `append_share_target_token` must NOT treat `#C010` as already containing `#C01`.
+    assert_eq!(
+        share::append_share_target_token("#C010", "#C01"),
+        "#C010, #C01"
+    );
+    assert_eq!(
+        share::append_share_target_token("#C010, #C01", "#C01"),
+        "#C010, #C01"
+    );
+    assert_eq!(share::append_share_target_token("   ", "@U1"), "@U1");
+
+    // `cell_input_to_value` covers Clear, empty Date/Number, and Link display fallback.
+    assert_eq!(
+        fixture::cell_input_to_value(ListCellInputValue::Clear),
+        SlackListCellValue::Empty
+    );
+    assert_eq!(
+        fixture::cell_input_to_value(ListCellInputValue::Date(Vec::new())),
+        SlackListCellValue::Empty
+    );
+    assert_eq!(
+        fixture::cell_input_to_value(ListCellInputValue::Number(Vec::new())),
+        SlackListCellValue::Empty
+    );
+    assert_eq!(
+        fixture::cell_input_to_value(ListCellInputValue::Link {
+            url: "https://example.com".into(),
+            display_name: None,
+        }),
+        SlackListCellValue::Link {
+            label: "https://example.com".into(),
+            url: "https://example.com".into(),
+        }
+    );
+}

@@ -263,44 +263,47 @@ pub(super) fn render_live_toolbar(
                     );
                 })
         })
-        .when(!completed_to_archive.is_empty(), |row| {
-            let key_bulk = list_key.clone();
-            let ids = completed_to_archive.to_vec();
-            let on_arch = actions.on_archive_item.clone();
-            let count = ids.len();
-            row.child(
-                Button::new("list-archive-completed")
-                    .outline()
-                    .with_size(Size::XSmall)
-                    .icon(IconName::Archive)
-                    .label(format!("Archive completed ({count})"))
-                    .tooltip("Archive all completed items in this view")
-                    .on_click(move |_, window, cx| {
-                        let ids_local = ids.clone();
-                        mutate_panel(
-                            &key_bulk,
-                            |s| {
-                                for id in &ids_local {
-                                    s.archived_rows.insert(id.clone());
+        .when(
+            !completed_to_archive.is_empty() && actions.on_archive_item.is_some(),
+            |row| {
+                let key_bulk = list_key.clone();
+                let ids = completed_to_archive.to_vec();
+                let on_arch = actions.on_archive_item.clone();
+                let count = ids.len();
+                row.child(
+                    Button::new("list-archive-completed")
+                        .outline()
+                        .with_size(Size::XSmall)
+                        .icon(IconName::Archive)
+                        .label(format!("Archive completed ({count})"))
+                        .tooltip("Archive all completed items in this view")
+                        .on_click(move |_, window, cx| {
+                            let ids_local = ids.clone();
+                            mutate_panel(
+                                &key_bulk,
+                                |s| {
+                                    for id in &ids_local {
+                                        s.archived_rows.insert(id.clone());
+                                    }
+                                    if s.selected_record_id
+                                        .as_ref()
+                                        .is_some_and(|sel| ids_local.contains(sel))
+                                    {
+                                        s.selected_record_id = None;
+                                    }
+                                },
+                                window,
+                                cx,
+                            );
+                            if let Some(cb) = &on_arch {
+                                for id in &ids {
+                                    cb(id.clone(), window, cx);
                                 }
-                                if s.selected_record_id
-                                    .as_ref()
-                                    .is_some_and(|sel| ids_local.contains(sel))
-                                {
-                                    s.selected_record_id = None;
-                                }
-                            },
-                            window,
-                            cx,
-                        );
-                        if let Some(cb) = &on_arch {
-                            for id in &ids {
-                                cb(id.clone(), window, cx);
                             }
-                        }
-                    }),
-            )
-        })
+                        }),
+                )
+            },
+        )
         .when(!toggleable_cols.is_empty(), |row| {
             row.child(fields_menu(&list_key, toggleable_cols, &state.hidden_cols))
         })

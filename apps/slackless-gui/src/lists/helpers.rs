@@ -69,6 +69,28 @@ pub(super) fn cell_sort_key(
     }
 }
 
+fn compare_cells(
+    a: Option<&SlackListCellValue>,
+    b: Option<&SlackListCellValue>,
+    col: &SlackListColumn,
+    fixtures: &Fixtures,
+) -> std::cmp::Ordering {
+    if matches!(col.kind.as_str(), "number" | "rating" | "currency") {
+        let parse_num = |val: Option<&SlackListCellValue>| match val {
+            Some(SlackListCellValue::Number(s)) | Some(SlackListCellValue::Text(s)) => {
+                s.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+            }
+            _ => None,
+        };
+        if let (Some(na), Some(nb)) = (parse_num(a), parse_num(b)) {
+            return na.total_cmp(&nb);
+        }
+    }
+    let ka = cell_sort_key(a, col, fixtures);
+    let kb = cell_sort_key(b, col, fixtures);
+    ka.cmp(&kb)
+}
+
 /// Filter live list rows by `query` across all columns and sort by optional `(col_idx, ascending)`.
 pub(crate) fn filter_and_sort_rows(
     data: &SlackListData,
@@ -93,9 +115,13 @@ pub(crate) fn filter_and_sort_rows(
         && let Some(col) = data.columns.get(col_ix)
     {
         indices.sort_by(|&a, &b| {
-            let ka = cell_sort_key(row_cell(&data.rows[a], col), col, fixtures);
-            let kb = cell_sort_key(row_cell(&data.rows[b], col), col, fixtures);
-            if asc { ka.cmp(&kb) } else { kb.cmp(&ka) }
+            let ord = compare_cells(
+                row_cell(&data.rows[a], col),
+                row_cell(&data.rows[b], col),
+                col,
+                fixtures,
+            );
+            if asc { ord } else { ord.reverse() }
         });
     }
     indices
@@ -232,18 +258,23 @@ pub(super) fn live_cell(
             div().child(Icon::new(icon).text_color(color).size(px(16.)))
         }
         Some(SlackListCellValue::Link { label, url }) => {
-            let href = url.clone();
+            let safe_href = crate::bookmarks::sanitize_bookmark_url(url);
             div().child(
                 div()
                     .id(gpui_kit::gpui::SharedString::from(format!(
-                        "list-link-{id_scope}-{href}"
+                        "list-link-{id_scope}-{url}"
                     )))
                     .truncate()
                     .text_color(theme.link)
                     .cursor_pointer()
                     .hover(|el| el.underline())
                     .child(label.clone())
-                    .on_click(move |_, _, cx| cx.open_url(&href)),
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(href) = &safe_href {
+                            cx.open_url(href);
+                        }
+                    }),
             )
         }
         Some(SlackListCellValue::Users(users)) => {
