@@ -331,13 +331,27 @@ impl Fetcher {
                         return Ok(bytes);
                     }
                 }
+                // Retry once on transient transport errors (e.g. stale pooled HTTP/2 sockets right
+                // after macOS sleep/wake or a brief network handoff); never retry 4xx/5xx status
+                // codes or URL/size errors.
                 let result = match files {
-                    Some(api) => api.download_file(&url).await.map_err(|e| e.to_string()),
-                    None => assets
-                        .get(&url)
-                        .await
-                        .map(Bytes::from)
-                        .map_err(|e| e.to_string()),
+                    Some(api) => match api.download_file(&url).await {
+                        Err(crate::api::ApiError::Http(_)) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            api.download_file(&url).await
+                        }
+                        other => other,
+                    }
+                    .map_err(|e| e.to_string()),
+                    None => match assets.get(&url).await {
+                        Err(crate::api::ApiError::Http(_)) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            assets.get(&url).await
+                        }
+                        other => other,
+                    }
+                    .map(Bytes::from)
+                    .map_err(|e| e.to_string()),
                 };
                 if let Ok(ref bytes) = result
                     && bytes.len() <= MAX_SINGLE_ENTRY_BYTES

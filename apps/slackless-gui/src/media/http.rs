@@ -1,12 +1,139 @@
 //! GPUI [`HttpClient`] backed by [`slackless_core::Fetcher`] so all remote media requests share
-//! the core's cookie-authenticated reqwest client and tokio runtime.
+//! the core's cookie-authenticated reqwest client and tokio runtime, plus automatic recovery from
+//! GPUI's permanent caching of transient image-load failures.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use gpui_kit::gpui::http_client::http::HeaderValue;
 use gpui_kit::gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
+use gpui_kit::gpui::{App, ImageSource};
 use slackless_core::Fetcher;
+
+/// Maximum number of transiently failed image URLs tracked for automatic cache-poison recovery.
+const MAX_TRACKED_FAILED_URLS: usize = 256;
+/// Automatic delayed retries per URL before waiting for a reconnect/workspace-switch reset.
+const MAX_AUTO_RETRIES: u8 = 3;
+/// Delay before evicting a transiently failed image URL from GPUI's global asset cache.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct FailedImageTracker {
+    /// Failed URL -> number of automatic retry evictions already attempted (`pending` indicates
+    /// a fresh failure waiting for the next retry pass).
+    entries: HashMap<String, (u8, bool)>,
+}
+
+static FAILED_IMAGES: OnceLock<Mutex<FailedImageTracker>> = OnceLock::new();
+static RETRY_WAKE: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+
+fn tracker() -> &'static Mutex<FailedImageTracker> {
+    FAILED_IMAGES.get_or_init(|| Mutex::new(FailedImageTracker::default()))
+}
+
+/// Whether `error` looks like a transient transport/network/server error worth retrying (not a
+/// permanent 4xx client error such as 404 Not Found or 403 Forbidden).
+fn is_transient_image_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    !(lower.contains("http status 4")
+        || lower.contains("status 400")
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("status 404")
+        || lower.contains("status 410")
+        || lower.contains("invalid url")
+        || lower.contains("untrusted url")
+        || lower.contains("body too large"))
+}
+
+fn note_image_success(url: &str) {
+    let mut guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+    guard.entries.remove(url);
+}
+
+fn note_image_failure(url: &str, error: &str) {
+    if !is_transient_image_error(error) {
+        return;
+    }
+    let should_wake = {
+        let mut guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((attempts, pending)) = guard.entries.get_mut(url) {
+            *pending = true;
+            *attempts < MAX_AUTO_RETRIES
+        } else {
+            if guard.entries.len() >= MAX_TRACKED_FAILED_URLS {
+                // Prefer evicting an exhausted entry; otherwise drop an arbitrary older one.
+                let drop_key = guard
+                    .entries
+                    .iter()
+                    .find(|(_, (attempts, _))| *attempts >= MAX_AUTO_RETRIES)
+                    .or_else(|| guard.entries.iter().next())
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = drop_key {
+                    guard.entries.remove(&k);
+                }
+            }
+            guard.entries.insert(url.to_owned(), (0, true));
+            true
+        }
+    };
+    if should_wake && let Some(tx) = RETRY_WAKE.get() {
+        let _ = tx.try_send(());
+    }
+}
+
+/// Start the event-driven background retry watcher (0% idle CPU): whenever an image fetch fails
+/// transiently, waits [`RETRY_DELAY`] and evicts the poisoned `Err` entry from GPUI's global
+/// asset cache so visible avatars, emoji, and attachments recover automatically.
+pub fn install_image_retry_watcher(cx: &mut App) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    if RETRY_WAKE.set(tx).is_err() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.background_executor().timer(RETRY_DELAY).await;
+            while rx.try_recv().is_ok() {}
+            cx.update(|cx| {
+                retry_failed_images(cx, false);
+            });
+        }
+    })
+    .detach();
+}
+
+/// Evict transiently failed image URLs from GPUI's global asset cache so the next render reloads
+/// them cleanly. Pass `reset_budget = true` on network reconnect or workspace switch so URLs that
+/// exhausted automatic retries while offline get a fresh attempt immediately.
+pub fn retry_failed_images(cx: &mut App, reset_budget: bool) -> usize {
+    let urls: Vec<String> = {
+        let mut guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut due = Vec::new();
+        for (url, (attempts, pending)) in guard.entries.iter_mut() {
+            if reset_budget {
+                *attempts = 0;
+                *pending = false;
+                due.push(url.clone());
+            } else if *pending && *attempts < MAX_AUTO_RETRIES {
+                *attempts = attempts.saturating_add(1);
+                *pending = false;
+                due.push(url.clone());
+            }
+        }
+        due
+    };
+    if urls.is_empty() {
+        return 0;
+    }
+    for url in &urls {
+        ImageSource::from(url.clone()).remove_asset(cx);
+    }
+    cx.refresh_windows();
+    urls.len()
+}
 
 pub struct CoreHttp(pub Fetcher);
 
@@ -44,12 +171,67 @@ impl HttpClient for CoreHttp {
         &self,
         request: Request<AsyncBody>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>> {
-        let bytes = self.0.get(request.uri().to_string());
+        let url = request.uri().to_string();
+        let bytes = self.0.get(url.clone());
         Box::pin(async move {
-            let bytes = bytes.await.map_err(anyhow::Error::msg)?;
-            Ok(Response::builder()
-                .status(200)
-                .body(AsyncBody::from(bytes))?)
+            match bytes.await {
+                Ok(bytes) => {
+                    note_image_success(&url);
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(bytes))?)
+                }
+                Err(err) => {
+                    note_image_failure(&url, &err);
+                    Err(anyhow::Error::msg(err))
+                }
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_image_error_classification_skips_4xx_and_retries_transport_errors() {
+        assert!(is_transient_image_error(
+            "http error: error sending request for url (https://avatars.slack-edge.com/a.jpg)"
+        ));
+        assert!(is_transient_image_error("http status 503"));
+        assert!(is_transient_image_error("in-flight asset fetch cancelled"));
+        assert!(!is_transient_image_error("http status 404: not found"));
+        assert!(!is_transient_image_error("http status 403"));
+        assert!(!is_transient_image_error("invalid url: relative url"));
+        assert!(!is_transient_image_error("body too large"));
+    }
+
+    #[gpui::test]
+    fn retry_failed_images_respects_budget_and_resets_on_reconnect(cx: &mut gpui::TestAppContext) {
+        let url = "https://avatars.slack-edge.com/test-retry-budget_72.jpg";
+        note_image_success(url);
+
+        // First 3 transient failures are retried; 4th waits for reconnect reset.
+        for expected in 1..=MAX_AUTO_RETRIES {
+            note_image_failure(url, "http error: connection reset");
+            let retried = cx.update(|cx| retry_failed_images(cx, false));
+            assert!(
+                retried >= 1,
+                "attempt {expected} should evict and retry failed URL"
+            );
+        }
+        note_image_failure(url, "http error: connection reset");
+        let after_cap = cx.update(|cx| retry_failed_images(cx, false));
+        assert_eq!(after_cap, 0, "exhausted URL must stop auto-retrying");
+
+        // Reconnect reset clears the budget and retries again.
+        let on_reconnect = cx.update(|cx| retry_failed_images(cx, true));
+        assert!(on_reconnect >= 1, "reconnect must reset retry budget");
+
+        // Success clears tracking completely.
+        note_image_success(url);
+        let after_ok = cx.update(|cx| retry_failed_images(cx, true));
+        assert_eq!(after_ok, 0);
     }
 }

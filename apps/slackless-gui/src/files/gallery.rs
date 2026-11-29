@@ -235,6 +235,7 @@ fn image_tile(
         .h(px(h))
         .rounded_lg()
         .overflow_hidden()
+        .bg(theme.secondary)
         .border_1()
         .border_color(theme.foreground.opacity(0.13))
         .when_some(on_open.cloned(), |tile, on_open| {
@@ -321,6 +322,7 @@ pub(super) fn image_attachment(
         .h(px(h))
         .rounded_lg()
         .overflow_hidden()
+        .bg(theme.secondary)
         .border_1()
         .border_color(if openable {
             theme.foreground.opacity(0.13)

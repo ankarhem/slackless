@@ -976,6 +976,7 @@ impl App {
             let outgoing_bridge = mem::replace(&mut self.bridge, incoming_bridge);
             self.slots[self.workspace].bridge = Some(outgoing_bridge);
             self.bridge.activate_media(cx);
+            crate::media::retry_failed_images(cx, true);
         } else {
             cx.set_http_client(Arc::new(crate::media::OfflineHttp));
             crate::media::disable_downloads(cx);

@@ -136,6 +136,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::init(cx);
         menu_bar::init(cx);
+        media::install_image_retry_watcher(cx);
 
         // Start bridges and read only each workspace's 1-row Team summary for the rail; build the
         // full SQLite snapshot ONLY for workspace 0 so background workspaces never slow cold launch.

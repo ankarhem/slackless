@@ -25,7 +25,7 @@ pub use downloads::{
     enable_downloads, fetch, open_local_file, reveal_in_finder, set_ask_download_location,
     set_download_dir,
 };
-pub use http::{CoreHttp, OfflineHttp};
+pub use http::{CoreHttp, OfflineHttp, install_image_retry_watcher, retry_failed_images};
 pub use pdf::{
     cached_pdf_inline_thumb, cached_pdf_page, cached_pdf_page_count, clear_pdf_cache,
     evict_viewer_pdf_pages, pdf_cache_usage, request_pdf_inline_thumb, store_cached_pdf_page,

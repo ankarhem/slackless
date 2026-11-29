@@ -23,7 +23,7 @@
 //! `text_xs`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -350,6 +350,11 @@ fn collect_channel_media_urls(messages: &[Rc<Message>]) -> Vec<String> {
 /// blocking the UI thread on SQLite or flashing an empty transcript.
 const HISTORY_CACHE_CHANNELS: usize = 16;
 
+/// Number of most-recently-visited channels whose attachment/pasted-image GPU textures stay warm
+/// in GPUI's asset cache so switching away and back paints images on frame 0 without re-fetching
+/// or flashing a blank box. Only channels evicted past this LRU cap drop their textures.
+const WARM_MEDIA_CHANNELS: usize = 8;
+
 pub struct MessageList {
     fixtures: Arc<Fixtures>,
     channel: ChannelId,
@@ -375,7 +380,9 @@ pub struct MessageList {
     pending_initial_unread_jump: bool,
     /// Timer that clears the jump-to highlight after a short flash.
     highlight_clear: gpui_kit::gpui::Task<()>,
-    /// Non-avatar image URLs from the previously viewed channel queued for GPU texture eviction
+    /// Bounded LRU of recent channels whose attachment textures stay warm (oldest at front).
+    warm_media: VecDeque<(ChannelId, Vec<String>)>,
+    /// Non-avatar image URLs evicted past [`WARM_MEDIA_CHANNELS`] queued for GPU texture cleanup
     /// on the next `Render::render` (keeps long multi-channel sessions flat in RAM/VRAM).
     pending_evict_urls: Vec<String>,
     _subscriptions: Vec<Subscription>,
@@ -472,6 +479,7 @@ impl MessageList {
                 pending_highlight: None,
                 pending_initial_unread_jump: false,
                 highlight_clear: gpui_kit::gpui::Task::ready(()),
+                warm_media: VecDeque::new(),
                 pending_evict_urls: Vec::new(),
                 _subscriptions: subscriptions,
             }
@@ -599,12 +607,49 @@ impl MessageList {
             .map(|m| Message::clone(m))
     }
 
+    fn record_warm_media_and_evict_stale(
+        &mut self,
+        leaving: ChannelId,
+        entering: &ChannelId,
+        leaving_urls: Vec<String>,
+    ) {
+        self.warm_media.retain(|(ch, _)| ch != &leaving);
+        if !leaving_urls.is_empty() {
+            self.warm_media.push_back((leaving, leaving_urls));
+        }
+        // Promote `entering` to MRU and cancel any pending eviction for its URLs.
+        if let Some(pos) = self.warm_media.iter().position(|(ch, _)| ch == entering)
+            && let Some(entry) = self.warm_media.remove(pos)
+        {
+            if !self.pending_evict_urls.is_empty() {
+                let keep: HashSet<&str> = entry.1.iter().map(String::as_str).collect();
+                self.pending_evict_urls
+                    .retain(|url| !keep.contains(url.as_str()));
+            }
+            self.warm_media.push_back(entry);
+        }
+        while self.warm_media.len() > WARM_MEDIA_CHANNELS {
+            let Some((_, old_urls)) = self.warm_media.pop_front() else {
+                break;
+            };
+            let pinned: HashSet<&str> = self
+                .warm_media
+                .iter()
+                .flat_map(|(_, urls)| urls.iter().map(String::as_str))
+                .collect();
+            for url in old_urls {
+                if !pinned.contains(url.as_str()) {
+                    self.pending_evict_urls.push(url);
+                }
+            }
+        }
+    }
+
     pub fn set_conversation(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.channel != channel {
+            let leaving = self.channel.clone();
             let old_urls = collect_channel_media_urls(&self.data.read(cx).messages);
-            if !old_urls.is_empty() {
-                self.pending_evict_urls.extend(old_urls);
-            }
+            self.record_warm_media_and_evict_stale(leaving, &channel, old_urls);
             self.pending_jump = None;
             self.pending_highlight = None;
             self.data.update(cx, |data, _| {

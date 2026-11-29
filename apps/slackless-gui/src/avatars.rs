@@ -6,7 +6,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::gpui::{
-    App, Div, FontWeight, Hsla, ParentElement as _, SharedString, Styled as _, div, img, px,
+    App, Div, FontWeight, Hsla, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    StyledImage as _, div, img, px,
 };
 use slackless_core::types::{Conversation, Message, Presence, Profile, Team, UserId};
 
@@ -76,12 +77,13 @@ pub fn with_huddle_badge(avatar: Div, size: f32, ring: Hsla, cx: &App) -> Div {
 
 /// The user's profile photo, or an initials chip in their identity color without one.
 pub fn user_chip(fixtures: &Fixtures, user: &UserId, size: f32) -> Div {
+    let label = fixtures.user_name(user);
     match fixtures
         .user(user)
         .and_then(|u| photo_url(&u.profile, size))
     {
-        Some(url) => photo(url, user.as_str(), size),
-        None => initials_chip(user.as_str(), fixtures.user_name(user), size),
+        Some(url) => photo(url, user.as_str(), label, size),
+        None => initials_chip(user.as_str(), label, size),
     }
 }
 
@@ -89,7 +91,7 @@ pub fn user_chip(fixtures: &Fixtures, user: &UserId, size: f32) -> Div {
 /// not yet present in [`Fixtures`]).
 pub fn user_object_chip(user: &slackless_core::types::User, name: &str, size: f32) -> Div {
     match photo_url(&user.profile, size) {
-        Some(url) => photo(url, user.id.as_str(), size),
+        Some(url) => photo(url, user.id.as_str(), name, size),
         None => initials_chip(user.id.as_str(), name, size),
     }
 }
@@ -127,10 +129,10 @@ pub fn author_avatar(
         .and_then(|icons| {
             [&icons.image_72, &icons.image_48, &icons.image_36]
                 .into_iter()
-                .find_map(|url| url.as_deref())
+                .find_map(|url| url.as_deref().filter(|s| !s.trim().is_empty()))
         });
     match bot_icon {
-        Some(url) => photo(url, key, size),
+        Some(url) => photo(url, key, name, size),
         None => initials_chip(key, name, size),
     }
 }
@@ -170,15 +172,28 @@ pub fn with_external_badge(
 }
 
 /// The profile image for an avatar `size` points wide, at twice that for Retina.
+/// Small and medium chips (`<= 96pt`: sidebar, reply bars, messages, threads, hover cards) share
+/// `image_72` so every surface reuses one cached GPU texture and disk entry per user instead of
+/// fetching separate `_48` and `_72` variants.
 pub(crate) fn photo_url(profile: &Profile, size: f32) -> Option<&str> {
     let candidates = if size > 96. {
-        [&profile.image_512, &profile.image_1024, &profile.image_192]
-    } else if size > 24. {
-        [&profile.image_72, &profile.image_192, &profile.image_48]
+        [
+            &profile.image_512,
+            &profile.image_1024,
+            &profile.image_192,
+            &profile.image_72,
+        ]
     } else {
-        [&profile.image_48, &profile.image_72, &profile.image_32]
+        [
+            &profile.image_72,
+            &profile.image_48,
+            &profile.image_192,
+            &profile.image_32,
+        ]
     };
-    candidates.into_iter().find_map(|url| url.as_deref())
+    candidates
+        .into_iter()
+        .find_map(|url| url.as_deref().filter(|s| !s.trim().is_empty()))
 }
 
 /// Slack's avatar corner radius: 22.2% of the side, between 4px and 12px (`.c-avatar`).
@@ -186,8 +201,11 @@ pub fn avatar_radius(size: f32) -> f32 {
     (size * 0.2222).clamp(4., 12.)
 }
 
-/// A rounded-square remote image, on the identity color of `key` while it loads.
-fn photo(url: &str, key: &str, size: f32) -> Div {
+/// A rounded-square remote image, on the identity color of `key` while it loads, falling back
+/// to the user's initials chip if the image fails to load.
+fn photo(url: &str, key: &str, label: &str, size: f32) -> Div {
+    let fallback_key = key.to_owned();
+    let fallback_label = label.to_owned();
     div()
         .size(px(size))
         .flex_none()
@@ -198,7 +216,10 @@ fn photo(url: &str, key: &str, size: f32) -> Div {
         .child(
             img(SharedString::from(url.to_owned()))
                 .size_full()
-                .rounded(px(avatar_radius(size))),
+                .rounded(px(avatar_radius(size)))
+                .with_fallback(move || {
+                    initials_chip(&fallback_key, &fallback_label, size).into_any_element()
+                }),
         )
 }
 
@@ -276,4 +297,38 @@ fn stacked(fixtures: &Fixtures, back: &UserId, front: &UserId, size: f32, ring: 
                 .border_1()
                 .border_color(ring),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_url_unifies_small_and_medium_sizes_and_ignores_blank_urls() {
+        let full = Profile {
+            image_32: Some("https://cdn/32.jpg".into()),
+            image_48: Some("https://cdn/48.jpg".into()),
+            image_72: Some("https://cdn/72.jpg".into()),
+            image_192: Some("https://cdn/192.jpg".into()),
+            image_512: Some("https://cdn/512.jpg".into()),
+            ..Default::default()
+        };
+        // Reply bar (24pt), sidebar (18pt), messages (36pt), and hover cards (56pt) all share
+        // `image_72` so one cached GPU texture serves every view.
+        assert_eq!(photo_url(&full, 18.), Some("https://cdn/72.jpg"));
+        assert_eq!(photo_url(&full, 24.), Some("https://cdn/72.jpg"));
+        assert_eq!(photo_url(&full, 36.), Some("https://cdn/72.jpg"));
+        assert_eq!(photo_url(&full, 56.), Some("https://cdn/72.jpg"));
+        assert_eq!(photo_url(&full, 240.), Some("https://cdn/512.jpg"));
+
+        // Blank/whitespace URLs are skipped cleanly.
+        let partial = Profile {
+            image_72: Some("   ".into()),
+            image_48: Some(String::new()),
+            image_192: Some("https://cdn/192.jpg".into()),
+            ..Default::default()
+        };
+        assert_eq!(photo_url(&partial, 24.), Some("https://cdn/192.jpg"));
+        assert_eq!(photo_url(&Profile::default(), 24.), None);
+    }
 }

@@ -218,6 +218,7 @@ impl App {
                     .update(cx, |panel, cx| panel.set_offline(offline, cx));
                 if became_connected && !self.fixtures.sample {
                     self.bridge.send(MessagingCommand::LoadScheduledMessages);
+                    crate::media::retry_failed_images(cx, true);
                 }
                 cx.notify();
             }
