@@ -1256,6 +1256,7 @@ fn cmd_search_all_workspaces_and_export_and_archive_status_end_to_end() {
                 newest: Ts::from("1700000105.000000"),
                 oldest: Ts::from("1700000100.000000"),
                 complete: true,
+                threads_complete: false,
             },
         );
         write_synced_spans(&mut s1, &ws1, &spans).unwrap();
@@ -2623,6 +2624,7 @@ fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
                 oldest: Ts::from("1700000100.000100"),
                 newest: Ts::from("1700000102.000100"),
                 complete: true,
+                threads_complete: false,
             },
         );
         spans.insert(
@@ -2631,6 +2633,7 @@ fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
                 oldest: Ts::from("1700000050.000100"),
                 newest: Ts::from("1700000060.000100"),
                 complete: false,
+                threads_complete: false,
             },
         );
         write_synced_spans(&mut store, &ws, &spans).unwrap();

@@ -329,13 +329,16 @@ async fn backfill_targets(
     let mut seen_cursors = std::collections::HashSet::new();
     let mut convs = Vec::new();
     for _ in 0..100 {
-        let page = match session.api.conversations_list(&opts, cursor.clone()).await {
-            Ok(page) => page,
-            Err(err) => {
-                let (code, msg) = classify_api_error(&err);
-                return Err(CmdError::new(code, msg));
-            }
-        };
+        let page =
+            match wait_out_rate_limits(|| session.api.conversations_list(&opts, cursor.clone()))
+                .await
+            {
+                Ok(page) => page,
+                Err(err) => {
+                    let (code, msg) = classify_api_error(&err);
+                    return Err(CmdError::new(code, msg));
+                }
+            };
         convs.extend(page.items);
         match next_backfill_cursor(cursor.as_deref(), page.next_cursor) {
             Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
@@ -442,7 +445,7 @@ pub async fn run_backfill(
             messages: stats.messages_stored,
             threads: stats.threads_fetched,
             replies: stats.replies_stored,
-            reached_end: stats.span.as_ref().is_some_and(|span| span.complete),
+            reached_end: stats.reached_end,
         });
     }
 

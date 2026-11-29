@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -35,6 +35,9 @@ pub struct Synced {
     pub oldest: Ts,
     /// `oldest` is the beginning of the conversation.
     pub complete: bool,
+    /// Every thread root inside this span has also had its replies walked.
+    #[serde(default)]
+    pub threads_complete: bool,
 }
 
 pub(crate) type SyncedMap = Arc<Mutex<HashMap<ChannelId, Synced>>>;
@@ -56,6 +59,8 @@ pub struct WalkStats {
     pub threads_fetched: u64,
     pub replies_stored: u64,
     pub span: Option<Synced>,
+    /// True when the walk reached the end of history (including empty channels and complete spans).
+    pub reached_end: bool,
 }
 
 /// One stored history page of a headless walk, reported through [`HistorySink::on_page`].
@@ -124,15 +129,26 @@ pub async fn walk_history<S: HistorySink>(
     opts: HistoryWalk,
     sink: &mut S,
 ) -> Result<WalkStats, CoreError> {
+    // If the caller wants thread replies too, a prior span walked without threads cannot be
+    // skipped; walk from newest to oldest while preserving the prior channel-level coverage.
+    let needs_thread_rewalk =
+        opts.include_threads && prior.as_ref().is_some_and(|p| !p.threads_complete);
+    let prior_coverage = if needs_thread_rewalk {
+        prior.clone()
+    } else {
+        None
+    };
     let mut stats = WalkStats {
         pages_fetched: 0,
         messages_stored: 0,
         threads_fetched: 0,
         replies_stored: 0,
         span: prior.clone(),
+        reached_end: false,
     };
-    let mut catching_up = prior;
+    let mut catching_up = if needs_thread_rewalk { None } else { prior };
     let mut catch_up_newest: Option<Ts> = None;
+    let mut saw_unfetched_threads = false;
     let mut latest: Option<Ts> = None;
     let mut cursor: Option<String> = None;
     let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -157,6 +173,15 @@ pub async fn walk_history<S: HistorySink>(
         let overlaps = catching_up
             .as_ref()
             .is_some_and(|prior| page.items.iter().any(|m| m.ts <= prior.newest));
+        if !opts.include_threads
+            && let Some(prior) = &catching_up
+            && page
+                .items
+                .iter()
+                .any(|m| m.ts > prior.newest && m.reply_count.unwrap_or(0) > 0)
+        {
+            saw_unfetched_threads = true;
+        }
         let page_messages = page.items.len() as u64;
         let thread_roots: Vec<Ts> = if opts.include_threads {
             page.items
@@ -205,6 +230,9 @@ pub async fn walk_history<S: HistorySink>(
             if let Some(n) = catch_up_newest.take().filter(|n| *n > span.newest) {
                 span.newest = n;
             }
+            if saw_unfetched_threads {
+                span.threads_complete = false;
+            }
             span.complete |= next.is_none() && !overlaps;
             catching_up = None;
             sink.record_span(&span).await?;
@@ -220,6 +248,7 @@ pub async fn walk_history<S: HistorySink>(
             .await?;
             stats.span = Some(span.clone());
             if span.complete {
+                stats.reached_end = true;
                 return Ok(stats);
             }
             latest = Some(span.oldest);
@@ -229,20 +258,49 @@ pub async fn walk_history<S: HistorySink>(
         }
 
         match (&mut stats.span, newest, oldest) {
-            (Some(span), _, Some(oldest)) if oldest < span.oldest => span.oldest = oldest,
+            (Some(span), newest, oldest) => {
+                if let Some(newest) = newest
+                    && newest > span.newest
+                {
+                    span.newest = newest;
+                }
+                if let Some(oldest) = oldest
+                    && oldest < span.oldest
+                {
+                    span.oldest = oldest;
+                }
+            }
             (None, Some(newest), Some(oldest)) => {
                 stats.span = Some(Synced {
                     newest,
                     oldest,
                     complete: false,
+                    threads_complete: false,
                 })
             }
             _ => {}
         }
-        if next.is_none()
-            && let Some(span) = &mut stats.span
-        {
-            span.complete = true;
+        if let Some(prior) = &prior_coverage {
+            if let Some(span) = &mut stats.span {
+                if prior.newest > span.newest {
+                    span.newest = prior.newest.clone();
+                }
+                if prior.oldest < span.oldest {
+                    span.oldest = prior.oldest.clone();
+                }
+                span.complete |= prior.complete;
+            } else {
+                stats.span = Some(prior.clone());
+            }
+        }
+        if next.is_none() {
+            stats.reached_end = true;
+            if let Some(span) = &mut stats.span {
+                span.complete = true;
+                if opts.include_threads {
+                    span.threads_complete = true;
+                }
+            }
         }
         if let Some(span) = &stats.span {
             sink.record_span(span).await?;
@@ -273,8 +331,10 @@ pub async fn walk_thread<S: HistorySink>(thread_ts: &Ts, sink: &mut S) -> Result
     let mut first = true;
     let mut stored = 0u64;
     loop {
+        sink.await_resume().await?;
         if !std::mem::take(&mut first) {
             sink.pace().await?;
+            sink.await_resume().await?;
         }
         let fetched_at = now_epoch_secs();
         let page = sink
@@ -368,12 +428,23 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         if !self.explicit {
             return Ok(());
         }
+        let ws = self.backfill.workspace.clone();
+        let ch = self.channel.clone();
+        let stored_count = with_store(&self.backfill.store, move |s| {
+            s.channel_message_count(&ws, &ch)
+        })
+        .await
+        .ok();
         let progress = self
             .backfill
             .control
             .update_channel(self.channel, self.channel_name, |c| {
                 c.pages_fetched += 1;
-                c.messages_stored += page.messages;
+                if let Some(count) = stored_count {
+                    c.messages_stored = count;
+                } else {
+                    c.messages_stored += page.messages;
+                }
                 c.threads_fetched += page.threads;
                 c.replies_stored += page.replies;
                 if let Some(n) = &page.newest
@@ -385,9 +456,6 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
                     c.newest_ts = Some(span.newest.clone());
                     c.oldest_ts = Some(span.oldest.clone());
                     c.complete = span.complete;
-                    if span.complete {
-                        c.status = BackfillStatus::Complete;
-                    }
                 }
                 if page.finished {
                     c.complete = true;
@@ -475,6 +543,7 @@ pub struct WorkspaceBackfillProgress {
 pub(crate) struct BackfillControl {
     paused: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    run_id: Arc<AtomicU64>,
     progress: Arc<Mutex<WorkspaceBackfillProgress>>,
 }
 
@@ -483,11 +552,18 @@ impl BackfillControl {
         Self {
             paused: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            run_id: Arc::new(AtomicU64::new(0)),
             progress: Arc::new(Mutex::new(WorkspaceBackfillProgress {
                 workspace,
                 ..Default::default()
             })),
         }
+    }
+
+    /// Claim ownership of the active explicit backfill run so stale abort/finish guards from a
+    /// previously aborted task can never clobber a newer run.
+    pub(crate) fn begin_run(&self) -> u64 {
+        self.run_id.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -590,8 +666,17 @@ impl BackfillControl {
         self.lock().clone()
     }
 
+    fn recompute_totals(p: &mut WorkspaceBackfillProgress) {
+        p.total_channels = p.channels.len();
+        p.completed_channels = p.channels.iter().filter(|c| c.complete).count();
+        p.pages_fetched = p.channels.iter().map(|c| c.pages_fetched).sum();
+        p.messages_stored = p.channels.iter().map(|c| c.messages_stored).sum();
+        p.threads_fetched = p.channels.iter().map(|c| c.threads_fetched).sum();
+        p.replies_stored = p.channels.iter().map(|c| c.replies_stored).sum();
+    }
+
     /// Populate/refresh channel rows from persisted SQLite spans and counts while preserving any
-    /// in-flight counters.
+    /// in-flight counters (or resetting per-run counters when starting a fresh workspace run).
     pub(crate) fn sync_inventory(
         &self,
         channels: &[(ChannelId, Option<String>)],
@@ -635,17 +720,27 @@ impl BackfillControl {
                 entry.oldest_ts = Some(span.oldest.clone());
                 entry.newest_ts = Some(span.newest.clone());
                 entry.complete |= span.complete;
-                if entry.complete && entry.status == BackfillStatus::Idle {
-                    entry.status = BackfillStatus::Complete;
-                }
             }
-            if stored_count > entry.messages_stored {
-                entry.messages_stored = stored_count;
+            entry.messages_stored = stored_count;
+            if mark_running {
+                entry.pages_fetched = 0;
+                entry.threads_fetched = 0;
+                entry.replies_stored = 0;
+                entry.last_error = None;
+                entry.status = if entry.complete {
+                    BackfillStatus::Complete
+                } else {
+                    BackfillStatus::Idle
+                };
+            } else if entry.complete
+                && matches!(entry.status, BackfillStatus::Idle | BackfillStatus::Error)
+            {
+                entry.status = BackfillStatus::Complete;
+                entry.last_error = None;
             }
             p.channels.push(entry);
         }
-        p.total_channels = p.channels.len();
-        p.completed_channels = p.channels.iter().filter(|c| c.complete).count();
+        Self::recompute_totals(&mut p);
         if mark_running {
             p.status = if p.paused {
                 BackfillStatus::Paused
@@ -657,7 +752,56 @@ impl BackfillControl {
             && p.completed_channels == p.total_channels
         {
             p.status = BackfillStatus::Complete;
+        } else if p.status == BackfillStatus::Complete
+            && (p.total_channels == 0 || p.completed_channels < p.total_channels)
+        {
+            p.status = BackfillStatus::Idle;
         }
+        p.clone()
+    }
+
+    /// Atomically mark `channel` as the active channel for an explicit run, respecting any
+    /// concurrent pause without clobbering `Paused` back to `Running`.
+    pub(crate) fn begin_channel(
+        &self,
+        channel: &ChannelId,
+        channel_name: Option<&str>,
+    ) -> WorkspaceBackfillProgress {
+        let mut p = self.lock();
+        let active_status = if p.paused {
+            BackfillStatus::Paused
+        } else {
+            BackfillStatus::Running
+        };
+        p.active_channel = Some(channel.clone());
+        p.status = active_status;
+        if let Some(entry) = p.channels.iter_mut().find(|c| c.channel == *channel) {
+            if entry.channel_name.is_none()
+                && let Some(name) = channel_name
+            {
+                entry.channel_name = Some(name.to_owned());
+            }
+            entry.status = active_status;
+            entry.pages_fetched = 0;
+            entry.threads_fetched = 0;
+            entry.replies_stored = 0;
+            entry.last_error = None;
+        } else {
+            p.channels.push(ChannelBackfillProgress {
+                channel: channel.clone(),
+                channel_name: channel_name.map(ToOwned::to_owned),
+                status: active_status,
+                pages_fetched: 0,
+                messages_stored: 0,
+                threads_fetched: 0,
+                replies_stored: 0,
+                oldest_ts: None,
+                newest_ts: None,
+                complete: false,
+                last_error: None,
+            });
+        }
+        Self::recompute_totals(&mut p);
         p.clone()
     }
 
@@ -692,15 +836,11 @@ impl BackfillControl {
             f(&mut entry);
             p.channels.push(entry);
         }
-        p.total_channels = p.channels.len();
-        p.completed_channels = p.channels.iter().filter(|c| c.complete).count();
-        p.pages_fetched = p.channels.iter().map(|c| c.pages_fetched).sum();
-        p.messages_stored = p.channels.iter().map(|c| c.messages_stored).sum();
-        p.threads_fetched = p.channels.iter().map(|c| c.threads_fetched).sum();
-        p.replies_stored = p.channels.iter().map(|c| c.replies_stored).sum();
+        Self::recompute_totals(&mut p);
         p.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_active_channel(
         &self,
         channel: Option<ChannelId>,
@@ -717,10 +857,19 @@ impl BackfillControl {
         p.clone()
     }
 
-    pub(crate) fn finish_run(&self, had_error: bool) -> WorkspaceBackfillProgress {
+    pub(crate) fn finish_run(
+        &self,
+        run_id: u64,
+        had_error: bool,
+    ) -> Option<WorkspaceBackfillProgress> {
         let mut p = self.lock();
+        if self.run_id.load(Ordering::Acquire) != run_id {
+            return None;
+        }
+        self.paused.store(false, Ordering::Release);
+        p.paused = false;
         p.active_channel = None;
-        p.completed_channels = p.channels.iter().filter(|c| c.complete).count();
+        Self::recompute_totals(&mut p);
         p.status = if had_error {
             BackfillStatus::Error
         } else if p.total_channels > 0 && p.completed_channels == p.total_channels {
@@ -728,11 +877,72 @@ impl BackfillControl {
         } else {
             BackfillStatus::Idle
         };
-        p.clone()
+        Some(p.clone())
+    }
+
+    /// Clean up `Running` / `Paused` state when an explicit backfill run is aborted or cancelled,
+    /// without clobbering any newer run that has already claimed `run_id`.
+    pub(crate) fn abort_run(
+        &self,
+        run_id: u64,
+        channel: Option<&ChannelId>,
+    ) -> Option<WorkspaceBackfillProgress> {
+        let snap = {
+            let mut p = self.lock();
+            if self.run_id.load(Ordering::Acquire) != run_id {
+                return None;
+            }
+            for entry in &mut p.channels {
+                if channel.is_none_or(|target| entry.channel == *target)
+                    && matches!(
+                        entry.status,
+                        BackfillStatus::Running | BackfillStatus::Paused
+                    )
+                {
+                    entry.status = if entry.complete {
+                        BackfillStatus::Complete
+                    } else {
+                        BackfillStatus::Idle
+                    };
+                }
+            }
+            self.paused.store(false, Ordering::Release);
+            p.paused = false;
+            p.active_channel = None;
+            Self::recompute_totals(&mut p);
+            p.status = if p.total_channels > 0 && p.completed_channels == p.total_channels {
+                BackfillStatus::Complete
+            } else {
+                BackfillStatus::Idle
+            };
+            p.clone()
+        };
+        self.notify.notify_waiters();
+        Some(snap)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkspaceBackfillProgress> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Ensures `BackfillControl` never stays stuck in `Running` or `Paused` if an explicit backfill
+/// task (single-channel or whole-workspace) is aborted (e.g. shutting down or superseded).
+struct BackfillRunGuard {
+    control: BackfillControl,
+    events: Emitter,
+    run_id: u64,
+    channel: Option<ChannelId>,
+    finished: bool,
+}
+
+impl Drop for BackfillRunGuard {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(done) = self.control.abort_run(self.run_id, self.channel.as_ref())
+        {
+            self.events.emit(Event::BackfillProgress(done));
+        }
     }
 }
 
@@ -820,47 +1030,17 @@ impl<B: Backend> Backfill<B> {
         channel_name: Option<String>,
         include_threads: bool,
     ) {
-        /// Ensures `BackfillControl` never stays stuck in `Running` if the explicit single-channel
-        /// backfill task is aborted (e.g. closing the conversation or shutting down).
-        struct ChannelRunGuard {
-            control: BackfillControl,
-            events: Emitter,
-            channel: ChannelId,
-            channel_name: Option<String>,
-            finished: bool,
-        }
-        impl Drop for ChannelRunGuard {
-            fn drop(&mut self) {
-                if !self.finished {
-                    let _ = self.control.update_channel(
-                        &self.channel,
-                        self.channel_name.as_deref(),
-                        |c| {
-                            if c.status == BackfillStatus::Running {
-                                c.status = BackfillStatus::Idle;
-                            }
-                        },
-                    );
-                    let done = self.control.finish_run(false);
-                    self.events.emit(Event::BackfillProgress(done));
-                }
-            }
-        }
-
-        let _ = self
+        let run_id = self.control.begin_run();
+        let snap = self
             .control
-            .update_channel(&channel, channel_name.as_deref(), |c| {
-                c.status = BackfillStatus::Running;
-                c.last_error = None;
-            });
-        let snap = self.control.set_active_channel(Some(channel.clone()));
+            .begin_channel(&channel, channel_name.as_deref());
         self.events.emit(Event::BackfillProgress(snap));
 
-        let mut guard = ChannelRunGuard {
+        let mut guard = BackfillRunGuard {
             control: self.control.clone(),
             events: self.events.clone(),
-            channel: channel.clone(),
-            channel_name: channel_name.clone(),
+            run_id,
+            channel: Some(channel.clone()),
             finished: false,
         };
 
@@ -870,8 +1050,15 @@ impl<B: Backend> Backfill<B> {
         {
             Ok(()) => {
                 guard.finished = true;
-                let done = self.control.finish_run(false);
-                self.events.emit(Event::BackfillProgress(done));
+                if let Some(done) = self.control.finish_run(run_id, false) {
+                    self.events.emit(Event::BackfillProgress(done));
+                }
+            }
+            Err(CoreError::Cancelled) => {
+                guard.finished = true;
+                if let Some(done) = self.control.abort_run(run_id, Some(&channel)) {
+                    self.events.emit(Event::BackfillProgress(done));
+                }
             }
             Err(e) => {
                 guard.finished = true;
@@ -882,8 +1069,9 @@ impl<B: Backend> Backfill<B> {
                         c.status = BackfillStatus::Error;
                         c.last_error = Some(msg);
                     });
-                let done = self.control.finish_run(true);
-                self.events.emit(Event::BackfillProgress(done));
+                if let Some(done) = self.control.finish_run(run_id, true) {
+                    self.events.emit(Event::BackfillProgress(done));
+                }
                 self.events.report(&format!("backfill {channel}"), e);
             }
         }
@@ -896,6 +1084,15 @@ impl<B: Backend> Backfill<B> {
         channels: Vec<(ChannelId, Option<String>)>,
         include_threads: bool,
     ) {
+        let run_id = self.control.begin_run();
+        let mut guard = BackfillRunGuard {
+            control: self.control.clone(),
+            events: self.events.clone(),
+            run_id,
+            channel: None,
+            finished: false,
+        };
+
         let ws = self.workspace.clone();
         let msg_counts = with_store(&self.store, move |s| s.channel_message_counts(&ws))
             .await
@@ -911,12 +1108,7 @@ impl<B: Backend> Backfill<B> {
             self.control
                 .wait_if_paused(&self.events, Some(&channel), true)
                 .await;
-            let active = self.control.set_active_channel(Some(channel.clone()));
-            self.events.emit(Event::BackfillProgress(active));
-            let started = self.control.update_channel(&channel, name.as_deref(), |c| {
-                c.status = BackfillStatus::Running;
-                c.last_error = None;
-            });
+            let started = self.control.begin_channel(&channel, name.as_deref());
             self.events.emit(Event::BackfillProgress(started));
 
             match self
@@ -929,14 +1121,18 @@ impl<B: Backend> Backfill<B> {
                         c.status = BackfillStatus::Error;
                         c.last_error = Some(code.clone());
                     });
-                    let done = self.control.finish_run(true);
-                    self.events.emit(Event::BackfillProgress(done));
+                    guard.finished = true;
+                    if let Some(done) = self.control.finish_run(run_id, true) {
+                        self.events.emit(Event::BackfillProgress(done));
+                    }
                     self.events.emit(Event::AuthExpired(code));
                     return;
                 }
                 Err(CoreError::Cancelled) => {
-                    let done = self.control.finish_run(false);
-                    self.events.emit(Event::BackfillProgress(done));
+                    guard.finished = true;
+                    if let Some(done) = self.control.abort_run(run_id, Some(&channel)) {
+                        self.events.emit(Event::BackfillProgress(done));
+                    }
                     return;
                 }
                 Err(e) => {
@@ -952,8 +1148,10 @@ impl<B: Backend> Backfill<B> {
             }
         }
 
-        let done = self.control.finish_run(had_error);
-        self.events.emit(Event::BackfillProgress(done));
+        guard.finished = true;
+        if let Some(done) = self.control.finish_run(run_id, had_error) {
+            self.events.emit(Event::BackfillProgress(done));
+        }
     }
 
     /// Walks `channel`'s history through a [`BackfillSink`]: the headless walk over this
@@ -1165,7 +1363,8 @@ mod tests {
             Synced {
                 newest: Ts::from("7.0"),
                 oldest: Ts::from("1.0"),
-                complete: true
+                complete: true,
+                threads_complete: false,
             }
         );
     }
@@ -1217,6 +1416,7 @@ mod tests {
                 newest: Ts::from("9.0"),
                 oldest: Ts::from("6.0"),
                 complete: false,
+                threads_complete: false,
             },
         );
 
@@ -1352,6 +1552,7 @@ mod tests {
                 newest: Ts::from("6.0"),
                 oldest: Ts::from("5.0"),
                 complete: false,
+                threads_complete: false,
             },
         );
 
@@ -1370,6 +1571,7 @@ mod tests {
                 newest: Ts::from("12.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
+                threads_complete: false,
             }
         );
     }
@@ -1432,6 +1634,7 @@ mod tests {
             newest: Ts::from("50.0"),
             oldest: Ts::from("40.0"),
             complete: true,
+            threads_complete: false,
         };
         write_synced_spans(
             &mut bf.store.lock().unwrap(),
@@ -1455,6 +1658,7 @@ mod tests {
                 newest: Ts::from("7.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
+                threads_complete: false,
             })
         );
         assert_eq!(
@@ -1614,11 +1818,528 @@ mod tests {
         task.abort();
         let _ = task.await;
         let snap = control.snapshot();
-        assert_ne!(
+        assert_eq!(
             snap.status,
-            BackfillStatus::Running,
-            "aborted channel backfill must not leave BackfillControl stuck in Running"
+            BackfillStatus::Idle,
+            "aborted paused channel backfill must reset BackfillControl to Idle"
         );
+        assert!(!snap.paused);
         assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
+    }
+
+    fn channel_msgs(range: std::ops::RangeInclusive<u32>) -> Vec<Message> {
+        range
+            .map(|i| Message {
+                ts: Ts::from(format!("{i}.0")),
+                text: format!("m{i}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborting_workspace_backfill_clears_running_and_paused_status() {
+        // 1. Abort while Running (parked on inter-page sleep after page 1).
+        let fake = FakeBackend::with_history(1..=10);
+        let (bf, mut rx) = backfill(&fake);
+        let control = bf.control.clone();
+        let ch = ChannelId::from("C_WS_RUN");
+
+        let task = tokio::spawn(
+            bf.clone()
+                .run_workspace(vec![(ch.clone(), Some("ws-run".into()))], false),
+        );
+        loop {
+            match rx.next().await {
+                Some(Event::StoreChanged { channel }) if channel == ch => break,
+                Some(_) => continue,
+                None => panic!("expected StoreChanged"),
+            }
+        }
+        assert_eq!(control.snapshot().status, BackfillStatus::Running);
+        assert_eq!(control.snapshot().active_channel.as_ref(), Some(&ch));
+
+        task.abort();
+        let _ = task.await;
+        let snap = control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Idle);
+        assert!(!snap.paused);
+        assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
+
+        // 2. Abort while Paused.
+        control.pause();
+        let task = tokio::spawn(
+            bf.clone()
+                .run_workspace(vec![(ch.clone(), Some("ws-run".into()))], false),
+        );
+        loop {
+            match rx.next().await {
+                Some(Event::BackfillProgress(p)) if p.status == BackfillStatus::Paused => break,
+                Some(_) => continue,
+                None => panic!("expected Paused BackfillProgress"),
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        let snap = control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Idle);
+        assert!(!snap.paused);
+        assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_abort_guard_from_superseded_run_does_not_clobber_new_run() {
+        let fake = FakeBackend::default();
+        let (bf, _rx) = backfill(&fake);
+        let control = bf.control.clone();
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+
+        let run1 = control.begin_run();
+        let _ = control.begin_channel(&c1, Some("one"));
+        let guard1 = BackfillRunGuard {
+            control: control.clone(),
+            events: bf.events.clone(),
+            run_id: run1,
+            channel: Some(c1.clone()),
+            finished: false,
+        };
+
+        // A newer run claims ownership before the aborted run's guard drops.
+        let _run2 = control.begin_run();
+        let _ = control.begin_channel(&c2, Some("two"));
+        drop(guard1);
+
+        let snap = control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Running);
+        assert_eq!(snap.active_channel, Some(c2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_backfill_continues_after_channel_error_and_recovers_on_retry() {
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        let c3 = ChannelId::from("C3");
+        let fake = FakeBackend::default();
+        fake.set_channel_history(c1.clone(), channel_msgs(1..=3));
+        fake.set_history_slack_error(c2.clone(), "not_in_channel");
+        fake.set_channel_history(c3.clone(), channel_msgs(10..=11));
+
+        let (bf, mut rx) = backfill(&fake);
+        let channels = vec![
+            (c1.clone(), Some("alpha".into())),
+            (c2.clone(), Some("broken".into())),
+            (c3.clone(), Some("gamma".into())),
+        ];
+
+        bf.clone().run_workspace(channels.clone(), false).await;
+
+        let snap = bf.control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Error);
+        assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.total_channels, 3);
+        assert_eq!(snap.completed_channels, 2);
+        assert_eq!(snap.messages_stored, 5);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Complete);
+        assert_eq!(snap.channels[1].status, BackfillStatus::Error);
+        assert!(
+            snap.channels[1]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not_in_channel"))
+        );
+        assert_eq!(snap.channels[2].status, BackfillStatus::Complete);
+        assert!(
+            drain(&mut rx)
+                .iter()
+                .any(|e| matches!(e, Event::Error(msg) if msg.contains("backfill C2")))
+        );
+
+        // Fix C2 and re-run: error clears, C1/C3 are NOT double-counted, and workspace finishes Complete.
+        fake.clear_history_error(&c2);
+        fake.set_channel_history(c2.clone(), channel_msgs(20..=23));
+        bf.clone().run_workspace(channels, false).await;
+
+        let snap = bf.control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Complete);
+        assert_eq!(snap.completed_channels, 3);
+        assert_eq!(
+            snap.messages_stored, 9,
+            "stored message count must reflect SQLite truth without double-counting overlapping pages"
+        );
+        assert_eq!(snap.channels[0].messages_stored, 3);
+        assert_eq!(snap.channels[1].messages_stored, 4);
+        assert_eq!(snap.channels[1].last_error, None);
+        assert_eq!(snap.channels[1].status, BackfillStatus::Complete);
+        assert_eq!(snap.channels[2].messages_stored, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_backfill_auth_expired_stops_immediately() {
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        let fake = FakeBackend::default();
+        fake.set_history_auth_expired(c1.clone(), "invalid_auth");
+        fake.set_channel_history(c2.clone(), channel_msgs(1..=4));
+
+        let (bf, mut rx) = backfill(&fake);
+        bf.clone()
+            .run_workspace(
+                vec![
+                    (c1.clone(), Some("first".into())),
+                    (c2.clone(), Some("second".into())),
+                ],
+                false,
+            )
+            .await;
+
+        assert_eq!(
+            fake.history_channel_calls(),
+            vec![c1.clone()],
+            "AuthExpired must abort workspace backfill without fetching subsequent channels"
+        );
+        let snap = bf.control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Error);
+        assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Error);
+        assert_eq!(snap.channels[0].last_error.as_deref(), Some("invalid_auth"));
+        assert_eq!(snap.channels[1].status, BackfillStatus::Idle);
+        let events = drain(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AuthExpired(code) if code == "invalid_auth"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_backfill_receiver_drop_cancels_cleanly() {
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        let fake = FakeBackend::default();
+        fake.set_channel_history(c1.clone(), channel_msgs(1..=10));
+        fake.set_channel_history(c2.clone(), channel_msgs(1..=10));
+
+        let (bf, rx) = backfill(&fake);
+        drop(rx);
+
+        bf.clone()
+            .run_workspace(
+                vec![
+                    (c1.clone(), Some("one".into())),
+                    (c2.clone(), Some("two".into())),
+                ],
+                false,
+            )
+            .await;
+
+        assert_eq!(fake.history_channel_calls(), vec![c1]);
+        let snap = bf.control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Idle);
+        assert_eq!(snap.active_channel, None);
+        assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
+        assert_eq!(snap.channels[1].status, BackfillStatus::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_page_thread_backfill_honors_pause_between_reply_pages() {
+        let fake = FakeBackend::default();
+        fake.push_message(Message {
+            ts: Ts::from("1.0"),
+            text: "root".into(),
+            reply_count: Some(5),
+            ..Default::default()
+        });
+        // Root + 5 replies = 6 items -> 3 reply pages of 2.
+        fake.push_thread("1.0", 1..=5);
+        let (bf, mut rx) = backfill(&fake);
+        let control = bf.control.clone();
+        let ch = ChannelId::from("C1");
+
+        let task = tokio::spawn(
+            bf.clone()
+                .run_workspace(vec![(ch.clone(), Some("general".into()))], true),
+        );
+
+        // Wait for history page 1 StoreChanged, then reply page 1 StoreChanged.
+        let mut store_changes = 0;
+        loop {
+            match rx.next().await {
+                Some(Event::StoreChanged { channel }) if channel == ch => {
+                    store_changes += 1;
+                    if store_changes == 2 {
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("expected StoreChanged for reply page 1"),
+            }
+        }
+        assert_eq!(fake.reply_calls().len(), 1);
+
+        // Pause mid-thread and advance time well past PAGE_DELAY: page 2 must NOT be fetched.
+        control.pause();
+        tokio::time::advance(PAGE_DELAY * 10).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fake.reply_calls().len(),
+            1,
+            "walk_thread must pause between reply pages when paused"
+        );
+        assert_eq!(control.snapshot().status, BackfillStatus::Paused);
+
+        // Resume and let the remaining reply pages finish cleanly.
+        control.resume();
+        task.await.unwrap();
+        assert_eq!(fake.reply_calls().len(), 3);
+        let snap = control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Complete);
+        assert_eq!(snap.threads_fetched, 1);
+        assert_eq!(snap.replies_stored, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_inventory_aggregates_totals_and_reconciles_statuses() {
+        let control = BackfillControl::new(TeamId::from("T1"));
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        let complete_span = Synced {
+            newest: Ts::from("10.0"),
+            oldest: Ts::from("1.0"),
+            complete: true,
+            threads_complete: true,
+        };
+
+        // 1. Initial QueryBackfillProgress must aggregate workspace `messages_stored` from channels.
+        let snap = control.sync_inventory(
+            &[(c1.clone(), Some("one".into()))],
+            &HashMap::from([(c1.clone(), complete_span.clone())]),
+            &HashMap::from([(c1.clone(), 42)]),
+            false,
+        );
+        assert_eq!(snap.status, BackfillStatus::Complete);
+        assert_eq!(snap.total_channels, 1);
+        assert_eq!(snap.completed_channels, 1);
+        assert_eq!(snap.messages_stored, 42);
+
+        // 2. When a new incomplete channel joins the workspace, status must demote from Complete -> Idle.
+        let snap = control.sync_inventory(
+            &[
+                (c1.clone(), Some("one".into())),
+                (c2.clone(), Some("two".into())),
+            ],
+            &HashMap::from([(c1.clone(), complete_span.clone())]),
+            &HashMap::from([(c1.clone(), 42), (c2.clone(), 5)]),
+            false,
+        );
+        assert_eq!(snap.status, BackfillStatus::Idle);
+        assert_eq!(snap.total_channels, 2);
+        assert_eq!(snap.completed_channels, 1);
+        assert_eq!(snap.messages_stored, 47);
+
+        // 3. A channel previously marked Error recovers to Complete when its persisted span completes.
+        let _ = control.update_channel(&c2, Some("two"), |c| {
+            c.status = BackfillStatus::Error;
+            c.last_error = Some("transient".into());
+        });
+        let snap = control.sync_inventory(
+            &[
+                (c1.clone(), Some("one".into())),
+                (c2.clone(), Some("two".into())),
+            ],
+            &HashMap::from([
+                (c1.clone(), complete_span.clone()),
+                (c2.clone(), complete_span),
+            ]),
+            &HashMap::from([(c1, 42), (c2, 15)]),
+            false,
+        );
+        assert_eq!(snap.status, BackfillStatus::Complete);
+        assert_eq!(snap.completed_channels, 2);
+        assert_eq!(snap.messages_stored, 57);
+        assert_eq!(snap.channels[1].status, BackfillStatus::Complete);
+        assert_eq!(snap.channels[1].last_error, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_only_walk_then_threads_backfill_walks_older_threads_and_caches_completion() {
+        let fake = FakeBackend::with_history(1..=1);
+        fake.push_message(Message {
+            ts: Ts::from("2.0"),
+            text: "older thread root".into(),
+            reply_count: Some(2),
+            ..Default::default()
+        });
+        fake.push_history(3..=6);
+        fake.push_thread("2.0", 1..=2);
+        let (bf, _rx) = backfill(&fake);
+        let ch = ChannelId::from("C1");
+
+        // 1. Implicit sidebar open walks all 3 pages WITHOUT threads.
+        bf.clone().run(ch.clone()).await;
+        let span = bf.synced.lock().unwrap()[&ch].clone();
+        assert!(span.complete);
+        assert!(!span.threads_complete);
+        assert!(fake.reply_calls().is_empty());
+
+        // 2. Explicit workspace backfill WITH threads must re-walk to fetch older thread 2.0.
+        fake.clear_calls();
+        bf.clone()
+            .run_workspace(vec![(ch.clone(), Some("general".into()))], true)
+            .await;
+        assert_eq!(fake.calls().len(), 3);
+        assert_eq!(
+            fake.reply_calls().len(),
+            2,
+            "root + 2 replies across pages of 2"
+        );
+        let replies = bf
+            .store
+            .lock()
+            .unwrap()
+            .thread_replies(&TeamId::from("T1"), &ch, &Ts::from("2.0"))
+            .unwrap();
+        assert_eq!(replies.len(), 3, "root + 2 replies");
+        assert!(bf.synced.lock().unwrap()[&ch].threads_complete);
+
+        // 3. Running workspace backfill WITH threads again skips in 1 page (threads_complete == true).
+        fake.clear_calls();
+        bf.clone()
+            .run_workspace(vec![(ch.clone(), Some("general".into()))], true)
+            .await;
+        assert_eq!(fake.calls().len(), 1);
+
+        // 4. A new thread root arrives; implicit history-only catch-up clears threads_complete so
+        // the next `--threads` run won't miss it.
+        fake.push_message(Message {
+            ts: Ts::from("7.0"),
+            text: "new thread root".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        });
+        bf.clone().run(ch.clone()).await;
+        let span = bf.synced.lock().unwrap()[&ch].clone();
+        assert_eq!(span.newest, Ts::from("7.0"));
+        assert!(span.complete);
+        assert!(!span.threads_complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_pages_preserves_prior_span_during_catchup_and_thread_rewalk() {
+        let fake = FakeBackend::with_history(1..=10);
+        let (bf, _rx) = backfill(&fake);
+        let ch = ChannelId::from("C1");
+
+        // 1. Stopping mid-catchup (max_pages=1 above prior newest=4.0) must NOT create a hole in `prior`.
+        let prior = Synced {
+            newest: Ts::from("4.0"),
+            oldest: Ts::from("1.0"),
+            complete: true,
+            threads_complete: true,
+        };
+        let mut sink = BackfillSink {
+            backfill: &bf,
+            channel: &ch,
+            channel_name: None,
+            explicit: false,
+        };
+        let stats = walk_history(
+            Some(prior.clone()),
+            HistoryWalk {
+                include_threads: false,
+                max_pages: 1,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.pages_fetched, 1);
+        assert!(!stats.reached_end);
+        assert_eq!(stats.span, Some(prior));
+        assert!(!bf.synced.lock().unwrap().contains_key(&ch));
+
+        // 2. Stopping mid-thread-rewalk (max_pages=1 over complete history-only span) preserves
+        // prior `oldest` and `complete: true` while leaving `threads_complete: false`.
+        let history_only = Synced {
+            newest: Ts::from("10.0"),
+            oldest: Ts::from("1.0"),
+            complete: true,
+            threads_complete: false,
+        };
+        let mut sink = BackfillSink {
+            backfill: &bf,
+            channel: &ch,
+            channel_name: None,
+            explicit: false,
+        };
+        let stats = walk_history(
+            Some(history_only.clone()),
+            HistoryWalk {
+                include_threads: true,
+                max_pages: 1,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.pages_fetched, 1);
+        assert!(!stats.reached_end);
+        assert_eq!(stats.span, Some(history_only.clone()));
+        assert_eq!(bf.synced.lock().unwrap().get(&ch), Some(&history_only));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_workspace_and_empty_channel_walk_stats_complete_cleanly() {
+        let fake = FakeBackend::default();
+        let (bf, _rx) = backfill(&fake);
+
+        bf.clone().run_workspace(Vec::new(), true).await;
+        let snap = bf.control.snapshot();
+        assert_eq!(snap.status, BackfillStatus::Idle);
+        assert_eq!(snap.total_channels, 0);
+        assert_eq!(snap.active_channel, None);
+
+        let ch = ChannelId::from("C_EMPTY");
+        let mut sink = BackfillSink {
+            backfill: &bf,
+            channel: &ch,
+            channel_name: None,
+            explicit: false,
+        };
+        let stats = walk_history(
+            None,
+            HistoryWalk {
+                include_threads: true,
+                max_pages: 0,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(stats.reached_end, "empty channel must report reached_end");
+        assert_eq!(stats.span, None);
+        assert_eq!(stats.pages_fetched, 1);
+    }
+
+    #[test]
+    fn decode_synced_spans_handles_legacy_and_malformed_json() {
+        // Legacy persisted JSON without `threads_complete` defaults to `false`.
+        let legacy = r#"{"C1":{"newest":"10.0","oldest":"1.0","complete":true}}"#;
+        let decoded = decode_synced_spans(Some(legacy.to_owned()));
+        assert_eq!(
+            decoded.get(&ChannelId::from("C1")),
+            Some(&Synced {
+                newest: Ts::from("10.0"),
+                oldest: Ts::from("1.0"),
+                complete: true,
+                threads_complete: false,
+            })
+        );
+        // Malformed JSON falls back to an empty map cleanly.
+        assert!(decode_synced_spans(Some("{not valid json".to_owned())).is_empty());
+        assert!(decode_synced_spans(None).is_empty());
     }
 }

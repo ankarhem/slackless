@@ -50,9 +50,18 @@ pub(crate) struct FakeBackend {
     state: Arc<Mutex<FakeState>>,
 }
 
+#[derive(Clone)]
+enum FakeHistoryError {
+    Slack(String),
+    AuthExpired(String),
+}
+
 #[derive(Default)]
 struct FakeState {
     history: Vec<Message>,
+    history_by_channel: HashMap<ChannelId, Vec<Message>>,
+    history_channel_calls: Vec<ChannelId>,
+    history_errors: HashMap<ChannelId, FakeHistoryError>,
     calls: Vec<(Option<Ts>, Option<String>)>,
     /// One thread (`conversations.replies`): the root followed by its replies.
     thread: Vec<Message>,
@@ -344,6 +353,38 @@ impl FakeBackend {
                 text: format!("m{i}"),
                 ..Default::default()
             }));
+    }
+
+    pub fn set_channel_history(&self, channel: ChannelId, messages: Vec<Message>) {
+        self.state
+            .lock()
+            .unwrap()
+            .history_by_channel
+            .insert(channel, messages);
+    }
+
+    pub fn set_history_slack_error(&self, channel: ChannelId, code: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .history_errors
+            .insert(channel, FakeHistoryError::Slack(code.to_owned()));
+    }
+
+    pub fn set_history_auth_expired(&self, channel: ChannelId, code: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .history_errors
+            .insert(channel, FakeHistoryError::AuthExpired(code.to_owned()));
+    }
+
+    pub fn clear_history_error(&self, channel: &ChannelId) {
+        self.state.lock().unwrap().history_errors.remove(channel);
+    }
+
+    pub fn history_channel_calls(&self) -> Vec<ChannelId> {
+        self.state.lock().unwrap().history_channel_calls.clone()
     }
 
     /// A thread rooted at `thread_ts` with one reply per item of `range` (reply `i` gets
@@ -695,20 +736,30 @@ impl crate::backend::WorkspaceBackend for FakeBackend {
 impl crate::backend::MessagingBackend for FakeBackend {
     async fn history_page(
         &self,
-        _channel: ChannelId,
+        channel: ChannelId,
         latest: Option<Ts>,
         cursor: Option<String>,
     ) -> api::Result<Page<Message>> {
         let mut state = self.state.lock().unwrap();
         state.calls.push((latest.clone(), cursor.clone()));
+        state.history_channel_calls.push(channel.clone());
+        if let Some(err) = state.history_errors.get(&channel).cloned() {
+            return match err {
+                FakeHistoryError::Slack(code) => Err(ApiError::Slack(code)),
+                FakeHistoryError::AuthExpired(code) => Err(ApiError::AuthExpired(code)),
+            };
+        }
         if state.rate_limited > 0 {
             state.rate_limited -= 1;
             return Err(ApiError::RateLimited {
                 retry_after: Duration::from_secs(5),
             });
         }
-        let mut messages: Vec<Message> = state
-            .history
+        let source = state
+            .history_by_channel
+            .get(&channel)
+            .unwrap_or(&state.history);
+        let mut messages: Vec<Message> = source
             .iter()
             .filter(|m| latest.as_ref().is_none_or(|l| m.ts < *l))
             .cloned()
@@ -7652,6 +7703,220 @@ async fn workspace_backfill_commands_report_progress_and_honor_pause_resume() {
     assert!(
         saw_ch_complete,
         "BackfillChannel after PauseBackfill must clear stale pause and complete"
+    );
+}
+
+#[tokio::test]
+async fn workspace_backfill_filters_channels_isolates_close_and_aborts_cleanly_on_shutdown() {
+    use crate::{BackfillStatus, WorkspaceCommand};
+
+    let fake = FakeBackend::default();
+    let ws = TeamId::from("T1");
+    let c_member = ChannelId::from("C_MEM");
+    let c_dir = ChannelId::from("C_DIR");
+    let d_im = ChannelId::from("D_IM");
+    let g_mpim = ChannelId::from("G_MPIM");
+
+    let (store, events, mut rx) = fake_core_parts();
+    {
+        let mut s = store.lock().unwrap();
+        s.upsert_conversations(
+            &ws,
+            &[
+                Conversation {
+                    id: c_member.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Conversation::default()
+                },
+                Conversation {
+                    id: c_dir.clone(),
+                    name: Some("unjoined".into()),
+                    is_channel: true,
+                    is_member: false,
+                    ..Conversation::default()
+                },
+                Conversation {
+                    id: d_im.clone(),
+                    is_im: true,
+                    ..Conversation::default()
+                },
+                Conversation {
+                    id: g_mpim.clone(),
+                    name: Some("mpdm-a--b".into()),
+                    is_mpim: true,
+                    ..Conversation::default()
+                },
+            ],
+        )
+        .unwrap();
+        // Pre-seed 2 stored messages in C_MEM to verify QueryBackfillProgress sums workspace totals.
+        s.upsert_messages(
+            &ws,
+            &c_member,
+            &[
+                Message {
+                    ts: Ts::from("1.0"),
+                    text: "seed 1".into(),
+                    ..Message::default()
+                },
+                Message {
+                    ts: Ts::from("2.0"),
+                    text: "seed 2".into(),
+                    ..Message::default()
+                },
+            ],
+        )
+        .unwrap();
+    }
+    fake.set_channel_history(
+        c_member.clone(),
+        (1..=6)
+            .map(|i| Message {
+                ts: Ts::from(format!("{i}.0")),
+                text: format!("m{i}"),
+                ..Message::default()
+            })
+            .collect(),
+    );
+    fake.set_channel_history(d_im.clone(), vec![]);
+    fake.set_channel_history(g_mpim.clone(), vec![]);
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    // Speed up inter-page delay for deterministic, fast command-loop testing.
+    core.backfill.page_delay = Duration::from_millis(20);
+
+    // 1. QueryBackfillProgress includes member channels + DMs + MPIMs, excludes unjoined channels,
+    // and aggregates stored message counts at the workspace level.
+    core.handle(Command::Workspace(WorkspaceCommand::QueryBackfillProgress))
+        .await;
+    let Event::BackfillProgress(inv) = next(&mut rx).await else {
+        panic!("expected BackfillProgress on query");
+    };
+    let listed: Vec<ChannelId> = inv.channels.iter().map(|c| c.channel.clone()).collect();
+    assert_eq!(inv.total_channels, 3);
+    assert!(listed.contains(&c_member));
+    assert!(listed.contains(&d_im));
+    assert!(listed.contains(&g_mpim));
+    assert!(!listed.contains(&c_dir));
+    assert_eq!(inv.messages_stored, 2);
+
+    // 2. Starting explicit BackfillChannel and then CloseConversation must NOT abort the explicit
+    // archive backfill (explicit backfills live outside `self.backfills`).
+    core.handle(Command::Workspace(WorkspaceCommand::BackfillChannel {
+        channel: c_member.clone(),
+        include_threads: false,
+    }))
+    .await;
+    core.handle(Command::Channel(ChannelCommand::CloseConversation(
+        c_member.clone(),
+    )))
+    .await;
+
+    let mut saw_c_member_done = false;
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Ok(Event::BackfillProgress(p)))
+                if p.active_channel.is_none()
+                    && p.channels
+                        .iter()
+                        .any(|c| c.channel == c_member && c.complete) =>
+            {
+                assert_eq!(
+                    p.channels
+                        .iter()
+                        .find(|c| c.channel == c_member)
+                        .unwrap()
+                        .messages_stored,
+                    6
+                );
+                saw_c_member_done = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            other => panic!("unexpected event waiting for explicit BackfillChannel: {other:?}"),
+        }
+    }
+    assert!(
+        saw_c_member_done,
+        "CloseConversation must not abort explicit BackfillChannel"
+    );
+
+    // 3. Duplicate BackfillWorkspace while paused resumes the existing run rather than starting a second one,
+    // and Core::shutdown() while Running cleanly resets BackfillControl via BackfillRunGuard.
+    fake.set_channel_history(
+        c_member.clone(),
+        (1..=40)
+            .map(|i| Message {
+                ts: Ts::from(format!("{i}.0")),
+                text: format!("long {i}"),
+                ..Message::default()
+            })
+            .collect(),
+    );
+    core.backfill.synced.lock().unwrap().clear();
+    core.backfill.page_delay = Duration::from_secs(30);
+
+    core.handle(Command::Workspace(WorkspaceCommand::BackfillWorkspace {
+        include_threads: false,
+    }))
+    .await;
+    // Wait until the workspace backfill starts running.
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Ok(Event::BackfillProgress(p))) if p.status == BackfillStatus::Running => break,
+            Ok(Ok(_)) => {}
+            other => panic!("expected Running BackfillProgress: {other:?}"),
+        }
+    }
+    core.handle(Command::Workspace(WorkspaceCommand::PauseBackfill))
+        .await;
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Ok(Event::BackfillProgress(p))) if p.status == BackfillStatus::Paused => break,
+            Ok(Ok(_)) => {}
+            other => panic!("expected Paused BackfillProgress: {other:?}"),
+        }
+    }
+    // Sending BackfillWorkspace again while paused resumes the in-flight workspace backfill.
+    core.handle(Command::Workspace(WorkspaceCommand::BackfillWorkspace {
+        include_threads: false,
+    }))
+    .await;
+    for _ in 0..32 {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Ok(Event::BackfillProgress(p))) if p.status == BackfillStatus::Running => break,
+            Ok(Ok(_)) => {}
+            other => panic!("expected resumed Running BackfillProgress: {other:?}"),
+        }
+    }
+
+    // Shutting down while workspace backfill is mid-flight aborts it cleanly without sticking in Running.
+    let control = core.backfill.control.clone();
+    core.shutdown().await;
+    // Yield so the aborted tokio task drops its BackfillRunGuard.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+        if control.snapshot().active_channel.is_none() {
+            break;
+        }
+    }
+    let snap = control.snapshot();
+    assert_ne!(snap.status, BackfillStatus::Running);
+    assert_ne!(snap.status, BackfillStatus::Paused);
+    assert_eq!(snap.active_channel, None);
+    assert!(
+        snap.channels
+            .iter()
+            .all(|c| !matches!(c.status, BackfillStatus::Running | BackfillStatus::Paused))
     );
 }
 

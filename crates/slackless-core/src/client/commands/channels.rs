@@ -724,6 +724,9 @@ impl<B: Backend> Core<B> {
         if let Some(prev) = self.backfills.remove(&channel) {
             prev.abort();
         }
+        if let Some(prev) = self.explicit_backfill.take() {
+            prev.handle.abort();
+        }
         // Clear any stale paused state when explicitly starting a single-channel backfill.
         if self.backfill.control.is_paused() {
             let _ = self.backfill.control.resume();
@@ -733,7 +736,7 @@ impl<B: Backend> Core<B> {
         let ws = self.workspace.clone();
         let ch_lookup = channel.clone();
         let ch_run = channel.clone();
-        if let Some(abort) = self.tasks.spawn(async move {
+        if let Some(handle) = self.tasks.spawn(async move {
             let name = with_store(&store, move |s| {
                 Ok(s.conversation_summary(&ws, &ch_lookup)?
                     .and_then(|c| c.name))
@@ -745,21 +748,27 @@ impl<B: Backend> Core<B> {
                 .run_with_options(ch_run, name, include_threads)
                 .await;
         }) {
-            self.backfills.insert(channel, abort);
+            self.explicit_backfill = Some(ExplicitBackfill {
+                is_workspace: false,
+                handle,
+            });
         }
     }
 
     pub(super) fn backfill_workspace(&mut self, include_threads: bool) {
         if self
-            .workspace_backfill
+            .explicit_backfill
             .as_ref()
-            .is_some_and(|h| !h.is_finished())
+            .is_some_and(|e| e.is_workspace && !e.handle.is_finished())
         {
             if self.backfill.control.is_paused() {
                 let snap = self.backfill.control.resume();
                 self.events.emit(Event::BackfillProgress(snap));
             }
             return;
+        }
+        if let Some(prev) = self.explicit_backfill.take() {
+            prev.handle.abort();
         }
         // Clear any stale paused state when explicitly starting a new workspace backfill.
         if self.backfill.control.is_paused() {
@@ -768,20 +777,26 @@ impl<B: Backend> Core<B> {
         let backfill = self.backfill.clone();
         let store = Arc::clone(&self.store);
         let ws = self.workspace.clone();
-        self.workspace_backfill = self.tasks.spawn(async move {
-            let channels = with_store(&store, move |s| {
-                let mut convs = s.conversations(&ws)?;
-                convs.retain(|c| c.is_member || c.is_im || c.is_mpim);
-                convs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-                Ok(convs
-                    .into_iter()
-                    .map(|c| (c.id, c.name))
-                    .collect::<Vec<_>>())
+        self.explicit_backfill = self
+            .tasks
+            .spawn(async move {
+                let channels = with_store(&store, move |s| {
+                    let mut convs = s.conversations(&ws)?;
+                    convs.retain(|c| c.is_member || c.is_im || c.is_mpim);
+                    convs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+                    Ok(convs
+                        .into_iter()
+                        .map(|c| (c.id, c.name))
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap_or_default();
+                backfill.run_workspace(channels, include_threads).await;
             })
-            .await
-            .unwrap_or_default();
-            backfill.run_workspace(channels, include_threads).await;
-        });
+            .map(|handle| ExplicitBackfill {
+                is_workspace: true,
+                handle,
+            });
     }
 
     pub(super) fn pause_backfill(&mut self) {

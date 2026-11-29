@@ -478,6 +478,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Stored message count for one `channel` in `workspace` (matching [`Self::channel_message_counts`]).
+    pub fn channel_message_count(&self, workspace: &TeamId, channel: &ChannelId) -> Result<u64> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COUNT(*) FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        let count: i64 = stmt.query_row(params![workspace.as_str(), channel.as_str()], |row| {
+            row.get(0)
+        })?;
+        Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    }
+
     /// Newest stored non-deleted message `ts` in `channel`, if any.
     pub fn latest_ts(&self, workspace: &TeamId, channel: &ChannelId) -> Result<Option<Ts>> {
         let mut stmt = self.conn.prepare_cached(

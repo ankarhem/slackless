@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use slackless_core::auth::{Session, SessionStore};
 use slackless_core::store::Store;
 use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, User, UserId};
-use wiremock::matchers::path;
+use wiremock::matchers::{body_string_contains, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -744,6 +744,7 @@ async fn backfill_skips_pages_inside_a_synced_span() {
                     newest: Ts::from("1700000200.000100"),
                     oldest: Ts::from("1700000100.000100"),
                     complete: true,
+                    threads_complete: false,
                 },
             )]),
         )
@@ -776,4 +777,153 @@ async fn backfill_skips_pages_inside_a_synced_span() {
     );
     assert_eq!(json["channels"][0]["pages"], 1, "{json}");
     assert_eq!(json["channels"][0]["reached_end"], true, "{json}");
+}
+
+/// `backfill --all --threads` walks every member channel sequentially, fetches thread replies,
+/// marks empty channels as `reached_end: true`, skips non-auth Slack channel errors cleanly,
+/// and updates `archive status`.
+#[tokio::test]
+async fn backfill_all_walks_channels_with_threads_marks_empty_complete_and_skips_channel_error() {
+    let dir = TempArchiveDir::new("backfill-all");
+    dir.seed_workspace("T0BFALL");
+    {
+        let mut store = Store::open(dir.data().join("T0BFALL.sqlite")).unwrap();
+        let ws = TeamId::from("T0BFALL");
+        store
+            .upsert_conversations(
+                &ws,
+                &[
+                    Conversation {
+                        id: ChannelId::from("C0EMPTY"),
+                        name: Some("empty".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                    Conversation {
+                        id: ChannelId::from("C0ERR"),
+                        name: Some("inaccessible".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(path("/api/conversations.history"))
+        .and(body_string_contains("channel=C0ENG"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": false,
+            "messages": [
+                {
+                    "type": "message",
+                    "user": "U0ALICE",
+                    "text": "thread root",
+                    "ts": "1700000300.000100",
+                    "reply_count": 2
+                },
+                {
+                    "type": "message",
+                    "user": "U0BOB",
+                    "text": "plain msg",
+                    "ts": "1700000250.000100"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/conversations.replies"))
+        .and(body_string_contains("channel=C0ENG"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": false,
+            "messages": [
+                {
+                    "type": "message",
+                    "user": "U0ALICE",
+                    "text": "thread root",
+                    "ts": "1700000300.000100",
+                    "reply_count": 2
+                },
+                {
+                    "type": "message",
+                    "user": "U0BOB",
+                    "text": "first reply",
+                    "ts": "1700000301.000100",
+                    "thread_ts": "1700000300.000100"
+                },
+                {
+                    "type": "message",
+                    "user": "U0ALICE",
+                    "text": "second reply",
+                    "ts": "1700000302.000100",
+                    "thread_ts": "1700000300.000100"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/conversations.history"))
+        .and(body_string_contains("channel=C0EMPTY"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": false,
+            "messages": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/conversations.history"))
+        .and(body_string_contains("channel=C0ERR"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "not_in_channel"
+        })))
+        .mount(&server)
+        .await;
+    sign_in(&dir, "T0BFALL", &server);
+
+    let (code, json) = run_json(&dir, &["backfill", "--all", "--threads", "--pages", "0"]);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["channels_count"], 2, "{json}");
+    assert_eq!(json["completed_channels"], 2, "{json}");
+    assert_eq!(json["threads"], 1, "{json}");
+    assert_eq!(json["replies"], 2, "{json}");
+    let channels = json["channels"].as_array().unwrap();
+    let eng = channels
+        .iter()
+        .find(|c| c["channel"] == "C0ENG")
+        .expect("C0ENG summary");
+    assert_eq!(eng["reached_end"], true, "{eng}");
+    assert_eq!(eng["threads"], 1, "{eng}");
+    assert_eq!(eng["replies"], 2, "{eng}");
+    let empty = channels
+        .iter()
+        .find(|c| c["channel"] == "C0EMPTY")
+        .expect("C0EMPTY summary");
+    assert_eq!(
+        empty["reached_end"], true,
+        "empty channel must report reached_end=true: {empty}"
+    );
+    assert_eq!(empty["pages"], 1, "{empty}");
+
+    // Verify replies actually landed in SQLite and persisted span marks threads_complete=true.
+    let store = Store::open(dir.data().join("T0BFALL.sqlite")).unwrap();
+    let replies = store
+        .thread_replies(
+            &TeamId::from("T0BFALL"),
+            &ChannelId::from("C0ENG"),
+            &Ts::from("1700000300.000100"),
+        )
+        .unwrap();
+    assert_eq!(replies.len(), 3, "root + 2 replies stored in SQLite");
+    let spans = slackless_core::read_synced_spans(&store, &TeamId::from("T0BFALL")).unwrap();
+    assert!(
+        spans[&ChannelId::from("C0ENG")].threads_complete,
+        "backfill --threads must persist threads_complete=true"
+    );
 }

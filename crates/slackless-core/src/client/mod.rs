@@ -488,6 +488,11 @@ pub(super) struct HuddleSlot {
     pub call_id: Option<String>,
 }
 
+struct ExplicitBackfill {
+    is_workspace: bool,
+    handle: AbortHandle,
+}
+
 pub(crate) struct Core<B: Backend> {
     backend: B,
     store: SharedStore,
@@ -496,7 +501,8 @@ pub(crate) struct Core<B: Backend> {
     huddle_media: HuddleMediaSender,
     backfill: Backfill<B>,
     backfills: HashMap<ChannelId, AbortHandle>,
-    workspace_backfill: Option<AbortHandle>,
+    /// Active explicit archive backfill task (either whole-workspace or single-channel).
+    explicit_backfill: Option<ExplicitBackfill>,
     /// Names the foreign channels shared-message unfurls point at (shared with `backfill`).
     unfurls: Unfurls<B>,
     /// Tracks all background tasks spawned by this core so `shutdown` aborts them cleanly.
@@ -634,7 +640,7 @@ impl<B: Backend> Core<B> {
             huddle_media,
             backfill,
             backfills: HashMap::new(),
-            workspace_backfill: None,
+            explicit_backfill: None,
             unfurls,
             tasks,
             rtm: None,
@@ -693,8 +699,8 @@ impl<B: Backend> Core<B> {
         for (_, task) in self.backfills.drain() {
             task.abort();
         }
-        if let Some(task) = self.workspace_backfill.take() {
-            task.abort();
+        if let Some(task) = self.explicit_backfill.take() {
+            task.handle.abort();
         }
         self.tasks.abort_all();
         if let Some(rtm) = self.rtm.take() {
