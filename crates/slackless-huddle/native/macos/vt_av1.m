@@ -42,11 +42,18 @@ typedef struct Av1SeqInfo {
     uint8_t seq_profile;
     uint8_t seq_level_idx_0;
     uint8_t seq_tier_0;
+    uint8_t high_bitdepth;
+    uint8_t twelve_bit;
+    uint8_t monochrome;
+    uint8_t chroma_subsampling_x;
+    uint8_t chroma_subsampling_y;
+    uint8_t chroma_sample_position;
     uint32_t max_w;
     uint32_t max_h;
 } Av1SeqInfo;
 
 static bool parse_av1_seq_header(const uint8_t *payload, size_t len, Av1SeqInfo *info) {
+    memset(info, 0, sizeof(*info));
     BitReader br = {payload, len, 0};
     uint32_t v = 0, still_pic = 0, reduced = 0;
     if (!br_read_bits(&br, 3, &v)) return false;
@@ -114,7 +121,96 @@ static bool parse_av1_seq_header(const uint8_t *payload, size_t len, Av1SeqInfo 
     if (!br_read_bits(&br, (int)h_bits_m1 + 1, &mh_m1)) return false;
     info->max_w = mw_m1 + 1;
     info->max_h = mh_m1 + 1;
-    return info->max_w >= 2 && info->max_h >= 2;
+    if (info->max_w < 2 || info->max_h < 2) return false;
+
+    // Default to 8-bit 4:2:0 if color_config parsing hits a truncated header.
+    info->chroma_subsampling_x = info->seq_profile == 1 ? 0 : 1;
+    info->chroma_subsampling_y = info->seq_profile == 0 ? 1 : 0;
+
+    uint32_t frame_id_present = 0;
+    if (!reduced) {
+        if (!br_read_bits(&br, 1, &frame_id_present)) return true;
+        if (frame_id_present) {
+            if (!br_read_bits(&br, 4, &v)) return true;
+            if (!br_read_bits(&br, 3, &v)) return true;
+        }
+    }
+    if (!br_read_bits(&br, 3, &v)) return true; // superblock, filter_intra, intra_edge_filter
+    if (!reduced) {
+        uint32_t enable_order_hint = 0;
+        if (!br_read_bits(&br, 4, &v)) return true; // interintra, masked, warped, dual_filter
+        if (!br_read_bits(&br, 1, &enable_order_hint)) return true;
+        if (enable_order_hint) {
+            if (!br_read_bits(&br, 2, &v)) return true; // jnt_comp, ref_frame_mvs
+        }
+        uint32_t choose_sct = 0, force_sct = 2;
+        if (!br_read_bits(&br, 1, &choose_sct)) return true;
+        if (!choose_sct) {
+            if (!br_read_bits(&br, 1, &force_sct)) return true;
+        }
+        if (force_sct > 0) {
+            uint32_t choose_imv = 0;
+            if (!br_read_bits(&br, 1, &choose_imv)) return true;
+            if (!choose_imv && !br_read_bits(&br, 1, &v)) return true;
+        }
+        if (enable_order_hint && !br_read_bits(&br, 3, &v)) return true;
+    }
+    if (!br_read_bits(&br, 3, &v)) return true; // superres, cdef, restoration
+
+    // color_config() (AV1 Spec 5.5.2)
+    uint32_t high_bitdepth = 0, twelve_bit = 0, mono = 0;
+    if (!br_read_bits(&br, 1, &high_bitdepth)) return true;
+    info->high_bitdepth = (uint8_t)high_bitdepth;
+    if (info->seq_profile == 2 && high_bitdepth) {
+        if (!br_read_bits(&br, 1, &twelve_bit)) return true;
+        info->twelve_bit = (uint8_t)twelve_bit;
+    }
+    if (info->seq_profile != 1) {
+        if (!br_read_bits(&br, 1, &mono)) return true;
+        info->monochrome = (uint8_t)mono;
+    }
+    uint32_t color_desc = 0, cp = 2, tc = 2, mc = 2;
+    if (!br_read_bits(&br, 1, &color_desc)) return true;
+    if (color_desc) {
+        if (!br_read_bits(&br, 8, &cp)) return true;
+        if (!br_read_bits(&br, 8, &tc)) return true;
+        if (!br_read_bits(&br, 8, &mc)) return true;
+    }
+    if (mono) {
+        if (!br_read_bits(&br, 1, &v)) return true; // color_range
+        info->chroma_subsampling_x = 1;
+        info->chroma_subsampling_y = 1;
+        info->chroma_sample_position = 0;
+    } else if (cp == 1 && tc == 13 && mc == 0) {
+        info->chroma_subsampling_x = 0;
+        info->chroma_subsampling_y = 0;
+        info->chroma_sample_position = 0;
+    } else {
+        if (!br_read_bits(&br, 1, &v)) return true; // color_range
+        if (info->seq_profile == 0) {
+            info->chroma_subsampling_x = 1;
+            info->chroma_subsampling_y = 1;
+        } else if (info->seq_profile == 1) {
+            info->chroma_subsampling_x = 0;
+            info->chroma_subsampling_y = 0;
+        } else if (twelve_bit) {
+            uint32_t sx = 0, sy = 0;
+            if (!br_read_bits(&br, 1, &sx)) return true;
+            if (sx && !br_read_bits(&br, 1, &sy)) return true;
+            info->chroma_subsampling_x = (uint8_t)sx;
+            info->chroma_subsampling_y = (uint8_t)sy;
+        } else {
+            info->chroma_subsampling_x = 1;
+            info->chroma_subsampling_y = 0;
+        }
+        if (info->chroma_subsampling_x && info->chroma_subsampling_y) {
+            uint32_t csp = 0;
+            if (br_read_bits(&br, 2, &csp)) {
+                info->chroma_sample_position = (uint8_t)csp;
+            }
+        }
+    }
+    return true;
 }
 
 static bool read_leb128_c(const uint8_t *buf, size_t len, size_t *out_val, size_t *out_n) {
@@ -215,13 +311,26 @@ static bool vt_av1_rebuild(
         dec->fmt = NULL;
     }
 
+    // Apple Silicon VideoToolbox hardware AV1 only supports Profile 0 (Main, 4:2:0).
+    // Reject Profile 1 (4:4:4 screen content), Profile 2, and monochrome immediately so
+    // `MacAv1Decoder` falls back to `rav1d` on this exact keyframe without dropping frames.
+    if (info->seq_profile != 0 || info->monochrome != 0) {
+        return false;
+    }
+
     // Standard ISO BMFF av1C configuration record (4-byte header + configOBUs).
     NSMutableData *av1c = [NSMutableData dataWithCapacity:4 + seq_obu_len];
+    uint8_t byte2 = (uint8_t)(((info->seq_tier_0 & 0x01) << 7) |
+                              ((info->high_bitdepth & 0x01) << 6) |
+                              ((info->twelve_bit & 0x01) << 5) |
+                              ((info->monochrome & 0x01) << 4) |
+                              ((info->chroma_subsampling_x & 0x01) << 3) |
+                              ((info->chroma_subsampling_y & 0x01) << 2) |
+                              (info->chroma_sample_position & 0x03));
     uint8_t hdr[4] = {
         0x81, // marker=1, version=1
         (uint8_t)(((info->seq_profile & 0x07) << 5) | (info->seq_level_idx_0 & 0x1F)),
-        // tier, high_bitdepth=0, twelve_bit=0, mono=0, chroma_subsampling_x=1, y=1, sample_pos=0
-        (uint8_t)(((info->seq_tier_0 & 0x01) << 7) | 0x0C),
+        byte2,
         0x00,
     };
     [av1c appendBytes:hdr length:4];

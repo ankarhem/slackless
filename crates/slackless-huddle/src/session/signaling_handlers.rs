@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -68,17 +68,32 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
     }
     if let Some(ack) = frame.suback {
         state.subscribe_in_flight = None;
+        let mut ack_stream_to_ssrc: HashMap<u32, u32> = HashMap::new();
         for tm in &ack.tracks {
             if let (Some(ssrc), Some(sid)) = (tm.ssrc, tm.stream_id) {
                 state.ssrc_to_stream_id.insert(ssrc, sid);
+                ack_stream_to_ssrc.insert(sid, ssrc);
             }
         }
         if let Ok(mut rt) = state.vdec_routing.lock() {
             rt.ssrc_to_stream_id = state.ssrc_to_stream_id.clone();
         }
+        let mut mid_to_ssrc: HashMap<String, u32> = HashMap::new();
+        for (mid, src) in &state.remote_sources {
+            if let Some(&ssrc) = ack_stream_to_ssrc.get(&src.stream_id).or_else(|| {
+                state
+                    .ssrc_to_stream_id
+                    .iter()
+                    .find(|&(_, &sid)| sid == src.stream_id)
+                    .map(|(ssrc, _)| ssrc)
+            }) {
+                mid_to_ssrc.insert(mid.clone(), ssrc);
+            }
+        }
         tracing::info!(
             tracks = ack.tracks.len(),
             mapped_ssrcs = state.ssrc_to_stream_id.len(),
+            mid_ssrcs = ?mid_to_ssrc,
             "received renegotiation SUBSCRIBE_ACK"
         );
         match decode_sdp_answer_with_prev(
@@ -87,10 +102,12 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
             state.last_sdp_answer.as_deref(),
         ) {
             Ok(answer) => {
-                if let Err(err) = peer.set_remote_answer(answer.clone()).await {
+                let normalized = crate::rtc::normalize_chime_sdp_answer(&answer, &mid_to_ssrc);
+                if let Err(err) = peer.set_remote_answer(normalized).await {
                     tracing::error!(%err, "renegotiation set_remote_answer failed");
                 } else {
-                    // Only advance XOR-diff baseline once the peer actually applied the answer.
+                    // Only advance XOR-diff baseline once the peer actually applied the answer
+                    // (keep the raw Chime SDP string so future XOR diffs match byte-for-byte).
                     state.last_sdp_answer = Some(answer);
                 }
             }

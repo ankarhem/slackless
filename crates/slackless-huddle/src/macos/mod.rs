@@ -87,6 +87,41 @@ mod tests {
     }
 
     #[test]
+    fn vt_av1_decodes_real_av1_temporal_unit_with_and_without_td() {
+        // Real 64x64 Profile-0 8-bit 4:2:0 AV1 keyframe (TD + OBU_SEQUENCE_HEADER + OBU_FRAME).
+        const AV1_WITH_TD: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0d, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0x9f, 0xff, 0x02, 0x04,
+            0x04, 0x0d, 0x08, 0x32, 0x16, 0x10, 0x01, 0x92, 0x00, 0x08, 0x20, 0x82, 0x20, 0xb4,
+            0x55, 0x56, 0xd4, 0x84, 0x1e, 0x85, 0x0a, 0xaf, 0xf4, 0xf8, 0x5e, 0x28, 0x15,
+        ];
+        // Same temporal unit as produced by `Av1Frames::push` (RTP AV1 strips Temporal Delimiter).
+        let av1_without_td = &AV1_WITH_TD[2..];
+
+        // First verify rav1d decodes it cleanly as a reference.
+        let mut sw = crate::av1::Av1Decoder::new().expect("rav1d init");
+        let sw_frame = sw
+            .decode(av1_without_td)
+            .expect("rav1d decode")
+            .expect("rav1d must yield 64x64 frame");
+        assert_eq!((sw_frame.width, sw_frame.height), (64, 64));
+
+        if !supports_hw_av1_decode() {
+            return;
+        }
+        let mut vt = VtAv1Decoder::new().expect("VtAv1Decoder init");
+        let f_no_td = vt.decode_temporal_unit(av1_without_td);
+        let f_with_td = vt.decode_temporal_unit(AV1_WITH_TD);
+        assert!(
+            f_no_td.is_some(),
+            "VtAv1Decoder must decode RTP AV1 temporal unit without TD (with_td={})",
+            f_with_td.is_some()
+        );
+        let f = f_no_td.unwrap();
+        assert_eq!((f.width, f.height), (64, 64));
+        assert!(f.mac_surface().is_some());
+    }
+
+    #[test]
     fn parse_screen_source_id_handles_valid_and_invalid_inputs_consistently() {
         assert_eq!(parse_screen_source_id("monitor:0"), Some((true, 0)));
         assert_eq!(parse_screen_source_id("monitor:42"), Some((true, 42)));

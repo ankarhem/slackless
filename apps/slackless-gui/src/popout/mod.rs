@@ -455,7 +455,8 @@ impl PopoutWindow {
                         composer.update(cx, |c, cx| c.set_also_send(target, cx));
                     }
                     huddle_session_key = Some((channel, root));
-                    huddle_popout_guard = Some(video_store.read(cx).register_popout());
+                    huddle_popout_guard =
+                        Some(video_store.update(cx, |vs, cx| vs.register_popout(cx)));
                     huddle_video = Some(video_store.downgrade());
                     subscriptions.push(cx.observe(&video_store, |_this, _vs, cx| {
                         cx.notify();

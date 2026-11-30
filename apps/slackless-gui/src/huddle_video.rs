@@ -202,8 +202,21 @@ impl HuddleVideoStore {
     }
 
     /// Register a visible Pop-out Huddle Window; dropping the returned guard decrements the count.
-    pub fn register_popout(&self) -> HuddlePopoutGuard {
+    /// Any latest frames stashed while no pop-out window was open are immediately kicked off for
+    /// background conversion so static remote screen shares appear as soon as the window opens.
+    pub fn register_popout(&mut self, cx: &mut Context<Self>) -> HuddlePopoutGuard {
         self.active_popouts.fetch_add(1, Ordering::AcqRel);
+        let tiles: Vec<VideoTileKey> = self
+            .pending
+            .keys()
+            .filter(|tile| !self.converting.contains(*tile))
+            .cloned()
+            .collect();
+        for tile in tiles {
+            if self.converting.insert(tile.clone()) {
+                self.spawn_conversion(tile, cx);
+            }
+        }
         HuddlePopoutGuard {
             active_popouts: Arc::clone(&self.active_popouts),
         }
@@ -250,18 +263,19 @@ impl HuddleVideoStore {
     }
 
     /// Convert `frame` for `tile` on a coalescing background task, so the UI thread never
-    /// copies a frame: one conversion per tile at a time, the newest frame next. Nothing is
-    /// converted while no huddle pop-out window is open to show it.
+    /// copies a frame: one conversion per tile at a time, the newest frame next. While no huddle
+    /// pop-out window is open, the latest frame per tile is stashed in `self.pending` without
+    /// spawning conversion work, then flushed immediately on [`Self::register_popout`].
     fn queue_conversion(
         &mut self,
         tile: VideoTileKey,
         frame: PendingFrame,
         cx: &mut Context<Self>,
     ) {
+        self.pending.insert(tile.clone(), frame);
         if self.active_popouts.load(Ordering::Acquire) == 0 {
             return;
         }
-        self.pending.insert(tile.clone(), frame);
         if self.converting.insert(tile.clone()) {
             self.spawn_conversion(tile, cx);
         }
@@ -287,13 +301,13 @@ impl HuddleVideoStore {
                         cx.drop_image(img, None);
                     }
                     // If `clear_gen` matches, no new clear happened; kick off any newer pending
-                    // frame for this tile that arrived after `close_tile`, else release the slot.
+                    // frame for this tile that arrived after `close_tile`, else release the slot
+                    // (preserving any stashed pending frame if the popout just closed).
                     if store.clear_gen == clear_gen {
                         let popout_visible = store.active_popouts.load(Ordering::Acquire) > 0;
                         if popout_visible && store.pending.contains_key(&tile) {
                             store.spawn_conversion(tile, cx);
                         } else {
-                            store.pending.remove(&tile);
                             store.converting.remove(&tile);
                         }
                     }
@@ -311,7 +325,6 @@ impl HuddleVideoStore {
                 if popout_visible && store.pending.contains_key(&tile) {
                     store.spawn_conversion(tile, cx);
                 } else {
-                    store.pending.remove(&tile);
                     store.converting.remove(&tile);
                 }
             });
@@ -475,20 +488,33 @@ mod tests {
         let tile = VideoTileKey::RemoteScreen(UserId::from("U_PEER"));
         let frame = VideoFrame::from_bgra(4, 2, vec![0x7f; 4 * 2 * 4]);
 
-        // No huddle window shows video: the frame is dropped without being copied.
+        // No huddle window shows video: the frame is stashed in `pending` without being converted.
         store.update(cx, |store, cx| store.update_frame(tile.clone(), &frame, cx));
         cx.run_until_parked();
         assert!(store.read_with(cx, |store, _| store.frames().is_empty()));
 
-        // With one open, the copy runs on the background executor, not in the call.
-        let _popout = store.read_with(cx, |store, _| store.register_popout());
-        store.update(cx, |store, cx| store.update_frame(tile.clone(), &frame, cx));
+        // Opening a pop-out window immediately flushes the stashed frame onto the background
+        // executor so static remote screen shares appear without waiting for a new packet.
+        let _popout = store.update(cx, |store, cx| store.register_popout(cx));
         assert!(store.read_with(cx, |store, _| store.frames().is_empty()));
         cx.run_until_parked();
         let shown = store.read_with(cx, |store, _| {
             store.frames().get(&tile).map(DisplayVideoFrame::dimensions)
         });
         assert_eq!(shown, Some((4, 2)));
+
+        // Subsequent updates with the window open still convert off-thread.
+        let frame_next = VideoFrame::from_bgra(6, 4, vec![0x66; 6 * 4 * 4]);
+        store.update(cx, |store, cx| {
+            store.update_frame(tile.clone(), &frame_next, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| {
+                store.frames().get(&tile).map(DisplayVideoFrame::dimensions)
+            }),
+            Some((6, 4))
+        );
 
         // Closing a tile while a conversion is still in flight must drop the completed image
         // instead of resurrecting a dead tile.
@@ -523,9 +549,9 @@ mod tests {
         let tile = VideoTileKey::LocalCamera;
 
         assert_eq!(store.read_with(cx, |s, _| s.active_popout_count()), 0);
-        let g1 = store.read_with(cx, |s, _| s.register_popout());
+        let g1 = store.update(cx, |s, cx| s.register_popout(cx));
         assert_eq!(store.read_with(cx, |s, _| s.active_popout_count()), 1);
-        let g2 = store.read_with(cx, |s, _| s.register_popout());
+        let g2 = store.update(cx, |s, cx| s.register_popout(cx));
         assert_eq!(store.read_with(cx, |s, _| s.active_popout_count()), 2);
 
         // 0x0, 0xH, Wx0 frames must be rejected without panicking or populating `frames()`.

@@ -1009,14 +1009,8 @@ fn native_huddle_dock_invite_banner_and_audio_preferences_work_end_to_end(
             // DATA_MESSAGE events (reactions, hand raise, topic, captions) arrive on Event::Huddle
             // -> HuddleState. The store converts frames, off the UI thread,
             // only while a huddle pop-out window shows video.
-            let popout = app
-                .huddle_state
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .video_store()
-                .read(cx)
-                .register_popout();
+            let video_store = app.huddle_state.as_ref().unwrap().read(cx).video_store();
+            let popout = video_store.update(cx, |vs, cx| vs.register_popout(cx));
             let frame = slackless_core::huddle::VideoFrame::from_bgra(4, 4, vec![180u8; 4 * 4 * 4]);
             app.on_huddle_media_event(
                 0,

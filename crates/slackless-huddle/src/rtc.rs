@@ -51,10 +51,162 @@ use crate::signaling::{ClientMetricsSnapshot, PLACEHOLDER_STUN_RTT_MS};
 use crate::{HuddleError, Result};
 
 const OPUS_PAYLOAD_TYPE: PayloadType = 111;
+const AV1_PAYLOAD_TYPE: PayloadType = 45;
 const H264_PAYLOAD_TYPE: PayloadType = 108;
 const H264_FMTP_LINE: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f";
 const OPUS_FMTP_LINE: &str = "minptime=10;useinbandfec=1";
+
+fn fallback_video_mime_for_payload_type(pt: u8) -> &'static str {
+    match pt {
+        AV1_PAYLOAD_TYPE => MIME_TYPE_AV1,
+        H264_PAYLOAD_TYPE => MIME_TYPE_H264,
+        _ => "",
+    }
+}
+
+/// Normalize a Chime `SUBSCRIBE_ACK` SDP answer before handing it to `webrtc 0.21` / `rtc 0.21`:
+/// 1. Every receivable (`sendonly` / `sendrecv`) audio/video m-section must carry a valid 2-token
+///    `a=msid:<stream> <track>` BEFORE any `a=ssrc:` lines. Without it, `rtc`'s sequential SDP
+///    parser leaves `track_id == ""`, which causes `webrtc 0.21`'s `track_remote_events_tx` map
+///    (keyed by `track_id`) to collide mid-2+ video tracks with mid-0 audio and silently skip
+///    `on_track`.
+/// 2. If a receivable m-section omits `a=ssrc:` (relying on `ack.tracks` + `sdes:mid`), `rtc 0.21`
+///    either rejects `set_remote_description` with `ErrRTPReceiverForSSRCTrackStreamNotFound` or
+///    drops inbound packets because `bind_by_rid` requires non-empty `rid`. Injecting the SSRC
+///    from `mid_to_ssrc` (populated from `SUBSCRIBE_ACK.tracks`) binds the receiver cleanly.
+///
+/// The helper is idempotent and leaves sections that already declare valid `a=msid:` and `a=ssrc:`
+/// untouched.
+pub fn normalize_chime_sdp_answer(sdp_answer: &str, mid_to_ssrc: &HashMap<String, u32>) -> String {
+    if sdp_answer.is_empty() {
+        return String::new();
+    }
+    let sep = if sdp_answer.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_newline = sdp_answer.ends_with('\n');
+    let raw_lines: Vec<&str> = sdp_answer.lines().collect();
+
+    let mut sections: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in raw_lines {
+        if line.starts_with("m=") && !current.is_empty() {
+            sections.push(std::mem::take(&mut current));
+        }
+        current.push(line.to_owned());
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+
+    for section in &mut sections {
+        let Some(first) = section.first() else {
+            continue;
+        };
+        if !(first.starts_with("m=audio ") || first.starts_with("m=video ")) {
+            continue;
+        }
+        let mut mid: Option<String> = None;
+        let mut mid_idx: Option<usize> = None;
+        let mut is_recv_or_inactive = false;
+        let mut repair_ssrcs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut ssrcs: Vec<u32> = Vec::new();
+        let mut has_rid = false;
+        let mut existing_msid: Option<(String, String)> = None;
+
+        for (idx, line) in section.iter().enumerate() {
+            if let Some(m) = line.strip_prefix("a=mid:") {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() {
+                    mid = Some(trimmed.to_owned());
+                    mid_idx = Some(idx);
+                }
+            } else if line == "a=recvonly" || line == "a=inactive" {
+                is_recv_or_inactive = true;
+            } else if line.starts_with("a=rid:") {
+                has_rid = true;
+            } else if let Some(group_val) = line.strip_prefix("a=ssrc-group:") {
+                let parts: Vec<&str> = group_val.split(' ').collect();
+                if parts.len() == 3
+                    && matches!(parts[0], "FID" | "FEC-FR")
+                    && let Ok(repair) = parts[2].parse::<u32>()
+                {
+                    repair_ssrcs.insert(repair);
+                }
+            } else if let Some(msid_val) = line.strip_prefix("a=msid:") {
+                let mut parts = msid_val.split(' ');
+                if let (Some(sid), Some(tid), None) = (parts.next(), parts.next(), parts.next())
+                    && !sid.is_empty()
+                    && !tid.is_empty()
+                {
+                    existing_msid = Some((sid.to_owned(), tid.to_owned()));
+                }
+            } else if let Some(ssrc_val) = line.strip_prefix("a=ssrc:") {
+                let parts: Vec<&str> = ssrc_val.split(' ').collect();
+                if let Ok(ssrc) = parts[0].parse::<u32>() {
+                    ssrcs.push(ssrc);
+                }
+                if parts.len() == 3
+                    && let Some(sid) = parts[1].strip_prefix("msid:")
+                    && !sid.is_empty()
+                    && !parts[2].is_empty()
+                    && existing_msid.is_none()
+                {
+                    existing_msid = Some((sid.to_owned(), parts[2].to_owned()));
+                }
+            }
+        }
+        let has_primary_ssrc = ssrcs.iter().any(|s| !repair_ssrcs.contains(s));
+
+        if is_recv_or_inactive || has_rid {
+            continue;
+        }
+        let (Some(mid), Some(mid_idx)) = (mid, mid_idx) else {
+            continue;
+        };
+
+        let inject_ssrc = if !has_primary_ssrc {
+            mid_to_ssrc.get(&mid).copied().filter(|&s| s != 0)
+        } else {
+            None
+        };
+        if !has_primary_ssrc && inject_ssrc.is_none() {
+            // Do not synthesize a bare `a=msid:` without a primary `a=ssrc:`: `rtc-0.21`'s
+            // `start_rtp` rejects multi-transceiver tracks that have `a=msid:` and no SSRC with
+            // `ErrRTPReceiverForSSRCTrackStreamNotFound`.
+            continue;
+        }
+
+        let (msid_sid, msid_tid) = if let Some(pair) = existing_msid {
+            pair
+        } else {
+            let sid = format!("chime-stream-{mid}");
+            let tid = format!("chime-track-{mid}");
+            // Insert BEFORE any `a=ssrc:` lines so `rtc-0.21`'s sequential parser sees non-empty
+            // `stream_id` / `track_id` when constructing `TrackDetails`.
+            section.insert(mid_idx + 1, format!("a=msid:{sid} {tid}"));
+            (sid, tid)
+        };
+
+        if let Some(ssrc) = inject_ssrc {
+            section.push(format!("a=ssrc:{ssrc} cname:chime-{mid}"));
+            section.push(format!("a=ssrc:{ssrc} msid:{msid_sid} {msid_tid}"));
+        }
+    }
+
+    let mut out = sections
+        .into_iter()
+        .flatten()
+        .collect::<Vec<String>>()
+        .join(sep);
+    if trailing_newline {
+        out.push_str(sep);
+    }
+    out
+}
 
 /// Filter Chime `JOIN_ACK` TURN URIs to UDP-only (`webrtc-rs` does not support TURN-over-TLS/TCP).
 pub fn filter_udp_turn_uris(uris: &[String]) -> Vec<String> {
@@ -124,28 +276,9 @@ pub fn chime_media_engine() -> Result<MediaEngine> {
     chime_media_engine_for_caps(crate::backend::platform_backend().capabilities())
 }
 
-/// Build the Chime-compatible `MediaEngine` for explicit [`crate::backend::MediaCapabilities`]
-/// (deterministically selecting AV1-first vs H.264-first video codec ordering).
-pub fn chime_media_engine_for_caps(caps: crate::backend::MediaCapabilities) -> Result<MediaEngine> {
-    let mut m = MediaEngine::default();
-    m.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48_000,
-                channels: 2,
-                sdp_fmtp_line: OPUS_FMTP_LINE.to_owned(),
-                rtcp_feedback: vec![RTCPFeedback {
-                    typ: "transport-cc".to_owned(),
-                    parameter: String::new(),
-                }],
-            },
-            payload_type: OPUS_PAYLOAD_TYPE,
-        },
-        RtpCodecKind::Audio,
-    )
-    .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
-
+fn chime_video_codec_parameters(
+    caps: crate::backend::MediaCapabilities,
+) -> Vec<RTCRtpCodecParameters> {
     let video_fb = || {
         vec![
             RTCPFeedback {
@@ -179,46 +312,68 @@ pub fn chime_media_engine_for_caps(caps: crate::backend::MediaCapabilities) -> R
     let video_codecs = if caps.prefer_h264_over_av1() {
         [
             (MIME_TYPE_H264, H264_PAYLOAD_TYPE, H264_FMTP_LINE),
-            (MIME_TYPE_AV1, 45u8, ""),
+            (MIME_TYPE_AV1, AV1_PAYLOAD_TYPE, ""),
         ]
     } else {
         [
-            (MIME_TYPE_AV1, 45u8, ""),
+            (MIME_TYPE_AV1, AV1_PAYLOAD_TYPE, ""),
             (MIME_TYPE_H264, H264_PAYLOAD_TYPE, H264_FMTP_LINE),
         ]
     };
-    for (mime, pt, fmtp) in video_codecs {
-        m.register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: mime.to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: fmtp.to_owned(),
-                    rtcp_feedback: video_fb(),
-                },
-                payload_type: pt,
-            },
-            RtpCodecKind::Video,
-        )
-        .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
-    }
 
-    for (primary, rtx_pt) in [(45u8, 46u8), (H264_PAYLOAD_TYPE, 109u8)] {
-        m.register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: "video/rtx".to_owned(),
-                    clock_rate: 90_000,
-                    channels: 0,
-                    sdp_fmtp_line: format!("apt={primary}"),
-                    rtcp_feedback: Vec::new(),
-                },
-                payload_type: rtx_pt,
+    let mut params = Vec::with_capacity(4);
+    for (mime, pt, fmtp) in video_codecs {
+        params.push(RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: mime.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: fmtp.to_owned(),
+                rtcp_feedback: video_fb(),
             },
-            RtpCodecKind::Video,
-        )
-        .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
+            payload_type: pt,
+        });
+    }
+    for (primary, rtx_pt) in [(AV1_PAYLOAD_TYPE, 46u8), (H264_PAYLOAD_TYPE, 109u8)] {
+        params.push(RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: "video/rtx".to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: format!("apt={primary}"),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: rtx_pt,
+        });
+    }
+    params
+}
+
+/// Build the Chime-compatible `MediaEngine` for explicit [`crate::backend::MediaCapabilities`]
+/// (deterministically selecting AV1-first vs H.264-first video codec ordering).
+pub fn chime_media_engine_for_caps(caps: crate::backend::MediaCapabilities) -> Result<MediaEngine> {
+    let mut m = MediaEngine::default();
+    m.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: OPUS_FMTP_LINE.to_owned(),
+                rtcp_feedback: vec![RTCPFeedback {
+                    typ: "transport-cc".to_owned(),
+                    parameter: String::new(),
+                }],
+            },
+            payload_type: OPUS_PAYLOAD_TYPE,
+        },
+        RtpCodecKind::Audio,
+    )
+    .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
+
+    for codec in chime_video_codec_parameters(caps) {
+        m.register_codec(codec, RtpCodecKind::Video)
+            .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
     }
 
     for (uri, kind) in [
@@ -530,18 +685,25 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
                         match evt {
                             TrackRemoteEvent::OnOpen(init) => {
                                 if init.ssrc != 0 {
-                                    ssrc = init.ssrc;
-                                    if let Ok(mut map) = remote_tracks.lock() {
-                                        map.insert(ssrc, Arc::clone(&track));
+                                    if init.ssrc != ssrc
+                                        && let Ok(mut map) = remote_tracks.lock()
+                                    {
+                                        if ssrc != 0 {
+                                            map.remove(&ssrc);
+                                        }
+                                        map.insert(init.ssrc, Arc::clone(&track));
+                                    } else if let Ok(mut map) = remote_tracks.lock() {
+                                        map.insert(init.ssrc, Arc::clone(&track));
                                     }
-                                }
-                                if mime_type.is_empty() && ssrc != 0 {
-                                    mime_type = track
-                                        .codec(ssrc)
-                                        .await
-                                        .map(|c| c.mime_type)
-                                        .unwrap_or_default()
-                                        .into();
+                                    ssrc = init.ssrc;
+                                    // Always refresh `mime_type` on `OnOpen`: a reused receive
+                                    // transceiver (`mid:2+`) may switch codec (e.g. H.264 <-> AV1)
+                                    // when a new remote stream attaches.
+                                    if let Some(c) = track.codec(ssrc).await
+                                        && !c.mime_type.is_empty()
+                                    {
+                                        mime_type = c.mime_type.into();
+                                    }
                                 }
                                 if mid.is_empty() {
                                     mid = resolve_track_mid(
@@ -589,6 +751,21 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
                                         .map(|c| c.mime_type)
                                         .unwrap_or_default()
                                         .into();
+                                }
+                                if mime_type.is_empty() {
+                                    let fallback = fallback_video_mime_for_payload_type(
+                                        rtp.header.payload_type,
+                                    );
+                                    if !fallback.is_empty() {
+                                        mime_type = Arc::from(fallback);
+                                    }
+                                }
+                                if mid.is_empty() {
+                                    let resolved =
+                                        resolve_track_mid(&pc_cell, None, &track_id).await;
+                                    if !resolved.is_empty() {
+                                        mid = resolved.into();
+                                    }
                                 }
                                 if !logged_attach {
                                     logged_attach = true;
@@ -802,6 +979,24 @@ impl ChimeRtcPeer {
             .await
             .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
 
+        // CRITICAL (`webrtc 0.21` / `rtc 0.21`): `add_track` restricts the mid-1 video
+        // transceiver's `preferred_codecs` strictly to `video_track`'s outbound codec (`H.264`).
+        // Without restoring the full video codec list (`AV1` + `H.264` + RTX) on mid 1, the
+        // initial `SUBSCRIBE` offer omits AV1, Chime's initial answer only negotiates H.264, and
+        // `rtc::MediaEngine::update_from_remote_description` permanently erases `AV1 (PT 45)` from
+        // `negotiated_video_codecs` — breaking all subsequent mid-2+ AV1 remote screen shares!
+        let full_video_codecs =
+            chime_video_codec_parameters(crate::backend::platform_backend().capabilities());
+        let video_tid: RTCRtpTransceiverId = video_sender.id().into();
+        for transceiver in pc.get_transceivers().await {
+            if transceiver.id() == video_tid {
+                transceiver
+                    .set_codec_preferences(full_video_codecs.clone())
+                    .await
+                    .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
+            }
+        }
+
         Ok(Self {
             pc,
             audio_track,
@@ -976,7 +1171,8 @@ impl ChimeRtcPeer {
 
     /// Apply Chime's `SUBSCRIBE_ACK` SDP answer.
     pub async fn set_remote_answer(&self, sdp_answer: String) -> Result<()> {
-        let answer = RTCSessionDescription::answer(sdp_answer)
+        let normalized = normalize_chime_sdp_answer(&sdp_answer, &HashMap::new());
+        let answer = RTCSessionDescription::answer(normalized)
             .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
         self.pc
             .set_remote_description(answer)
@@ -1594,5 +1790,445 @@ mod tests {
             classify_rtcp_video_feedback(&valid),
             Some(VideoSenderFeedback::TargetBitrateBps(100_000))
         );
+    }
+
+    #[test]
+    fn normalize_chime_sdp_answer_injects_unique_msids_before_ssrc_and_missing_ssrcs_idempotently()
+    {
+        let raw = concat!(
+            "v=0\r\n",
+            "o=- 1 2 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "t=0 0\r\n",
+            "a=group:BUNDLE 0 1 2 3\r\n",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+            "a=mid:0\r\n",
+            "a=sendrecv\r\n",
+            "a=ssrc:1001 cname:chime-audio\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 45 108\r\n",
+            "a=mid:1\r\n",
+            "a=inactive\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 45 108\r\n",
+            "a=mid:2\r\n",
+            "a=sendonly\r\n",
+            "a=msid:single-token-only\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 45 108\r\n",
+            "a=mid:3\r\n",
+            "a=sendonly\r\n",
+            "a=msid:peer-stream peer-track\r\n",
+            "a=ssrc:3003 cname:peer\r\n",
+        );
+        let mid_to_ssrc = HashMap::from([("2".to_owned(), 2002u32), ("3".to_owned(), 9999u32)]);
+        let norm = normalize_chime_sdp_answer(raw, &mid_to_ssrc);
+
+        // mid 0 gets synthetic msid BEFORE its existing `a=ssrc:1001` so rtc-0.21 parses it.
+        let m0_msid = norm
+            .find("a=msid:chime-stream-0 chime-track-0")
+            .expect("mid 0 msid injected");
+        let m0_ssrc = norm
+            .find("a=ssrc:1001 cname:chime-audio")
+            .expect("mid 0 ssrc preserved");
+        assert!(
+            m0_msid < m0_ssrc,
+            "a=msid must precede a=ssrc in SDP:\n{norm}"
+        );
+
+        // mid 1 is inactive and must not get a synthetic msid or ssrc.
+        assert!(!norm.contains("chime-track-1"));
+
+        // mid 2 had a malformed 1-token msid and no ssrc: gets 2-token msid + injected ssrc 2002.
+        assert!(norm.contains("a=msid:chime-stream-2 chime-track-2\r\n"));
+        assert!(norm.contains("a=ssrc:2002 cname:chime-2\r\n"));
+        assert!(norm.contains("a=ssrc:2002 msid:chime-stream-2 chime-track-2\r\n"));
+
+        // mid 3 already had valid 2-token msid + ssrc 3003: untouched (9999 not injected).
+        assert!(norm.contains("a=msid:peer-stream peer-track\r\n"));
+        assert!(norm.contains("a=ssrc:3003 cname:peer\r\n"));
+        assert!(!norm.contains("chime-track-3"));
+        assert!(!norm.contains("a=ssrc:9999"));
+
+        // Normalization is strictly idempotent.
+        assert_eq!(normalize_chime_sdp_answer(&norm, &mid_to_ssrc), norm);
+
+        assert_eq!(fallback_video_mime_for_payload_type(45), MIME_TYPE_AV1);
+        assert_eq!(fallback_video_mime_for_payload_type(108), MIME_TYPE_H264);
+        assert_eq!(fallback_video_mime_for_payload_type(96), "");
+    }
+
+    #[tokio::test]
+    async fn webrtc_021_renegotiated_chime_answer_delivers_remote_av1_video_packets() {
+        // Build receiver peer with Chime's exact MediaEngine + ChimePeerHandler + mid 0 audio +
+        // mid 1 local video, then renegotiate mid 2 Recvonly video (simulating a peer's screen
+        // share arriving mid-huddle).
+        let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+        let (v_tx, mut v_rx) = mpsc::unbounded_channel();
+        let (s_tx, _s_rx) = mpsc::unbounded_channel();
+
+        let pc_cell: Arc<OnceLock<Weak<dyn PeerConnection>>> = Arc::new(OnceLock::new());
+        let (gather_tx, _) = watch::channel(0u64);
+        let (relay_tx, _) = watch::channel(0u64);
+        let handler = Arc::new(ChimePeerHandler {
+            pc: Arc::clone(&pc_cell),
+            inbound_opus_tx: a_tx,
+            inbound_video_tx: v_tx,
+            state_tx: s_tx,
+            connection_state: Arc::new(StdMutex::new(RTCPeerConnectionState::New)),
+            gather_complete_tx: gather_tx.clone(),
+            relay_candidate_tx: relay_tx,
+            remote_tracks: Arc::new(StdMutex::new(HashMap::new())),
+            received: Arc::new(TrafficCounters::default()),
+        });
+
+        let mut rx_media = chime_media_engine().unwrap();
+        let rx_reg = register_default_interceptors(Registry::new(), &mut rx_media).unwrap();
+        let rx_pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(rx_media)
+                .with_interceptor_registry(rx_reg)
+                .with_setting_engine(chime_setting_engine())
+                .with_handler(handler)
+                .with_udp_addrs(vec!["127.0.0.1:0"])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let _ = pc_cell.set(Arc::downgrade(&rx_pc));
+
+        // mid 0 (audio) and mid 1 (local camera)
+        let rx_audio = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "a".into(),
+                    "a".into(),
+                    "a".into(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(11_111),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_OPUS.into(),
+                            clock_rate: 48_000,
+                            channels: 2,
+                            sdp_fmtp_line: OPUS_FMTP_LINE.into(),
+                            rtcp_feedback: Vec::new(),
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        rx_pc.add_track(rx_audio).await.unwrap();
+        let rx_cam = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "v".into(),
+                    "v".into(),
+                    "v".into(),
+                    RtpCodecKind::Video,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(22_222),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_H264.into(),
+                            clock_rate: 90_000,
+                            channels: 0,
+                            sdp_fmtp_line: H264_FMTP_LINE.into(),
+                            rtcp_feedback: Vec::new(),
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        let rx_cam_sender = rx_pc
+            .add_track(Arc::clone(&rx_cam) as Arc<dyn TrackLocal>)
+            .await
+            .unwrap();
+        let rx_cam_tid: RTCRtpTransceiverId = rx_cam_sender.id().into();
+        let full_video_codecs =
+            chime_video_codec_parameters(crate::backend::platform_backend().capabilities());
+        for t in rx_pc.get_transceivers().await {
+            if t.id() == rx_cam_tid {
+                t.set_codec_preferences(full_video_codecs.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Build mock Chime SFU peer (answerer) with outbound Opus (mid 0) and later AV1 (mid 2).
+        let (tx_gather_tx, _) = watch::channel(0u64);
+        struct GatherHandler(watch::Sender<u64>);
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for GatherHandler {
+            async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+                if state == RTCIceGatheringState::Complete {
+                    self.0.send_modify(|v| *v = v.wrapping_add(1));
+                }
+            }
+        }
+        let mut tx_media = chime_media_engine().unwrap();
+        let tx_reg = register_default_interceptors(Registry::new(), &mut tx_media).unwrap();
+        let tx_pc = PeerConnectionBuilder::new()
+            .with_media_engine(tx_media)
+            .with_interceptor_registry(tx_reg)
+            .with_setting_engine(chime_setting_engine())
+            .with_handler(Arc::new(GatherHandler(tx_gather_tx.clone())))
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .unwrap();
+
+        let sfu_audio_ssrc = 33_333u32;
+        let sfu_audio = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "sfu-a".into(),
+                    "sfu-a".into(),
+                    "sfu-a".into(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(sfu_audio_ssrc),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_OPUS.into(),
+                            clock_rate: 48_000,
+                            channels: 2,
+                            sdp_fmtp_line: OPUS_FMTP_LINE.into(),
+                            rtcp_feedback: Vec::new(),
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        tx_pc
+            .add_track(Arc::clone(&sfu_audio) as Arc<dyn TrackLocal>)
+            .await
+            .unwrap();
+
+        // 1. Initial audio+placeholder handshake (strip `a=msid:` from answer to reproduce
+        //    Chime's empty-track-id hazard!).
+        let mut g_rx = gather_tx.subscribe();
+        g_rx.borrow_and_update();
+        let offer1 = rx_pc.create_offer(None).await.unwrap();
+        rx_pc.set_local_description(offer1).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), g_rx.changed()).await;
+        let offer1 = rx_pc.local_description().await.unwrap();
+        assert!(
+            offer1.sdp.contains("a=rtpmap:45 AV1/90000")
+                && offer1.sdp.contains("a=rtpmap:108 H264/90000"),
+            "initial offer must advertise both AV1 and H.264 on mid 1 so MediaEngine negotiates AV1:\n{}",
+            offer1.sdp
+        );
+
+        let mut tx_g = tx_gather_tx.subscribe();
+        tx_g.borrow_and_update();
+        tx_pc.set_remote_description(offer1).await.unwrap();
+        let ans1 = tx_pc.create_answer(None).await.unwrap();
+        tx_pc.set_local_description(ans1).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), tx_g.changed()).await;
+        let ans1 = tx_pc.local_description().await.unwrap();
+
+        let stripped_ans1: String = ans1
+            .sdp
+            .lines()
+            .filter(|l| !l.starts_with("a=msid:") && !l.contains(" msid:"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        let norm_ans1 = normalize_chime_sdp_answer(&stripped_ans1, &HashMap::new());
+        rx_pc
+            .set_remote_description(RTCSessionDescription::answer(norm_ans1).unwrap())
+            .await
+            .unwrap();
+
+        // Wait for initial audio RTP packet to open mid:0 track.
+        let send_audio = {
+            let sfu_audio = Arc::clone(&sfu_audio);
+            tokio::spawn(async move {
+                for _ in 0..40 {
+                    let _ = sfu_audio
+                        .write_sample(
+                            sfu_audio_ssrc,
+                            OPUS_PAYLOAD_TYPE,
+                            &Sample {
+                                data: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+                                duration: Duration::from_millis(20),
+                                ..Sample::new(Instant::now())
+                            },
+                            &[],
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let audio_pkt = tokio::time::timeout(Duration::from_secs(4), a_rx.recv())
+            .await
+            .expect("audio packet timeout")
+            .expect("audio channel closed");
+        assert_eq!(audio_pkt.ssrc, sfu_audio_ssrc);
+        send_audio.abort();
+
+        // 2. Renegotiate: receiver adds mid 2 Recvonly video (screen share), SFU attaches AV1
+        //    track on mid 2, and answer omits BOTH `a=msid:` AND `a=ssrc:` on mid 2!
+        rx_pc
+            .add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    streams: Vec::new(),
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let offer2 = rx_pc.create_offer(None).await.unwrap();
+        rx_pc.set_local_description(offer2).await.unwrap();
+        let offer2 = rx_pc.local_description().await.unwrap();
+        assert!(
+            offer2.sdp.contains("a=rtpmap:45 AV1/90000"),
+            "renegotiation offer for mid 2 must still advertise AV1 after initial handshake:\n{}",
+            offer2.sdp
+        );
+        // Verify outbound H.264 camera write on mid 1 still works after restoring full video codecs.
+        rx_cam
+            .write_sample(
+                22_222,
+                H264_PAYLOAD_TYPE,
+                &Sample {
+                    data: Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]),
+                    duration: Duration::from_millis(33),
+                    ..Sample::new(Instant::now())
+                },
+                &[],
+            )
+            .await
+            .expect("outbound H.264 write on mid 1 must succeed");
+
+        let sfu_screen_ssrc = 44_444u32;
+        let sfu_screen = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "peer#content".into(),
+                    "peer-screen".into(),
+                    "peer-screen".into(),
+                    RtpCodecKind::Video,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(sfu_screen_ssrc),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_AV1.into(),
+                            clock_rate: 90_000,
+                            channels: 0,
+                            sdp_fmtp_line: String::new(),
+                            rtcp_feedback: Vec::new(),
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        tx_pc
+            .add_transceiver_from_track(
+                Arc::clone(&sfu_screen) as Arc<dyn TrackLocal>,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    streams: Vec::new(),
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        tx_pc.set_remote_description(offer2).await.unwrap();
+        let ans2 = tx_pc.create_answer(None).await.unwrap();
+        tx_pc.set_local_description(ans2).await.unwrap();
+        let ans2 = tx_pc.local_description().await.unwrap();
+
+        // Strip `a=msid:` everywhere AND strip `a=ssrc:44444` to simulate Chime omitting SSRC
+        // in SDP and supplying it via `SUBSCRIBE_ACK.tracks`.
+        let stripped_ans2: String = ans2
+            .sdp
+            .lines()
+            .filter(|l| {
+                !l.starts_with("a=msid:")
+                    && !l.contains(" msid:")
+                    && !l.starts_with(&format!("a=ssrc:{sfu_screen_ssrc}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        let norm_ans2 = normalize_chime_sdp_answer(
+            &stripped_ans2,
+            &HashMap::from([("2".to_owned(), sfu_screen_ssrc)]),
+        );
+        rx_pc
+            .set_remote_description(RTCSessionDescription::answer(norm_ans2.clone()).unwrap())
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "normalized Chime renegotiation answer must apply cleanly: {e:?}\n{norm_ans2}"
+                )
+            });
+
+        // Send AV1 screen-share frames on mid 2 and assert `on_track` delivers them!
+        let send_screen = {
+            let sfu_screen = Arc::clone(&sfu_screen);
+            tokio::spawn(async move {
+                // Real 64x64 AV1 keyframe (OBU_SEQUENCE_HEADER + OBU_FRAME)
+                const AV1_TU: &[u8] = &[
+                    0x0a, 0x0d, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0x9f, 0xff, 0x02, 0x04, 0x04,
+                    0x0d, 0x08, 0x32, 0x16, 0x10, 0x01, 0x92, 0x00, 0x08, 0x20, 0x82, 0x20, 0xb4,
+                    0x55, 0x56, 0xd4, 0x84, 0x1e, 0x85, 0x0a, 0xaf, 0xf4, 0xf8, 0x5e, 0x28, 0x15,
+                ];
+                for _ in 0..40 {
+                    let _ = sfu_screen
+                        .write_sample(
+                            sfu_screen_ssrc,
+                            AV1_PAYLOAD_TYPE,
+                            &Sample {
+                                data: Bytes::from_static(AV1_TU),
+                                duration: Duration::from_millis(33),
+                                ..Sample::new(Instant::now())
+                            },
+                            &[],
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+        };
+        let video_pkt = tokio::time::timeout(Duration::from_secs(4), v_rx.recv())
+            .await
+            .expect("renegotiated remote AV1 screen-share video packet must arrive")
+            .expect("video channel closed");
+        send_screen.abort();
+
+        assert_eq!(video_pkt.ssrc, sfu_screen_ssrc);
+        assert_eq!(&*video_pkt.mid, "2");
+        assert!(
+            video_pkt.mime_type.eq_ignore_ascii_case(MIME_TYPE_AV1),
+            "expected video/AV1, got {}",
+            video_pkt.mime_type
+        );
+
+        let _ = rx_pc.close().await;
+        let _ = tx_pc.close().await;
     }
 }

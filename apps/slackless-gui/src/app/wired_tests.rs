@@ -210,8 +210,14 @@ fn wired_huddle_lifecycle_commands_events_media_and_teardown(cx: &mut gpui::Test
     };
     // The store converts frames only while a huddle pop-out window shows video.
     let _popout = cx.update(|_, cx| {
-        let state = app.read(cx).huddle_state.as_ref().unwrap().read(cx);
-        state.video_store().read(cx).register_popout()
+        let video_store = app
+            .read(cx)
+            .huddle_state
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .video_store();
+        video_store.update(cx, |vs, cx| vs.register_popout(cx))
     });
     cx.update(|_, cx| {
         core.emit_media(

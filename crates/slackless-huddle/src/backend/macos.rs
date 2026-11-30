@@ -93,8 +93,44 @@ impl HwAudioDuplexHandle for MacVoiceProcessingIo {
 
 const HW_H264_FAILURE_FALLBACK_THRESHOLD: u32 = 8;
 
+/// Returns `true` if `annex_b` contains both an H.264 SPS (`nal_type == 7`) and an IDR slice
+/// (`nal_type == 5`), meaning a decoder can decode it cleanly without prior reference frames.
+fn h264_annex_b_has_sps_and_idr(annex_b: &[u8]) -> bool {
+    let mut has_sps = false;
+    let mut has_idr = false;
+    let mut i = 0usize;
+    while i + 3 < annex_b.len() {
+        let start_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if i + 4 < annex_b.len()
+            && annex_b[i] == 0
+            && annex_b[i + 1] == 0
+            && annex_b[i + 2] == 0
+            && annex_b[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_idx = i + start_len;
+        if nal_idx < annex_b.len() {
+            match annex_b[nal_idx] & 0x1f {
+                7 => has_sps = true,
+                5 => has_idr = true,
+                _ => {}
+            }
+            if has_sps && has_idr {
+                return true;
+            }
+        }
+        i = nal_idx + 1;
+    }
+    false
+}
+
 /// Hardware VideoToolbox H.264 decoder with **lazy** OpenH264 fallback (allocates 0 MB of SW
-/// decoder memory unless HW fails repeatedly or is unavailable).
+/// decoder memory unless HW fails repeatedly or rejects a keyframe).
 struct MacH264Decoder {
     vt: Option<VtH264Decoder>,
     sw: LazyOpenH264Decoder,
@@ -126,6 +162,15 @@ impl VideoDecoderHandle for MacH264Decoder {
                 self.hw_consecutive_failures = 0;
                 return Some(frame);
             }
+            if h264_annex_b_has_sps_and_idr(unit)
+                && let Some(frame) = self.sw.decode_annex_b(unit)
+            {
+                tracing::warn!(
+                    "VideoToolbox H.264 rejected keyframe; switching immediately to OpenH264 SW"
+                );
+                self.vt = None;
+                return Some(frame);
+            }
             self.hw_consecutive_failures = self.hw_consecutive_failures.saturating_add(1);
             if self.hw_consecutive_failures < HW_H264_FAILURE_FALLBACK_THRESHOLD {
                 return None;
@@ -142,9 +187,57 @@ impl VideoDecoderHandle for MacH264Decoder {
 
 const HW_AV1_FAILURE_FALLBACK_THRESHOLD: u32 = 8;
 
-/// Generic HW->SW fallback state machine for AV1 decoding: falls back permanently to `Sw`
-/// after [`HW_AV1_FAILURE_FALLBACK_THRESHOLD`] consecutive HW decode failures, resetting the
-/// failure counter on any successful HW frame.
+/// Returns `true` if `unit` (a low-overhead AV1 temporal unit of sized OBUs) contains an
+/// `OBU_SEQUENCE_HEADER` (`obu_type == 1`), identifying a self-contained keyframe / new CVS.
+fn av1_unit_has_sequence_header(unit: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < unit.len() {
+        let hdr = unit[pos];
+        let obu_type = (hdr >> 3) & 0x0f;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        let hdr_len = if has_ext { 2 } else { 1 };
+        if pos + hdr_len > unit.len() {
+            return false;
+        }
+        let (payload_len, size_len) = if has_size {
+            let mut val = 0usize;
+            let mut consumed = 0usize;
+            let mut done = false;
+            for (i, &b) in unit[pos + hdr_len..].iter().take(8).enumerate() {
+                val |= ((b & 0x7f) as usize) << (i * 7);
+                consumed = i + 1;
+                if (b & 0x80) == 0 {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                return false;
+            }
+            (val, consumed)
+        } else {
+            (unit.len() - (pos + hdr_len), 0)
+        };
+        let total = match hdr_len
+            .checked_add(size_len)
+            .and_then(|n| n.checked_add(payload_len))
+        {
+            Some(t) if pos + t <= unit.len() => t,
+            _ => return false,
+        };
+        if obu_type == 1 {
+            return true;
+        }
+        pos += total;
+    }
+    false
+}
+
+/// Generic HW->SW fallback state machine for AV1 decoding: falls back immediately when HW
+/// rejects a self-contained keyframe (`OBU_SEQUENCE_HEADER`) that `Sw` decodes (e.g. Profile 1
+/// 4:4:4 screen shares), or after [`HW_AV1_FAILURE_FALLBACK_THRESHOLD`] consecutive HW failures,
+/// resetting the failure counter on any successful HW frame.
 struct Av1FallbackState<Hw, Sw> {
     hw: Option<Hw>,
     sw: Option<Sw>,
@@ -180,6 +273,23 @@ impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
             if let Some(frame) = decode_hw(hw, unit) {
                 self.hw_consecutive_failures = 0;
                 return Some(frame);
+            }
+            // If HW rejects a self-contained keyframe (contains `OBU_SEQUENCE_HEADER`, e.g.
+            // Profile 1 4:4:4 screen-content AV1), immediately try `rav1d` on this exact unit
+            // so we never discard the keyframe and stall a static screen share.
+            if av1_unit_has_sequence_header(unit) {
+                if self.sw.is_none() {
+                    self.sw = make_sw();
+                }
+                if let Some(sw) = self.sw.as_mut()
+                    && let Some(frame) = decode_sw(sw, unit)
+                {
+                    tracing::info!(
+                        "VideoToolbox HW AV1 rejected keyframe; switching immediately to rav1d"
+                    );
+                    self.hw = None;
+                    return Some(frame);
+                }
             }
             // Wait for initial sequence header / keyframe; only fall back to `rav1d` if HW
             // fails repeatedly on decodable units (e.g. unsupported profile/12-bit).
@@ -565,6 +675,43 @@ mod tests {
             .expect("SW continues decoding");
         assert_eq!(sw_created, 1);
         assert_eq!(next.into_bgra().unwrap().2[0], 7);
+    }
+
+    #[test]
+    fn av1_hw_fallback_switches_immediately_on_rejected_sequence_header_keyframe() {
+        let mut state: Av1FallbackState<&str, &str> = Av1FallbackState::new(Some("hw"), None);
+        let mut sw_created = 0u32;
+
+        // OBU_TEMPORAL_DELIMITER (0x12, 0x00) + OBU_SEQUENCE_HEADER (0x0a, len=2, payload) + OBU_FRAME (0x32, len=1, 0x00)
+        let keyframe_unit = [0x12u8, 0x00, 0x0a, 0x02, 0x20, 0x00, 0x32, 0x01, 0x00];
+        assert!(av1_unit_has_sequence_header(&keyframe_unit));
+        assert!(av1_unit_has_sequence_header(&keyframe_unit[2..]));
+        assert!(!av1_unit_has_sequence_header(&[0x32, 0x01, 0x00]));
+
+        // Frame #1: HW rejects keyframe -> immediately falls back to SW on the SAME keyframe!
+        let frame = state
+            .decode_with(
+                &keyframe_unit,
+                |_, _| None,
+                || {
+                    sw_created += 1;
+                    Some("sw")
+                },
+                |_, u| {
+                    assert_eq!(u, &keyframe_unit);
+                    Some(dummy_frame(42))
+                },
+            )
+            .expect("must decode rejected keyframe on SW without waiting 8 frames");
+        assert!(!state.is_hw_active());
+        assert_eq!(sw_created, 1);
+        assert_eq!(frame.into_bgra().unwrap().2[0], 42);
+
+        // H.264 Annex-B keyframe detector.
+        assert!(h264_annex_b_has_sps_and_idr(&[
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88
+        ]));
+        assert!(!h264_annex_b_has_sps_and_idr(&[0, 0, 0, 1, 0x41, 0x9a]));
     }
 
     struct StubCameraHandle {
