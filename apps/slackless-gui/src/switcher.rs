@@ -14,7 +14,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, InputEvent, MoveDown, MoveUp, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -430,21 +430,51 @@ impl QuickSwitcher {
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = self.matches().len();
         if count == 0 {
             self.selected = 0;
             return;
         }
         let cur = self.clamped_selected(count);
+        self.selected = if delta >= 0 {
+            (cur + 1) % count
+        } else {
+            (cur + count - 1) % count
+        };
+        self.schedule_selected_prefetch(cx);
+        cx.notify();
+    }
+
+    fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(-1, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(1, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        self.confirm(cx);
+        cx.stop_propagation();
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
+        cx.stop_propagation();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "down" => self.selected = (cur + 1) % count,
-            "up" => self.selected = (cur + count - 1) % count,
+            "down" => self.step(1, cx),
+            "up" => self.step(-1, cx),
+            "enter" => self.confirm(cx),
+            "escape" => window.close_dialog(cx),
             _ => return,
         }
-        self.schedule_selected_prefetch(cx);
         cx.stop_propagation();
-        cx.notify();
     }
 }
 
@@ -670,6 +700,13 @@ impl Render for QuickSwitcher {
             .id("quick-switcher")
             .w_full()
             .gap_2()
+            // Capture the focused input's MoveUp/MoveDown/Enter/Escape actions before
+            // TextareaState consumes them (GPUI dispatches keybound actions ahead of
+            // capture_key_down).
+            .capture_action(cx.listener(Self::on_up))
+            .capture_action(cx.listener(Self::on_down))
+            .capture_action(cx.listener(Self::on_enter))
+            .capture_action(cx.listener(Self::on_escape))
             .capture_key_down(cx.listener(Self::on_key))
             .child(
                 h_flex()
@@ -1035,5 +1072,97 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(80));
         cx.run_until_parked();
         assert_eq!(prefetched.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn quick_switcher_keyboard_navigation_moves_selection_confirms_and_dismisses_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fixtures = crate::fixtures::load();
+        fixtures.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_ALPHA"),
+                name: Some("alpha".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_BETA"),
+                name: Some("beta".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_GAMMA"),
+                name: Some("gamma".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ];
+        fixtures.dms.clear();
+        fixtures.directory.clear();
+        fixtures.users_mut().clear();
+
+        let fixtures = Arc::new(fixtures);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let switcher = QuickSwitcher::new(fixtures.clone(), window, cx);
+            *slot.borrow_mut() = Some(switcher);
+            let host = cx.new(|_| gpui::Empty);
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().unwrap();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let opened_sub = opened.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&switcher, move |_, event, _| {
+                if let SwitcherEvent::Open(ch) = event {
+                    opened_sub.borrow_mut().push(ch.clone());
+                }
+            })
+            .detach();
+            let switcher_in_dialog = switcher.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .w(px(560.))
+                    .close_button(false)
+                    .overlay_closable(true)
+                    .child(switcher_in_dialog.clone())
+            });
+            switcher.update(cx, |s, cx| s.open(window, cx));
+            let _ = window.draw(cx);
+        });
+
+        // Focused filter input: Down / Up must step and wrap selection through GPUI's real
+        // keybinding -> action dispatch path (not be eaten by TextareaState).
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 0);
+        cx.simulate_keystrokes("down");
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 1);
+        cx.simulate_keystrokes("down");
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 2);
+        cx.simulate_keystrokes("down");
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 0);
+        cx.simulate_keystrokes("up");
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 2);
+        cx.simulate_keystrokes("up");
+        assert_eq!(switcher.read_with(cx, |s, _| s.selected), 1);
+
+        // Enter confirms the highlighted row (#beta) exactly once.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*opened.borrow(), vec![ChannelId::from("C_BETA")]);
+
+        // Escape dismisses the open dialog while the input still holds focus.
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 }

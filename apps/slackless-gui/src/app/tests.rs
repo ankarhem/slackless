@@ -3969,3 +3969,65 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     drop(root);
 }
+
+#[gpui::test]
+fn cmd_k_quick_switcher_keyboard_navigation_and_switch_channel(cx: &mut gpui::TestAppContext) {
+    let fx = crate::fixtures::load();
+    let initial_channel = fx.channels[0].id.clone();
+    assert!(
+        fx.channels.len() >= 2,
+        "sample fixtures must include at least 2 channels"
+    );
+    let (root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Open Cmd+K switcher through the real App handler (including deferred focus) and draw.
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "cmd-k must open switcher dialog"
+        );
+        let _ = window.draw(cx);
+    });
+
+    // Arrow Down / Up must navigate rows (not be swallowed by TextareaState or BrowseUp/Down),
+    // and Enter must switch to the highlighted conversation and close the dialog.
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("up");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Enter must close the switcher dialog"
+        );
+        assert_ne!(
+            app.read(cx).channel,
+            initial_channel,
+            "Down then Enter must navigate away from the initial channel"
+        );
+    });
+
+    // Opening Cmd+K again and pressing Escape must dismiss the dialog cleanly.
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Escape must dismiss the switcher dialog"
+        );
+    });
+
+    drop(root);
+}
