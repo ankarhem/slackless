@@ -648,3 +648,111 @@ fn viewer_keystroke_isolation_handles_image_video_and_pdf(cx: &mut gpui::TestApp
         iv.update(cx, |v, cx| v.evict_assets(window, cx));
     });
 }
+
+#[gpui::test]
+fn viewer_extracts_selects_and_copies_pdf_text(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let path = std::env::temp_dir().join(format!(
+        "slackless-viewer-pdf-text-test-{}.pdf",
+        std::process::id()
+    ));
+    let stream =
+        "BT /F1 18 Tf 72 720 Td [(Hello) -450 (PDF)] TJ 0 -28 Td (Selectable text) Tj ET\n";
+    let pdf_bytes = {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offs = Vec::new();
+        offs.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offs.push(out.len());
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offs.push(out.len());
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        );
+        offs.push(out.len());
+        out.extend_from_slice(
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        offs.push(out.len());
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                stream.len()
+            )
+            .as_bytes(),
+        );
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        out
+    };
+    std::fs::write(&path, pdf_bytes).expect("write text PDF");
+
+    let items = Rc::new(vec![ViewerImage {
+        source: empty_placeholder_source(),
+        name: "guide.pdf".into(),
+        user: None,
+        taken_at: None,
+        download: None,
+        media: ViewerMedia::Pdf(ViewerPdf {
+            file_id: "F_TEXT_PDF".into(),
+            url: String::new(),
+            local_path: Some(path.clone()),
+        }),
+    }]);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let entity = ImageViewer::new(
+            Arc::new(crate::fixtures::load()),
+            "#eng".into(),
+            items,
+            0,
+            window,
+            cx,
+        );
+        struct Host(Entity<ImageViewer>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+        Host(entity)
+    });
+    cx.run_until_parked();
+    let ks = |spec: &'static str| gpui::Keystroke::parse(spec).unwrap();
+    cx.update(|window, cx| {
+        let iv = host.read(cx).0.clone();
+        assert!(!iv.read(cx).has_pdf_selection());
+        // Cmd+A selects all extracted text on the active PDF page.
+        assert_eq!(
+            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-a"), window, cx)),
+            ViewerKeyOutcome::Handled
+        );
+        assert!(iv.read(cx).has_pdf_selection());
+        assert_eq!(
+            iv.read(cx).selected_pdf_text().as_deref(),
+            Some("Hello PDF\nSelectable text")
+        );
+        let _ = window.draw(cx);
+        // Cmd+C copies the selected PDF text to the clipboard.
+        assert_eq!(
+            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-c"), window, cx)),
+            ViewerKeyOutcome::Handled
+        );
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("Hello PDF\nSelectable text".to_owned())
+        );
+        iv.update(cx, |v, cx| v.evict_assets(window, cx));
+    });
+    cx.run_until_parked();
+    let _ = std::fs::remove_file(&path);
+}

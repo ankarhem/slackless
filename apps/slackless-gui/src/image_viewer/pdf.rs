@@ -3,12 +3,16 @@
 //! minimap thumbnails are lazily rasterized on background threads into GPUI `RenderImage` textures
 //! backed by the media cache's bounded LRU.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 
-use gpui_kit::gpui::{Context, ScrollHandle, Window, point, px};
+use gpui_kit::gpui::{
+    Bounds, ClipboardItem, Context, Pixels, Point, ScrollHandle, Window, point, px,
+};
 
-use super::playback::{PdfPlayback, Playback};
+use super::playback::{PdfPlayback, PdfTextPos, PdfTextSelection, Playback};
 use super::{ARROW_GUTTER, ImageViewer, ViewerMedia, ZOOM_STEPS};
 
 /// Vertical dark gap between separate PDF page sheets (matches official Slack's document viewer).
@@ -396,8 +400,12 @@ impl ImageViewer {
                     page_count: cached_count,
                     pages: HashMap::new(),
                     thumbs: HashMap::new(),
+                    page_texts: HashMap::new(),
+                    page_bounds: HashMap::new(),
+                    selection: None,
                     rendering: HashSet::new(),
                     rendering_thumbs: HashSet::new(),
+                    extracting_text: HashSet::new(),
                     error: Some("PDF preview requires a signed-in workspace.".to_owned()),
                     scroll: ScrollHandle::new(),
                     minimap_scroll: ScrollHandle::new(),
@@ -405,6 +413,7 @@ impl ImageViewer {
                     _doc_task: None,
                     render_tasks: HashMap::new(),
                     thumb_tasks: HashMap::new(),
+                    text_tasks: HashMap::new(),
                 })));
                 cx.notify();
                 return;
@@ -457,8 +466,12 @@ impl ImageViewer {
             page_count: cached_count,
             pages: HashMap::new(),
             thumbs: HashMap::new(),
+            page_texts: HashMap::new(),
+            page_bounds: HashMap::new(),
+            selection: None,
             rendering: HashSet::new(),
             rendering_thumbs: HashSet::new(),
+            extracting_text: HashSet::new(),
             error: None,
             scroll: ScrollHandle::new(),
             minimap_scroll: ScrollHandle::new(),
@@ -466,6 +479,7 @@ impl ImageViewer {
             _doc_task: Some(doc_task),
             render_tasks: HashMap::new(),
             thumb_tasks: HashMap::new(),
+            text_tasks: HashMap::new(),
         })));
         cx.notify();
     }
@@ -537,10 +551,18 @@ impl ImageViewer {
             (doc, total, range, minimap_range)
         };
 
-        // 1. Ensure visible main-stage pages are cached or rendering at the active zoom tier.
+        // 1. Ensure visible main-stage pages are cached or rendering at the active zoom tier,
+        //    and lazily extract selectable text for each visible/neighbor page.
         let mut to_spawn: Vec<u32> = Vec::new();
+        let mut text_to_spawn: Vec<u32> = Vec::new();
         for ix_usize in prefetch_range {
             let page_ix = ix_usize as u32;
+            let need_text = self.pdf_playback().is_some_and(|pb| {
+                !pb.page_texts.contains_key(&page_ix) && !pb.extracting_text.contains(&page_ix)
+            });
+            if need_text {
+                text_to_spawn.push(page_ix);
+            }
             let already_sharp = self
                 .pdf_playback()
                 .and_then(|pb| pb.pages.get(&page_ix))
@@ -561,6 +583,31 @@ impl ImageViewer {
                 .is_some_and(|pb| pb.rendering.contains(&(page_ix, tier_w)));
             if !in_flight {
                 to_spawn.push(page_ix);
+            }
+        }
+
+        for page_ix in text_to_spawn {
+            let doc_bg = doc.clone();
+            let task = cx.spawn_in(window, async move |weak, cx| {
+                let bg = cx.background_executor().clone();
+                let res = crate::media::extract_pdf_doc_page_text(doc_bg, page_ix, bg).await;
+                let _ = weak.update_in(cx, |viewer, _, cx| {
+                    if viewer.media_gen != generation {
+                        return;
+                    }
+                    if let Some(Playback::Pdf(pb)) = viewer.playback.as_mut() {
+                        pb.extracting_text.remove(&page_ix);
+                        pb.text_tasks.remove(&page_ix);
+                        if let Ok(page_text) = res {
+                            pb.page_texts.insert(page_ix, page_text);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            if let Some(Playback::Pdf(pb)) = self.playback.as_mut() {
+                pb.extracting_text.insert(page_ix);
+                pb.text_tasks.insert(page_ix, task);
             }
         }
 
@@ -644,5 +691,293 @@ impl ImageViewer {
                 }
             }
         }
+    }
+}
+
+/// Convert a window-space pointer position into PDF page-point coordinates for `bounds`.
+fn window_pos_to_pdf_points(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    page_w: f32,
+    page_h: f32,
+) -> Option<(f32, f32)> {
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if bw <= 1.0 || bh <= 1.0 || page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    let lx = f32::from(pos.x - bounds.origin.x);
+    let ly = f32::from(pos.y - bounds.origin.y);
+    Some((
+        (lx / bw).clamp(0.0, 1.0) * page_w,
+        (ly / bh).clamp(0.0, 1.0) * page_h,
+    ))
+}
+
+impl ImageViewer {
+    /// Get or create the painted-bounds cell for `page_ix` (reused across frames).
+    pub(super) fn pdf_page_bounds_cell(
+        &mut self,
+        page_ix: u32,
+    ) -> Option<Rc<Cell<Bounds<Pixels>>>> {
+        let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
+            return None;
+        };
+        Some(
+            pb.page_bounds
+                .entry(page_ix)
+                .or_insert_with(|| Rc::new(Cell::new(Bounds::default())))
+                .clone(),
+        )
+    }
+
+    /// Whether there is an active non-empty text selection in the shown PDF.
+    pub fn has_pdf_selection(&self) -> bool {
+        self.pdf_playback()
+            .and_then(|pb| pb.selection)
+            .is_some_and(|sel| sel.active)
+    }
+
+    /// Whether the user is currently drag-selecting PDF text.
+    pub(super) fn is_dragging_pdf_selection(&self) -> bool {
+        self.pdf_playback()
+            .and_then(|pb| pb.selection)
+            .is_some_and(|sel| sel.dragging)
+    }
+
+    /// Selected UTF-8 text across one or more pages of the shown PDF, if any.
+    pub fn selected_pdf_text(&self) -> Option<String> {
+        let pb = self.pdf_playback()?;
+        let sel = pb.selection?;
+        if !sel.active {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let mut parts = Vec::new();
+        for page_ix in start.page..=end.page {
+            let Some(page_text) = pb.page_texts.get(&page_ix) else {
+                continue;
+            };
+            if let Some((lo, hi)) = sel.page_range(page_ix, page_text.chars.len()) {
+                let slice = page_text.extract_range(lo, hi);
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
+    /// Copy the active PDF text selection to the OS clipboard. Returns `true` if text was copied.
+    pub fn copy_pdf_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selected_pdf_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    /// Select all extracted text on the currently active PDF page (`Cmd+A`).
+    pub fn select_all_pdf_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
+            return false;
+        };
+        let page = pb.page_index;
+        let Some(page_text) = pb.page_texts.get(&page) else {
+            return false;
+        };
+        if page_text.chars.is_empty() {
+            return false;
+        }
+        pb.selection = Some(PdfTextSelection {
+            anchor: PdfTextPos { page, char_ix: 0 },
+            focus: PdfTextPos {
+                page,
+                char_ix: page_text.chars.len() - 1,
+            },
+            dragging: false,
+            active: true,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Start or extend a PDF text selection on mouse-down inside `page_ix`.
+    pub(super) fn pdf_mouse_down(
+        &mut self,
+        page_ix: u32,
+        pos: Point<Pixels>,
+        click_count: usize,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
+            return;
+        };
+        let Some(page_text) = pb.page_texts.get(&page_ix) else {
+            if pb.selection.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let Some(bounds) = pb.page_bounds.get(&page_ix).map(|cell| cell.get()) else {
+            return;
+        };
+        let Some((pt_x, pt_y)) =
+            window_pos_to_pdf_points(pos, bounds, page_text.page_width, page_text.page_height)
+        else {
+            return;
+        };
+        let Some(char_ix) = page_text.hit_test(pt_x, pt_y) else {
+            if pb.selection.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+
+        if click_count >= 3 {
+            if let Some((lo, hi)) = page_text.line_range_at(char_ix) {
+                pb.selection = Some(PdfTextSelection {
+                    anchor: PdfTextPos {
+                        page: page_ix,
+                        char_ix: lo,
+                    },
+                    focus: PdfTextPos {
+                        page: page_ix,
+                        char_ix: hi,
+                    },
+                    dragging: false,
+                    active: true,
+                });
+                cx.notify();
+            }
+            return;
+        }
+        if click_count == 2 {
+            if let Some((lo, hi)) = page_text.word_range_at(char_ix) {
+                pb.selection = Some(PdfTextSelection {
+                    anchor: PdfTextPos {
+                        page: page_ix,
+                        char_ix: lo,
+                    },
+                    focus: PdfTextPos {
+                        page: page_ix,
+                        char_ix: hi,
+                    },
+                    dragging: false,
+                    active: true,
+                });
+                cx.notify();
+            }
+            return;
+        }
+
+        let target = PdfTextPos {
+            page: page_ix,
+            char_ix,
+        };
+        if shift && let Some(existing) = pb.selection {
+            pb.selection = Some(PdfTextSelection {
+                anchor: existing.anchor,
+                focus: target,
+                dragging: true,
+                active: true,
+            });
+        } else {
+            pb.selection = Some(PdfTextSelection {
+                anchor: target,
+                focus: target,
+                dragging: true,
+                active: false,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Extend an active PDF text drag selection to the page & character under `pos`.
+    pub(super) fn pdf_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
+            return;
+        };
+        let Some(mut sel) = pb.selection.filter(|s| s.dragging) else {
+            return;
+        };
+
+        // Pick the page sheet whose vertical bounds contain `pos.y`, falling back to the nearest
+        // painted page so dragging smoothly across page gaps works without jitter.
+        let mut target_page: Option<(u32, Bounds<Pixels>)> = None;
+        let mut best_dist = f32::INFINITY;
+        for (&page_ix, cell) in &pb.page_bounds {
+            let bounds = cell.get();
+            if f32::from(bounds.size.width) <= 1.0 || f32::from(bounds.size.height) <= 1.0 {
+                continue;
+            }
+            if !pb.page_texts.contains_key(&page_ix) {
+                continue;
+            }
+            let top = f32::from(bounds.origin.y);
+            let bottom = top + f32::from(bounds.size.height);
+            let py = f32::from(pos.y);
+            let dist = if py < top {
+                top - py
+            } else if py > bottom {
+                py - bottom
+            } else {
+                0.0
+            };
+            if dist < best_dist {
+                best_dist = dist;
+                target_page = Some((page_ix, bounds));
+            }
+        }
+
+        let Some((page_ix, bounds)) = target_page else {
+            return;
+        };
+        let Some(page_text) = pb.page_texts.get(&page_ix) else {
+            return;
+        };
+        let Some((pt_x, pt_y)) =
+            window_pos_to_pdf_points(pos, bounds, page_text.page_width, page_text.page_height)
+        else {
+            return;
+        };
+        let Some(char_ix) = page_text.hit_test(pt_x, pt_y) else {
+            return;
+        };
+        let next = PdfTextPos {
+            page: page_ix,
+            char_ix,
+        };
+        if sel.focus != next || !sel.active {
+            sel.focus = next;
+            sel.active = true;
+            pb.selection = Some(sel);
+            cx.notify();
+        }
+    }
+
+    /// Finish an active PDF text drag selection on mouse-up.
+    pub(super) fn pdf_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
+            return;
+        };
+        let Some(mut sel) = pb.selection else {
+            return;
+        };
+        if !sel.dragging {
+            return;
+        }
+        sel.dragging = false;
+        if !sel.active {
+            pb.selection = None;
+        } else {
+            pb.selection = Some(sel);
+        }
+        cx.notify();
     }
 }

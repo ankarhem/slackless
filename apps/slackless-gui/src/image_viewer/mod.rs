@@ -299,6 +299,20 @@ impl ImageViewer {
                 }
                 ViewerKeyOutcome::Handled
             }
+            "c" if mods.platform && !mods.control && !mods.alt => {
+                if self.is_pdf() && self.copy_pdf_selection(cx) {
+                    ViewerKeyOutcome::Handled
+                } else {
+                    ViewerKeyOutcome::Ignored
+                }
+            }
+            "a" if mods.platform && !mods.control && !mods.alt => {
+                if self.is_pdf() && self.select_all_pdf_page(cx) {
+                    ViewerKeyOutcome::Handled
+                } else {
+                    ViewerKeyOutcome::Ignored
+                }
+            }
             "c" if no_cmd && !mods.shift => {
                 if self.is_video() {
                     self.toggle_transcript(window, cx);

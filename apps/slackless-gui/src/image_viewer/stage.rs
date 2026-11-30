@@ -7,9 +7,10 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, Context, FontWeight, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, px, relative, white,
+    AnyElement, Bounds, Context, CursorStyle, FontWeight, ImageSource, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div, fill, img,
+    point, px, relative, size, white,
 };
 
 use crate::theme::{self, ViewerChrome};
@@ -27,7 +28,7 @@ impl ImageViewer {
     /// The shown item's rendition, by media kind; a still image scales to the zoom, a video
     /// renders its player surface, and a PDF renders a Slack-style scrollable multi-page stack.
     pub(super) fn render_stage(
-        &self,
+        &mut self,
         chrome: ViewerChrome,
         video: &VideoState,
         window: &Window,
@@ -37,7 +38,7 @@ impl ImageViewer {
         match &self.current().media {
             ViewerMedia::Image => self.image_stage(zoom),
             ViewerMedia::Video(_) => self.video_stage(chrome, video, cx),
-            ViewerMedia::Pdf(_) => self.pdf_stage(chrome, zoom, window),
+            ViewerMedia::Pdf(_) => self.pdf_stage(chrome, zoom, window, cx),
         }
     }
 
@@ -168,15 +169,22 @@ impl ImageViewer {
     }
 
     /// Slack-style scrollable multi-page PDF document stage: separate white page sheets stacked
-    /// vertically with dark gaps, lazily rasterized via `hayro` as pages enter the viewport.
-    fn pdf_stage(&self, chrome: ViewerChrome, zoom: f32, window: &Window) -> AnyElement {
+    /// vertically with dark gaps, lazily rasterized via `hayro` with selectable text overlays.
+    fn pdf_stage(
+        &mut self,
+        chrome: ViewerChrome,
+        zoom: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fg = theme::media_overlay_foreground();
         let poster = poster_source_if_present(&self.current().source);
-        let Some(pb) = self.pdf_playback() else {
-            return div().id("viewer-pdf-stage").size_full().into_any_element();
+        let (loading_doc, page_dims, error) = match self.pdf_playback() {
+            Some(pb) => (pb.loading_doc, pb.page_dims.clone(), pb.error.clone()),
+            None => return div().id("viewer-pdf-stage").size_full().into_any_element(),
         };
 
-        if let Some(err) = pb.error.clone() {
+        if let Some(err) = error {
             return div()
                 .id("viewer-pdf-stage")
                 .relative()
@@ -214,7 +222,7 @@ impl ImageViewer {
                 .into_any_element();
         }
 
-        if pb.loading_doc || pb.page_dims.is_empty() {
+        if loading_doc || page_dims.is_empty() {
             return div()
                 .id("viewer-pdf-stage")
                 .relative()
@@ -253,8 +261,21 @@ impl ImageViewer {
 
         let (stage_w, stage_h) =
             pdf_stage_viewport(window, self.images.len() > 1, self.pdf_minimap_visible());
-        let layout = pdf_page_layout(&pb.page_dims, stage_w, stage_h, zoom);
+        let layout = pdf_page_layout(&page_dims, stage_w, stage_h, zoom);
         let page_count = layout.len();
+
+        let mut bounds_cells = Vec::with_capacity(page_count);
+        for ix in 0..page_count {
+            bounds_cells.push(self.pdf_page_bounds_cell(ix as u32));
+        }
+
+        let Some(pb) = self.pdf_playback() else {
+            return div().id("viewer-pdf-stage").size_full().into_any_element();
+        };
+        let scroll = pb.scroll.clone();
+        let selection = pb.selection;
+        let selected_text_for_menu = self.selected_pdf_text();
+        let highlight_color = chrome.accent.opacity(0.32);
 
         let mut column = v_flex()
             .min_w_full()
@@ -267,10 +288,90 @@ impl ImageViewer {
             let page_ix = ix as u32;
             let rendered = pb.pages.get(&page_ix).map(|(_, tex)| tex.clone());
             let is_rendering = pb.rendering.iter().any(|&(p, _)| p == page_ix);
+            let page_text = pb.page_texts.get(&page_ix).cloned();
+            let has_text = page_text.as_ref().is_some_and(|t| !t.chars.is_empty());
+            let bounds_cell = bounds_cells[ix].clone();
             let page_poster = if ix == 0 && rendered.is_none() {
                 poster.clone()
             } else {
                 None
+            };
+
+            let highlight_rects: Vec<(f32, f32, f32, f32)> = match (&page_text, selection) {
+                (Some(pt), Some(sel)) => sel
+                    .page_range(page_ix, pt.chars.len())
+                    .map(|(lo, hi)| pt.selection_rects(lo, hi))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let pt_dims = page_text
+                .as_ref()
+                .map(|t| (t.page_width, t.page_height))
+                .unwrap_or_else(|| page_dims[ix]);
+
+            let text_overlay = div()
+                .id(SharedString::from(format!("viewer-pdf-text-{ix}")))
+                .absolute()
+                .inset_0()
+                .when(has_text, |el| el.cursor(CursorStyle::IBeam))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        viewer.pdf_mouse_down(
+                            page_ix,
+                            event.position,
+                            event.click_count,
+                            event.modifiers.shift,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            if let Some(cell) = &bounds_cell {
+                                cell.set(bounds);
+                            }
+                            if highlight_rects.is_empty() || pt_dims.0 <= 0.0 || pt_dims.1 <= 0.0 {
+                                return;
+                            }
+                            let sx = f32::from(bounds.size.width) / pt_dims.0;
+                            let sy = f32::from(bounds.size.height) / pt_dims.1;
+                            for &(x0, y0, x1, y1) in &highlight_rects {
+                                let q = Bounds::new(
+                                    point(
+                                        bounds.origin.x + px(x0 * sx),
+                                        bounds.origin.y + px(y0 * sy),
+                                    ),
+                                    size(
+                                        px(((x1 - x0) * sx).max(2.0)),
+                                        px(((y1 - y0) * sy).max(2.0)),
+                                    ),
+                                );
+                                window.paint_quad(fill(q, highlight_color));
+                            }
+                        },
+                    )
+                    .size_full(),
+                );
+            let text_overlay = match selected_text_for_menu.clone() {
+                Some(copy_text) => text_overlay
+                    .context_menu(move |menu, _, _| {
+                        let text = copy_text.clone();
+                        menu.item(
+                            gpui_kit::component::menu::PopupMenuItem::new("Copy").on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(
+                                        gpui_kit::gpui::ClipboardItem::new_string(text.clone()),
+                                    );
+                                },
+                            ),
+                        )
+                    })
+                    .into_any_element(),
+                None => text_overlay.into_any_element(),
             };
 
             let sheet = div()
@@ -338,7 +439,8 @@ impl ImageViewer {
                                 .child(label),
                         )
                     }
-                });
+                })
+                .child(text_overlay);
             column = column.child(sheet);
         }
 
@@ -346,7 +448,7 @@ impl ImageViewer {
             .id("viewer-pdf-stage")
             .size_full()
             .overflow_scroll()
-            .track_scroll(&pb.scroll)
+            .track_scroll(&scroll)
             .child(column)
             .into_any_element()
     }

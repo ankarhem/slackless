@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::gpui::{App, BackgroundExecutor, Global, RenderImage, Window};
-use slackless_core::huddle::{PdfDoc, RenderedPdfBgra};
+use slackless_core::huddle::{PdfDoc, PdfPageText, RenderedPdfBgra};
 
 use super::audio_player::fetch_cached_media;
 use super::downloads::active_fetcher;
@@ -405,6 +405,21 @@ pub(crate) async fn render_pdf_doc_page(
             .render_page_bgra(page_index, max_w, max_h)
             .map_err(|e| e.to_string())?;
         bgra_to_cached_pdf_page(rendered)
+    })
+    .await
+}
+
+/// Extract selectable text and character bounding boxes for one page of an already-opened
+/// [`PdfDoc`] off the UI thread.
+pub(crate) async fn extract_pdf_doc_page_text(
+    doc: PdfDoc,
+    page_index: u32,
+    bg: BackgroundExecutor,
+) -> Result<Arc<PdfPageText>, String> {
+    bg.spawn(async move {
+        doc.extract_page_text(page_index)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
     })
     .await
 }

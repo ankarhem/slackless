@@ -288,6 +288,7 @@ impl ImageViewer {
         let prev_page_enabled = page_ix > 0;
         let next_page_enabled = page_count.is_some_and(|n| page_ix + 1 < n);
         let minimap_active = self.show_pdf_minimap;
+        let has_selection = self.has_pdf_selection();
         let page_label = match page_count {
             Some(total) => format!("Page {} / {}", page_ix + 1, total),
             None => format!("Page {}", page_ix + 1),
@@ -378,6 +379,37 @@ impl ImageViewer {
                         viewer.step_pdf_page(1, window, cx);
                     })),
             )
+            .when(has_selection, |bar| {
+                bar.child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(chrome.border))
+                    .child(
+                        h_flex()
+                            .id("viewer-pdf-copy-selection")
+                            .flex_none()
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1()
+                            .rounded_md()
+                            .items_center()
+                            .bg(chrome.accent_bg)
+                            .cursor_pointer()
+                            .hover(move |h| h.bg(chrome.button_hover))
+                            .child(
+                                Icon::new(IconName::Copy)
+                                    .size(px(13.))
+                                    .text_color(chrome.text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chrome.text)
+                                    .child("Copy"),
+                            )
+                            .on_click(cx.listener(|viewer, _, _, cx| {
+                                viewer.copy_pdf_selection(cx);
+                            })),
+                    )
+            })
     }
 
     /// A round chrome arrow button: dark glass, hairline border, hover lift.

@@ -54,8 +54,8 @@ pub use flight_recorder::{default_trace_path, last_huddle_trace_jsonl};
 #[cfg(target_os = "macos")]
 pub use macos::MacVideoSurface;
 pub use pdf::{
-    PdfDoc, RenderedPdfBgra, RenderedPdfPage, pdf_page_count, render_pdf_page_bgra,
-    render_pdf_page_png,
+    PdfDoc, PdfPageText, PdfTextChar, RenderedPdfBgra, RenderedPdfPage, pdf_page_count,
+    render_pdf_page_bgra, render_pdf_page_png,
 };
 pub use screen::{ScreenSource, capture_screen_thumbnails, list_screen_sources};
 pub use session::spawn_huddle_session;

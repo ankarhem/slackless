@@ -2,13 +2,68 @@
 //! the parsed multi-page document + lazy page textures for a PDF - exactly one at a time, owned
 //! by the viewer and dropped with it. [`video`] and [`pdf`] drive their kind.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{Context, ImageSource, RenderImage, ScrollHandle, Task, Window};
-use slackless_core::huddle::{NativeVideoPlayer, PdfDoc};
+use gpui_kit::gpui::{
+    Bounds, Context, ImageSource, Pixels, RenderImage, ScrollHandle, Task, Window,
+};
+use slackless_core::huddle::{NativeVideoPlayer, PdfDoc, PdfPageText};
 
 use super::{ImageViewer, ViewerMedia};
+
+/// One character position inside a multi-page PDF document (lexicographically ordered by page,
+/// then reading-order character index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PdfTextPos {
+    pub(super) page: u32,
+    pub(super) char_ix: usize,
+}
+
+/// Active text selection inside the PDF viewer (supports single-page and cross-page drags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PdfTextSelection {
+    pub(super) anchor: PdfTextPos,
+    pub(super) focus: PdfTextPos,
+    pub(super) dragging: bool,
+    /// True once the drag moved across characters or originated from double/triple-click / Cmd+A.
+    pub(super) active: bool,
+}
+
+impl PdfTextSelection {
+    pub(super) fn ordered(&self) -> (PdfTextPos, PdfTextPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    /// Inclusive selected character range `(lo, hi)` on `page_ix` when `page_char_len > 0`.
+    pub(super) fn page_range(&self, page_ix: u32, page_char_len: usize) -> Option<(usize, usize)> {
+        if !self.active || page_char_len == 0 {
+            return None;
+        }
+        let (start, end) = self.ordered();
+        if page_ix < start.page || page_ix > end.page {
+            return None;
+        }
+        let last = page_char_len - 1;
+        let lo = if page_ix == start.page {
+            start.char_ix.min(last)
+        } else {
+            0
+        };
+        let hi = if page_ix == end.page {
+            end.char_ix.min(last)
+        } else {
+            last
+        };
+        (lo <= hi).then_some((lo, hi))
+    }
+}
 
 /// The shown item's live playback, when it has any.
 pub(super) enum Playback {
@@ -47,10 +102,18 @@ pub(super) struct PdfPlayback {
     pub(super) pages: HashMap<u32, (u32, Arc<RenderImage>)>,
     /// Compact page-thumbnail textures for the left minimap rail (`page_index -> texture`).
     pub(super) thumbs: HashMap<u32, Arc<RenderImage>>,
+    /// Lazily extracted selectable text per page (`page_index -> PdfPageText`).
+    pub(super) page_texts: HashMap<u32, Arc<PdfPageText>>,
+    /// Window-space painted bounds of each rendered page sheet (used for accurate text hit-testing).
+    pub(super) page_bounds: HashMap<u32, Rc<Cell<Bounds<Pixels>>>>,
+    /// Active text selection across one or more PDF pages.
+    pub(super) selection: Option<PdfTextSelection>,
     /// In-flight page rasterizations (`(page_index, render_tier_w)`).
     pub(super) rendering: HashSet<(u32, u32)>,
     /// In-flight minimap thumbnail rasterizations (`page_index`).
     pub(super) rendering_thumbs: HashSet<u32>,
+    /// In-flight per-page text extractions (`page_index`).
+    pub(super) extracting_text: HashSet<u32>,
     /// Download or parse error message.
     pub(super) error: Option<String>,
     /// Scroll handle for the continuous multi-page vertical (and zoomed horizontal) stage.
@@ -66,6 +129,8 @@ pub(super) struct PdfPlayback {
     pub(super) render_tasks: HashMap<u32, Task<()>>,
     /// Active per-page minimap thumbnail render tasks (dropped on close or item switch).
     pub(super) thumb_tasks: HashMap<u32, Task<()>>,
+    /// Active per-page text extraction tasks (dropped on close or item switch to cancel).
+    pub(super) text_tasks: HashMap<u32, Task<()>>,
 }
 
 impl ImageViewer {

@@ -6,9 +6,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::avatars;
@@ -28,6 +28,19 @@ impl Render for ImageViewer {
         div()
             .id("image-viewer")
             .occlude()
+            .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _, cx| {
+                if viewer.is_dragging_pdf_selection() {
+                    viewer.pdf_mouse_move(event.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|viewer, _: &MouseUpEvent, _, cx| {
+                    if viewer.is_dragging_pdf_selection() {
+                        viewer.pdf_mouse_up(cx);
+                    }
+                }),
+            )
             .on_scroll(cx.listener(|viewer, event: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
                 if viewer.is_pdf() {
@@ -171,7 +184,7 @@ impl ImageViewer {
     /// The stage between the prev/next arrows (only with several items to step through), with
     /// the transcript drawer at its right while it is open.
     fn render_body(
-        &self,
+        &mut self,
         chrome: ViewerChrome,
         video: &VideoState,
         window: &Window,
