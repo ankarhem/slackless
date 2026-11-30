@@ -213,6 +213,8 @@ async fn run_session(
     mut ctrl_rx: mpsc::UnboundedReceiver<HuddleControl>,
     updates: mpsc::UnboundedSender<HuddleUpdate>,
 ) {
+    let _trace =
+        crate::flight_recorder::begin_session_trace(creds.channel.as_str(), &creds.attendee_id);
     let mut snap = HuddleSessionSnapshot {
         phase: HuddlePhase::Connecting,
         channel: creds.channel.clone(),
@@ -239,4 +241,10 @@ async fn run_session(
         updates: &updates,
     };
     run_reconnect_supervisor(&mut runner, &mut snap, &mut ctrl_rx, &updates).await;
+    crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::SessionEnd {
+        reason: snap
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", snap.phase)),
+    });
 }

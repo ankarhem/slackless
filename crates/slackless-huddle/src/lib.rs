@@ -10,6 +10,7 @@ pub mod av1;
 pub mod backend;
 pub mod clips;
 pub mod content_share;
+pub mod flight_recorder;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod metrics;
@@ -49,6 +50,7 @@ pub use clips::{
     AudioClipRecorder, ClipVideoSource, MAX_CLIP_DURATION_MS, VideoClipRecorder, finish_audio_clip,
 };
 pub use content_share::system_audio_source_label;
+pub use flight_recorder::{default_trace_path, last_huddle_trace_jsonl};
 #[cfg(target_os = "macos")]
 pub use macos::MacVideoSurface;
 pub use pdf::{pdf_page_count, render_pdf_page_png};

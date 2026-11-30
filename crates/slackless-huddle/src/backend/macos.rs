@@ -165,6 +165,16 @@ impl VideoDecoderHandle for MacH264Decoder {
             if h264_annex_b_has_sps_and_idr(unit)
                 && let Some(frame) = self.sw.decode_annex_b(unit)
             {
+                if let Some(hdr) = crate::flight_recorder::extract_h264_sps_pps(unit) {
+                    crate::flight_recorder::record_global(
+                        crate::flight_recorder::FlightEvent::CodecHeaderRejected {
+                            codec: "video/H264".to_owned(),
+                            backend: "H.264 (VideoToolbox HW)".to_owned(),
+                            header_hex: crate::flight_recorder::bytes_to_hex(&hdr),
+                            fell_back_to_sw: true,
+                        },
+                    );
+                }
                 tracing::warn!(
                     "VideoToolbox H.264 rejected keyframe; switching immediately to OpenH264 SW"
                 );
@@ -284,6 +294,18 @@ impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
                 if let Some(sw) = self.sw.as_mut()
                     && let Some(frame) = decode_sw(sw, unit)
                 {
+                    if let Some(seq_hdr) =
+                        crate::flight_recorder::extract_av1_sequence_header_obu(unit)
+                    {
+                        crate::flight_recorder::record_global(
+                            crate::flight_recorder::FlightEvent::CodecHeaderRejected {
+                                codec: "video/AV1".to_owned(),
+                                backend: "AV1 (VideoToolbox HW)".to_owned(),
+                                header_hex: crate::flight_recorder::bytes_to_hex(seq_hdr),
+                                fell_back_to_sw: true,
+                            },
+                        );
+                    }
                     tracing::info!(
                         "VideoToolbox HW AV1 rejected keyframe; switching immediately to rav1d"
                     );

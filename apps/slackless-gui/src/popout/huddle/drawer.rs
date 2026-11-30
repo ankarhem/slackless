@@ -1111,7 +1111,64 @@ impl PopoutWindow {
                                             }),
                                     ),
                             ),
-                    ),
+                    )
+                    .child({
+                        let trace_status = self.huddle_trace_status;
+                        let trace_file = slackless_core::huddle::default_trace_path()
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "huddle-last.jsonl".to_owned());
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded_xl()
+                            .bg(pal.drawer_surface)
+                            .border_1()
+                            .border_color(pal.drawer_border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.drawer_fg)
+                                    .child("Flight recorder"),
+                            )
+                            .child(div().text_xs().text_color(pal.drawer_muted).child(format!(
+                                "Sanitized SDP & codec milestones (saved to {trace_file})"
+                            )))
+                            .child(
+                                div()
+                                    .id("huddle-diag-copy-trace")
+                                    .debug_selector(|| "huddle-diag-copy-trace".to_owned())
+                                    .cursor_pointer()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(pal.drawer_bg)
+                                    .border_1()
+                                    .border_color(pal.drawer_border)
+                                    .hover(move |el| el.bg(hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.drawer_fg)
+                                    .child(trace_status.unwrap_or("Copy huddle trace"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let jsonl =
+                                            slackless_core::huddle::last_huddle_trace_jsonl();
+                                        if jsonl.is_empty() {
+                                            this.huddle_trace_status =
+                                                Some("No trace recorded yet");
+                                        } else {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::gpui::ClipboardItem::new_string(jsonl),
+                                            );
+                                            this.huddle_trace_status = Some("Copied huddle trace!");
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
             )
     }
 }

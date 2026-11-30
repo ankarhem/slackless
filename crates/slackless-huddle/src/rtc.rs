@@ -622,6 +622,9 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
         if let Ok(mut guard) = self.connection_state.lock() {
             *guard = state;
         }
+        crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::PeerState {
+            state: format!("{state:?}"),
+        });
         let _ = self.state_tx.send(state);
     }
 
@@ -716,6 +719,16 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
                                 }
                                 if !logged_attach {
                                     logged_attach = true;
+                                    crate::flight_recorder::record_global(
+                                        crate::flight_recorder::FlightEvent::RemoteTrackAttached {
+                                            ssrc,
+                                            mid: mid.to_string(),
+                                            track_id: track_id.clone(),
+                                            mime: mime_type.to_string(),
+                                            pt: None,
+                                            source: "on_open".to_owned(),
+                                        },
+                                    );
                                     tracing::info!(
                                         ssrc,
                                         mid = %mid,
@@ -769,6 +782,16 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
                                 }
                                 if !logged_attach {
                                     logged_attach = true;
+                                    crate::flight_recorder::record_global(
+                                        crate::flight_recorder::FlightEvent::RemoteTrackAttached {
+                                            ssrc,
+                                            mid: mid.to_string(),
+                                            track_id: track_id.clone(),
+                                            mime: mime_type.to_string(),
+                                            pt: Some(rtp.header.payload_type),
+                                            source: "first_rtp".to_owned(),
+                                        },
+                                    );
                                     tracing::info!(
                                         ssrc,
                                         mid = %mid,
@@ -780,6 +803,17 @@ impl PeerConnectionEventHandler for ChimePeerHandler {
                                 }
                                 if !logged_first_pkt {
                                     logged_first_pkt = true;
+                                    crate::flight_recorder::record_global(
+                                        crate::flight_recorder::FlightEvent::RemoteFirstPacket {
+                                            ssrc,
+                                            mid: mid.to_string(),
+                                            mime: mime_type.to_string(),
+                                            pt: rtp.header.payload_type,
+                                            seq: rtp.header.sequence_number,
+                                            marker: rtp.header.marker,
+                                            bytes: rtp.payload.len(),
+                                        },
+                                    );
                                     tracing::info!(
                                         ssrc,
                                         mid = %mid,

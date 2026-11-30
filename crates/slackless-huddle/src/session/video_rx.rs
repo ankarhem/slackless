@@ -298,6 +298,13 @@ pub(super) fn spawn_video_decoder_thread(
                         }
                     } else {
                         unsupported_video_ssrcs.insert(ssrc);
+                        crate::flight_recorder::record_global(
+                            crate::flight_recorder::FlightEvent::UnsupportedVideoCodec {
+                                ssrc,
+                                mid: pkt.mid.to_string(),
+                                mime: pkt.mime_type.to_string(),
+                            },
+                        );
                         tracing::warn!(
                             ssrc,
                             mid = %pkt.mid,
@@ -371,6 +378,18 @@ fn run_single_track_decoder(
             if let Some(tile) = tile {
                 if !decoded_first {
                     decoded_first = true;
+                    crate::flight_recorder::record_global(
+                        crate::flight_recorder::FlightEvent::RemoteFirstFrame {
+                            ssrc: pkt.ssrc,
+                            mid: pkt.mid.to_string(),
+                            mime: pkt.mime_type.to_string(),
+                            backend: decoder.backend_name().to_owned(),
+                            width: frame.width,
+                            height: frame.height,
+                            decode_us,
+                            tile: format!("{tile:?}"),
+                        },
+                    );
                     tracing::info!(
                         ssrc = pkt.ssrc,
                         mid = %pkt.mid,
@@ -385,6 +404,20 @@ fn run_single_track_decoder(
                 let _ = updates.send(HuddleUpdate::VideoFrame { tile, frame });
             } else if last_decode_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                 last_decode_err_log = Some(Instant::now());
+                if let Ok(rt) = routing.lock() {
+                    crate::flight_recorder::record_global(
+                        crate::flight_recorder::FlightEvent::RemoteTileMiss {
+                            ssrc: pkt.ssrc,
+                            mid: pkt.mid.to_string(),
+                            mapped_stream_id: rt.ssrc_to_stream_id.get(&pkt.ssrc).copied(),
+                            remote_sources: rt
+                                .remote_sources
+                                .iter()
+                                .map(|(m, s)| (m.clone(), s.stream_id, s.is_content))
+                                .collect(),
+                        },
+                    );
+                }
                 tracing::warn!(
                     ssrc = pkt.ssrc,
                     mid = %pkt.mid,

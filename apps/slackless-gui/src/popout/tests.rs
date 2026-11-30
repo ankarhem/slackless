@@ -1330,3 +1330,99 @@ fn apply_refreshed_messages_does_not_scroll_to_bottom_on_tail_deletion(cx: &mut 
         });
     });
 }
+
+#[gpui::test]
+fn huddle_diagnostics_drawer_copies_sanitized_flight_recorder_trace(cx: &mut TestAppContext) {
+    use crate::huddle_state::HuddleState;
+    use slackless_core::huddle::HuddleSessionSnapshot;
+    use slackless_core::huddle::flight_recorder::{
+        FlightEvent, HuddleFlightRecorder, parse_trace_jsonl, set_active_recorder,
+    };
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ch = fixtures.channels[0].id.clone();
+    let huddle_state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: slackless_core::huddle::HuddlePhase::Connected,
+                channel: ch.clone(),
+                call_id: "R_TRACE".into(),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+
+    let mut slot: Option<Entity<PopoutWindow>> = None;
+    let state_in = huddle_state.clone();
+    let fixtures_in = fixtures.clone();
+    let handle = cx.add_window(|window, cx| {
+        let win = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_in.downgrade(),
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fixtures_in,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        slot = Some(win.clone());
+        gpui_kit::component::Root::new(win, window, cx)
+    });
+    let popout = slot.unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+
+    // Seed an active in-memory flight recorder with a milestone event and open Diagnostics drawer.
+    let rec = HuddleFlightRecorder::new_in_memory();
+    rec.record(FlightEvent::PeerState {
+        state: "Connected".into(),
+    });
+    set_active_recorder(Some(rec));
+
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.huddle_drawer = Some(HuddleDrawer::Diagnostics);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let btn_center = vcx
+        .debug_bounds("huddle-diag-copy-trace")
+        .expect("Copy huddle trace button must render in Diagnostics drawer")
+        .center();
+    vcx.simulate_click(btn_center, gpui::Modifiers::default());
+    vcx.run_until_parked();
+
+    let clip = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clicking Copy huddle trace must populate clipboard");
+    let parsed = parse_trace_jsonl(&clip).expect("clipboard content must be valid JSONL trace");
+    assert_eq!(parsed.len(), 1);
+    assert!(matches!(
+        &parsed[0].event,
+        FlightEvent::PeerState { state } if state == "Connected"
+    ));
+
+    set_active_recorder(None);
+}

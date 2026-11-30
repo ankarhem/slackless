@@ -162,6 +162,13 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
     // Always request plaintext SDP on SUBSCRIBE so renegotiations avoid XOR-diff ambiguity;
     // `decode_sdp_answer_with_prev` still handles compressed XOR-diff answers if Chime sends one.
     let wants_compressed = false;
+    let udp_turns = crate::rtc::filter_udp_turn_uris(&turn.uris).len();
+    crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::JoinAck {
+        video_subscription_limit: join_ack.video_subscription_limit.unwrap_or(0),
+        wants_compressed_sdp: join_ack.wants_compressed_sdp.unwrap_or(false),
+        turn_udp_count: udp_turns,
+        turn_total_count: turn.uris.len(),
+    });
     tracing::info!(
         video_limit = join_ack.video_subscription_limit.unwrap_or(0),
         server_wants_compressed = join_ack.wants_compressed_sdp.unwrap_or(false),
@@ -226,6 +233,20 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
             snap.video,
             &[],
         )?;
+        if let Some(sub_body) = sub.sub.as_ref() {
+            crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::Subscribe {
+                renegotiation: false,
+                duplex: sub_body.duplex.unwrap_or(0),
+                send_video: snap.video,
+                receive_stream_ids: sub_body.receive_stream_ids.clone(),
+                subscriptions: sub_body
+                    .video_subscription_configuration
+                    .iter()
+                    .map(crate::flight_recorder::RecordedVideoSub::from)
+                    .collect(),
+                sdp_offer: crate::flight_recorder::sanitize_sdp(&sdp_offer),
+            });
+        }
         signal.send_frame(&sub).await?;
 
         let sub_ack = {
@@ -255,10 +276,22 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
             sub_ack.compressed_sdp_answer.as_deref(),
             None,
         )?;
+        let normalized = crate::rtc::normalize_chime_sdp_answer(&sdp_answer, &HashMap::new());
         let last_sdp_answer = Some(sdp_answer.clone());
-        peer.set_remote_answer(sdp_answer)
-            .await
-            .inspect_err(|e| tracing::error!(%e, "initial set_remote_answer failed"))?;
+        let apply_res = peer.set_remote_answer(normalized.clone()).await;
+        crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::SubscribeAck {
+            renegotiation: false,
+            tracks: sub_ack
+                .tracks
+                .iter()
+                .map(crate::flight_recorder::RecordedTrackMapping::from)
+                .collect(),
+            mid_to_ssrc: Vec::new(),
+            sdp_answer_raw: crate::flight_recorder::sanitize_sdp(&sdp_answer),
+            sdp_answer_normalized: crate::flight_recorder::sanitize_sdp(&normalized),
+            apply_error: apply_res.as_ref().err().map(ToString::to_string),
+        });
+        apply_res.inspect_err(|e| tracing::error!(%e, "initial set_remote_answer failed"))?;
         tracing::info!(
             tracks = sub_ack.tracks.len(),
             buffered_index = pending_index.is_some(),

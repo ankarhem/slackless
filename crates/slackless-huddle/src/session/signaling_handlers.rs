@@ -103,7 +103,25 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
         ) {
             Ok(answer) => {
                 let normalized = crate::rtc::normalize_chime_sdp_answer(&answer, &mid_to_ssrc);
-                if let Err(err) = peer.set_remote_answer(normalized).await {
+                let apply_res = peer.set_remote_answer(normalized.clone()).await;
+                let mut mid_pairs: Vec<(String, u32)> =
+                    mid_to_ssrc.iter().map(|(m, &s)| (m.clone(), s)).collect();
+                mid_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::flight_recorder::record_global(
+                    crate::flight_recorder::FlightEvent::SubscribeAck {
+                        renegotiation: true,
+                        tracks: ack
+                            .tracks
+                            .iter()
+                            .map(crate::flight_recorder::RecordedTrackMapping::from)
+                            .collect(),
+                        mid_to_ssrc: mid_pairs,
+                        sdp_answer_raw: crate::flight_recorder::sanitize_sdp(&answer),
+                        sdp_answer_normalized: crate::flight_recorder::sanitize_sdp(&normalized),
+                        apply_error: apply_res.as_ref().err().map(ToString::to_string),
+                    },
+                );
+                if let Err(err) = apply_res {
                     tracing::error!(%err, "renegotiation set_remote_answer failed");
                 } else {
                     // Only advance XOR-diff baseline once the peer actually applied the answer
@@ -293,6 +311,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
     let same_sources = same_remote_video_sources(&cur_raw, &next_raw);
 
     if !same_sources {
+        crate::flight_recorder::record_index(index, &next_raw, snap.audio_only);
         tracing::info!(
             raw_descriptors = index.sources.len(),
             deduped = next_raw.len(),
@@ -307,6 +326,11 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                 .map(|(m, _)| m.clone())
                 .collect();
             if !removed_mids.is_empty() {
+                crate::flight_recorder::record_global(
+                    crate::flight_recorder::FlightEvent::RemoteVideoUpdate {
+                        removed_mids: removed_mids.clone(),
+                    },
+                );
                 let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
                 if let Err(err) = signal.send_frame(&upd).await {
                     tracing::warn!(%err, "failed to send REMOTE_VIDEO_UPDATE unsubscribe");
@@ -363,6 +387,22 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                         &paired,
                     ) {
                         Ok(sub_f) => {
+                            if let Some(sub_body) = sub_f.sub.as_ref() {
+                                crate::flight_recorder::record_global(
+                                    crate::flight_recorder::FlightEvent::Subscribe {
+                                        renegotiation: true,
+                                        duplex: sub_body.duplex.unwrap_or(0),
+                                        send_video: snap.video,
+                                        receive_stream_ids: sub_body.receive_stream_ids.clone(),
+                                        subscriptions: sub_body
+                                            .video_subscription_configuration
+                                            .iter()
+                                            .map(crate::flight_recorder::RecordedVideoSub::from)
+                                            .collect(),
+                                        sdp_offer: crate::flight_recorder::sanitize_sdp(&offer),
+                                    },
+                                );
+                            }
                             if let Err(err) = signal.send_frame(&sub_f).await {
                                 tracing::error!(%err, "failed to send renegotiation SUBSCRIBE");
                             } else {
