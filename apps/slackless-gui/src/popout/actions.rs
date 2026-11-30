@@ -372,7 +372,7 @@ impl PopoutWindow {
                 );
             }
             MessageAction::TogglePin => {
-                if let Some(msg) = self.messages.iter_mut().find(|m| m.ts == ts) {
+                if let Some(msg) = self.find_message_mut(&ts) {
                     let pinned = actions::toggle_pin(msg, &channel);
                     (self.send)(
                         MessagingCommand::SetPinned {
@@ -387,13 +387,22 @@ impl PopoutWindow {
                 }
             }
             MessageAction::MarkUnread => {
-                let cursor = self
-                    .messages
-                    .iter()
-                    .take_while(|m| m.ts < ts)
-                    .last()
-                    .map(|m| m.ts.clone())
-                    .unwrap_or_else(|| crate::threads_cards::ts_just_before(&ts));
+                let cursor = if matches!(self.kind, PopoutKind::Huddle { .. }) {
+                    self.huddle_thread_store_msgs
+                        .iter()
+                        .chain(&self.huddle_thread_local)
+                        .filter(|m| m.ts < ts)
+                        .map(|m| &m.ts)
+                        .max()
+                        .cloned()
+                } else {
+                    self.messages
+                        .iter()
+                        .take_while(|m| m.ts < ts)
+                        .last()
+                        .map(|m| m.ts.clone())
+                }
+                .unwrap_or_else(|| crate::threads_cards::ts_just_before(&ts));
                 match &self.kind {
                     PopoutKind::Thread { thread_ts, .. } => {
                         (self.send)(
@@ -404,6 +413,26 @@ impl PopoutWindow {
                             }
                             .into(),
                         );
+                    }
+                    PopoutKind::Huddle { .. } => {
+                        if let Some((ch, Some(thread_ts))) = self.huddle_thread_target(cx) {
+                            (self.send)(
+                                MessagingCommand::MarkThreadRead {
+                                    channel: ch,
+                                    thread_ts,
+                                    ts: cursor,
+                                }
+                                .into(),
+                            );
+                        } else {
+                            (self.send)(
+                                MessagingCommand::MarkRead {
+                                    channel,
+                                    ts: cursor,
+                                }
+                                .into(),
+                            );
+                        }
                     }
                     _ => {
                         (self.send)(
@@ -430,6 +459,8 @@ impl PopoutWindow {
                 actions::confirm_delete(message, fixtures, window, cx, move |cx| {
                     let _ = this.update(cx, |win, cx| {
                         win.messages.retain(|m| m.ts != ts);
+                        win.huddle_thread_store_msgs.retain(|m| m.ts != ts);
+                        win.huddle_thread_local.retain(|m| m.ts != ts);
                         (win.send)(
                             MessagingCommand::DeleteMessage {
                                 channel: channel.clone(),
@@ -479,7 +510,12 @@ impl PopoutWindow {
             MessageAction::AddToList => {}
             MessageAction::JoinHuddle => {}
             MessageAction::SendToChannel => {
-                if matches!(self.kind, PopoutKind::Thread { .. }) {
+                let can_broadcast = matches!(self.kind, PopoutKind::Thread { .. })
+                    || (matches!(self.kind, PopoutKind::Huddle { .. })
+                        && self
+                            .huddle_thread_target(cx)
+                            .is_some_and(|(_, root)| root.is_some()));
+                if can_broadcast {
                     let outgoing = Outgoing {
                         content: crate::composer::content_of(&message.text, &self.fixtures),
                         files: Vec::new(),

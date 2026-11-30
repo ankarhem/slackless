@@ -290,6 +290,10 @@ impl PopoutWindow {
             cx.notify();
             return;
         }
+        if self.editing.take().is_some() {
+            cx.notify();
+            return;
+        }
         if let Some(st) = self
             .huddle_state_entity()
             .filter(|st| st.read(cx).draw_mode())

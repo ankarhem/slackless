@@ -1118,7 +1118,47 @@ fn huddle_popout_drawer_actions_escape_precedence_draw_end_and_session_switch_in
                 cx,
             );
             assert_eq!(win.huddle_thread_store_msgs.len(), 1);
+            // Pin / MarkUnread / Edit in huddle thread drawer operate on huddle_thread_store_msgs.
+            win.huddle_thread_root_cache = Some(Ts::from("1700000010.000100"));
+            win.handle_message_action(
+                ch_a.clone(),
+                msg.clone(),
+                crate::actions::MessageAction::TogglePin,
+                window,
+                cx,
+            );
+            assert!(win.huddle_thread_store_msgs[0].pinned_to.contains(&ch_a));
+            win.handle_message_action(
+                ch_a.clone(),
+                msg.clone(),
+                crate::actions::MessageAction::MarkUnread,
+                window,
+                cx,
+            );
+            win.handle_message_action(
+                ch_a.clone(),
+                msg.clone(),
+                crate::actions::MessageAction::Edit,
+                window,
+                cx,
+            );
+            assert!(win.editing.is_some());
+            // Draw the huddle thread drawer with inline edit and then cancel edit via Escape.
+            // Without a live MessageStore, `huddle_thread_messages` merges `huddle_thread_local`.
+            win.huddle_thread_local.push(msg.clone());
+            win.huddle_drawer = Some(HuddleDrawer::Thread);
         });
+        let _ = window.draw(cx);
+        popout.update(cx, |win, cx| {
+            let esc_edit = KeyDownEvent {
+                keystroke: Keystroke::parse("escape").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            win.handle_huddle_key_down(&esc_edit, window, cx);
+            assert!(win.editing.is_none());
+        });
+        let _ = window.draw(cx);
     });
     assert!(
         sent.lock().unwrap().iter().any(|c| matches!(
@@ -1127,6 +1167,50 @@ fn huddle_popout_drawer_actions_escape_precedence_draw_end_and_session_switch_in
         )),
         "ToggleReaction in huddle thread drawer must emit AddReaction"
     );
+    assert!(
+        sent.lock().unwrap().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::SetPinned { pinned: true, .. })
+        )),
+        "TogglePin in huddle thread drawer must emit SetPinned"
+    );
+    assert!(
+        sent.lock().unwrap().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { thread_ts, .. })
+                if thread_ts == &Ts::from("1700000010.000100")
+        )),
+        "MarkUnread in huddle thread drawer must emit MarkThreadRead for the huddle thread root"
+    );
+
+    // Right-clicking a message row in the huddle thread drawer opens its context menu cleanly.
+    let row_center = vcx
+        .debug_bounds("huddle-thread-row-1700000011.000100")
+        .expect("huddle thread message row must be laid out with bounds")
+        .center();
+    let focus_before = vcx.update(|window, cx| window.focused(cx));
+    vcx.simulate_mouse_down(
+        row_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(
+        row_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let focus_after = vcx.update(|window, cx| window.focused(cx));
+    assert_ne!(
+        focus_after, focus_before,
+        "right-clicking a huddle thread message row must open and focus its context menu"
+    );
+    // Dismiss the context menu with Escape before testing drawer/popover Escape stack.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
 
     // 2. Escape dismisses strictly one layer at a time: draw_mode (sending Draw End!) -> popover -> drawer.
     let esc = KeyDownEvent {

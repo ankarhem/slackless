@@ -242,7 +242,11 @@ impl PopoutWindow {
         on_jump: JumpHandler,
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Div {
-        use gpui_kit::component::Icon;
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::ContextMenuExt as _;
+        use gpui_kit::component::{Icon, Size};
+
+        use crate::actions::{ActionSet, MenuOrigin};
 
         let channel = snap.channel.clone();
         let channel_label = self
@@ -267,13 +271,60 @@ impl PopoutWindow {
         });
 
         let view = cx.entity();
+        let saved_bg = cx.theme().warning.opacity(0.08);
+        let quick = crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
+        let editing = self.editing.clone();
         let mut rows: Vec<gpui_kit::gpui::AnyElement> = Vec::with_capacity(messages.len());
         let mut prev_msg: Option<&Message> = None;
         for (ix, msg) in messages.iter().enumerate() {
+            if let Some((_, edit_ts, edit_input)) = &editing
+                && *edit_ts == msg.ts
+            {
+                let edit_row = v_flex()
+                    .id(SharedString::from(format!("huddle-thread-edit-{ix}")))
+                    .mx_3()
+                    .my_1()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().ring)
+                    .bg(pal.drawer_bg)
+                    .child(Textarea::new(edit_input).appearance(false).bordered(false))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("huddle-thread-edit-cancel")
+                                    .outline()
+                                    .with_size(Size::XSmall)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("huddle-thread-edit-save")
+                                    .primary()
+                                    .with_size(Size::XSmall)
+                                    .label("Save Changes")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_edit(cx);
+                                    })),
+                            ),
+                    );
+                rows.push(edit_row.into_any_element());
+                prev_msg = None;
+                continue;
+            }
             let msg_group = SharedString::from(format!("huddle-thread-msg-{ix}"));
+            let key = format!("huddle-thread-row-{}", msg.ts.as_str());
             let grouped = prev_msg
                 .filter(|prev| same_group(prev, msg))
                 .map(|_| msg_group.clone());
+            let is_saved = self.saved.contains(&msg.ts);
             let view_for_action = view.clone();
             let ch_for_action = channel.clone();
             let msg_for_action = msg.clone();
@@ -284,6 +335,13 @@ impl PopoutWindow {
                     this.handle_message_action(ch, m, action, window, cx);
                 });
             });
+            let set = ActionSet {
+                own: msg.user.as_ref() == Some(&self.fixtures.self_user),
+                reply: false,
+                saved: is_saved,
+                pinned: msg.pinned_to.contains(&channel),
+                in_thread: thread_ts.is_some(),
+            };
             let row_body = message_row_linked(
                 &self.fixtures,
                 msg,
@@ -292,18 +350,46 @@ impl PopoutWindow {
                 grouped,
                 cx,
             );
-            rows.push(
+            let menu_handler = handler.clone();
+            let row_key = key.clone();
+            let row_key_dbg = key.clone();
+            let quick = quick.clone();
+            let keep_inside = ix == 0;
+            let item = actions::HoverOverlay::new(SharedString::from(key), move |ov, _, cx| {
+                let revealed = ov.revealed(cx);
+                let dbg_key = row_key_dbg.clone();
                 v_flex()
-                    .id(SharedString::from(format!(
-                        "huddle-thread-row-{}",
-                        msg.ts.as_str()
-                    )))
+                    .id(SharedString::from(row_key.clone()))
+                    .debug_selector(move || dbg_key.clone())
                     .group(msg_group)
+                    .relative()
                     .px_3()
                     .py_0p5()
+                    .when(is_saved, |row| {
+                        row.bg(saved_bg).child(actions::saved_banner(cx))
+                    })
+                    .when(!is_saved && revealed, |row| row.bg(hover))
                     .child(row_body)
-                    .into_any_element(),
-            );
+                    .when(revealed, |row| {
+                        row.child(
+                            actions::hover_toolbar(&row_key, &quick, set, &handler, &ov, cx)
+                                .when(keep_inside, |bar| bar.top(px(3.))),
+                        )
+                    })
+                    .on_hover(ov.host_on_hover())
+                    .context_menu(move |menu, window, cx| {
+                        actions::actions_menu(
+                            menu,
+                            set,
+                            &menu_handler,
+                            MenuOrigin::Context,
+                            window,
+                            cx,
+                        )
+                    })
+                    .into_any_element()
+            });
+            rows.push(item.into_any_element());
             prev_msg = Some(msg);
         }
 
