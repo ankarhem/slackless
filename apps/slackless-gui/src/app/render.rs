@@ -1391,6 +1391,52 @@ impl App {
                     )),
             ))
         })
+        .when_some(self.link_hover.card.clone(), |root, trigger| {
+            let this = cx.entity().downgrade();
+            let actions = hover_card::LinkCardActions {
+                open: {
+                    let (this, url, handler) =
+                        (this.clone(), trigger.url.clone(), trigger.handler.clone());
+                    Rc::new(move |window, cx| {
+                        let _ = this.update(cx, |app, cx| app.close_link_hover_card(cx));
+                        if let Some(handler) = handler.as_ref() {
+                            handler(LinkTarget::Url(url.clone()), window, cx);
+                        } else {
+                            let _ = this.update(cx, |app, cx| {
+                                app.open_link(LinkTarget::Url(url.clone()), window, cx);
+                            });
+                        }
+                    })
+                },
+                copy: {
+                    let (this, url) = (this.clone(), trigger.url.clone());
+                    Rc::new(move |window, cx| {
+                        let _ = this.update(cx, |app, cx| app.close_link_hover_card(cx));
+                        actions::copy_url(url.as_ref(), window, cx);
+                    })
+                },
+                hovered: {
+                    let this = this.clone();
+                    Rc::new(move |inside, _window, cx| {
+                        let _ = this.update(cx, |app, cx| app.link_hover_card_hovered(inside, cx));
+                    })
+                },
+                dismiss: {
+                    let this = this.clone();
+                    Rc::new(move |_window, cx| {
+                        let _ = this.update(cx, |app, cx| app.close_link_hover_card(cx));
+                    })
+                },
+            };
+            let (anchor, position) = hover_card::link_anchor_for(&trigger.anchor);
+            root.child(deferred(
+                anchored()
+                    .position(position)
+                    .anchor(anchor)
+                    .snap_to_window_with_margin(Edges::all(px(8.)))
+                    .child(hover_card::link_card(&trigger.url, &actions, cx)),
+            ))
+        })
         .when(self.search_menu_open, |root| {
             let bounds = self.search_menu.read(cx).pill_bounds();
             root.when_some(

@@ -328,8 +328,9 @@ fn wire_window_and_input_subscriptions(
                 return;
             }
             let _ = card_keys.update(cx, |app, cx| {
-                if app.profile_hover.card.is_some() {
+                if app.profile_hover.card.is_some() || app.link_hover.card.is_some() {
                     app.close_hover_card(cx);
+                    app.close_link_hover_card(cx);
                     cx.stop_propagation();
                 }
             });
@@ -2040,6 +2041,7 @@ impl App {
                 emoji_picker,
                 picker: None,
                 profile_hover: hover_card::Lifecycle::default(),
+                link_hover: hover_card::LinkLifecycle::default(),
                 remind_menu: None,
                 image_viewer: None,
                 _viewer_sub: None,

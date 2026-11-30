@@ -1,15 +1,18 @@
 //! Message actions popup & context menus plus Slack's menu and single-key focus shortcuts.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::gpui::{
     Action, AnyWindowHandle, App, Context, DismissEvent, Focusable as _, Global, KeyBinding,
-    ParentElement as _, Styled as _, WeakEntity, Window, actions, div,
+    ParentElement as _, SharedString, Styled as _, WeakEntity, Window, actions, div,
 };
 
-use super::{ActionHandler, ActionSet, MessageAction, eligible};
+use super::{ActionHandler, ActionSet, MessageAction, copy_url, eligible};
 use crate::later::Remind;
+use crate::messages::{LinkHandler, LinkTarget, route_link};
 
 actions!(
     message_menu,
@@ -72,6 +75,46 @@ struct MenuTarget {
 }
 
 impl Global for MenuTarget {}
+
+/// A hyperlink right-clicked inside a message row right before its context menu opens.
+/// Consumed once by [`actions_menu`] when `origin == MenuOrigin::Context`, so right-clicking a
+/// link offers copying or opening that actual URL instead of only the Slack message permalink.
+#[derive(Clone)]
+struct ContextLinkTarget {
+    url: SharedString,
+    handler: Option<LinkHandler>,
+    window: AnyWindowHandle,
+    at: Instant,
+}
+
+struct ContextLinkSlot(Option<ContextLinkTarget>);
+
+impl Global for ContextLinkSlot {}
+
+/// Record the hyperlink under a right-click so the enclosing message's context menu offers
+/// link-specific actions (`Copy link`, `Open link`) for that actual URL.
+pub fn set_context_link(
+    url: SharedString,
+    handler: Option<LinkHandler>,
+    window: &Window,
+    cx: &mut App,
+) {
+    cx.set_global(ContextLinkSlot(Some(ContextLinkTarget {
+        url,
+        handler,
+        window: window.window_handle(),
+        at: Instant::now(),
+    })));
+}
+
+fn take_context_link(window: &Window, cx: &mut App) -> Option<ContextLinkTarget> {
+    if !cx.has_global::<ContextLinkSlot>() {
+        return None;
+    }
+    let target = cx.global_mut::<ContextLinkSlot>().0.take()?;
+    (target.window == window.window_handle() && target.at.elapsed() < Duration::from_secs(1))
+        .then_some(target)
+}
 
 /// Run a menu shortcut on the open menu's message, closing the menu first as a click does.
 /// Edit and delete apply to the signed-in user's messages only, as their items do. The
@@ -274,6 +317,34 @@ pub fn actions_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    // When right-clicking directly on a hyperlink in a message, show a focused link menu
+    // (Open link / Copy link) for that actual URL instead of the Slack message actions menu.
+    if origin == MenuOrigin::Context
+        && let Some(link) = take_context_link(window, cx)
+    {
+        let open_target = link.url.clone();
+        let open_handler = link.handler;
+        let copy_target = link.url;
+        return menu
+            .item(
+                PopupMenuItem::new("Open link")
+                    .icon(IconName::ExternalLink)
+                    .on_click(move |_, window, cx| {
+                        route_link(
+                            open_handler.as_ref(),
+                            LinkTarget::Url(open_target.clone()),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Copy link")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, window, cx| copy_url(copy_target.as_ref(), window, cx)),
+            );
+    }
+
     // The items' shortcut hints resolve against the menu's own key context, which exists
     // once the menu has painted: draw it once more after its first frame.
     cx.on_next_frame(window, |_, _, cx| cx.notify());
@@ -356,6 +427,8 @@ pub fn actions_menu(
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::gpui::{self, AppContext as _, EmptyView, TestAppContext};
+
     use super::*;
 
     fn set(own: bool) -> ActionSet {
@@ -443,5 +516,35 @@ mod tests {
         no_replies.reply = false;
         assert!(labels(set(false), MenuOrigin::Context).contains(&"Reply in thread"));
         assert!(!labels(no_replies, MenuOrigin::Context).contains(&"Reply in thread"));
+    }
+
+    #[gpui::test]
+    fn context_link_is_consumed_once_per_window_and_copies_actual_url(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| {
+            set_context_link(
+                SharedString::from("https://example.com/onboarding"),
+                None,
+                window,
+                cx,
+            );
+            let taken = take_context_link(window, cx).expect("context link should be present");
+            assert_eq!(taken.url.as_ref(), "https://example.com/onboarding");
+            assert!(
+                take_context_link(window, cx).is_none(),
+                "context link must be consumed once so subsequent non-link clicks stay clean"
+            );
+
+            // copy_url writes the actual destination URL to the clipboard.
+            super::copy_url("https://example.com/onboarding", window, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("https://example.com/onboarding".to_owned())
+            );
+        });
     }
 }

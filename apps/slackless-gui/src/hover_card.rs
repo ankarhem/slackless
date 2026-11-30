@@ -12,8 +12,10 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, Size as ButtonSize, h_flex, v_flex,
+};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, Bounds, Context, Div, Entity, FontWeight, Global, InteractiveElement as _,
@@ -50,6 +52,22 @@ pub(crate) struct Trigger {
     pub anchor: Bounds<Pixels>,
 }
 
+/// One link hover trigger under the pointer: the destination URL, where the card anchors
+/// (window coordinates), the reporting element's key, and the link handler used when opening.
+#[derive(Clone)]
+pub(crate) struct LinkTrigger {
+    pub key: SharedString,
+    pub url: SharedString,
+    pub anchor: Bounds<Pixels>,
+    pub handler: Option<crate::messages::LinkHandler>,
+}
+
+impl PartialEq for LinkTrigger {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.url == other.url && self.anchor == other.anchor
+    }
+}
+
 /// Window-wide routing of trigger hover reports into the root (installed by [`init`]); the
 /// reports carry no window state, so a missing root (tests, dialogs) makes them no-ops.
 struct Router {
@@ -73,6 +91,21 @@ pub(crate) fn entered(trigger: Trigger, cx: &mut App) {
 /// The pointer left the trigger registered under `key`.
 pub(crate) fn left(key: &SharedString, cx: &mut App) {
     update(cx, |app, cx| app.profile_hover_left(key, cx));
+}
+
+/// The pointer entered a URL link hover trigger in a message.
+pub(crate) fn link_entered(trigger: LinkTrigger, cx: &mut App) {
+    update(cx, |app, cx| app.link_hover_entered(trigger, cx));
+}
+
+/// The pointer left the link hover trigger registered under `key`.
+pub(crate) fn link_left(key: &SharedString, cx: &mut App) {
+    update(cx, |app, cx| app.link_hover_left(key, cx));
+}
+
+/// Immediately dismiss any open link hover card (e.g. on right-click or click).
+pub(crate) fn link_dismiss(cx: &mut App) {
+    update(cx, |app, cx| app.close_link_hover_card(cx));
 }
 
 fn update(cx: &mut App, route: impl FnOnce(&mut Root, &mut Context<Root>)) {
@@ -101,6 +134,16 @@ pub(crate) struct Lifecycle {
     pub grace: Option<Task<()>>,
 }
 
+/// The root's link-hover-card lifecycle state (dwell open, interactive grace close).
+#[derive(Default)]
+pub(crate) struct LinkLifecycle {
+    pub trigger: Option<LinkTrigger>,
+    pub inside: bool,
+    pub card: Option<LinkTrigger>,
+    pub dwell: Option<Task<()>>,
+    pub grace: Option<Task<()>>,
+}
+
 /// Where the card anchors for a trigger: above one in the lower half of the viewport (the
 /// card's bottom edge at the trigger), below one in the upper half, with Slack's small gap.
 pub(crate) fn anchor_for(
@@ -111,6 +154,23 @@ pub(crate) fn anchor_for(
     const GAP: f32 = 4.;
     let middle = trigger.origin.y + trigger.size.height / 2.;
     if middle > viewport.height / 2. {
+        (
+            Anchor::BottomLeft,
+            point(trigger.origin.x, trigger.origin.y - px(GAP)),
+        )
+    } else {
+        (
+            Anchor::TopLeft,
+            point(trigger.origin.x, trigger.bottom() + px(GAP)),
+        )
+    }
+}
+
+/// Where Slack's link hover card anchors: prefers directly above the hovered link (matching
+/// Slack desktop), flipping below only when too close to the top of the viewport.
+pub(crate) fn link_anchor_for(trigger: &Bounds<Pixels>) -> (Anchor, Point<Pixels>) {
+    const GAP: f32 = 6.;
+    if trigger.origin.y > px(130.) {
         (
             Anchor::BottomLeft,
             point(trigger.origin.x, trigger.origin.y - px(GAP)),
@@ -440,6 +500,108 @@ pub(crate) fn card(
         .children(action.map(|button| div().mt_3().child(button)))
 }
 
+/// Actions wired onto Slack's link hover card.
+pub(crate) struct LinkCardActions {
+    /// Open the link destination.
+    pub open: CardAction,
+    /// Copy the link destination URL to the clipboard.
+    pub copy: CardAction,
+    /// The pointer entered / left the open card.
+    pub hovered: CardHoverAction,
+    /// A press landed outside the card.
+    pub dismiss: CardAction,
+}
+
+/// Insert zero-width break opportunities after URL delimiters so long paths and query strings
+/// wrap cleanly inside the fixed-width hover card without clipping.
+fn wrappable_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len() + 16);
+    for ch in url.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '-' | '_' | '?' | '&' | '=' | '.') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+/// Slack's interactive link hover card: header with link icon, "Link" title, Open & Copy icon
+/// buttons, and the full destination URL wrapped cleanly beneath.
+pub(crate) fn link_card(url: &SharedString, actions: &LinkCardActions, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (popover, border, fg) = (theme.popover, theme.border, theme.foreground);
+    let (open, copy, hovered, dismiss) = (
+        actions.open.clone(),
+        actions.copy.clone(),
+        actions.hovered.clone(),
+        actions.dismiss.clone(),
+    );
+    let display_url = wrappable_url(url.as_ref());
+    v_flex()
+        .id("link-hover-card")
+        .block_mouse_except_scroll()
+        .w(px(360.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(border)
+        .bg(popover)
+        .shadow_lg()
+        .px_3p5()
+        .py_3()
+        .gap_2()
+        .on_hover(move |inside: &bool, window, cx| hovered(*inside, window, cx))
+        .on_mouse_down_out(move |_: &MouseDownEvent, window, cx| dismiss(window, cx))
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(IconName::Link).size(px(15.)).text_color(fg))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(fg)
+                                .child("Link"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("link-hover-open")
+                                .ghost()
+                                .with_size(ButtonSize::XSmall)
+                                .icon(IconName::ExternalLink)
+                                .tooltip("Open link")
+                                .on_click(move |_, window, cx| open(window, cx)),
+                        )
+                        .child(
+                            Button::new("link-hover-copy")
+                                .ghost()
+                                .with_size(ButtonSize::XSmall)
+                                .icon(IconName::Copy)
+                                .tooltip("Copy link")
+                                .on_click(move |_, window, cx| copy(window, cx)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(fg.opacity(0.85))
+                .child(display_url),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +756,23 @@ mod tests {
         let own = derive(&fixtures, &SelfState::default(), &fixtures.self_user);
         assert!(!own.is_external);
         assert!(own.external_team.is_none());
+    }
+
+    #[test]
+    fn link_card_anchors_above_unless_near_top_and_inserts_wrap_points() {
+        let mid = Bounds::new(point(px(120.), px(300.)), size(px(80.), px(20.)));
+        let (anchor, pos) = link_anchor_for(&mid);
+        assert_eq!(anchor, Anchor::BottomLeft);
+        assert_eq!(pos, point(px(120.), px(300. - 6.)));
+
+        let top = Bounds::new(point(px(120.), px(80.)), size(px(80.), px(20.)));
+        let (anchor, pos) = link_anchor_for(&top);
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert_eq!(pos, point(px(120.), px(80. + 20. + 6.)));
+
+        let url = "https://dev.azure.com/org/repo/pullrequest/2506";
+        let wrapped = wrappable_url(url);
+        assert!(wrapped.contains("/\u{200B}"));
+        assert_eq!(wrapped.replace('\u{200B}', ""), url);
     }
 }

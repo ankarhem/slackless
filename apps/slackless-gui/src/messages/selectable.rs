@@ -18,7 +18,7 @@ use gpui_kit::gpui::{
 
 use super::render::RunTheme;
 use super::{APP_ICON, APP_ICON_SLOT, LinkHandler, LinkTarget, route_link};
-use crate::hover_card::{self, Trigger};
+use crate::hover_card::{self, LinkTrigger, Trigger};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// One paragraph of message-body text that participates in the window text selection: a
@@ -335,15 +335,38 @@ impl SelectableParagraph {
             },
         );
         let down = {
-            let layout = layout.clone();
-            let mouse_down = mouse_down.clone();
+            let (layout, links, handler) =
+                (layout.clone(), self.links.clone(), self.handler.clone());
+            let (mouse_down, hovered_link, hover_key) =
+                (mouse_down.clone(), hovered_link.clone(), hover_key.clone());
             let hitbox = hitbox.clone();
-            move |event: &MouseDownEvent, phase, window: &mut Window, _: &mut App| {
-                if phase == DispatchPhase::Bubble
-                    && hitbox.is_hovered(window)
-                    && let Ok(ix) = layout.index_for_position(event.position)
-                {
-                    mouse_down.set(Some(ix));
+            move |event: &MouseDownEvent, phase, window: &mut Window, cx: &mut App| {
+                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                    return;
+                }
+                match event.button {
+                    MouseButton::Left => {
+                        hover_card::link_left(&hover_key, cx);
+                        if let Ok(ix) = layout.index_for_position(event.position) {
+                            mouse_down.set(Some(ix));
+                        }
+                    }
+                    MouseButton::Right => {
+                        hovered_link.set(None);
+                        hover_card::link_dismiss(cx);
+                        if let Ok(ix) = layout.index_for_position(event.position)
+                            && let Some((_, LinkTarget::Url(url))) =
+                                links.iter().find(|(range, _)| range.contains(&ix))
+                        {
+                            crate::actions::set_context_link(
+                                url.clone(),
+                                handler.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         };
@@ -353,7 +376,10 @@ impl SelectableParagraph {
                 (layout.clone(), self.links.clone(), self.handler.clone());
             let hitbox = hitbox.clone();
             move |event: &MouseUpEvent, phase, window: &mut Window, cx: &mut App| {
-                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || !hitbox.is_hovered(window)
+                {
                     return;
                 }
                 let Some(down) = mouse_down.take() else {
@@ -366,6 +392,7 @@ impl SelectableParagraph {
                     .iter()
                     .find(|(range, _)| range.contains(&down) && range.contains(&release))
                 {
+                    hover_card::link_dismiss(cx);
                     route_link(handler.as_ref(), target.clone(), window, cx);
                 }
             }
@@ -374,14 +401,15 @@ impl SelectableParagraph {
         // The wheel handler below takes its own copies: `r#move` moves the cells in.
         let wheel_hover = (hover_key.clone(), hovered_link.clone());
         let r#move = {
-            let (layout, links) = (layout.clone(), self.links.clone());
+            let (layout, links, handler) =
+                (layout.clone(), self.links.clone(), self.handler.clone());
             let (hitbox, hover_key) = (hitbox.clone(), hover_key.clone());
             move |event: &MouseMoveEvent, phase, window: &mut Window, cx: &mut App| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                // Off the paragraph counts as no link, so the cell (and a profile-link hover
-                // card trigger) clears when the pointer leaves the hitbox too.
+                // Off the paragraph counts as no link, so the cell (and any hover card trigger)
+                // clears when the pointer leaves the hitbox too.
                 let now = if hitbox.is_hovered(window) {
                     layout
                         .index_for_position(event.position)
@@ -394,9 +422,9 @@ impl SelectableParagraph {
                 if was == now {
                     return;
                 }
-                // Profile links (@mention pills) drive the member hover card: the anchor is
-                // the pill's first glyph in window coordinates, pill-wide and one line tall.
-                let trigger = |ix: usize| {
+                // Profile links (@mention pills) drive the member hover card; URL links drive
+                // Slack's link hover card (Link header, Open & Copy actions, wrapped URL).
+                let profile_trigger = |ix: usize| {
                     links.get(ix).and_then(|(range, target)| {
                         let LinkTarget::Profile(user) = target else {
                             return None;
@@ -408,7 +436,19 @@ impl SelectableParagraph {
                         ))
                     })
                 };
-                if let Some((user, anchor)) = now.and_then(trigger) {
+                let url_trigger = |ix: usize| {
+                    links.get(ix).and_then(|(range, target)| {
+                        let LinkTarget::Url(url) = target else {
+                            return None;
+                        };
+                        let origin = layout.position_for_index(range.start)?;
+                        Some((
+                            url.clone(),
+                            Bounds::new(origin, size(px(40.), layout.line_height())),
+                        ))
+                    })
+                };
+                if let Some((user, anchor)) = now.and_then(profile_trigger) {
                     hover_card::entered(
                         Trigger {
                             key: hover_key.clone(),
@@ -417,8 +457,21 @@ impl SelectableParagraph {
                         },
                         cx,
                     );
-                } else if was.and_then(trigger).is_some() {
+                } else if was.and_then(profile_trigger).is_some() {
                     hover_card::left(&hover_key, cx);
+                }
+                if let Some((url, anchor)) = now.and_then(url_trigger) {
+                    hover_card::link_entered(
+                        LinkTrigger {
+                            key: hover_key.clone(),
+                            url,
+                            anchor,
+                            handler: handler.clone(),
+                        },
+                        cx,
+                    );
+                } else if was.and_then(url_trigger).is_some() {
+                    hover_card::link_left(&hover_key, cx);
                 }
                 window.refresh();
             }
@@ -431,6 +484,7 @@ impl SelectableParagraph {
             move |_: &ScrollEvent, phase, _window: &mut Window, cx: &mut App| {
                 if phase == DispatchPhase::Bubble && hovered_link.replace(None).is_some() {
                     hover_card::left(&hover_key, cx);
+                    hover_card::link_left(&hover_key, cx);
                 }
             }
         };

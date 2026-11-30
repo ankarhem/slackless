@@ -708,11 +708,76 @@ fn composer_formatting_shortcuts_link_prompt_and_undo_redo(cx: &mut TestAppConte
             let ev = key_event("u", true, false, cx);
             c.on_key(&ev, window, cx);
             assert!(c.link_open);
+            assert_eq!(
+                c.link_text_input.read(cx).value(),
+                "docs",
+                "opening link prompt with selection must pre-fill Text field"
+            );
             c.link_input
                 .update(cx, |st, cx| st.set_value("ignored.dev", window, cx));
             c.on_escape(&Escape, window, cx);
             assert!(!c.link_open);
             assert_eq!(c.editor.doc().text(), "read docs");
+
+            // Editing Text field replaces the selected label with custom text
+            c.editor.select(5..9);
+            let ev = key_event("u", true, false, cx);
+            c.on_key(&ev, window, cx);
+            c.link_text_input
+                .update(cx, |st, cx| st.set_value("the guide", window, cx));
+            c.link_input
+                .update(cx, |st, cx| st.set_value("example.com/guide", window, cx));
+            c.on_enter(
+                &Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                window,
+                cx,
+            );
+            assert!(!c.link_open);
+            assert_eq!(
+                c.editor.doc().text(),
+                "read [the guide](https://example.com/guide)"
+            );
+
+            // Opening link prompt with empty selection allows inserting [text](url) at caret
+            c.editor.replace_all("see ");
+            c.editor.select(4..4);
+            let ev = key_event("u", true, false, cx);
+            c.on_key(&ev, window, cx);
+            assert!(c.link_open);
+            assert_eq!(c.link_text_input.read(cx).value(), "");
+            c.link_text_input
+                .update(cx, |st, cx| st.set_value("onboarding doc", window, cx));
+            // Enter in Text field while Link is still empty moves focus to Link instead of closing
+            c.on_enter(
+                &Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                window,
+                cx,
+            );
+            assert!(
+                c.link_open,
+                "Enter in Text field with empty Link should keep prompt open and focus Link"
+            );
+            c.link_input
+                .update(cx, |st, cx| st.set_value("docs.example.com", window, cx));
+            c.on_enter(
+                &Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                window,
+                cx,
+            );
+            assert!(!c.link_open);
+            assert_eq!(
+                c.editor.doc().text(),
+                "see [onboarding doc](https://docs.example.com)"
+            );
         });
     });
 

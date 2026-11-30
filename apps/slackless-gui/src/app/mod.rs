@@ -763,6 +763,8 @@ pub struct App {
     /// trigger under the pointer, the open card and the pending dwell / grace timers
     /// (trigger reports arrive through `hover_card`'s router; a dropped timer cancels).
     profile_hover: hover_card::Lifecycle,
+    /// Slack's interactive link hover card (hover on a URL link or app chip in a message).
+    link_hover: hover_card::LinkLifecycle,
     /// The focused message's reminder menu (Slack's M key): the open menu, its anchor
     /// point and its dismiss subscription; `None` keeps it closed.
     remind_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,

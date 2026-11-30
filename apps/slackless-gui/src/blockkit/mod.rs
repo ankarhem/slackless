@@ -492,15 +492,45 @@ fn routed_link(
     weight: FontWeight,
     cx: &App,
 ) -> gpui_kit::gpui::Stateful<Div> {
-    let target = LinkTarget::Url(url.into());
+    let id = SharedString::from(id);
+    let url = SharedString::from(url);
+    let target = LinkTarget::Url(url.clone());
+    let hover_key = id.clone();
+    let hover_url = url.clone();
+    let hover_links = kcx.links.clone();
+    let ctx_links = kcx.links.clone();
     let links = kcx.links.clone();
     div()
-        .id(SharedString::from(id))
+        .id(id)
         .font_weight(weight)
         .text_color(cx.theme().link)
         .cursor_pointer()
         .hover(|el| el.underline())
+        .on_hover(move |inside: &bool, window, cx| {
+            if *inside {
+                let at = window.mouse_position();
+                crate::hover_card::link_entered(
+                    crate::hover_card::LinkTrigger {
+                        key: hover_key.clone(),
+                        url: hover_url.clone(),
+                        anchor: gpui_kit::gpui::Bounds::new(
+                            gpui_kit::gpui::point(at.x - px(12.), at.y - px(10.)),
+                            gpui_kit::gpui::size(px(40.), px(22.)),
+                        ),
+                        handler: hover_links.clone(),
+                    },
+                    cx,
+                );
+            } else {
+                crate::hover_card::link_left(&hover_key, cx);
+            }
+        })
+        .on_mouse_down(gpui_kit::gpui::MouseButton::Right, move |_, window, cx| {
+            crate::hover_card::link_dismiss(cx);
+            crate::actions::set_context_link(url.clone(), ctx_links.clone(), window, cx);
+        })
         .on_click(move |_, window, cx| {
+            crate::hover_card::link_dismiss(cx);
             messages::route_link(links.as_ref(), target.clone(), window, cx)
         })
         .child(label)

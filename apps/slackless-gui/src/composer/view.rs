@@ -273,9 +273,16 @@ impl Composer {
         )
     }
 
-    /// The link prompt floating above the frame: a URL field for the selected text.
+    /// The link prompt floating above the frame: Text and Link fields with Cancel / Save actions.
     fn link_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
+        let (fg, muted, primary, primary_fg) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.primary,
+            theme.primary_foreground,
+        );
+        let has_url = !self.link_input.read(cx).value().trim().is_empty();
         v_flex()
             .id("composer-link")
             .occlude()
@@ -283,21 +290,91 @@ impl Composer {
             .left(px(16.))
             .right(px(16.))
             .bottom(relative(1.))
-            .p_2()
-            .gap_1()
+            .p_3()
+            .gap_2()
             .rounded_lg()
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
             .shadow_lg()
             .text_sm()
-            .child(Input::new(&self.link_input))
             .child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("enter to link \u{b7} esc to cancel"),
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child("Text"),
+                    )
+                    .child(Input::new(&self.link_text_input)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child("Link"),
+                    )
+                    .child(Input::new(&self.link_input)),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("tab to switch \u{b7} enter to save \u{b7} esc to cancel"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("composer-link-cancel")
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .hover(|el| el.bg(theme.secondary_hover).text_color(fg))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_link(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-link-save")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(has_url, |el| {
+                                        el.cursor_pointer()
+                                            .bg(primary)
+                                            .text_color(primary_fg)
+                                            .hover(|el| el.bg(theme.primary_hover))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_link(window, cx);
+                                            }))
+                                    })
+                                    .when(!has_url, |el| el.bg(theme.secondary).text_color(muted))
+                                    .child("Save"),
+                            ),
+                    ),
             )
     }
 }

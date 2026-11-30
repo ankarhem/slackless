@@ -591,6 +591,7 @@ impl App {
         trigger: hover_card::Trigger,
         cx: &mut Context<Self>,
     ) {
+        self.close_link_hover_card(cx);
         let unchanged = self.profile_hover.trigger.as_ref() == Some(&trigger);
         let same_open_card = self
             .profile_hover
@@ -702,7 +703,129 @@ impl App {
         self.profile_hover.inside = false;
         self.profile_hover.grace = None;
         self.profile_hover.dwell = None;
-        if closed {
+        let closed_link = self.close_link_hover_card_inner();
+        if closed || closed_link {
+            cx.notify();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Slack's interactive link hover card (`hover_card.rs`): dwell open, grace close.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn link_hover_entered(
+        &mut self,
+        trigger: hover_card::LinkTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        // Close any open profile hover card so two hover cards never overlap.
+        if self.profile_hover.card.take().is_some() {
+            self.profile_hover.inside = false;
+            self.profile_hover.grace = None;
+            self.profile_hover.dwell = None;
+            cx.notify();
+        }
+        let unchanged = self.link_hover.trigger.as_ref() == Some(&trigger);
+        let same_open_card = self
+            .link_hover
+            .card
+            .as_ref()
+            .is_some_and(|card| card.key == trigger.key && card.url == trigger.url);
+        self.link_hover.grace = None;
+        self.link_hover.trigger = Some(trigger.clone());
+        if unchanged || same_open_card {
+            return;
+        }
+        let (key, url) = (trigger.key.clone(), trigger.url.clone());
+        self.link_hover.dwell = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(hover_card::DWELL_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| app.link_hover_dwell_elapsed(&key, &url, cx));
+        }));
+    }
+
+    pub(crate) fn link_hover_left(&mut self, key: &SharedString, cx: &mut Context<Self>) {
+        if !self
+            .link_hover
+            .trigger
+            .as_ref()
+            .is_some_and(|trigger| trigger.key == *key)
+        {
+            return;
+        }
+        self.link_hover.trigger = None;
+        self.link_hover.dwell = None;
+        self.link_hover_card_maybe_close(cx);
+    }
+
+    pub(in crate::app) fn link_hover_dwell_elapsed(
+        &mut self,
+        key: &SharedString,
+        url: &SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = self
+            .link_hover
+            .trigger
+            .clone()
+            .filter(|trigger| trigger.key == *key && trigger.url == *url)
+        else {
+            return;
+        };
+        self.link_hover.card = Some(trigger);
+        self.link_hover.grace = None;
+        cx.notify();
+    }
+
+    pub(in crate::app) fn link_hover_grace_elapsed(&mut self, cx: &mut Context<Self>) {
+        if self.link_hover.trigger.is_some() || self.link_hover.inside {
+            return;
+        }
+        self.link_hover.grace = None;
+        if self.link_hover.card.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn link_hover_card_hovered(&mut self, inside: bool, cx: &mut Context<Self>) {
+        if self.link_hover.inside == inside {
+            return;
+        }
+        self.link_hover.inside = inside;
+        if inside {
+            self.link_hover.grace = None;
+        } else {
+            self.link_hover_card_maybe_close(cx);
+        }
+    }
+
+    pub(in crate::app) fn link_hover_card_maybe_close(&mut self, cx: &mut Context<Self>) {
+        if self.link_hover.card.is_none()
+            || self.link_hover.trigger.is_some()
+            || self.link_hover.inside
+            || self.link_hover.grace.is_some()
+        {
+            return;
+        }
+        self.link_hover.grace = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(hover_card::GRACE_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| app.link_hover_grace_elapsed(cx));
+        }));
+    }
+
+    fn close_link_hover_card_inner(&mut self) -> bool {
+        let closed = self.link_hover.card.take().is_some();
+        self.link_hover.inside = false;
+        self.link_hover.grace = None;
+        self.link_hover.dwell = None;
+        closed
+    }
+
+    pub(crate) fn close_link_hover_card(&mut self, cx: &mut Context<Self>) {
+        if self.close_link_hover_card_inner() {
             cx.notify();
         }
     }

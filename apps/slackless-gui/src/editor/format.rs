@@ -281,15 +281,33 @@ impl Editor {
     /// selection (or updating the URL if already on a link). With nothing selected, inserts
     /// `url`.
     pub fn set_link(&mut self, url: &str) {
+        self.set_link_with_text(url, None);
+    }
+
+    /// Link the selection (or insert at the caret) with `url` and optional explicit display
+    /// `text`. When `text` is `Some` and non-empty, inserts or replaces with `[text](url)` (or
+    /// wraps the selection in place when `text` matches the selected slice so inline atoms stay
+    /// intact). When `text` is `None` or blank, behaves like [`Editor::set_link`].
+    pub fn set_link_with_text(&mut self, url: &str, text: Option<&str>) {
         let range = self.now.selection.clone();
         let parsed = self.now.doc.parse();
+        let explicit_label = text.map(str::trim).filter(|label| !label.is_empty());
+
         if let Some(existing) = parsed.link_at(&range) {
-            let close_r = existing.close.clone();
-            let replacement = format!("]({url})");
-            let end = close_r.start + replacement.len();
             self.history.checkpoint(&self.now);
-            self.replace(close_r, &replacement);
-            self.now.selection = end..end;
+            if let Some(label) = explicit_label {
+                let outer = existing.outer.clone();
+                let replacement = format!("[{label}]({url})");
+                let end = outer.start + replacement.len();
+                self.replace(outer, &replacement);
+                self.now.selection = end..end;
+            } else {
+                let close_r = existing.close.clone();
+                let replacement = format!("]({url})");
+                let end = close_r.start + replacement.len();
+                self.replace(close_r, &replacement);
+                self.now.selection = end..end;
+            }
             return;
         }
         let line = parsed.line_at(range.start);
@@ -298,13 +316,38 @@ impl Editor {
         }
         if range.is_empty() {
             self.history.checkpoint(&self.now);
-            self.replace(range, url);
+            if let Some(label) = explicit_label {
+                let inserted = format!("[{label}]({url})");
+                let end = range.start + inserted.len();
+                self.replace(range, &inserted);
+                self.now.selection = end..end;
+            } else {
+                self.replace(range, url);
+            }
             return;
         }
-        // Clamp to a single line's non-empty content and wrap via two edge insertions so any
-        // @mention or :emoji: atoms inside `range` stay intact.
+        // Clamp to a single line's non-empty content.
         let start = range.start.max(line.content.start);
         let end = range.end.min(line.content.end);
+        if let Some(label) = explicit_label {
+            if start < end && self.now.doc.text()[start..end] == *label {
+                // Label unchanged from the selected slice: wrap via two edge insertions so any
+                // @mention or :emoji: atoms inside `range` stay intact.
+                let suffix = format!("]({url})");
+                self.history.checkpoint(&self.now);
+                self.replace(end..end, &suffix);
+                self.replace(start..start, "[");
+                let after = end + 1 + suffix.len();
+                self.now.selection = after..after;
+            } else {
+                let replacement = format!("[{label}]({url})");
+                let after = start + replacement.len();
+                self.history.checkpoint(&self.now);
+                self.replace(start..end, &replacement);
+                self.now.selection = after..after;
+            }
+            return;
+        }
         if start >= end || self.now.doc.text()[start..end].trim().is_empty() {
             return;
         }

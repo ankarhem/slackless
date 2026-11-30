@@ -559,7 +559,8 @@ pub struct Composer {
     external_file_notice: Option<SharedString>,
     /// Where Esc closed the menu: it stays closed while the same trigger is being typed.
     dismissed: Option<usize>,
-    /// The URL field of the link prompt, shown while `link_open`.
+    /// The Text and URL fields of the link prompt, shown while `link_open`.
+    link_text_input: Entity<InputState>,
     link_input: Entity<InputState>,
     link_open: bool,
     /// The theme colors the draft's formatting was last drawn with.
@@ -678,8 +679,9 @@ impl Composer {
                     .placeholder(placeholder)
                     .auto_grow(1, 10)
             });
+            let link_text_input = cx.new(|cx| InputState::new(window, cx).placeholder("Text"));
             let link_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Paste or type a link"));
+                cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
             let subscriptions = vec![
                 cx.subscribe_in(
                     &input,
@@ -690,6 +692,9 @@ impl Composer {
                 ),
                 cx.observe(&input, |this: &mut Composer, input, cx| {
                     this.on_moved(&input, cx);
+                }),
+                cx.observe(&link_input, |_, _, cx| {
+                    cx.notify();
                 }),
             ];
             Composer {
@@ -702,6 +707,7 @@ impl Composer {
                 broadcast_hint: None,
                 external_file_notice: None,
                 dismissed: None,
+                link_text_input,
                 link_input,
                 link_open: false,
                 palette: None,

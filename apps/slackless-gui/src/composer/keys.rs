@@ -8,7 +8,9 @@
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, MoveDown, MoveUp, Redo, SelectAll, Undo,
 };
-use gpui_kit::gpui::{ClipboardEntry, ClipboardItem, Context, KeyDownEvent, Window};
+use gpui_kit::gpui::{
+    ClipboardEntry, ClipboardItem, Context, Focusable as _, KeyDownEvent, Window,
+};
 
 use super::tokens;
 use super::{Composer, ComposerEvent};
@@ -76,22 +78,64 @@ impl Composer {
     fn open_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link_open = true;
         self.menu = None;
+        let sel = self.editor.selection();
+        let selected_text = if !sel.is_empty() {
+            let parsed = self.editor.doc().parse();
+            let line = parsed.line_at(sel.start);
+            let start = sel.start.max(line.content.start);
+            let end = sel.end.min(line.content.end);
+            (start < end)
+                .then(|| self.editor.doc().text()[start..end].to_owned())
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let has_selected = selected_text.is_some();
+        let prefill = selected_text.unwrap_or_default();
+        self.link_text_input
+            .update(cx, |state, cx| state.set_value(prefill, window, cx));
         self.link_input
-            .update(cx, |state, cx| state.focus(window, cx));
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if has_selected {
+            self.link_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.link_text_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
     }
 
-    fn close_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link_open = false;
+        self.link_text_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.link_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.focus_input(window, cx);
         cx.notify();
     }
 
-    /// Link the selection to the URL in the prompt; a bare domain gets `https://`.
-    fn apply_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_link_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_text_input.focus_handle(cx).is_focused(window) {
+            self.link_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.link_text_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    /// Link the selection (or insert at the caret) with the optional Text and URL in the prompt;
+    /// a bare domain gets `https://`.
+    pub(super) fn apply_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.link_input.read(cx).value().trim().to_owned();
+        let label = self.link_text_input.read(cx).value().trim().to_owned();
+        if typed.is_empty() && self.link_text_input.focus_handle(cx).is_focused(window) {
+            self.link_input
+                .update(cx, |state, cx| state.focus(window, cx));
+            return;
+        }
         self.close_link(window, cx);
         if typed.is_empty() {
             return;
@@ -102,7 +146,8 @@ impl Composer {
             format!("https://{typed}")
         };
         self.was_focused = true;
-        self.editor.set_link(&url);
+        self.editor
+            .set_link_with_text(&url, (!label.is_empty()).then_some(label.as_str()));
         self.push(window, cx);
         self.changed(cx);
     }
@@ -210,7 +255,10 @@ impl Composer {
     }
 
     pub(super) fn on_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.menu.as_ref().map(|menu| menu.selected) {
+        if self.link_open {
+            self.toggle_link_focus(window, cx);
+            cx.stop_propagation();
+        } else if let Some(ix) = self.menu.as_ref().map(|menu| menu.selected) {
             self.pick(ix, window, cx);
             cx.stop_propagation();
         }
@@ -294,7 +342,14 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
-        if self.link_open || !modifiers.secondary(cx) {
+        if self.link_open {
+            if event.keystroke.key == "tab" {
+                self.toggle_link_focus(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if !modifiers.secondary(cx) {
             return;
         }
         if !self.edit_mode

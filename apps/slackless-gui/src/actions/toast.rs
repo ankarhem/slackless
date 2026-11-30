@@ -6,11 +6,12 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, ClipboardItem, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyView, App, ClipboardItem, Div, FontWeight, InteractiveElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{ChannelId, Message, Ts};
 
@@ -83,6 +84,32 @@ pub fn notify(title: &str, message: impl Into<SharedString>, window: &mut Window
     );
 }
 
+/// Copy an arbitrary hyperlink URL to the clipboard with a confirmation toast.
+pub fn copy_url(url: &str, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+    notify("Link copied", url.to_owned(), window, cx);
+}
+
+/// Build a compact hover tooltip showing the destination URL of a link in a message.
+pub fn link_url_tooltip(url: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    Tooltip::element(move |_, cx| {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .max_w(px(480.))
+            .text_xs()
+            .child(
+                Icon::new(IconName::Link2)
+                    .flex_none()
+                    .size(px(12.))
+                    .text_color(muted),
+            )
+            .child(div().min_w_0().truncate().child(url.clone()))
+    })
+    .build(window, cx)
+}
+
 /// Copy the message's permalink (Slack's `archives/{channel}/p{ts}` shape) with a toast.
 pub fn copy_link(
     fixtures: &Fixtures,
@@ -92,8 +119,7 @@ pub fn copy_link(
     cx: &mut App,
 ) {
     let link = permalink(fixtures, channel, ts);
-    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-    notify("Link copied", link, window, cx);
+    copy_url(&link, window, cx);
 }
 
 /// Copy `message`'s plain text to the clipboard with a consistent confirmation toast.

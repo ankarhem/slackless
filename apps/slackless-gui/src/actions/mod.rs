@@ -31,12 +31,12 @@ pub use self::hover::{HoverOverlay, hover_toolbar};
 pub use self::menu::{
     FocusDeleteMessage, FocusEditMessage, FocusForwardMessage, FocusMarkMessageUnread, FocusReact,
     FocusRemindMe, FocusReplyInThread, FocusSaveMessage, FocusTogglePin, MenuOrigin, actions_menu,
-    bind_menu_keys,
+    bind_menu_keys, set_context_link,
 };
 pub use self::reactions::{REACTIONS_BOTTOM, add_reaction, reaction_chips, toggle_reaction};
 pub use self::toast::{
-    confirm_delete, copy_link, copy_message_text, ephemeral_banner, notify, notify_pin_toggled,
-    notify_saved_toggled, permalink, saved_banner,
+    confirm_delete, copy_link, copy_message_text, copy_url, ephemeral_banner, link_url_tooltip,
+    notify, notify_pin_toggled, notify_saved_toggled, permalink, saved_banner,
 };
 
 /// What the user asked to do with a message.

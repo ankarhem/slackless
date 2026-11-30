@@ -1095,6 +1095,7 @@ impl App {
         self.picker = None;
         self.remind_menu = None;
         self.profile_hover = hover_card::Lifecycle::default();
+        self.link_hover = hover_card::LinkLifecycle::default();
         self.sync_connect_orgs(cx);
         self.load_join_people(cx);
         self.page = MainPage::Channel;

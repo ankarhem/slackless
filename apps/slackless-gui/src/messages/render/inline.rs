@@ -256,11 +256,23 @@ pub(in crate::messages) fn text_element(
             .into_any_element();
     }
     let (ranges, targets): (Vec<_>, Vec<_>) = piece.links.iter().cloned().unzip();
+    let tooltip_links = piece.links.clone();
     let styled = StyledText::new(piece.text.clone()).with_runs(runs);
     let routed = routed.clone();
     InteractiveText::new(id, styled)
         .on_click(ranges, move |ix, window, cx| {
             route_link(routed.as_ref(), targets[ix].clone(), window, cx)
+        })
+        .tooltip(move |ix, window, cx| {
+            tooltip_links
+                .iter()
+                .find(|(range, _)| range.contains(&ix))
+                .and_then(|(_, target)| match target {
+                    LinkTarget::Url(url) => {
+                        Some(crate::actions::link_url_tooltip(url.clone(), window, cx))
+                    }
+                    _ => None,
+                })
         })
         .into_any_element()
 }
@@ -323,13 +335,22 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                 icon,
                 icon_size,
             } => {
-                let id = format!("chip-{}-{}-{n}", theme.key, theme.paragraphs.get());
+                let id = SharedString::from(format!(
+                    "chip-{}-{}-{n}",
+                    theme.key,
+                    theme.paragraphs.get()
+                ));
                 let target = LinkTarget::Url(url.clone());
+                let hover_key = id.clone();
+                let hover_url = url.clone();
+                let hover_routed = routed.clone();
+                let ctx_url = url.clone();
+                let ctx_routed = routed.clone();
                 let routed = routed.clone();
                 row = row.child(
                     // Slack's pill is 1.3em tall, inside the line.
                     h_flex()
-                        .id(SharedString::from(id))
+                        .id(id)
                         .min_w_0()
                         .items_center()
                         .line_height(relative(1.3))
@@ -339,7 +360,36 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                         .bg(theme.link_wash)
                         .text_color(theme.link)
                         .cursor_pointer()
+                        .on_hover(move |inside: &bool, window, cx| {
+                            if *inside {
+                                let at = window.mouse_position();
+                                crate::hover_card::link_entered(
+                                    crate::hover_card::LinkTrigger {
+                                        key: hover_key.clone(),
+                                        url: hover_url.clone(),
+                                        anchor: gpui_kit::gpui::Bounds::new(
+                                            gpui_kit::gpui::point(at.x - px(12.), at.y - px(10.)),
+                                            gpui_kit::gpui::size(px(40.), px(22.)),
+                                        ),
+                                        handler: hover_routed.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                crate::hover_card::link_left(&hover_key, cx);
+                            }
+                        })
+                        .on_mouse_down(gpui_kit::gpui::MouseButton::Right, move |_, window, cx| {
+                            crate::hover_card::link_dismiss(cx);
+                            crate::actions::set_context_link(
+                                ctx_url.clone(),
+                                ctx_routed.clone(),
+                                window,
+                                cx,
+                            );
+                        })
                         .on_click(move |_, window, cx| {
+                            crate::hover_card::link_dismiss(cx);
                             route_link(routed.as_ref(), target.clone(), window, cx)
                         })
                         .child(
