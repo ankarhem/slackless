@@ -19,10 +19,61 @@ bool slackless_macos_supports_hw_h264_decode(void) {
 }
 
 bool slackless_macos_supports_hw_av1_decode(void) {
-    if (@available(macOS 14.0, *)) {
-        return VTIsHardwareDecodeSupported(SLACKLESS_CODEC_AV1);
-    }
-    return false;
+    static bool supported = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            if (@available(macOS 14.0, *)) {
+                if (!VTIsHardwareDecodeSupported(SLACKLESS_CODEC_AV1)) {
+                    return;
+                }
+                // Verify a hardware AV1 decompression session can actually be instantiated:
+                // virtualized macOS 15+ guests (e.g. Apple Virtualization.framework CI VMs on
+                // M3/M4 hosts) can report `VTIsHardwareDecodeSupported == true` even though
+                // hardware AV1 decode is not exposed to the guest.
+                static const uint8_t probe_av1c[19] = {
+                    0x81, 0x00, 0x0c, 0x00, // av1C header: Profile 0, 8-bit, 4:2:0
+                    0x0a, 0x0d, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff,
+                    0x9f, 0xff, 0x02, 0x04, 0x04, 0x0d, 0x08, // 64x64 OBU_SEQUENCE_HEADER
+                };
+                NSData *av1c = [NSData dataWithBytes:probe_av1c length:sizeof(probe_av1c)];
+                NSDictionary *ext = @{
+                    (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms : @{
+                        @"av1C" : av1c,
+                    },
+                };
+                CMVideoFormatDescriptionRef fmt = NULL;
+                OSStatus st = CMVideoFormatDescriptionCreate(
+                    kCFAllocatorDefault,
+                    SLACKLESS_CODEC_AV1,
+                    64,
+                    64,
+                    (__bridge CFDictionaryRef)ext,
+                    &fmt);
+                if (st != noErr || !fmt) {
+                    return;
+                }
+                NSDictionary *decSpec = @{
+                    (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES,
+                };
+                VTDecompressionSessionRef session = NULL;
+                st = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault,
+                    fmt,
+                    (__bridge CFDictionaryRef)decSpec,
+                    (__bridge CFDictionaryRef)slackless_vt_surface_output_attrs(),
+                    NULL,
+                    &session);
+                if (st == noErr && session) {
+                    supported = true;
+                    VTDecompressionSessionInvalidate(session);
+                    CFRelease(session);
+                }
+                CFRelease(fmt);
+            }
+        }
+    });
+    return supported;
 }
 
 // ---------------------------------------------------------------------------

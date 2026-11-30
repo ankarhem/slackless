@@ -97,13 +97,22 @@ mod tests {
         // Same temporal unit as produced by `Av1Frames::push` (RTP AV1 strips Temporal Delimiter).
         let av1_without_td = &AV1_WITH_TD[2..];
 
-        // First verify rav1d decodes it cleanly as a reference.
+        // First verify rav1d and the platform AV1 decoder both decode the RTP unit cleanly
+        // (covers bare-metal M3/M4 HW AV1, M1/M2 SW rav1d, and virtualized CI guests).
         let mut sw = crate::av1::Av1Decoder::new().expect("rav1d init");
         let sw_frame = sw
             .decode(av1_without_td)
             .expect("rav1d decode")
             .expect("rav1d must yield 64x64 frame");
         assert_eq!((sw_frame.width, sw_frame.height), (64, 64));
+
+        let mut platform_dec = crate::backend::platform_backend()
+            .create_av1_decoder()
+            .expect("platform AV1 decoder init");
+        let plat_frame = platform_dec
+            .decode_unit(av1_without_td)
+            .expect("platform AV1 decoder must decode keyframe on first unit");
+        assert_eq!((plat_frame.width, plat_frame.height), (64, 64));
 
         if !supports_hw_av1_decode() {
             return;
