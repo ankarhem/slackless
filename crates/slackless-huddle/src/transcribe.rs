@@ -10,11 +10,12 @@
 //!   fallback) running OpenAI Whisper Large v3 Turbo `q5_0` (~574 MB opt-in download; EN + SV
 //!   code-switching with `-l auto`; server stays hot during active huddles and exits on hangup).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity};
 
-use crate::audio::RateConverter;
+use crate::audio::{FRAME_20MS, RateConverter, SAMPLE_RATE, compute_rms_mono};
 use crate::{HuddleDataEvent, HuddleUpdate, onnx_runtime};
 
 /// Multilingual Whisper prompt priming both English and Swedish (plus common tech/code-switching).
@@ -520,19 +521,34 @@ pub fn normalize_lang_tag(raw: Option<&str>) -> Option<String> {
 }
 
 /// Pure-Rust energy-based VAD utterance segmenter converting 48 kHz mono `f32` PCM into
-/// 16 kHz mono `i16` utterance buffers suitable for per-utterance multilingual inference.
+/// anti-aliased 16 kHz mono `f32` utterance buffers suitable for per-utterance multilingual
+/// inference (Parakeet v3 & Whisper Turbo).
+///
+/// Uses the same band-limited overlap-add FFT [`RateConverter`] as offline clip decoding, a
+/// 300 ms pre-roll ring buffer to preserve word-initial consonants, dual-threshold hysteresis to
+/// keep quiet syllables intact, and an adaptive trailing silence window so natural mid-sentence
+/// pauses don't fragment utterances into short low-context chunks.
 pub struct VadSegmenter {
-    buf_16k: Vec<i16>,
+    resampler: Option<RateConverter>,
+    scratch_16k: Vec<f32>,
+    pre_roll: VecDeque<f32>,
+    buf_16k: Vec<f32>,
     in_speech: bool,
     speech_samples: usize,
     silence_samples: usize,
 }
 
 const TARGET_RATE: usize = 16_000;
-const MIN_SPEECH_SAMPLES: usize = TARGET_RATE * 400 / 1000; // 400 ms
-const TRAILING_SILENCE_SAMPLES: usize = TARGET_RATE * 650 / 1000; // 650 ms
-const MAX_UTTERANCE_SAMPLES: usize = TARGET_RATE * 15; // 15 s cap
-const SPEECH_RMS_THRESHOLD: f32 = 0.015;
+const PRE_ROLL_SAMPLES: usize = TARGET_RATE * 300 / 1000; // 300 ms lead-in ring buffer
+const MIN_SPEECH_SAMPLES: usize = TARGET_RATE * 400 / 1000; // 400 ms minimum voiced speech
+const TRAILING_SILENCE_SHORT_SAMPLES: usize = TARGET_RATE; // 1000 ms pause window for short/mid turns
+const TRAILING_SILENCE_LONG_SAMPLES: usize = TARGET_RATE * 650 / 1000; // 650 ms pause window once >= 8s
+const LONG_UTTERANCE_THRESHOLD_SAMPLES: usize = TARGET_RATE * 8; // 8 s before tightening silence window
+const TRAILING_SILENCE_PAD_SAMPLES: usize = TARGET_RATE * 300 / 1000; // keep 300 ms trailing pad
+const MAX_UTTERANCE_SAMPLES: usize = TARGET_RATE * 15; // 15 s hard cap
+const SPEECH_START_RMS: f32 = 0.015; // onset threshold (~-36 dBFS)
+const SPEECH_HOLD_RMS: f32 = 0.008; // hysteresis hold threshold (~-42 dBFS)
+const SPEAKER_HANDOFF_DEBOUNCE_SAMPLES: usize = SAMPLE_RATE as usize * 300 / 1000; // 300 ms
 
 impl Default for VadSegmenter {
     fn default() -> Self {
@@ -542,7 +558,11 @@ impl Default for VadSegmenter {
 
 impl VadSegmenter {
     pub fn new() -> Self {
+        let resampler = RateConverter::new(SAMPLE_RATE, TARGET_RATE as u32, FRAME_20MS).ok();
         Self {
+            resampler,
+            scratch_16k: Vec::with_capacity(TARGET_RATE / 25),
+            pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES),
             buf_16k: Vec::with_capacity(TARGET_RATE * 4),
             in_speech: false,
             speech_samples: 0,
@@ -550,40 +570,92 @@ impl VadSegmenter {
         }
     }
 
-    /// Feed a 48 kHz mono `f32` frame; returns `Some(pcm_16k)` when a complete utterance ends.
-    pub fn push_48k(&mut self, pcm_48k: &[f32]) -> Option<Vec<i16>> {
+    fn resample_48k_to_16k(&mut self, pcm_48k: &[f32]) {
+        self.scratch_16k.clear();
+        if let Some(resampler) = self.resampler.as_mut() {
+            resampler.process(pcm_48k, &mut self.scratch_16k);
+        } else {
+            for chunk in pcm_48k.as_chunks::<3>().0 {
+                self.scratch_16k
+                    .push((chunk[0] + chunk[1] + chunk[2]) * (1.0 / 3.0));
+            }
+        }
+        for s in &mut self.scratch_16k {
+            *s = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    fn push_pre_roll(&mut self, samples: &[f32]) {
+        if samples.len() >= PRE_ROLL_SAMPLES {
+            self.pre_roll.clear();
+            self.pre_roll
+                .extend(&samples[samples.len() - PRE_ROLL_SAMPLES..]);
+            return;
+        }
+        let excess = (self.pre_roll.len() + samples.len()).saturating_sub(PRE_ROLL_SAMPLES);
+        if excess > 0 {
+            let drop_n = excess.min(self.pre_roll.len());
+            self.pre_roll.drain(..drop_n);
+        }
+        self.pre_roll.extend(samples.iter().copied());
+    }
+
+    /// Feed a 48 kHz mono `f32` frame; returns `Some(samples_16k)` when a complete utterance ends.
+    pub fn push_48k(&mut self, pcm_48k: &[f32]) -> Option<Vec<f32>> {
         if pcm_48k.is_empty() {
             return None;
         }
-        let rms = (pcm_48k.iter().map(|&s| s * s).sum::<f32>() / pcm_48k.len() as f32).sqrt();
-        let voiced = rms >= SPEECH_RMS_THRESHOLD;
-
-        if !self.in_speech && !voiced {
+        self.resample_48k_to_16k(pcm_48k);
+        if self.scratch_16k.is_empty() {
             return None;
         }
 
-        // 3:1 box-filter decimation (48 kHz -> 16 kHz) to reduce aliasing before i16 quantization.
-        let mut added = 0usize;
-        for chunk in pcm_48k.as_chunks::<3>().0 {
-            let avg = (chunk[0] + chunk[1] + chunk[2]) * (1.0 / 3.0);
-            let sample = (avg.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            self.buf_16k.push(sample);
-            added += 1;
+        let rms = compute_rms_mono(&self.scratch_16k);
+        let threshold = if self.in_speech {
+            SPEECH_HOLD_RMS
+        } else {
+            SPEECH_START_RMS
+        };
+        let voiced = rms >= threshold;
+
+        if !self.in_speech && !voiced {
+            // Keep pre-roll continuously topped up during silence so word-initial unvoiced
+            // consonants and quiet starts are preserved once speech crosses `SPEECH_START_RMS`.
+            let scratch = std::mem::take(&mut self.scratch_16k);
+            self.push_pre_roll(&scratch);
+            self.scratch_16k = scratch;
+            return None;
         }
 
-        if voiced {
+        if !self.in_speech {
             self.in_speech = true;
+            self.buf_16k.extend(self.pre_roll.drain(..));
+        }
+
+        let added = self.scratch_16k.len();
+        self.buf_16k.extend_from_slice(&self.scratch_16k);
+
+        if voiced {
             self.speech_samples += added;
             self.silence_samples = 0;
         } else {
             self.silence_samples += added;
         }
 
-        let should_flush = (self.in_speech && self.silence_samples >= TRAILING_SILENCE_SAMPLES)
+        let silence_limit = if self.buf_16k.len() >= LONG_UTTERANCE_THRESHOLD_SAMPLES {
+            TRAILING_SILENCE_LONG_SAMPLES
+        } else {
+            TRAILING_SILENCE_SHORT_SAMPLES
+        };
+        let should_flush = (self.in_speech && self.silence_samples >= silence_limit)
             || self.buf_16k.len() >= MAX_UTTERANCE_SAMPLES;
 
         if should_flush {
-            return self.flush();
+            return self.flush_inner(false);
         }
         None
     }
@@ -592,12 +664,63 @@ impl VadSegmenter {
         self.in_speech
     }
 
-    /// Force-flush any buffered speech (e.g. when leaving a huddle).
-    pub fn flush(&mut self) -> Option<Vec<i16>> {
+    /// Force-flush any buffered speech (e.g. when muting or leaving a huddle).
+    pub fn flush(&mut self) -> Option<Vec<f32>> {
+        self.flush_inner(true)
+    }
+
+    /// Split an in-progress utterance at a confirmed remote speaker handoff so the previous
+    /// speaker's audio is emitted up to `split_idx_16k` while the new speaker's debounced
+    /// onset remains buffered cleanly for the next utterance.
+    fn split_handoff(&mut self, split_idx_16k: usize, speech_at_start: usize) -> Option<Vec<f32>> {
+        let idx = split_idx_16k.min(self.buf_16k.len());
+        let tail = self.buf_16k.split_off(idx);
+        let prev_speech = speech_at_start.min(self.speech_samples);
+        let tail_speech = self.speech_samples.saturating_sub(prev_speech);
+        let prev = if prev_speech >= MIN_SPEECH_SAMPLES {
+            Some(std::mem::take(&mut self.buf_16k))
+        } else {
+            self.buf_16k.clear();
+            None
+        };
+        self.buf_16k = tail;
+        self.speech_samples = tail_speech;
+        self.silence_samples = self.silence_samples.min(self.buf_16k.len());
+        self.in_speech = !self.buf_16k.is_empty();
+        self.pre_roll.clear();
+        prev
+    }
+
+    fn flush_inner(&mut self, flush_resampler_tail: bool) -> Option<Vec<f32>> {
+        // When flushing immediately mid-speech (mute / hangup), push one silent block through
+        // `RateConverter` to drain its ~10 ms overlap-add filter delay so final phonemes aren't
+        // clipped.
+        if flush_resampler_tail
+            && self.in_speech
+            && self.silence_samples < TARGET_RATE / 50
+            && let Some(resampler) = self.resampler.as_mut()
+        {
+            let pad = vec![0.0f32; resampler.chunk_in()];
+            self.scratch_16k.clear();
+            resampler.process(&pad, &mut self.scratch_16k);
+            for &s in &self.scratch_16k {
+                self.buf_16k.push(if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        }
         let ready = self.speech_samples >= MIN_SPEECH_SAMPLES;
+        if ready && self.silence_samples > TRAILING_SILENCE_PAD_SAMPLES {
+            let trim = self.silence_samples - TRAILING_SILENCE_PAD_SAMPLES;
+            let new_len = self.buf_16k.len().saturating_sub(trim);
+            self.buf_16k.truncate(new_len);
+        }
         self.in_speech = false;
         self.speech_samples = 0;
         self.silence_samples = 0;
+        self.pre_roll.clear();
         if ready {
             Some(std::mem::take(&mut self.buf_16k))
         } else {
@@ -607,9 +730,30 @@ impl VadSegmenter {
     }
 }
 
+/// Quantize normalized `[-1.0, 1.0]` `f32` PCM samples to signed 16-bit PCM.
+fn f32_to_i16_pcm(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|&s| {
+            let clamped = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            (clamped * f32::from(i16::MAX)) as i16
+        })
+        .collect()
+}
+
 /// Encode 16 kHz mono 16-bit PCM into a standard RIFF WAVE byte buffer.
 pub fn encode_wav_16khz_mono(samples: &[i16]) -> Vec<u8> {
     crate::clips::encode_wav_pcm16(samples, TARGET_RATE as u32, 1)
+}
+
+/// Encode 16 kHz mono `f32` PCM into a standard 16-bit RIFF WAVE byte buffer.
+pub fn encode_wav_16khz_mono_f32(samples: &[f32]) -> Vec<u8> {
+    let pcm_i16 = f32_to_i16_pcm(samples);
+    encode_wav_16khz_mono(&pcm_i16)
 }
 
 fn parse_whisper_timestamp_str(raw: &str) -> Option<f64> {
@@ -656,71 +800,58 @@ pub fn parse_whisper_json_cues(
     );
     let mut parts = Vec::new();
     let mut cues = Vec::new();
+    let mut push_segment = |raw_text: &str, start: Option<f64>, end: Option<f64>| {
+        let t = raw_text.trim();
+        if t.is_empty() || is_stt_artifact(t) {
+            return;
+        }
+        parts.push(t.to_owned());
+        if let Some(s) = start.filter(|v| v.is_finite() && *v >= 0.0) {
+            let start_secs = offset + s;
+            let end_secs = end
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or(start_secs, |e| (offset + e).max(start_secs));
+            cues.push(TranscriptCue {
+                start_secs,
+                end_secs,
+                text: t.to_owned(),
+            });
+        }
+    };
     if let Some(items) = val.get("transcription").and_then(|v| v.as_array()) {
         for item in items {
             if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                let t = text.trim();
-                if !t.is_empty() && !is_stt_artifact(t) {
-                    parts.push(t.to_owned());
-                    let start = item
-                        .pointer("/offsets/from")
-                        .and_then(|v| v.as_f64())
-                        .map(|ms| ms / 1000.0)
-                        .or_else(|| {
-                            item.pointer("/timestamps/from")
-                                .and_then(|v| v.as_str())
-                                .and_then(parse_whisper_timestamp_str)
-                        });
-                    let end = item
-                        .pointer("/offsets/to")
-                        .and_then(|v| v.as_f64())
-                        .map(|ms| ms / 1000.0)
-                        .or_else(|| {
-                            item.pointer("/timestamps/to")
-                                .and_then(|v| v.as_str())
-                                .and_then(parse_whisper_timestamp_str)
-                        });
-                    if let Some(s) = start.filter(|v| v.is_finite() && *v >= 0.0) {
-                        let start_secs = offset + s;
-                        let end_secs = end
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                            .map_or(start_secs, |e| (offset + e).max(start_secs));
-                        cues.push(TranscriptCue {
-                            start_secs,
-                            end_secs,
-                            text: t.to_owned(),
-                        });
-                    }
-                }
+                let start = item
+                    .pointer("/offsets/from")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| ms / 1000.0)
+                    .or_else(|| {
+                        item.pointer("/timestamps/from")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_whisper_timestamp_str)
+                    });
+                let end = item
+                    .pointer("/offsets/to")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| ms / 1000.0)
+                    .or_else(|| {
+                        item.pointer("/timestamps/to")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_whisper_timestamp_str)
+                    });
+                push_segment(text, start, end);
             }
         }
     } else if let Some(segments) = val.get("segments").and_then(|v| v.as_array()) {
         for seg in segments {
             if let Some(text) = seg.get("text").and_then(|v| v.as_str()) {
-                let t = text.trim();
-                if !t.is_empty() && !is_stt_artifact(t) {
-                    parts.push(t.to_owned());
-                    let start = seg.get("start").and_then(|v| v.as_f64());
-                    let end = seg.get("end").and_then(|v| v.as_f64());
-                    if let Some(s) = start.filter(|v| v.is_finite() && *v >= 0.0) {
-                        let start_secs = offset + s;
-                        let end_secs = end
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                            .map_or(start_secs, |e| (offset + e).max(start_secs));
-                        cues.push(TranscriptCue {
-                            start_secs,
-                            end_secs,
-                            text: t.to_owned(),
-                        });
-                    }
-                }
+                let start = seg.get("start").and_then(|v| v.as_f64());
+                let end = seg.get("end").and_then(|v| v.as_f64());
+                push_segment(text, start, end);
             }
         }
     } else if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-        let t = text.trim();
-        if !t.is_empty() && !is_stt_artifact(t) {
-            parts.push(t.to_owned());
-        }
+        push_segment(text, None, None);
     }
     let combined = parts.join(" ").trim().to_owned();
     if combined.is_empty() {
@@ -791,28 +922,37 @@ impl Drop for ActiveSttBackend {
     }
 }
 
+/// Parsed/inferred result for a single transcribed chunk: `(detected_language, cleaned_text, cues)`.
+type TranscribedChunk = (Option<String>, String, Vec<TranscriptCue>);
+
 impl ActiveSttBackend {
-    fn transcribe(&mut self, seq: u64, pcm_16k: &[i16]) -> Option<(Option<String>, String)> {
-        self.transcribe_timed(seq, pcm_16k, 0.0)
-            .map(|(lang, text, _)| (lang, text))
+    fn transcribe(&mut self, seq: u64, samples_16k: &[f32]) -> Option<(Option<String>, String)> {
+        match self.transcribe_timed(seq, samples_16k, 0.0) {
+            Ok(Some((lang, text, _))) => Some((lang, text)),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(%err, seq, "local STT utterance transcription failed");
+                None
+            }
+        }
     }
 
     fn transcribe_timed(
         &mut self,
         seq: u64,
-        pcm_16k: &[i16],
+        samples_16k: &[f32],
         offset_secs: f64,
-    ) -> Option<(Option<String>, String, Vec<TranscriptCue>)> {
-        let chunk_dur = pcm_16k.len() as f64 / TARGET_RATE as f64;
+    ) -> std::result::Result<Option<TranscribedChunk>, String> {
+        let chunk_dur = samples_16k.len() as f64 / TARGET_RATE as f64;
         match self {
             ActiveSttBackend::Parakeet(model) => {
-                let samples_f32: Vec<f32> =
-                    pcm_16k.iter().map(|&s| f32::from(s) / 32_768.0).collect();
                 let params = ParakeetParams {
                     language: None,
                     timestamp_granularity: Some(TimestampGranularity::Segment),
                 };
-                let res = model.transcribe_with(&samples_f32, &params).ok()?;
+                let res = model
+                    .transcribe_with(samples_16k, &params)
+                    .map_err(|e| format!("Parakeet transcription failed: {e}"))?;
                 let cues = parakeet_segments_to_cues(&res, offset_secs, chunk_dur);
                 let text = if !cues.is_empty() {
                     TranscriptCue::plain_text(&cues)
@@ -820,16 +960,16 @@ impl ActiveSttBackend {
                     res.text.trim().to_owned()
                 };
                 if text.is_empty() || is_stt_artifact(&text) {
-                    return None;
+                    return Ok(None);
                 }
                 let lang = detect_spoken_lang(&text).map(str::to_owned);
-                Some((lang, text, cues))
+                Ok(Some((lang, text, cues)))
             }
             ActiveSttBackend::WhisperServer { url, http, .. } => {
-                let wav_bytes = encode_wav_16khz_mono(pcm_16k);
+                let wav_bytes = encode_wav_16khz_mono_f32(samples_16k);
                 let url = url.clone();
                 let http = http.clone();
-                block_on_http(async move {
+                Ok(block_on_http(async move {
                     let part = reqwest::multipart::Part::bytes(wav_bytes)
                         .file_name("utterance.wav")
                         .mime_str("audio/wav")
@@ -845,11 +985,16 @@ impl ActiveSttBackend {
                     }
                     let body = resp.text().await.ok()?;
                     parse_whisper_json_cues(&body, offset_secs, chunk_dur)
-                })
+                }))
             }
-            ActiveSttBackend::WhisperCli { bin, model } => {
-                run_whisper_cli_utterance_timed(bin, model, seq, pcm_16k, offset_secs, chunk_dur)
-            }
+            ActiveSttBackend::WhisperCli { bin, model } => Ok(run_whisper_cli_utterance_timed(
+                bin,
+                model,
+                seq,
+                samples_16k,
+                offset_secs,
+                chunk_dur,
+            )),
         }
     }
 }
@@ -906,14 +1051,158 @@ fn parakeet_segments_to_cues(
     cues
 }
 
+/// Completed 16 kHz mono utterance queued from the VAD router to the STT worker thread.
+struct QueuedUtterance {
+    speaker: UserId,
+    samples_16k: Vec<f32>,
+}
+
+struct PendingRemoteHandoff {
+    speaker: UserId,
+    samples_48k: usize,
+    split_idx_16k: usize,
+    speech_samples_at_start: usize,
+}
+
+/// Pure, synchronous local + remote VAD router with debounced remote speaker handoff.
+///
+/// Runs on a dedicated non-blocking VAD thread so audio frames are never dropped while the
+/// STT backend is busy running ONNX/HTTP inference.
+struct VadRouter {
+    local_vad: VadSegmenter,
+    remote_vad: VadSegmenter,
+    last_local_speaker: UserId,
+    last_remote_speaker: UserId,
+    pending_remote: Option<PendingRemoteHandoff>,
+}
+
+impl VadRouter {
+    fn new() -> Self {
+        Self {
+            local_vad: VadSegmenter::new(),
+            remote_vad: VadSegmenter::new(),
+            last_local_speaker: UserId::from("U0SELF"),
+            last_remote_speaker: UserId::from("U0REMOTE"),
+            pending_remote: None,
+        }
+    }
+
+    fn push(&mut self, chunk: TranscribeChunk, mut emit: impl FnMut(QueuedUtterance)) {
+        if chunk.pcm_48k.is_empty() {
+            // Explicit flush sentinel (e.g. mic muted mid-sentence).
+            if chunk.is_local
+                && let Some(samples_16k) = self.local_vad.flush()
+            {
+                emit(QueuedUtterance {
+                    speaker: self.last_local_speaker.clone(),
+                    samples_16k,
+                });
+            }
+            return;
+        }
+        if chunk.is_local {
+            self.last_local_speaker = chunk.speaker;
+            if let Some(samples_16k) = self.local_vad.push_48k(&chunk.pcm_48k) {
+                emit(QueuedUtterance {
+                    speaker: self.last_local_speaker.clone(),
+                    samples_16k,
+                });
+            }
+            return;
+        }
+
+        // Never overwrite the active remote speaker with the `"U0REMOTE"` fallback during trailing
+        // silence (when `active_remote_speaker` clears before VAD's silence tail completes).
+        // On a speaker change mid-utterance, require `SPEAKER_HANDOFF_DEBOUNCE_SAMPLES` (~300 ms)
+        // of sustained frames from the new named speaker before splitting, so brief backchannels
+        // or active-speaker flicker don't chop the current speaker mid-word.
+        let is_named_speaker = chunk.speaker.as_str() != "U0REMOTE";
+        if !self.remote_vad.is_in_speech() {
+            self.pending_remote = None;
+            if is_named_speaker {
+                self.last_remote_speaker = chunk.speaker;
+            }
+        } else if is_named_speaker {
+            if self.last_remote_speaker.as_str() == "U0REMOTE" {
+                self.last_remote_speaker = chunk.speaker;
+                self.pending_remote = None;
+            } else if chunk.speaker == self.last_remote_speaker {
+                self.pending_remote = None;
+            } else {
+                let confirmed = match self.pending_remote.as_mut() {
+                    Some(pending) if pending.speaker == chunk.speaker => {
+                        pending.samples_48k += chunk.pcm_48k.len();
+                        pending.samples_48k >= SPEAKER_HANDOFF_DEBOUNCE_SAMPLES
+                    }
+                    _ => {
+                        let samples_48k = chunk.pcm_48k.len();
+                        let reached = samples_48k >= SPEAKER_HANDOFF_DEBOUNCE_SAMPLES;
+                        self.pending_remote = Some(PendingRemoteHandoff {
+                            speaker: chunk.speaker,
+                            samples_48k,
+                            split_idx_16k: self.remote_vad.buf_16k.len(),
+                            speech_samples_at_start: self.remote_vad.speech_samples,
+                        });
+                        reached
+                    }
+                };
+                if confirmed && let Some(pending) = self.pending_remote.take() {
+                    if let Some(samples_16k) = self
+                        .remote_vad
+                        .split_handoff(pending.split_idx_16k, pending.speech_samples_at_start)
+                    {
+                        emit(QueuedUtterance {
+                            speaker: self.last_remote_speaker.clone(),
+                            samples_16k,
+                        });
+                    }
+                    self.last_remote_speaker = pending.speaker;
+                }
+            }
+        } else {
+            // `"U0REMOTE"` during trailing silence cancels any unconfirmed flicker.
+            self.pending_remote = None;
+        }
+
+        if let Some(samples_16k) = self.remote_vad.push_48k(&chunk.pcm_48k) {
+            emit(QueuedUtterance {
+                speaker: self.last_remote_speaker.clone(),
+                samples_16k,
+            });
+            if let Some(pending) = self.pending_remote.take() {
+                self.last_remote_speaker = pending.speaker;
+            }
+        }
+    }
+
+    fn flush_all(&mut self, mut emit: impl FnMut(QueuedUtterance)) {
+        if let Some(samples_16k) = self.local_vad.flush() {
+            emit(QueuedUtterance {
+                speaker: self.last_local_speaker.clone(),
+                samples_16k,
+            });
+        }
+        if let Some(samples_16k) = self.remote_vad.flush() {
+            emit(QueuedUtterance {
+                speaker: self.last_remote_speaker.clone(),
+                samples_16k,
+            });
+        }
+        self.pending_remote = None;
+    }
+}
+
 /// Background opt-in local multilingual transcriber for a live huddle.
 /// Loads weights only while the huddle is active; drops completely on hangup (**0 MB RAM idle**)
-/// and joins its worker thread / terminates any spawned `whisper-server` synchronously on drop.
+/// and joins its VAD + STT worker threads / terminates any spawned `whisper-server` synchronously
+/// on drop.
 pub struct LocalTranscriber {
     tx: Option<SyncSender<TranscribeChunk>>,
     cancel_startup: Arc<std::sync::atomic::AtomicBool>,
+    stop_draining: Arc<std::sync::atomic::AtomicBool>,
     server_child: Arc<Mutex<Option<Child>>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    vad_worker: Option<std::thread::JoinHandle<()>>,
+    stt_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LocalTranscriber {
@@ -938,109 +1227,99 @@ impl LocalTranscriber {
         }
         let cancel_startup = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel_startup);
+        let stop_draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop_draining = Arc::clone(&stop_draining);
         let server_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let worker_server_child = Arc::clone(&server_child);
-        let (tx, rx) = mpsc::sync_channel::<TranscribeChunk>(256);
-        let worker = std::thread::Builder::new()
+
+        // Two-stage bounded pipeline:
+        // 1. `audio_tx -> vad_worker` drains 20 ms frames in microseconds (never blocks on STT),
+        //    so frames are never dropped during inference or model startup.
+        // 2. `utt_tx -> stt_worker` queues completed 16 kHz utterances for sequential inference.
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<TranscribeChunk>(512);
+        let (utt_tx, utt_rx) = mpsc::sync_channel::<QueuedUtterance>(32);
+
+        let stt_worker = std::thread::Builder::new()
             .name(format!("slackless-stt-{}", provider.source_tag()))
             .spawn(move || {
-                let Some(mut backend) =
-                    init_stt_backend(provider, &setup, worker_server_child, worker_cancel)
-                else {
-                    return;
+                let mut backend = match init_stt_backend(
+                    provider,
+                    &setup,
+                    worker_server_child,
+                    worker_cancel,
+                ) {
+                    Ok(backend) => backend,
+                    Err(err) => {
+                        tracing::error!(?provider, %err, "failed to initialize local STT backend");
+                        return;
+                    }
                 };
                 tracing::info!(
                     ?provider,
                     "local multilingual STT backend loaded for huddle"
                 );
 
-                let mut local_vad = VadSegmenter::new();
-                let mut remote_vad = VadSegmenter::new();
-                let mut last_local_speaker = UserId::from("U0SELF");
-                let mut last_remote_speaker = UserId::from("U0REMOTE");
                 let mut seq: u64 = 0;
-
-                while let Ok(chunk) = rx.recv() {
-                    if chunk.pcm_48k.is_empty() {
-                        // Explicit flush sentinel (e.g. mic muted mid-sentence).
-                        if chunk.is_local
-                            && let Some(pcm_16k) = local_vad.flush()
-                        {
-                            seq = seq.wrapping_add(1);
-                            emit_transcribed(
-                                &mut backend,
-                                seq,
-                                last_local_speaker.clone(),
-                                &pcm_16k,
-                                &updates,
-                            );
-                        }
-                        continue;
+                while let Ok(utt) = utt_rx.recv() {
+                    if worker_stop_draining.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
                     }
-                    if chunk.is_local {
-                        last_local_speaker = chunk.speaker;
-                        if let Some(pcm_16k) = local_vad.push_48k(&chunk.pcm_48k) {
-                            seq = seq.wrapping_add(1);
-                            emit_transcribed(
-                                &mut backend,
-                                seq,
-                                last_local_speaker.clone(),
-                                &pcm_16k,
-                                &updates,
-                            );
-                        }
-                    } else {
-                        // Never overwrite the active remote speaker with the `"U0REMOTE"` fallback
-                        // during trailing silence (when `active_remote_speaker` clears before VAD's
-                        // 650 ms silence tail completes). On a real speaker handoff mid-utterance,
-                        // flush the previous speaker's audio first.
-                        let is_named_speaker = chunk.speaker.as_str() != "U0REMOTE";
-                        if is_named_speaker
-                            && remote_vad.is_in_speech()
-                            && last_remote_speaker.as_str() != "U0REMOTE"
-                            && last_remote_speaker != chunk.speaker
-                            && let Some(pcm_16k) = remote_vad.flush()
-                        {
-                            seq = seq.wrapping_add(1);
-                            emit_transcribed(
-                                &mut backend,
-                                seq,
-                                last_remote_speaker.clone(),
-                                &pcm_16k,
-                                &updates,
-                            );
-                        }
-                        if is_named_speaker {
-                            last_remote_speaker = chunk.speaker;
-                        }
-                        if let Some(pcm_16k) = remote_vad.push_48k(&chunk.pcm_48k) {
-                            seq = seq.wrapping_add(1);
-                            emit_transcribed(
-                                &mut backend,
-                                seq,
-                                last_remote_speaker.clone(),
-                                &pcm_16k,
-                                &updates,
-                            );
-                        }
-                    }
-                }
-                if let Some(pcm_16k) = local_vad.flush() {
                     seq = seq.wrapping_add(1);
-                    emit_transcribed(&mut backend, seq, last_local_speaker, &pcm_16k, &updates);
-                }
-                if let Some(pcm_16k) = remote_vad.flush() {
-                    seq = seq.wrapping_add(1);
-                    emit_transcribed(&mut backend, seq, last_remote_speaker, &pcm_16k, &updates);
+                    emit_transcribed(&mut backend, seq, utt.speaker, &utt.samples_16k, &updates);
                 }
                 tracing::info!(?provider, "local multilingual STT backend unloaded");
             })
             .ok()?;
+
+        let vad_worker = match std::thread::Builder::new()
+            .name(format!("slackless-stt-vad-{}", provider.source_tag()))
+            .spawn(move || {
+                let mut router = VadRouter::new();
+                let mut stt_alive = true;
+                while let Ok(chunk) = audio_rx.recv() {
+                    router.push(chunk, |utt| {
+                        if !stt_alive {
+                            return;
+                        }
+                        match utt_tx.try_send(utt) {
+                            Ok(()) => {}
+                            Err(TrySendError::Disconnected(_)) => {
+                                stt_alive = false;
+                            }
+                            Err(TrySendError::Full(_)) => {
+                                tracing::warn!(
+                                    "local STT utterance queue full; dropping oldest overflow utterance"
+                                );
+                            }
+                        }
+                    });
+                    if !stt_alive {
+                        return;
+                    }
+                }
+                router.flush_all(|utt| {
+                    let _ = utt_tx.try_send(utt);
+                });
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                // Dropping `audio_rx` / `utt_tx` closes `utt_rx`; stop and join `stt_worker`
+                // cleanly so we never leak a background thread or child process.
+                cancel_startup.store(true, std::sync::atomic::Ordering::Release);
+                stop_draining.store(true, std::sync::atomic::Ordering::Release);
+                kill_whisper_server(&server_child);
+                let _ = stt_worker.join();
+                return None;
+            }
+        };
+
         Some(Self {
-            tx: Some(tx),
+            tx: Some(audio_tx),
             cancel_startup,
+            stop_draining,
             server_child,
-            worker: Some(worker),
+            vad_worker: Some(vad_worker),
+            stt_worker: Some(stt_worker),
         })
     }
 
@@ -1070,19 +1349,25 @@ impl LocalTranscriber {
 
 impl Drop for LocalTranscriber {
     fn drop(&mut self) {
-        // Signal any in-progress `whisper-server` startup health probe to abort immediately and
-        // close the channel so the worker flushes its trailing utterances cleanly. Wait briefly
-        // for final flush inference before forcefully killing `whisper-server` so leave/hangup
-        // neither drops final sentences nor hangs indefinitely.
+        // 1. Signal any in-progress `whisper-server` startup health probe to abort immediately and
+        //    close the audio channel so the non-blocking VAD thread flushes any trailing speech
+        //    into the utterance queue and exits within ~1 ms.
         self.cancel_startup
             .store(true, std::sync::atomic::Ordering::Release);
         drop(self.tx.take());
-        if let Some(handle) = self.worker.take() {
+        if let Some(vad) = self.vad_worker.take() {
+            let _ = vad.join();
+        }
+        // 2. Wait briefly for final flush inference before stopping backlog drain / killing
+        //    `whisper-server` so leave/hangup neither drops final sentences nor hangs indefinitely.
+        if let Some(handle) = self.stt_worker.take() {
             let deadline = std::time::Instant::now() + Duration::from_millis(2500);
             while !handle.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
             if !handle.is_finished() {
+                self.stop_draining
+                    .store(true, std::sync::atomic::Ordering::Release);
                 kill_whisper_server(&self.server_child);
             }
             let _ = handle.join();
@@ -1102,16 +1387,14 @@ fn init_stt_backend(
     setup: &ProviderSetupStatus,
     server_child: Arc<Mutex<Option<Child>>>,
     cancel_startup: Arc<std::sync::atomic::AtomicBool>,
-) -> Option<ActiveSttBackend> {
+) -> std::result::Result<ActiveSttBackend, String> {
     match provider {
-        TranscriptionProvider::SlackBuiltIn => None,
-        TranscriptionProvider::ParakeetV3 => match load_parakeet(&setup.model_path) {
-            Ok(model) => Some(ActiveSttBackend::Parakeet(Box::new(model))),
-            Err(err) => {
-                tracing::error!(%err, path = %setup.model_path.display(), "failed to load Parakeet v3 INT8 model");
-                None
-            }
-        },
+        TranscriptionProvider::SlackBuiltIn => {
+            Err("Slack built-in provider does not support local transcription.".to_owned())
+        }
+        TranscriptionProvider::ParakeetV3 => load_parakeet(&setup.model_path)
+            .map(|model| ActiveSttBackend::Parakeet(Box::new(model)))
+            .map_err(|err| format!("failed to load Parakeet v3 model: {err}")),
         TranscriptionProvider::WhisperTurbo => {
             if let Some(server_bin) = find_whisper_binary(&["whisper-server"])
                 && let Some(srv) = spawn_whisper_server(
@@ -1121,10 +1404,12 @@ fn init_stt_backend(
                     cancel_startup,
                 )
             {
-                return Some(srv);
+                return Ok(srv);
             }
-            let cli_bin = setup.binary_path.clone()?;
-            Some(ActiveSttBackend::WhisperCli {
+            let cli_bin = setup.binary_path.clone().ok_or_else(|| {
+                "failed to initialize local Whisper transcription backend".to_owned()
+            })?;
+            Ok(ActiveSttBackend::WhisperCli {
                 bin: cli_bin,
                 model: setup.model_path.clone(),
             })
@@ -1212,10 +1497,10 @@ fn emit_transcribed(
     backend: &mut ActiveSttBackend,
     seq: u64,
     speaker: UserId,
-    pcm_16k: &[i16],
+    samples_16k: &[f32],
     updates: &tokio_mpsc::UnboundedSender<HuddleUpdate>,
 ) {
-    let Some((lang, text)) = backend.transcribe(seq, pcm_16k) else {
+    let Some((lang, text)) = backend.transcribe(seq, samples_16k) else {
         return;
     };
     let at_ms = SystemTime::now()
@@ -1236,7 +1521,7 @@ fn run_whisper_cli_utterance_timed(
     bin: &Path,
     model: &Path,
     seq: u64,
-    pcm_16k: &[i16],
+    samples_16k: &[f32],
     offset_secs: f64,
     chunk_dur_secs: f64,
 ) -> Option<(Option<String>, String, Vec<TranscriptCue>)> {
@@ -1255,7 +1540,7 @@ fn run_whisper_cli_utterance_timed(
     }
     let _cleanup = Cleanup(wav_path.clone(), json_path.clone());
 
-    let wav_bytes = encode_wav_16khz_mono(pcm_16k);
+    let wav_bytes = encode_wav_16khz_mono_f32(samples_16k);
     std::fs::write(&wav_path, wav_bytes).ok()?;
 
     let ok = Command::new(bin)
@@ -1597,73 +1882,37 @@ pub fn transcribe_media_file_timed(
         });
     }
 
+    if !provider.is_local() {
+        return Err(
+            "Slack built-in provider does not support offline file transcription.".to_owned(),
+        );
+    }
+
     let chunks = chunk_audio_for_transcription_with_offsets(&samples);
     let setup = detect_provider_setup(provider);
+    let server_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let cancel_startup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut backend = init_stt_backend(provider, &setup, server_child, cancel_startup)?;
+
     let mut parts: Vec<String> = Vec::with_capacity(chunks.len());
     let mut cues: Vec<TranscriptCue> = Vec::new();
-
-    match provider {
-        TranscriptionProvider::ParakeetV3 => {
-            let mut model = load_parakeet(&setup.model_path)
-                .map_err(|e| format!("failed to load Parakeet v3 model: {e}"))?;
-            let params = ParakeetParams {
-                language: None,
-                timestamp_granularity: Some(TimestampGranularity::Segment),
-            };
-            for (start_sample, chunk) in chunks {
-                if is_effectively_silent(chunk) {
-                    continue;
-                }
-                let offset_secs = start_sample as f64 / TARGET_RATE as f64;
-                let chunk_dur_secs = chunk.len() as f64 / TARGET_RATE as f64;
-                let res = model
-                    .transcribe_with(chunk, &params)
-                    .map_err(|e| format!("Parakeet transcription failed: {e}"))?;
-                let chunk_cues = parakeet_segments_to_cues(&res, offset_secs, chunk_dur_secs);
-                if !chunk_cues.is_empty() {
-                    parts.push(TranscriptCue::plain_text(&chunk_cues));
-                    cues.extend(chunk_cues);
-                } else {
-                    let text = res.text.trim();
-                    if !text.is_empty() && !is_stt_artifact(text) {
-                        parts.push(text.to_owned());
-                    }
-                }
-            }
-            drop(model);
+    for (idx, (start_sample, chunk)) in chunks.into_iter().enumerate() {
+        if is_effectively_silent(chunk) {
+            continue;
         }
-        TranscriptionProvider::WhisperTurbo => {
-            let server_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-            let cancel_startup = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut backend = init_stt_backend(provider, &setup, server_child, cancel_startup)
-                .ok_or_else(|| {
-                    "failed to initialize local Whisper transcription backend".to_owned()
-                })?;
-            for (idx, (start_sample, chunk)) in chunks.into_iter().enumerate() {
-                if is_effectively_silent(chunk) {
-                    continue;
-                }
-                let offset_secs = start_sample as f64 / TARGET_RATE as f64;
-                let pcm_16k: Vec<i16> = chunk
-                    .iter()
-                    .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                    .collect();
-                if let Some((_, text, chunk_cues)) =
-                    backend.transcribe_timed(idx as u64 + 1, &pcm_16k, offset_secs)
-                    && !text.is_empty()
-                {
-                    parts.push(text);
-                    cues.extend(chunk_cues);
-                }
+        let offset_secs = start_sample as f64 / TARGET_RATE as f64;
+        if let Some((_, text, chunk_cues)) =
+            backend.transcribe_timed(idx as u64 + 1, chunk, offset_secs)?
+        {
+            if !chunk_cues.is_empty() {
+                parts.push(TranscriptCue::plain_text(&chunk_cues));
+                cues.extend(chunk_cues);
+            } else if !text.is_empty() {
+                parts.push(text);
             }
-            drop(backend);
-        }
-        TranscriptionProvider::SlackBuiltIn => {
-            return Err(
-                "Slack built-in provider does not support offline file transcription.".to_owned(),
-            );
         }
     }
+    drop(backend);
 
     let text = if !cues.is_empty() {
         TranscriptCue::plain_text(&cues)
@@ -1738,6 +1987,10 @@ mod tests {
     #[test]
     fn vad_segmenter_frames_utterance_and_encodes_valid_wav() {
         let mut vad = VadSegmenter::new();
+        assert!(
+            vad.resampler.is_some(),
+            "48k->16k RateConverter must initialize"
+        );
         let voiced = vec![0.12f32; 960];
         let silent = vec![0.0f32; 960];
 
@@ -1745,21 +1998,209 @@ mod tests {
         for _ in 0..25 {
             assert!(vad.push_48k(&voiced).is_none());
         }
+        // Short utterance (<8s) waits 1000 ms (50 frames) before flushing, so 35 frames (700 ms)
+        // of mid-sentence thinking pause must not split it prematurely.
+        for _ in 0..35 {
+            assert!(
+                vad.push_48k(&silent).is_none(),
+                "700ms pause in short utterance must not flush early"
+            );
+        }
         let mut emitted = None;
-        for _ in 0..40 {
-            if let Some(pcm) = vad.push_48k(&silent) {
-                emitted = Some(pcm);
+        for _ in 0..25 {
+            if let Some(samples) = vad.push_48k(&silent) {
+                emitted = Some(samples);
                 break;
             }
         }
-        let pcm = emitted.expect("utterance should flush after trailing silence");
-        assert!(pcm.len() >= MIN_SPEECH_SAMPLES);
+        let samples = emitted.expect("utterance should flush after 1000ms trailing silence");
+        assert!(samples.len() >= MIN_SPEECH_SAMPLES);
 
-        let wav = encode_wav_16khz_mono(&pcm);
+        let wav = encode_wav_16khz_mono_f32(&samples);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[36..40], b"data");
-        assert_eq!(wav.len(), 44 + pcm.len() * 2);
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn vad_segmenter_preserves_pre_roll_hysteresis_and_adaptive_silence() {
+        let mut vad = VadSegmenter::new();
+        // 1) Feed 200 ms (10 frames) of quiet unvoiced consonant lead-in (~0.010 RMS, below
+        //    SPEECH_START_RMS=0.015) before loud vowel onset. Pre-roll must preserve it.
+        let quiet_lead = vec![0.010f32; 960];
+        for _ in 0..10 {
+            assert!(vad.push_48k(&quiet_lead).is_none());
+            assert!(!vad.is_in_speech());
+        }
+        let loud = vec![0.15f32; 960];
+        for _ in 0..25 {
+            assert!(vad.push_48k(&loud).is_none());
+        }
+        assert!(vad.is_in_speech());
+
+        // 2) Hysteresis: quiet syllables at 0.010 RMS (between SPEECH_HOLD_RMS=0.008 and
+        //    SPEECH_START_RMS=0.015) must keep speech active even for 1.5s without flushing.
+        for _ in 0..75 {
+            assert!(
+                vad.push_48k(&quiet_lead).is_none(),
+                "quiet syllable above hold threshold must not count as silence"
+            );
+        }
+
+        let flushed = vad.flush().expect("buffered utterance must flush");
+        // Leading samples should contain the preserved quiet pre-roll (~0.010), not jump straight
+        // to loud onset.
+        let lead_rms = compute_rms_mono(&flushed[320..320 * 8]);
+        assert!(
+            lead_rms > 0.005 && lead_rms < 0.02,
+            "expected preserved ~0.010 pre-roll lead-in, got rms={lead_rms}"
+        );
+
+        // 3) Adaptive silence window: once >= 8s is buffered (420 frames = 8.4s), a 700ms pause
+        //    (35 frames) must flush promptly at the 650ms threshold.
+        for _ in 0..420 {
+            assert!(vad.push_48k(&loud).is_none());
+        }
+        let silent = vec![0.0f32; 960];
+        let mut long_emitted = None;
+        for _ in 0..35 {
+            if let Some(samples) = vad.push_48k(&silent) {
+                long_emitted = Some(samples);
+                break;
+            }
+        }
+        assert!(
+            long_emitted.is_some(),
+            "utterance >= 8s must flush after 650ms trailing silence"
+        );
+    }
+
+    #[test]
+    fn vad_segmenter_anti_aliases_high_frequencies_while_passing_speech_band() {
+        let mut vad_hi = VadSegmenter::new();
+        // 12 kHz sine wave at 48 kHz (above 8 kHz Nyquist of 16 kHz target): an anti-aliased
+        // resampler must heavily attenuate it so it never triggers VAD or aliases into 4 kHz.
+        let mut phase = 0usize;
+        for _ in 0..40 {
+            let frame: Vec<f32> = (0..960)
+                .map(|_| {
+                    let s =
+                        (phase as f32 * 12_000.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4;
+                    phase += 1;
+                    s
+                })
+                .collect();
+            assert!(vad_hi.push_48k(&frame).is_none());
+        }
+        assert!(
+            !vad_hi.is_in_speech(),
+            "12 kHz out-of-band tone must be attenuated by anti-aliasing filter"
+        );
+
+        // 1 kHz speech-band sine wave at 48 kHz passes with full amplitude (~0.283 RMS).
+        let mut vad_speech = VadSegmenter::new();
+        phase = 0;
+        for _ in 0..30 {
+            let frame: Vec<f32> = (0..960)
+                .map(|_| {
+                    let s = (phase as f32 * 1_000.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4;
+                    phase += 1;
+                    s
+                })
+                .collect();
+            assert!(vad_speech.push_48k(&frame).is_none());
+        }
+        let speech = vad_speech
+            .flush()
+            .expect("1 kHz speech-band tone must pass cleanly");
+        let mid = &speech[speech.len() / 4..speech.len() * 3 / 4];
+        let rms = compute_rms_mono(mid);
+        assert!(
+            rms > 0.24 && rms < 0.32,
+            "expected ~0.283 RMS for 1 kHz passband tone, got {rms}"
+        );
+    }
+
+    #[test]
+    fn vad_router_debounces_remote_speaker_flicker_and_splits_sustained_handoff() {
+        let mut router = VadRouter::new();
+        let mut emitted: Vec<QueuedUtterance> = Vec::new();
+        let voiced = vec![0.15f32; 960];
+        let silent = vec![0.0f32; 960];
+        let alice = UserId::from("U_ALICE");
+        let bob = UserId::from("U_BOB");
+        let fallback = UserId::from("U0REMOTE");
+
+        // Alice speaks for 600 ms (30 frames).
+        for _ in 0..30 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: alice.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        // Brief 160 ms (8 frames < 300 ms) flicker to Bob, then back to Alice: must NOT split!
+        for _ in 0..8 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: bob.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..10 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: alice.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert!(
+            emitted.is_empty(),
+            "brief <300ms speaker flicker must not split Alice mid-sentence"
+        );
+
+        // Sustained 400 ms (20 frames >= 300 ms) handoff to Bob: must flush Alice and keep Bob's
+        // onset buffered under Bob.
+        for _ in 0..25 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: bob.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert_eq!(emitted.len(), 1, "sustained handoff must emit Alice once");
+        assert_eq!(emitted[0].speaker, alice);
+        assert!(emitted[0].samples_16k.len() >= MIN_SPEECH_SAMPLES);
+
+        // Bob finishes with trailing silence where active_remote_speaker resets to "U0REMOTE":
+        // attribution must stay Bob.
+        for _ in 0..60 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: fallback.clone(),
+                    pcm_48k: silent.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert_eq!(emitted.len(), 2, "Bob must flush after trailing silence");
+        assert_eq!(emitted[1].speaker, bob);
+        // Bob spoke 25 frames (500ms = 8000 samples @ 16k) + trailing pad: nothing clipped at onset.
+        assert!(emitted[1].samples_16k.len() >= 8_000);
     }
 
     #[test]
