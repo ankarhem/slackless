@@ -282,18 +282,6 @@ unsafe extern "C" {
         out_len: *mut usize,
     ) -> bool;
     pub(crate) fn slackless_free_f32_buf(buf: *mut f32);
-
-    pub(crate) fn slackless_pdf_page_count(path: *const c_char) -> u32;
-    pub(crate) fn slackless_pdf_render_page_png(
-        path: *const c_char,
-        page_index: u32,
-        max_w: u32,
-        max_h: u32,
-        out_buf: *mut *mut u8,
-        out_len: *mut usize,
-        out_w: *mut u32,
-        out_h: *mut u32,
-    ) -> bool;
 }
 
 pub(crate) struct CaptureCallbackCtx {

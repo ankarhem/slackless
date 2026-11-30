@@ -109,9 +109,18 @@ fn bookmark_host_suffix(link: &str) -> String {
         .unwrap_or_default()
 }
 
-/// One shared-file row: type tile, name, `kind · size · shared by`; opens the file's
-/// permalink in the browser.
-fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
+/// Callback for opening a PDF row from a conversation's Files & links tab inside the in-app
+/// multi-page PDF viewer.
+pub type FileOpenPdfFn = std::rc::Rc<dyn Fn(File, &mut gpui_kit::gpui::Window, &mut App)>;
+
+/// One shared-file row: type tile, name, `kind · size · shared by`; opens PDFs in the in-app
+/// viewer when `on_open_pdf` is provided, else opens the file's permalink in the browser.
+fn file_row(
+    fixtures: &Fixtures,
+    file: &File,
+    on_open_pdf: Option<&FileOpenPdfFn>,
+    cx: &App,
+) -> Stateful<Div> {
     let theme = cx.theme();
     let (icon, tile) = file_icon(file, cx);
     let kind = file_kind_label(file);
@@ -168,6 +177,18 @@ fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
                         .child(format!("{meta}{shared_by}")),
                 ),
         );
+    if let Some(open_pdf) = on_open_pdf
+        && crate::files::is_pdf(file)
+        && crate::files::download_url(file).is_some()
+    {
+        let hover = theme.muted;
+        let open_pdf = open_pdf.clone();
+        let pdf_file = file.clone();
+        return row
+            .cursor_pointer()
+            .hover(move |el| el.bg(hover))
+            .on_click(move |_, window, cx| open_pdf(pdf_file.clone(), window, cx));
+    }
     match file_open_link(file) {
         Some(link) => {
             let hover = theme.muted;
@@ -180,7 +201,18 @@ fn file_row(fixtures: &Fixtures, file: &File, cx: &App) -> Stateful<Div> {
 }
 
 /// The Files & links body: the conversation's shared files, newest first.
+#[cfg(test)]
 pub fn files_view(fixtures: &Fixtures, files: Option<&Loaded<File>>, cx: &App) -> Div {
+    files_view_with_open(fixtures, files, None, cx)
+}
+
+/// Same as [`files_view`], opening PDF rows in the in-app multi-page viewer via `on_open_pdf`.
+pub fn files_view_with_open(
+    fixtures: &Fixtures,
+    files: Option<&Loaded<File>>,
+    on_open_pdf: Option<&FileOpenPdfFn>,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let body = match files {
@@ -193,7 +225,11 @@ pub fn files_view(fixtures: &Fixtures, files: Option<&Loaded<File>>, cx: &App) -
             .min_h_0()
             .overflow_y_scroll()
             .py_3()
-            .children(files.iter().map(|file| file_row(fixtures, file, cx))),
+            .children(
+                files
+                    .iter()
+                    .map(|file| file_row(fixtures, file, on_open_pdf, cx)),
+            ),
     };
     v_flex().flex_1().min_h_0().bg(theme.background).child(body)
 }

@@ -850,7 +850,19 @@ impl App {
                 } else {
                     self.ws.files.get(&self.channel)
                 };
-                let view = tab_views::files_view(&self.fixtures, files, cx);
+                let this_pdf = cx.weak_entity();
+                let label = self
+                    .fixtures
+                    .conversation(&self.channel)
+                    .map(|c| self.fixtures.conversation_label(c))
+                    .unwrap_or_default();
+                let open_pdf: tab_views::FileOpenPdfFn = Rc::new(move |file, window, cx| {
+                    let _ = this_pdf.update(cx, |app, cx| {
+                        app.open_pdf_viewer(&file, label.clone(), window, cx);
+                    });
+                });
+                let view =
+                    tab_views::files_view_with_open(&self.fixtures, files, Some(&open_pdf), cx);
                 column.child(div().flex_1().min_h_0().child(view))
             }
             ConversationTab::Folder { bookmark_id, .. } => {

@@ -19,7 +19,10 @@ use super::video::VideoState;
 use super::{ARROW_GUTTER, CONTROL_BUTTON, ImageViewer, ViewerEvent, ViewerMedia};
 
 impl Render for ImageViewer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_pdf() {
+            self.ensure_visible_pdf_pages(window, cx);
+        }
         let chrome = theme::viewer_chrome();
         let video = self.video_state();
         div()
@@ -27,6 +30,22 @@ impl Render for ImageViewer {
             .occlude()
             .on_scroll(cx.listener(|viewer, event: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
+                if viewer.is_pdf() {
+                    if event.modifiers.platform || event.modifiers.control {
+                        let dy = match event.delta {
+                            ScrollDelta::Pixels(p) => f32::from(p.y),
+                            ScrollDelta::Lines(p) => p.y * 24.0,
+                        };
+                        if dy.abs() >= 12.0 {
+                            viewer.zoom_step(if dy > 0.0 { 1 } else { -1 }, window, cx);
+                        }
+                    } else {
+                        // Normal scroll browses PDF pages; re-render to sync the active page
+                        // indicator and lazily rasterize pages scrolling into view.
+                        cx.notify();
+                    }
+                    return;
+                }
                 let dy = match event.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y),
                     ScrollDelta::Lines(p) => p.y * 24.0,
@@ -44,9 +63,9 @@ impl Render for ImageViewer {
             .child(self.render_header(chrome, cx))
             // The fitted rendition; prev/next arrows hang at the edges of the free area,
             // with an optional right-side transcript drawer for videos.
-            .child(self.render_body(chrome, &video, cx))
-            // Controls: zoom slider bottom-left (images) or centered video transport bar
-            // (videos), Download bottom-right.
+            .child(self.render_body(chrome, &video, window, cx))
+            // Controls: zoom slider bottom-left (images/PDFs), PDF pager centered, or centered
+            // video transport bar (videos), Download bottom-right.
             .child(self.render_footer(chrome, &video, cx))
     }
 }
@@ -155,17 +174,22 @@ impl ImageViewer {
         &self,
         chrome: ViewerChrome,
         video: &VideoState,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let multiple = self.images.len() > 1;
         let prev_enabled = self.index > 0;
         let next_enabled = self.index + 1 < self.images.len();
-        let stage = self.render_stage(chrome, video, cx);
+        let stage = self.render_stage(chrome, video, window, cx);
+        let stage_gutter = if multiple { ARROW_GUTTER } else { 16.0 };
         h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .py(px(8.))
+            .when_some(self.render_pdf_minimap(chrome, cx), |row, minimap| {
+                row.child(minimap)
+            })
             .child(
                 div()
                     .flex_1()
@@ -175,7 +199,7 @@ impl ImageViewer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(ARROW_GUTTER))
+                    .px(px(stage_gutter))
                     .overflow_hidden()
                     .child(stage)
                     .when(multiple, |body| {

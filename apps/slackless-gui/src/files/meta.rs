@@ -154,7 +154,21 @@ pub(crate) fn is_video(file: &File) -> bool {
     )
 }
 
+/// Whether `file` lives on an external provider (Google Drive, Dropbox, OneDrive, etc.) rather
+/// than being hosted by Slack. Slack sends `"external_type": ""` on normal hosted uploads, so an
+/// empty string must not classify a hosted file as external.
+pub(super) fn is_external_file(file: &File) -> bool {
+    file.is_external
+        || file
+            .external_type
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 pub(crate) fn is_pdf(file: &File) -> bool {
+    if is_external_file(file) {
+        return false;
+    }
     if file
         .mimetype
         .as_deref()
@@ -195,8 +209,7 @@ pub(super) fn is_snippet(file: &File) -> bool {
         .is_some_and(|p| !p.trim().is_empty());
     has_preview
         && (file.mode == Some(FileMode::Snippet)
-            || (!file.is_external
-                && file.external_type.is_none()
+            || (!is_external_file(file)
                 && !is_audio(file)
                 && !is_video(file)
                 && !is_pdf(file)

@@ -53,7 +53,10 @@ pub use content_share::system_audio_source_label;
 pub use flight_recorder::{default_trace_path, last_huddle_trace_jsonl};
 #[cfg(target_os = "macos")]
 pub use macos::MacVideoSurface;
-pub use pdf::{pdf_page_count, render_pdf_page_png};
+pub use pdf::{
+    PdfDoc, RenderedPdfBgra, RenderedPdfPage, pdf_page_count, render_pdf_page_bgra,
+    render_pdf_page_png,
+};
 pub use screen::{ScreenSource, capture_screen_thumbnails, list_screen_sources};
 pub use session::spawn_huddle_session;
 pub use signaling::install_default_crypto_provider;

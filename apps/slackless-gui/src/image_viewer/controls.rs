@@ -287,6 +287,7 @@ impl ImageViewer {
         let page_count = self.pdf_page_count();
         let prev_page_enabled = page_ix > 0;
         let next_page_enabled = page_count.is_some_and(|n| page_ix + 1 < n);
+        let minimap_active = self.show_pdf_minimap;
         let page_label = match page_count {
             Some(total) => format!("Page {} / {}", page_ix + 1, total),
             None => format!("Page {}", page_ix + 1),
@@ -301,6 +302,30 @@ impl ImageViewer {
             .bg(chrome.glass)
             .border_1()
             .border_color(chrome.border)
+            .child(
+                div()
+                    .id("viewer-pdf-minimap-toggle")
+                    .flex_none()
+                    .size(px(26.))
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(minimap_active, |b| b.bg(chrome.accent_bg))
+                    .hover(move |h| h.bg(chrome.button_hover))
+                    .child(Icon::new(IconName::PanelLeft).size(px(14.)).text_color(
+                        if minimap_active {
+                            chrome.text
+                        } else {
+                            chrome.text_muted
+                        },
+                    ))
+                    .on_click(cx.listener(|viewer, _, window, cx| {
+                        viewer.toggle_pdf_minimap(window, cx);
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(chrome.border))
             .child(
                 div()
                     .id("viewer-pdf-prev")

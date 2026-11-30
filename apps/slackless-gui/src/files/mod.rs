@@ -23,7 +23,7 @@ use crate::image_viewer::ImageClick;
 use cards::{external_file_card, file_card, pdf_card};
 use gallery::{Gallery, GalleryImage, image_attachment, thumbnail};
 use media_cards::{audio_card, video_card};
-use meta::{inline_allowed, is_audio, is_snippet};
+use meta::{inline_allowed, is_audio, is_external_file, is_snippet};
 use snippet::SnippetCard;
 
 #[cfg(test)]
@@ -120,9 +120,7 @@ pub fn attachments_in_channel(
                 .flatten()
             {
                 Some(source) => image_attachment(file, ix, source, on_open, cx),
-                None if file.is_external || file.external_type.is_some() => {
-                    external_file_card(file, cx)
-                }
+                None if is_external_file(file) => external_file_card(file, cx),
                 None => file_card(file, cx),
             }
         });

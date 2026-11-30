@@ -125,14 +125,19 @@ pub fn retry_failed_images(cx: &mut App, reset_budget: bool) -> usize {
         }
         due
     };
-    if urls.is_empty() {
+    let pdf_reset = if reset_budget {
+        super::pdf::reset_failed_pdf_thumbs(cx)
+    } else {
+        0
+    };
+    if urls.is_empty() && pdf_reset == 0 {
         return 0;
     }
     for url in &urls {
         ImageSource::from(url.clone()).remove_asset(cx);
     }
     cx.refresh_windows();
-    urls.len()
+    urls.len() + pdf_reset
 }
 
 pub struct CoreHttp(pub Fetcher);

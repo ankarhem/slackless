@@ -641,14 +641,39 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if images.is_empty() {
-            return;
-        }
         let label = self
             .fixtures
             .conversation(&channel)
             .map(|conversation| self.fixtures.conversation_label(conversation))
             .unwrap_or_default();
+        self.open_image_viewer_labeled(label, images, index, window, cx);
+    }
+
+    /// Opens a single Slack PDF file directly in the in-app multi-page PDF viewer.
+    pub(super) fn open_pdf_viewer(
+        &mut self,
+        file: &slackless_core::types::File,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = ViewerImage::from_pdf_file(&self.fixtures, file) else {
+            return;
+        };
+        self.open_image_viewer_labeled(label, Rc::new(vec![item]), 0, window, cx);
+    }
+
+    fn open_image_viewer_labeled(
+        &mut self,
+        label: String,
+        images: Rc<Vec<ViewerImage>>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
         let viewer = ImageViewer::new(self.fixtures.clone(), label, images, index, window, cx);
         let subscription = cx.subscribe_in(
             &viewer,

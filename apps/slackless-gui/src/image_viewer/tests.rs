@@ -1,5 +1,9 @@
 use super::item::{ViewerPdf, empty_placeholder_source, message_images, poster_source_if_present};
-use super::pdf::{VIEWER_PDF_MAX_H, VIEWER_PDF_MAX_W};
+use super::pdf::{
+    PDF_PAGE_GAP, PDF_STAGE_PAD_Y, VIEWER_PDF_MAX_H, VIEWER_PDF_MAX_W,
+    minimap_scroll_target_for_page, pdf_minimap_layout, pdf_page_layout, pdf_render_tier,
+    visible_minimap_pages, visible_pdf_pages,
+};
 use super::*;
 use crate::blockkit::serde_json::json;
 use gpui::{IntoElement, Render, px};
@@ -349,7 +353,56 @@ fn viewer_renders_timestamped_clickable_transcript_cues(cx: &mut gpui::TestAppCo
     cx.run_until_parked();
 }
 
-#[cfg(target_os = "macos")]
+#[test]
+fn pdf_multipage_layout_tracks_visible_pages_and_render_tiers() {
+    let dims = vec![
+        (612.0, 792.0),
+        (612.0, 792.0),
+        (960.0, 540.0),
+        (612.0, 792.0),
+    ];
+    let layout = pdf_page_layout(&dims, 960.0, 720.0, 1.0);
+    assert_eq!(layout.len(), 4);
+    assert!((layout[0].y - PDF_STAGE_PAD_Y).abs() < 0.01);
+    assert!(
+        (layout[1].y - (layout[0].y + layout[0].h + PDF_PAGE_GAP)).abs() < 0.01,
+        "consecutive page sheets must be separated by PDF_PAGE_GAP"
+    );
+    // Landscape slide keeps landscape aspect ratio.
+    assert!(layout[2].w > layout[2].h);
+
+    // At top of document, page 0 is active and pages 0..=2 are prefetched (page 1 peeks or neighbors).
+    let (active, range) = visible_pdf_pages(&layout, 0.0, 720.0).expect("visible range");
+    assert_eq!(active, 0);
+    assert!(range.contains(&0) && range.contains(&1));
+
+    // Scrolled to page 2 (index 2): active page updates to 2 and prefetches 1..=3.
+    let (active2, range2) =
+        visible_pdf_pages(&layout, layout[2].y - 10.0, 720.0).expect("visible page 2");
+    assert_eq!(active2, 2);
+    assert!(range2.contains(&1) && range2.contains(&2) && range2.contains(&3));
+
+    // Zooming in escalates the rasterization tier for sharper text.
+    assert_eq!(pdf_render_tier(0.5, 2.0), (1200, 1600));
+    assert_eq!(pdf_render_tier(1.0, 2.0), (1800, 2400));
+    assert_eq!(pdf_render_tier(2.0, 2.0), (2800, 3600));
+
+    // Minimap layout & auto-scroll tracking on a 12-page PDF inside a 420px tall rail.
+    let many_pages = vec![(612.0, 792.0); 12];
+    let mm = pdf_minimap_layout(&many_pages);
+    assert_eq!(mm.len(), 12);
+    // Page 0 at scroll=0 is already comfortably in view (no scroll jump).
+    assert_eq!(minimap_scroll_target_for_page(&mm, 0, 0.0, 420.0), None);
+    // Scrolling main document to page 8 pulls the minimap down to center page 8.
+    let target = minimap_scroll_target_for_page(&mm, 8, 0.0, 420.0)
+        .expect("minimap must scroll down to reveal active page 8");
+    assert!(target > 0.0);
+    // Once scrolled to `target`, page 8 is centered and visible in minimap prefetch range.
+    assert_eq!(minimap_scroll_target_for_page(&mm, 8, target, 420.0), None);
+    let vis_mm = visible_minimap_pages(&mm, target, 420.0).expect("visible minimap range");
+    assert!(vis_mm.contains(&8));
+}
+
 #[gpui::test]
 fn viewer_renders_and_steps_multipage_local_pdf(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
@@ -368,7 +421,7 @@ fn viewer_renders_and_steps_multipage_local_pdf(cx: &mut gpui::TestAppContext) {
         out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
         offs.push(out.len());
         out.extend_from_slice(
-            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n",
         );
         offs.push(out.len());
         out.extend_from_slice(
@@ -378,13 +431,17 @@ fn viewer_renders_and_steps_multipage_local_pdf(cx: &mut gpui::TestAppContext) {
         out.extend_from_slice(
             b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] >>\nendobj\n",
         );
+        offs.push(out.len());
+        out.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>\nendobj\n",
+        );
         let xref = out.len();
-        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
         for o in offs {
             out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
         }
         out.extend_from_slice(
-            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
         out
     };
@@ -424,7 +481,16 @@ fn viewer_renders_and_steps_multipage_local_pdf(cx: &mut gpui::TestAppContext) {
         let iv = host.read(cx).0.clone();
         assert!(iv.read(cx).is_pdf());
         assert_eq!(iv.read(cx).pdf_page(), 0);
-        assert_eq!(iv.read(cx).pdf_page_count(), Some(2));
+        assert_eq!(iv.read(cx).pdf_page_count(), Some(3));
+        assert!(
+            iv.read(cx).pdf_playback().is_some_and(|pb| {
+                pb.page_dims.len() == 3
+                    && pb.pages.contains_key(&0)
+                    && pb.thumbs.contains_key(&0)
+                    && pb.thumbs.contains_key(&2)
+            }),
+            "document open must populate all page dimensions, page 0, and visible minimap thumbs"
+        );
         let _ = window.draw(cx);
         assert!(iv.update(cx, |v, cx| v.step_pdf_page(1, window, cx)));
     });
@@ -432,11 +498,16 @@ fn viewer_renders_and_steps_multipage_local_pdf(cx: &mut gpui::TestAppContext) {
     cx.update(|window, cx| {
         let iv = host.read(cx).0.clone();
         assert_eq!(iv.read(cx).pdf_page(), 1);
+        assert!(iv.update(cx, |v, cx| v.step_pdf_page(1, window, cx)));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let iv = host.read(cx).0.clone();
+        assert_eq!(iv.read(cx).pdf_page(), 2);
         assert!(!iv.update(cx, |v, cx| v.step_pdf_page(1, window, cx)));
         let _ = window.draw(cx);
-        // Stepping back to page 0 hits the LRU cache synchronously.
         assert!(iv.update(cx, |v, cx| v.step_pdf_page(-1, window, cx)));
-        assert_eq!(iv.read(cx).pdf_page(), 0);
+        assert_eq!(iv.read(cx).pdf_page(), 1);
         iv.update(cx, |v, cx| v.evict_assets(window, cx));
         assert!(iv.read(cx).pdf_playback().is_none());
         assert!(

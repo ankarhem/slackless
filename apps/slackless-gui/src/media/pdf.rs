@@ -1,23 +1,24 @@
-//! Bounded LRU cache and native background rasterizer for in-app PDF previews & multi-page viewer.
+//! Bounded LRU cache and pure-Rust (`hayro`) background rasterizer for in-app PDF previews &
+//! scrollable multi-page document viewing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{App, BackgroundExecutor, Global, Image, ImageFormat, Window};
-use slackless_core::huddle::{pdf_page_count, render_pdf_page_png};
+use gpui_kit::gpui::{App, BackgroundExecutor, Global, RenderImage, Window};
+use slackless_core::huddle::{PdfDoc, RenderedPdfBgra};
 
 use super::audio_player::fetch_cached_media;
 use super::downloads::active_fetcher;
 
 /// Maximum rendered PDF page textures kept in memory simultaneously across all open documents.
-const MAX_CACHED_PDF_PAGES: usize = 24;
-/// Maximum total decoded BGRA bytes (`width * height * 4`) of cached PDF pages (64 MiB). A single
-/// 1600x1600 viewer page decodes to ~10 MiB, so the page-count cap alone could pin ~240 MiB.
-const MAX_CACHED_PDF_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_PDF_PAGES: usize = 32;
+/// Maximum total decoded BGRA bytes (`width * height * 4`) of cached PDF pages (96 MiB). Enough to
+/// keep ~8-12 crisp high-DPI viewer pages warm while scrolling without unbounded GPU growth.
+const MAX_CACHED_PDF_BYTES: u64 = 96 * 1024 * 1024;
 /// Default inline preview thumbnail box for PDF attachment cards.
-const INLINE_PDF_THUMB_W: u32 = 480;
-const INLINE_PDF_THUMB_H: u32 = 320;
+const INLINE_PDF_THUMB_W: u32 = 680;
+const INLINE_PDF_THUMB_H: u32 = 380;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PdfPageKey {
@@ -27,17 +28,17 @@ struct PdfPageKey {
     max_h: u32,
 }
 
-/// Cached rendered page image.
+/// Cached rendered page GPU texture ready for GPUI (`ImageSource::Render`).
 #[derive(Clone)]
 pub struct CachedPdfPage {
-    pub image: Arc<Image>,
+    pub image: Arc<RenderImage>,
     /// Decoded BGRA texture size (`width * height * 4`) charged against [`MAX_CACHED_PDF_BYTES`].
     pub decoded_bytes: u64,
 }
 
 impl CachedPdfPage {
     /// Wrap a rendered page, computing its decoded BGRA footprint from pixel dimensions.
-    pub fn new(image: Arc<Image>, width: u32, height: u32) -> Self {
+    pub fn new(image: Arc<RenderImage>, width: u32, height: u32) -> Self {
         Self {
             image,
             decoded_bytes: decoded_bgra_bytes(width, height),
@@ -50,6 +51,20 @@ pub(crate) fn decoded_bgra_bytes(width: u32, height: u32) -> u64 {
     u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(4)
+}
+
+/// Wrap raw BGRA bytes from `hayro` directly into a GPUI [`RenderImage`] with zero PNG
+/// encode/decode overhead.
+pub(crate) fn bgra_to_cached_pdf_page(rendered: RenderedPdfBgra) -> Result<CachedPdfPage, String> {
+    if rendered.width == 0 || rendered.height == 0 {
+        return Err("rendered PDF page has zero dimensions".to_owned());
+    }
+    let rgba = image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.bgra_bytes)
+        .ok_or_else(|| "rendered PDF BGRA buffer length mismatch".to_owned())?;
+    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        rgba
+    )]));
+    Ok(CachedPdfPage::new(image, rendered.width, rendered.height))
 }
 
 #[derive(Default)]
@@ -142,19 +157,16 @@ impl PdfRenderCache {
     }
 }
 
-/// Drop a decoded PDF page texture from GPUI's window sprite atlas (when a window is available)
-/// and remove it from GPUI's asset cache so evicted pages never leak GPU memory.
-pub(crate) fn evict_pdf_image(image: Arc<Image>, window: Option<&mut Window>, cx: &mut App) {
-    if let Some(window) = window
-        && let Some(render_img) = image.clone().get_render_image(window, cx)
-    {
-        let _ = window.drop_image(render_img);
+/// Drop a decoded PDF page texture from GPUI's window sprite atlas so evicted pages never leak GPU
+/// memory.
+pub(crate) fn evict_pdf_image(image: Arc<RenderImage>, window: Option<&mut Window>) {
+    if let Some(window) = window {
+        let _ = window.drop_image(image);
     }
-    image.remove_asset(cx);
 }
 
 /// Evict all full-resolution viewer PDF pages for `file_ids` from both the bounded LRU cache and
-/// GPUI's window/asset texture caches (keeping compact inline card thumbnails intact).
+/// GPUI's window texture atlas (keeping compact inline card thumbnails intact).
 pub fn evict_viewer_pdf_pages(file_ids: &[String], window: &mut Window, cx: &mut App) {
     let evicted = if cx.has_global::<PdfRenderCache>() {
         cx.global_mut::<PdfRenderCache>()
@@ -163,12 +175,24 @@ pub fn evict_viewer_pdf_pages(file_ids: &[String], window: &mut Window, cx: &mut
         Vec::new()
     };
     for page in evicted {
-        evict_pdf_image(page.image, Some(window), cx);
+        evict_pdf_image(page.image, Some(window));
     }
 }
 
+/// Clear inline PDF thumbnail failure markers (e.g. after network reconnect) so cards whose
+/// thumbnail fetch failed transiently while offline retry on the next render.
+pub(super) fn reset_failed_pdf_thumbs(cx: &mut App) -> usize {
+    if !cx.has_global::<PdfRenderCache>() {
+        return 0;
+    }
+    let cache = cx.global_mut::<PdfRenderCache>();
+    let count = cache.thumb_failed.len();
+    cache.thumb_failed.clear();
+    count
+}
+
 /// Clear all cached PDF pages, thumbnails, and failure markers on workspace switch, releasing
-/// their GPUI window textures and asset-cache entries.
+/// their GPUI window textures.
 pub fn clear_pdf_cache(window: &mut Window, cx: &mut App) {
     let evicted = if cx.has_global::<PdfRenderCache>() {
         cx.global_mut::<PdfRenderCache>().take_all()
@@ -176,7 +200,7 @@ pub fn clear_pdf_cache(window: &mut Window, cx: &mut App) {
         Vec::new()
     };
     for page in evicted {
-        evict_pdf_image(page.image, Some(window), cx);
+        evict_pdf_image(page.image, Some(window));
     }
 }
 
@@ -192,6 +216,15 @@ pub fn cached_pdf_page_count(file_id: &str, cx: &App) -> Option<u32> {
         .page_counts
         .get(file_id)
         .copied()
+}
+
+/// Record the inspected page count for `file_id` so inline attachment cards can show `N pages`.
+pub fn store_pdf_page_count(file_id: String, page_count: u32, cx: &mut App) {
+    if page_count > 0 {
+        cx.default_global::<PdfRenderCache>()
+            .page_counts
+            .insert(file_id, page_count);
+    }
 }
 
 /// Cached rendered page for `(file_id, page_index, max_w, max_h)`, if present in LRU memory.
@@ -212,7 +245,7 @@ pub fn cached_pdf_page(
 }
 
 /// Store a rendered PDF page and page count in the bounded LRU cache, evicting displaced GPU
-/// textures from GPUI's window & asset caches.
+/// textures from GPUI's window sprite atlas.
 #[allow(clippy::too_many_arguments)]
 pub fn store_cached_pdf_page(
     file_id: String,
@@ -241,17 +274,13 @@ pub fn store_cached_pdf_page(
     };
     if let Some(window) = window {
         for old in evicted {
-            evict_pdf_image(old.image, Some(window), cx);
-        }
-    } else {
-        for old in evicted {
-            evict_pdf_image(old.image, None, cx);
+            evict_pdf_image(old.image, Some(window));
         }
     }
 }
 
-/// Cached page-1 inline thumbnail for a PDF card, if already rendered natively.
-pub fn cached_pdf_inline_thumb(file_id: &str, cx: &App) -> Option<Arc<Image>> {
+/// Cached page-1 inline thumbnail for a PDF card, if already rendered.
+pub fn cached_pdf_inline_thumb(file_id: &str, cx: &App) -> Option<Arc<RenderImage>> {
     let key = PdfPageKey {
         file_id: file_id.to_owned(),
         page_index: 0,
@@ -265,9 +294,9 @@ pub fn cached_pdf_inline_thumb(file_id: &str, cx: &App) -> Option<Arc<Image>> {
 }
 
 /// Lazily fetch and rasterize page 1 of a PDF file for its inline chat attachment card when
-/// Slack did not provide a static PNG preview thumbnail.
+/// Slack did not provide a decodable PNG preview thumbnail.
 pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Window, cx: &mut App) {
-    if !cfg!(target_os = "macos") || url.is_empty() {
+    if url.is_empty() {
         return;
     }
     let key = PdfPageKey {
@@ -302,10 +331,12 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
         let rendered = match path_res {
             Ok(path) => {
                 bg.spawn(async move {
-                    let count = pdf_page_count(&path).map_err(|e| e.to_string())?;
-                    let page =
-                        render_pdf_page_png(&path, 0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H)
-                            .map_err(|e| e.to_string())?;
+                    let doc = PdfDoc::open(&path).map_err(|e| e.to_string())?;
+                    let count = doc.page_count();
+                    let bgra = doc
+                        .render_page_bgra(0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H)
+                        .map_err(|e| e.to_string())?;
+                    let page = bgra_to_cached_pdf_page(bgra)?;
                     Ok::<_, String>((count, page))
                 })
                 .await
@@ -321,9 +352,8 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
                 cache.thumb_in_flight.remove(&fid);
                 match rendered {
                     Ok((count, page)) => {
-                        let img = Arc::new(Image::from_bytes(ImageFormat::Png, page.png_bytes));
                         cache.page_counts.insert(fid.clone(), count);
-                        cache.insert_page(key, CachedPdfPage::new(img, page.width, page.height))
+                        cache.insert_page(key, page)
                     }
                     Err(_) => {
                         cache.thumb_failed.insert(fid);
@@ -331,35 +361,25 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
                     }
                 }
             };
-            let dropped_in_win = win
-                .update(cx, |_, window, cx| {
-                    for old in &evicted {
-                        evict_pdf_image(old.image.clone(), Some(window), cx);
-                    }
-                    window.refresh();
-                })
-                .is_ok();
-            if !dropped_in_win {
-                for old in evicted {
-                    evict_pdf_image(old.image, None, cx);
+            let _ = win.update(cx, |_, window, _| {
+                for old in &evicted {
+                    evict_pdf_image(old.image.clone(), Some(window));
                 }
-            }
+                window.refresh();
+            });
         });
     })
     .detach();
 }
 
-/// Fetch (or reuse local path / disk cache) and rasterize one PDF page off the UI thread.
-pub(crate) async fn fetch_and_render_pdf_page(
+/// Fetch (or reuse local path / disk cache) and parse a PDF document once off the UI thread.
+pub(crate) async fn fetch_open_pdf_doc(
     fetcher: Option<slackless_core::Fetcher>,
     file_id: String,
     url: String,
     local_path: Option<PathBuf>,
-    page_index: u32,
-    max_dims: (u32, u32),
     bg: BackgroundExecutor,
-) -> Result<(u32, CachedPdfPage), String> {
-    let (max_w, max_h) = max_dims;
+) -> Result<PdfDoc, String> {
     let path = if let Some(local) = local_path {
         local
     } else {
@@ -368,16 +388,23 @@ pub(crate) async fn fetch_and_render_pdf_page(
         fetch_cached_media(fetcher, file_id, url, "pdf".into(), bg.clone()).await?
     };
 
+    bg.spawn(async move { PdfDoc::open(&path).map_err(|e| e.to_string()) })
+        .await
+}
+
+/// Rasterize one page of an already-opened [`PdfDoc`] off the UI thread into a GPUI texture.
+pub(crate) async fn render_pdf_doc_page(
+    doc: PdfDoc,
+    page_index: u32,
+    max_dims: (u32, u32),
+    bg: BackgroundExecutor,
+) -> Result<CachedPdfPage, String> {
+    let (max_w, max_h) = max_dims;
     bg.spawn(async move {
-        let count = pdf_page_count(&path).map_err(|e| e.to_string())?;
-        let clamped_page = page_index.min(count.saturating_sub(1));
-        let rendered =
-            render_pdf_page_png(&path, clamped_page, max_w, max_h).map_err(|e| e.to_string())?;
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, rendered.png_bytes));
-        Ok((
-            count,
-            CachedPdfPage::new(image, rendered.width, rendered.height),
-        ))
+        let rendered = doc
+            .render_page_bgra(page_index, max_w, max_h)
+            .map_err(|e| e.to_string())?;
+        bgra_to_cached_pdf_page(rendered)
     })
     .await
 }
@@ -386,10 +413,17 @@ pub(crate) async fn fetch_and_render_pdf_page(
 mod tests {
     use super::*;
 
+    fn dummy_render_image(w: u32, h: u32) -> Arc<RenderImage> {
+        let buf = image::RgbaImage::new(w.max(1), h.max(1));
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            buf
+        )]))
+    }
+
     #[test]
     fn pdf_render_cache_evicts_oldest_entries_beyond_capacity() {
         let mut cache = PdfRenderCache::default();
-        let dummy_img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
+        let dummy_img = dummy_render_image(2, 2);
         for i in 0..(MAX_CACHED_PDF_PAGES + 4) {
             let key = PdfPageKey {
                 file_id: format!("F{i}"),
@@ -406,7 +440,6 @@ mod tests {
         }
         assert_eq!(cache.pages.len(), MAX_CACHED_PDF_PAGES);
         assert_eq!(cache.order.len(), MAX_CACHED_PDF_PAGES);
-        // First 4 entries were evicted; newest remain.
         assert!(
             cache
                 .get_page(&PdfPageKey {
@@ -441,11 +474,10 @@ mod tests {
     #[test]
     fn pdf_render_cache_enforces_decoded_byte_budget_lru() {
         let mut cache = PdfRenderCache::default();
-        let img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
+        let img = dummy_render_image(2, 2);
         assert_eq!(decoded_bgra_bytes(1600, 1600), 1600 * 1600 * 4);
         let page = |w: u32| CachedPdfPage::new(img.clone(), w, w);
 
-        // Budget of 3 pages' worth of 100x100 BGRA (40_000 bytes each) and a lax count cap.
         let budget = 3 * decoded_bgra_bytes(100, 100);
         for id in ["A", "B", "C"] {
             assert!(
@@ -455,7 +487,6 @@ mod tests {
             );
         }
         assert_eq!(cache.total_bytes, budget);
-        // Touch A so B becomes least recently used.
         assert!(cache.get_page(&key("A", 100)).is_some());
         let evicted = cache.insert_page_bounded(key("D", 100), page(100), 24, budget);
         assert_eq!(evicted.len(), 1);
@@ -463,19 +494,16 @@ mod tests {
         assert!(cache.pages.contains_key(&key("A", 100)));
         assert_eq!(cache.total_bytes, budget);
 
-        // A page bigger than the whole budget evicts everything else but is itself kept.
         let evicted = cache.insert_page_bounded(key("HUGE", 400), page(400), 24, budget);
         assert_eq!(evicted.len(), 3);
         assert_eq!(cache.pages.len(), 1);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.total_bytes, decoded_bgra_bytes(400, 400));
 
-        // Replacing a key re-accounts its bytes instead of double counting.
         let replaced = cache.insert_page_bounded(key("HUGE", 400), page(10), 24, budget);
         assert_eq!(replaced.len(), 1);
         assert_eq!(cache.total_bytes, decoded_bgra_bytes(10, 10));
 
-        // Viewer-page eviction and take_all keep the byte accounting exact.
         cache.insert_page_bounded(key("V", 1600), page(50), 24, u64::MAX);
         let before = cache.total_bytes;
         let removed = cache.take_viewer_pages(&["V".to_owned()]);
@@ -489,15 +517,15 @@ mod tests {
     #[test]
     fn default_pdf_cache_budget_caps_full_res_viewer_pages_below_count_cap() {
         let mut cache = PdfRenderCache::default();
-        let img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1]));
+        let img = dummy_render_image(2, 2);
         for i in 0..MAX_CACHED_PDF_PAGES {
             cache.insert_page(
                 key(&format!("P{i}"), 1600),
                 CachedPdfPage::new(img.clone(), 1600, 1600),
             );
         }
-        // 1600x1600 BGRA = 10 MiB each, so only 6 fit in 64 MiB despite the 24-page cap.
-        assert_eq!(cache.pages.len(), 6);
+        // 1600x1600 BGRA = 10 MiB each -> 9 fit in 96 MiB despite the 32-page count cap.
+        assert_eq!(cache.pages.len(), 9);
         assert!(cache.total_bytes <= MAX_CACHED_PDF_BYTES);
     }
 
@@ -506,8 +534,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
-        let inline_img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]));
-        let viewer_img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![4, 5, 6]));
+        let inline_img = dummy_render_image(4, 4);
+        let viewer_img = dummy_render_image(4, 4);
 
         cx.update(|window, cx| {
             store_cached_pdf_page(
@@ -541,7 +569,6 @@ mod tests {
                 cached_pdf_page("F_EVICT", 0, 1600, 1600, cx).is_none(),
                 "full-res viewer page must be evicted on viewer close"
             );
-            assert!(!viewer_img.is_asset_cached(cx));
             assert!(
                 cached_pdf_page("F_EVICT", 0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H, cx).is_some(),
                 "inline thumbnail must stay cached after viewer close"

@@ -628,6 +628,31 @@ fn pdf_detection_and_thumbnail_filtering() {
         ..Default::default()
     };
     assert!(!super::is_pdf(&img));
+
+    // Slack sends `"external_type": ""` on normal hosted uploads — must still classify as PDF.
+    let hosted_with_empty_ext_type = File {
+        id: FileId::from("F_HOSTED_PDF"),
+        name: Some("onboarding-guide.pdf".into()),
+        mimetype: Some("application/pdf".into()),
+        filetype: Some("pdf".into()),
+        is_external: false,
+        external_type: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(super::is_pdf(&hosted_with_empty_ext_type));
+
+    // External PDFs (e.g. Google Drive links) must route to `external_file_card`, not the local
+    // PDF renderer, because their URLs point to provider web pages rather than raw PDF bytes.
+    let external_pdf = File {
+        id: FileId::from("F_GDRIVE_PDF"),
+        name: Some("deck.pdf".into()),
+        mimetype: Some("application/pdf".into()),
+        filetype: Some("pdf".into()),
+        is_external: true,
+        external_type: Some("gdrive".into()),
+        ..Default::default()
+    };
+    assert!(!super::is_pdf(&external_pdf));
 }
 
 #[gpui::test]

@@ -874,6 +874,8 @@ pub struct ViewerChrome {
     pub text: Hsla,
     pub text_muted: Hsla,
     pub text_dim: Hsla,
+    pub accent: Hsla,
+    pub accent_bg: Hsla,
 }
 
 /// Semantic dark-chrome tokens for [`crate::image_viewer::ImageViewer`].
@@ -887,6 +889,8 @@ pub fn viewer_chrome() -> ViewerChrome {
         text: color(0xD9_DA_DB).opacity(0.95),
         text_muted: color(0xD9_DA_DB).opacity(0.65),
         text_dim: color(0xD9_DA_DB).opacity(0.45),
+        accent: color(0x1D_9B_D1),
+        accent_bg: color(0x1D_9B_D1).opacity(0.20),
     }
 }
 

@@ -103,6 +103,8 @@ pub struct ImageViewer {
     playback: Option<Playback>,
     /// Whether the transcript drawer is open for the shown video (kept across items).
     show_transcript: bool,
+    /// Whether the left page-thumbnail minimap rail is open for PDFs (open by default).
+    show_pdf_minimap: bool,
     /// The shown video's transcript drawer while it is open.
     transcript: Option<(Entity<ViewerTranscript>, Subscription)>,
 }
@@ -153,6 +155,7 @@ impl ImageViewer {
                 media_gen: 0,
                 playback: None,
                 show_transcript: false,
+                show_pdf_minimap: true,
                 transcript: None,
             }
         });
@@ -189,6 +192,15 @@ impl ImageViewer {
     /// Whether the currently shown item is a multi-page PDF document.
     pub fn is_pdf(&self) -> bool {
         matches!(self.current().media, ViewerMedia::Pdf(_))
+    }
+
+    /// Toggle visibility of the left PDF page-thumbnail minimap rail.
+    pub fn toggle_pdf_minimap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pdf_minimap = !self.show_pdf_minimap;
+        if self.is_pdf() {
+            self.ensure_visible_pdf_pages(window, cx);
+        }
+        cx.notify();
     }
 
     /// Handle keyboard shortcuts while the viewer is open, isolating image/video/PDF controls from
@@ -347,11 +359,16 @@ impl ImageViewer {
         if zoom_ix == self.zoom_ix {
             return;
         }
+        let anchored_page = self.is_pdf().then(|| self.pdf_page());
         self.zoom_ix = zoom_ix;
         self.slider.update(cx, |slider, cx| {
             slider.set_value(zoom_ix as f32, window, cx);
         });
-        cx.notify();
+        if let Some(page) = anchored_page {
+            self.jump_to_pdf_page(page, window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Step zoom in (`+1`) or out (`-1`) through `ZOOM_STEPS` (no-op while showing a video).

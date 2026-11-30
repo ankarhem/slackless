@@ -236,6 +236,8 @@ pub enum FilesPageEvent {
     OpenCanvas { file_id: String },
     /// Preview a Slack List natively in the in-app editable Lists view.
     OpenList { file_id: String },
+    /// Preview a Slack PDF natively in the in-app multi-page PDF viewer.
+    OpenPdf { file: Box<File> },
     /// Create a standalone canvas (`canvases.create`, `F-COLLAB-119`).
     CreateCanvas { title: String },
     /// Create a new Slack List from scratch (`lists.create`, `F-COLLAB-213`).
@@ -1347,6 +1349,20 @@ fn file_row(
                 let _ = page.update(cx, |_, cx| {
                     cx.emit(FilesPageEvent::OpenList {
                         file_id: fid_list.clone(),
+                    });
+                });
+            });
+    }
+    if crate::files::is_pdf(file) && crate::files::download_url(file).is_some() {
+        let hover = theme.accent;
+        let pdf_file = file.clone();
+        return row
+            .cursor_pointer()
+            .hover(move |row| row.bg(hover))
+            .on_click(move |_, _, cx| {
+                let _ = page.update(cx, |_, cx| {
+                    cx.emit(FilesPageEvent::OpenPdf {
+                        file: Box::new(pdf_file.clone()),
                     });
                 });
             });

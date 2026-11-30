@@ -29,8 +29,9 @@ pub use http::{CoreHttp, OfflineHttp, install_image_retry_watcher, retry_failed_
 pub use pdf::{
     cached_pdf_inline_thumb, cached_pdf_page, cached_pdf_page_count, clear_pdf_cache,
     evict_viewer_pdf_pages, pdf_cache_usage, request_pdf_inline_thumb, store_cached_pdf_page,
+    store_pdf_page_count,
 };
-pub(crate) use pdf::{evict_pdf_image, fetch_and_render_pdf_page};
+pub(crate) use pdf::{evict_pdf_image, fetch_open_pdf_doc, render_pdf_doc_page};
 pub use picture::{Picture, thumb_tiny_source};
 #[cfg(test)]
 pub(crate) use video_player::seed_inline_video_for_test;

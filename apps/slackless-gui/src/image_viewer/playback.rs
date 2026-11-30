@@ -1,18 +1,19 @@
 //! The shown item's live playback: nothing for a still image, the native player for a video,
-//! the rendered page for a PDF - exactly one at a time, owned by the viewer and dropped with it.
-//! [`video`] and [`pdf`] drive their kind.
+//! the parsed multi-page document + lazy page textures for a PDF - exactly one at a time, owned
+//! by the viewer and dropped with it. [`video`] and [`pdf`] drive their kind.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui_kit::gpui::{Context, Image, ImageSource, Task, Window};
-use slackless_core::huddle::NativeVideoPlayer;
+use gpui_kit::gpui::{Context, ImageSource, RenderImage, ScrollHandle, Task, Window};
+use slackless_core::huddle::{NativeVideoPlayer, PdfDoc};
 
 use super::{ImageViewer, ViewerMedia};
 
 /// The shown item's live playback, when it has any.
 pub(super) enum Playback {
     Video(VideoPlayback),
-    Pdf(PdfPlayback),
+    Pdf(Box<PdfPlayback>),
 }
 
 /// A video's native player, its latest frame and the tasks that drive it.
@@ -29,15 +30,42 @@ pub(super) struct VideoPlayback {
     pub(super) tick_task: Option<Task<()>>,
 }
 
-/// A PDF's rendered page and the task rendering the next one.
+/// A PDF's parsed document, page geometry, scroll handle, and lazily rendered page textures.
 pub(super) struct PdfPlayback {
-    pub(super) loading: bool,
+    /// True while downloading and parsing the PDF document itself.
+    pub(super) loading_doc: bool,
+    /// Parsed `hayro` PDF document reused across lazy page rasterizations.
+    pub(super) doc: Option<PdfDoc>,
+    /// Visual `(width_pt, height_pt)` of every page in PDF points (`0..page_count`).
+    pub(super) page_dims: Vec<(f32, f32)>,
+    /// Zero-based index of the page currently in view (synced with scroll and pager buttons).
     pub(super) page_index: u32,
+    /// Known total page count.
     pub(super) page_count: Option<u32>,
-    pub(super) rendered_page: Option<Arc<Image>>,
+    /// Rendered page GPU textures currently pinned for visible/nearby pages:
+    /// `page_index -> (render_tier_w, texture)`.
+    pub(super) pages: HashMap<u32, (u32, Arc<RenderImage>)>,
+    /// Compact page-thumbnail textures for the left minimap rail (`page_index -> texture`).
+    pub(super) thumbs: HashMap<u32, Arc<RenderImage>>,
+    /// In-flight page rasterizations (`(page_index, render_tier_w)`).
+    pub(super) rendering: HashSet<(u32, u32)>,
+    /// In-flight minimap thumbnail rasterizations (`page_index`).
+    pub(super) rendering_thumbs: HashSet<u32>,
+    /// Download or parse error message.
     pub(super) error: Option<String>,
-    /// The page render, held so dropping the playback cancels it.
-    pub(super) _load_task: Option<Task<()>>,
+    /// Scroll handle for the continuous multi-page vertical (and zoomed horizontal) stage.
+    pub(super) scroll: ScrollHandle,
+    /// Independent scroll handle for the left page-thumbnail minimap rail.
+    pub(super) minimap_scroll: ScrollHandle,
+    /// Last active page synced into `minimap_scroll` so main-doc scrolling keeps the active page
+    /// visible in the minimap without fighting manual scrolling of the minimap itself.
+    pub(super) last_synced_minimap_page: Option<u32>,
+    /// Pending document fetch/open task (dropped on close or item switch to cancel).
+    pub(super) _doc_task: Option<Task<()>>,
+    /// Active per-page render tasks (dropped on close or item switch to cancel).
+    pub(super) render_tasks: HashMap<u32, Task<()>>,
+    /// Active per-page minimap thumbnail render tasks (dropped on close or item switch).
+    pub(super) thumb_tasks: HashMap<u32, Task<()>>,
 }
 
 impl ImageViewer {
@@ -57,13 +85,13 @@ impl ImageViewer {
         }
     }
 
-    /// Sync playback to the shown item: stop whatever played before, then load page 0 of a PDF
-    /// or open the video.
+    /// Sync playback to the shown item: stop whatever played before, then open a PDF document
+    /// or start the video.
     pub(super) fn sync_current_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_playback();
         match self.current().media.clone() {
             ViewerMedia::Image => {}
-            ViewerMedia::Pdf(_) => self.load_pdf_page(0, window, cx),
+            ViewerMedia::Pdf(_) => self.open_pdf_document(window, cx),
             ViewerMedia::Video(video) => self.start_video(video, window, cx),
         }
     }
@@ -75,7 +103,7 @@ impl ImageViewer {
         }
     }
 
-    /// Stop and drop any active PDF render task and page state immediately.
+    /// Stop and drop any active PDF render tasks and page state immediately.
     pub fn stop_pdf(&mut self) {
         if matches!(self.playback, Some(Playback::Pdf(_))) {
             self.stop_playback();
@@ -92,7 +120,16 @@ impl ImageViewer {
     /// window & asset caches and immediately stop any active video playback or PDF render tasks.
     pub fn evict_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video();
-        let active_pdf_page = self.pdf_playback().and_then(|pb| pb.rendered_page.clone());
+        let active_pdf_pages: Vec<Arc<RenderImage>> = self
+            .pdf_playback()
+            .map(|pb| {
+                pb.pages
+                    .values()
+                    .map(|(_, img)| img.clone())
+                    .chain(pb.thumbs.values().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.stop_pdf();
         let pdf_ids: Vec<String> = self
             .images
@@ -105,8 +142,8 @@ impl ImageViewer {
         if !pdf_ids.is_empty() {
             crate::media::evict_viewer_pdf_pages(&pdf_ids, window, cx);
         }
-        if let Some(img) = active_pdf_page {
-            crate::media::evict_pdf_image(img, Some(window), cx);
+        for img in active_pdf_pages {
+            crate::media::evict_pdf_image(img, Some(window));
         }
         for entry in self.images.iter() {
             if let ImageSource::Resource(ref resource) = entry.source {

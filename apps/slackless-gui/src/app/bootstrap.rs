@@ -1058,6 +1058,9 @@ fn wire_feature_view_subscriptions(
                 FilesPageEvent::OpenList { file_id } => {
                     this.open_live_list(file_id.clone(), cx);
                 }
+                FilesPageEvent::OpenPdf { file } => {
+                    this.open_pdf_viewer(file, "Files".to_owned(), window, cx);
+                }
                 FilesPageEvent::CreateCanvas { title } => {
                     this.bridge.send(CollabCommand::CreateCanvas {
                         title: title.clone(),

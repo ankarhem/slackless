@@ -72,6 +72,39 @@ pub struct ViewerImage {
 }
 
 impl ViewerImage {
+    /// Build a standalone [`ViewerImage`] for a Slack PDF file (used when opening a PDF from
+    /// the workspace Files view or a conversation's Files & links tab).
+    pub fn from_pdf_file(fixtures: &Fixtures, file: &slackless_core::types::File) -> Option<Self> {
+        if !crate::files::is_pdf(file) {
+            return None;
+        }
+        let pdf_url = crate::files::download_url(file)?;
+        let name = file
+            .name
+            .clone()
+            .or_else(|| file.title.clone())
+            .unwrap_or_else(|| file.id.to_string());
+        let source = match fixtures.thumbnails.get(&file.id) {
+            Some(image) => ImageSource::Image(image.clone()),
+            None => match crate::files::pdf_thumb_url(file) {
+                Some(thumb) => ImageSource::from(SharedString::from(thumb)),
+                None => empty_placeholder_source(),
+            },
+        };
+        Some(Self {
+            source,
+            download: Some((pdf_url.clone(), name.clone())),
+            name,
+            user: file.user.clone(),
+            taken_at: file.timestamp.or(file.created),
+            media: ViewerMedia::Pdf(ViewerPdf {
+                file_id: file.id.to_string(),
+                url: pdf_url,
+                local_path: None,
+            }),
+        })
+    }
+
     /// Build a standalone [`ViewerImage`] from an active inline video's [`InlineVideoMeta`] so
     /// the floating mini-player / picture-in-picture dock can expand directly into [`super::ImageViewer`].
     pub fn from_inline_video_meta(

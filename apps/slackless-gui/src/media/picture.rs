@@ -117,7 +117,7 @@ pub fn thumb_tiny_source(raw: Option<&str>) -> Option<ImageSource> {
 pub struct Picture {
     source: ImageSource,
     fit: ObjectFit,
-    radius: Pixels,
+    corners: Corners<Pixels>,
     placeholder: Option<ImageSource>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
 }
@@ -151,7 +151,7 @@ impl Picture {
         Self {
             source: source.into(),
             fit: ObjectFit::Contain,
-            radius: px(0.),
+            corners: Corners::all(px(0.)),
             placeholder: None,
             fallback: None,
         }
@@ -163,7 +163,19 @@ impl Picture {
     }
 
     pub fn radius(mut self, radius: Pixels) -> Self {
-        self.radius = radius;
+        self.corners = Corners::all(radius);
+        self
+    }
+
+    /// Round only the top-left and top-right corners (e.g. card header previews whose bottom edge
+    /// sits flush against a divider).
+    pub fn top_radius(mut self, radius: Pixels) -> Self {
+        self.corners = Corners {
+            top_left: radius,
+            top_right: radius,
+            bottom_left: px(0.),
+            bottom_right: px(0.),
+        };
         self
     }
 
@@ -196,6 +208,7 @@ impl RenderOnce for Picture {
             _ => None,
         };
         // Still images, and any image while it loads or fails, stay GPUI's own img.
+        let corners = self.corners;
         let Some(data) = loaded.filter(|data| data.frame_count() > 1) else {
             if is_loading && let Some(placeholder) = self.placeholder {
                 let placeholder_fit = match &self.fit {
@@ -212,7 +225,10 @@ impl RenderOnce for Picture {
                         img(placeholder)
                             .size_full()
                             .object_fit(placeholder_fit)
-                            .rounded(self.radius),
+                            .rounded_tl(corners.top_left)
+                            .rounded_tr(corners.top_right)
+                            .rounded_bl(corners.bottom_left)
+                            .rounded_br(corners.bottom_right),
                     )
                     .child(
                         img(self.source)
@@ -220,7 +236,10 @@ impl RenderOnce for Picture {
                             .inset_0()
                             .size_full()
                             .object_fit(self.fit)
-                            .rounded(self.radius)
+                            .rounded_tl(corners.top_left)
+                            .rounded_tr(corners.top_right)
+                            .rounded_bl(corners.bottom_left)
+                            .rounded_br(corners.bottom_right)
                             .when_some(self.fallback, |image, fallback| {
                                 image.with_fallback(fallback)
                             }),
@@ -230,13 +249,16 @@ impl RenderOnce for Picture {
             return img(self.source)
                 .size_full()
                 .object_fit(self.fit)
-                .rounded(self.radius)
+                .rounded_tl(corners.top_left)
+                .rounded_tr(corners.top_right)
+                .rounded_bl(corners.bottom_left)
+                .rounded_br(corners.bottom_right)
                 .when_some(self.fallback, |image, fallback| {
                     image.with_fallback(fallback)
                 })
                 .into_any_element();
         };
-        let (fit, radius) = (self.fit, self.radius);
+        let fit = self.fit;
         canvas(
             |_, _, _| {},
             move |bounds, (), window, cx| {
@@ -256,14 +278,9 @@ impl RenderOnce for Picture {
                     || !window_active;
                 let frame = if frozen { 0 } else { frame };
                 let image_bounds = fit.get_bounds(bounds, data.size(frame));
-                if let Err(e) = window.paint_image(
-                    bounds,
-                    image_bounds,
-                    Corners::all(radius),
-                    data,
-                    frame,
-                    false,
-                ) {
+                if let Err(e) =
+                    window.paint_image(bounds, image_bounds, corners, data, frame, false)
+                {
                     tracing::warn!("could not paint an animated image: {e}");
                 }
                 // Only an active, visible picture schedules its next frame.

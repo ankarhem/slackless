@@ -196,7 +196,18 @@ impl RenderOnce for PdfPreviewCard {
         let id_str = file.id.to_string();
 
         let local_thumb = crate::media::cached_pdf_inline_thumb(&id_str, cx);
-        let preview_source = local_thumb.map(ImageSource::Image).or(self.thumb_source);
+        let remote_thumb_failed = matches!(
+            &self.thumb_source,
+            Some(ImageSource::Resource(resource))
+                if matches!(
+                    window.get_asset::<gpui_kit::gpui::ImgResourceLoader>(resource, cx),
+                    Some(Err(_))
+                )
+        );
+        let remote_thumb = (!remote_thumb_failed)
+            .then_some(self.thumb_source)
+            .flatten();
+        let preview_source = local_thumb.map(ImageSource::Render).or(remote_thumb);
         if preview_source.is_none()
             && let Some(url) = dl_url.clone()
         {
@@ -276,6 +287,7 @@ impl RenderOnce for PdfPreviewCard {
                         .relative()
                         .w_full()
                         .h(px(176.))
+                        .rounded_t(px(7.))
                         .bg(theme.secondary)
                         .border_b_1()
                         .border_color(theme.border)
@@ -283,7 +295,7 @@ impl RenderOnce for PdfPreviewCard {
                         .child(
                             crate::media::Picture::new(src)
                                 .fit(ObjectFit::Contain)
-                                .radius(px(0.))
+                                .top_radius(px(7.))
                                 .placeholder(crate::media::thumb_tiny_source(
                                     file.thumb_tiny.as_deref(),
                                 )),
