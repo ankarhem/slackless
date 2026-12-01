@@ -52,17 +52,88 @@ use crate::{HuddleError, Result};
 
 const OPUS_PAYLOAD_TYPE: PayloadType = 111;
 const AV1_PAYLOAD_TYPE: PayloadType = 45;
+const AV1_RTX_PAYLOAD_TYPE: PayloadType = 46;
+const H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE: PayloadType = 102;
+const H264_CONSTRAINED_BASELINE_RTX_PAYLOAD_TYPE: PayloadType = 103;
 const H264_PAYLOAD_TYPE: PayloadType = 108;
+const H264_RTX_PAYLOAD_TYPE: PayloadType = 109;
+const H264_MAIN_PAYLOAD_TYPE: PayloadType = 114;
+const H264_MAIN_RTX_PAYLOAD_TYPE: PayloadType = 115;
+const H264_HIGH_PAYLOAD_TYPE: PayloadType = 122;
+const H264_HIGH_RTX_PAYLOAD_TYPE: PayloadType = 123;
+const H264_CONSTRAINED_HIGH_PAYLOAD_TYPE: PayloadType = 124;
+const H264_CONSTRAINED_HIGH_RTX_PAYLOAD_TYPE: PayloadType = 125;
+const H264_CONSTRAINED_BASELINE_FMTP_LINE: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 const H264_FMTP_LINE: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f";
+const H264_MAIN_FMTP_LINE: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f";
+const H264_HIGH_FMTP_LINE: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f";
+const H264_CONSTRAINED_HIGH_FMTP_LINE: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f";
 const OPUS_FMTP_LINE: &str = "minptime=10;useinbandfec=1";
 
 fn fallback_video_mime_for_payload_type(pt: u8) -> &'static str {
     match pt {
         AV1_PAYLOAD_TYPE => MIME_TYPE_AV1,
-        H264_PAYLOAD_TYPE => MIME_TYPE_H264,
+        H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE
+        | H264_PAYLOAD_TYPE
+        | H264_MAIN_PAYLOAD_TYPE
+        | H264_HIGH_PAYLOAD_TYPE
+        | H264_CONSTRAINED_HIGH_PAYLOAD_TYPE => MIME_TYPE_H264,
         _ => "",
     }
+}
+
+/// Primary outbound H.264 profile matching our active encoder:
+/// - macOS VideoToolbox encodes High Profile (CABAC, `64001f`).
+/// - Portable OpenH264 encodes Constrained Baseline (`42e01f`).
+fn outbound_h264_profile(caps: crate::backend::MediaCapabilities) -> (PayloadType, &'static str) {
+    if caps.hw_h264_encode {
+        (H264_HIGH_PAYLOAD_TYPE, H264_HIGH_FMTP_LINE)
+    } else {
+        (
+            H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE,
+            H264_CONSTRAINED_BASELINE_FMTP_LINE,
+        )
+    }
+}
+
+/// Choose the negotiated outbound H.264 payload type whose `profile-level-id` best matches our
+/// active H.264 encoder, falling back to any negotiated `video/H264` codec.
+fn select_outbound_h264_payload_type(
+    codecs: &[RTCRtpCodecParameters],
+    hw_h264_encode: bool,
+) -> Option<PayloadType> {
+    let preferred_prefixes: &[&str] = if hw_h264_encode {
+        &[
+            "profile-level-id=6400",
+            "profile-level-id=640c",
+            "profile-level-id=4d00",
+            "profile-level-id=42e0",
+            "profile-level-id=4200",
+        ]
+    } else {
+        &["profile-level-id=42e0", "profile-level-id=4200"]
+    };
+    for prefix in preferred_prefixes {
+        if let Some(c) = codecs.iter().find(|c| {
+            c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264)
+                && c.rtp_codec
+                    .sdp_fmtp_line
+                    .to_ascii_lowercase()
+                    .contains(prefix)
+        }) {
+            return Some(c.payload_type);
+        }
+    }
+    codecs
+        .iter()
+        .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264))
+        .or_else(|| codecs.first())
+        .map(|c| c.payload_type)
 }
 
 /// Normalize a Chime `SUBSCRIBE_ACK` SDP answer before handing it to `webrtc 0.21` / `rtc 0.21`:
@@ -305,24 +376,114 @@ fn chime_video_codec_parameters(
     };
 
     // Register only video codecs we decode natively (`AV1` + `H.264`).
+    // Advertise all H.264 profiles our active decoder handles so Chime's SFU matches official
+    // Slack's Constrained Baseline (`42e01f`), Main (`4d001f`), High (`64001f`), and Constrained
+    // High (`640c1f`) camera/screen streams instead of collapsing `codec_intersection` to Baseline
+    // (`42001f`) alone (which causes Chime to withhold incompatible H.264 streams).
+    // - HW H.264 decode (macOS VideoToolbox): all 5 profiles (High/Constrained High/Main/CB/B).
+    // - SW H.264 decode (OpenH264): Constrained Baseline + Baseline (OpenH264 does not support
+    //   High Profile 8x8 transform).
+    let av1 = (MIME_TYPE_AV1, AV1_PAYLOAD_TYPE, AV1_RTX_PAYLOAD_TYPE, "");
+    let h264_profiles: Vec<(&str, PayloadType, PayloadType, &str)> = if caps.hw_h264_decode {
+        if caps.hw_h264_encode {
+            vec![
+                (
+                    MIME_TYPE_H264,
+                    H264_HIGH_PAYLOAD_TYPE,
+                    H264_HIGH_RTX_PAYLOAD_TYPE,
+                    H264_HIGH_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_CONSTRAINED_HIGH_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_HIGH_RTX_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_HIGH_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_MAIN_PAYLOAD_TYPE,
+                    H264_MAIN_RTX_PAYLOAD_TYPE,
+                    H264_MAIN_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_BASELINE_RTX_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_BASELINE_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_PAYLOAD_TYPE,
+                    H264_RTX_PAYLOAD_TYPE,
+                    H264_FMTP_LINE,
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    MIME_TYPE_H264,
+                    H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_BASELINE_RTX_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_BASELINE_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_PAYLOAD_TYPE,
+                    H264_RTX_PAYLOAD_TYPE,
+                    H264_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_MAIN_PAYLOAD_TYPE,
+                    H264_MAIN_RTX_PAYLOAD_TYPE,
+                    H264_MAIN_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_HIGH_PAYLOAD_TYPE,
+                    H264_HIGH_RTX_PAYLOAD_TYPE,
+                    H264_HIGH_FMTP_LINE,
+                ),
+                (
+                    MIME_TYPE_H264,
+                    H264_CONSTRAINED_HIGH_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_HIGH_RTX_PAYLOAD_TYPE,
+                    H264_CONSTRAINED_HIGH_FMTP_LINE,
+                ),
+            ]
+        }
+    } else {
+        vec![
+            (
+                MIME_TYPE_H264,
+                H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE,
+                H264_CONSTRAINED_BASELINE_RTX_PAYLOAD_TYPE,
+                H264_CONSTRAINED_BASELINE_FMTP_LINE,
+            ),
+            (
+                MIME_TYPE_H264,
+                H264_PAYLOAD_TYPE,
+                H264_RTX_PAYLOAD_TYPE,
+                H264_FMTP_LINE,
+            ),
+        ]
+    };
+
     // Codec order adapts dynamically to runtime hardware capabilities (never assumes M3+):
     // - M3/M4 Macs (`hw_av1_decode == true`): AV1 first (both AV1 & H.264 decode in HW).
     // - M1/M2 Macs (`hw_h264_decode && !hw_av1_decode`): H.264 first so peers prefer HW-decoded
     //   H.264 while still allowing seamless `rav1d` fallback when Chime forces AV1.
-    let video_codecs = if caps.prefer_h264_over_av1() {
-        [
-            (MIME_TYPE_H264, H264_PAYLOAD_TYPE, H264_FMTP_LINE),
-            (MIME_TYPE_AV1, AV1_PAYLOAD_TYPE, ""),
-        ]
+    let mut ordered = Vec::with_capacity(h264_profiles.len() + 1);
+    if caps.prefer_h264_over_av1() {
+        ordered.extend(h264_profiles);
+        ordered.push(av1);
     } else {
-        [
-            (MIME_TYPE_AV1, AV1_PAYLOAD_TYPE, ""),
-            (MIME_TYPE_H264, H264_PAYLOAD_TYPE, H264_FMTP_LINE),
-        ]
-    };
+        ordered.push(av1);
+        ordered.extend(h264_profiles);
+    }
 
-    let mut params = Vec::with_capacity(4);
-    for (mime, pt, fmtp) in video_codecs {
+    let mut params = Vec::with_capacity(ordered.len() * 2);
+    for &(mime, pt, _, fmtp) in &ordered {
         params.push(RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
                 mime_type: mime.to_owned(),
@@ -334,7 +495,7 @@ fn chime_video_codec_parameters(
             payload_type: pt,
         });
     }
-    for (primary, rtx_pt) in [(AV1_PAYLOAD_TYPE, 46u8), (H264_PAYLOAD_TYPE, 109u8)] {
+    for &(_, primary, rtx_pt, _) in &ordered {
         params.push(RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
                 mime_type: "video/rtx".to_owned(),
@@ -866,6 +1027,7 @@ pub struct ChimeRtcPeer {
     video_sender: Arc<dyn RtpSender>,
     video_ssrc: u32,
     video_payload_type: Arc<AtomicU8>,
+    hw_h264_encode: bool,
     receive_video_transceivers: AsyncMutex<Vec<Arc<dyn RtpTransceiver>>>,
     connection_state: Arc<StdMutex<RTCPeerConnectionState>>,
     gather_complete_tx: watch::Sender<u64>,
@@ -981,6 +1143,8 @@ impl ChimeRtcPeer {
             .map_err(|e| HuddleError::WebRtc(e.to_string()))?;
 
         // Local H.264 video track on mid 1 (official Slack camera slot).
+        let caps = crate::backend::platform_backend().capabilities();
+        let (default_video_pt, outbound_h264_fmtp) = outbound_h264_profile(caps);
         let video_ssrc = non_zero_random_ssrc();
         let video_track = Arc::new(
             TrackLocalStaticSample::new(
@@ -999,7 +1163,7 @@ impl ChimeRtcPeer {
                             mime_type: MIME_TYPE_H264.to_owned(),
                             clock_rate: 90_000,
                             channels: 0,
-                            sdp_fmtp_line: H264_FMTP_LINE.to_owned(),
+                            sdp_fmtp_line: outbound_h264_fmtp.to_owned(),
                             rtcp_feedback: Vec::new(),
                         },
                         ..Default::default()
@@ -1016,11 +1180,11 @@ impl ChimeRtcPeer {
         // CRITICAL (`webrtc 0.21` / `rtc 0.21`): `add_track` restricts the mid-1 video
         // transceiver's `preferred_codecs` strictly to `video_track`'s outbound codec (`H.264`).
         // Without restoring the full video codec list (`AV1` + `H.264` + RTX) on mid 1, the
-        // initial `SUBSCRIBE` offer omits AV1, Chime's initial answer only negotiates H.264, and
-        // `rtc::MediaEngine::update_from_remote_description` permanently erases `AV1 (PT 45)` from
-        // `negotiated_video_codecs` — breaking all subsequent mid-2+ AV1 remote screen shares!
-        let full_video_codecs =
-            chime_video_codec_parameters(crate::backend::platform_backend().capabilities());
+        // initial `SUBSCRIBE` offer omits AV1 and other H.264 profiles, Chime's initial answer
+        // only negotiates that one profile, and `rtc::MediaEngine::update_from_remote_description`
+        // permanently erases the rest from `negotiated_video_codecs` — breaking mid-2+ remote
+        // screen shares and cameras!
+        let full_video_codecs = chime_video_codec_parameters(caps);
         let video_tid: RTCRtpTransceiverId = video_sender.id().into();
         for transceiver in pc.get_transceivers().await {
             if transceiver.id() == video_tid {
@@ -1040,7 +1204,8 @@ impl ChimeRtcPeer {
             video_track,
             video_sender,
             video_ssrc,
-            video_payload_type: Arc::new(AtomicU8::new(H264_PAYLOAD_TYPE)),
+            video_payload_type: Arc::new(AtomicU8::new(default_video_pt)),
+            hw_h264_encode: caps.hw_h264_encode,
             receive_video_transceivers: AsyncMutex::new(Vec::new()),
             connection_state,
             gather_complete_tx,
@@ -1221,17 +1386,13 @@ impl ChimeRtcPeer {
             self.audio_payload_type
                 .store(codec.payload_type, Ordering::Relaxed);
         }
-        if let Ok(params) = self.video_sender.get_parameters().await {
-            let h264_pt = params
-                .rtp_parameters
-                .codecs
-                .iter()
-                .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264))
-                .or_else(|| params.rtp_parameters.codecs.first())
-                .map(|c| c.payload_type);
-            if let Some(pt) = h264_pt {
-                self.video_payload_type.store(pt, Ordering::Relaxed);
-            }
+        if let Ok(params) = self.video_sender.get_parameters().await
+            && let Some(pt) = select_outbound_h264_payload_type(
+                &params.rtp_parameters.codecs,
+                self.hw_h264_encode,
+            )
+        {
+            self.video_payload_type.store(pt, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1467,6 +1628,124 @@ mod tests {
             h264_pos_m1 < av1_pos_m1,
             "M1/M2 should advertise H.264 before AV1: {m1_line}"
         );
+    }
+
+    #[tokio::test]
+    async fn chime_media_engine_advertises_h264_profiles_and_selects_outbound_pt_by_caps() {
+        async fn offer_sdp(caps: crate::backend::MediaCapabilities) -> String {
+            let media = chime_media_engine_for_caps(caps).unwrap();
+            let pc = PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(Arc::new(NoopHandler))
+                .with_udp_addrs(vec!["127.0.0.1:0"])
+                .build()
+                .await
+                .unwrap();
+            pc.add_transceiver_from_kind(RtpCodecKind::Video, None)
+                .await
+                .unwrap();
+            let offer = pc.create_offer(None).await.unwrap();
+            let _ = pc.close().await;
+            offer.sdp
+        }
+
+        // macOS HW encode + decode: advertises AV1 + all 5 H.264 profiles with matching RTX.
+        let hw_sdp = offer_sdp(crate::backend::MediaCapabilities {
+            hw_h264_encode: true,
+            hw_h264_decode: true,
+            hw_av1_decode: true,
+            ..Default::default()
+        })
+        .await;
+        for required in [
+            "a=rtpmap:45 AV1/90000",
+            "a=fmtp:46 apt=45",
+            "a=fmtp:122 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f",
+            "a=fmtp:123 apt=122",
+            "a=fmtp:124 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
+            "a=fmtp:125 apt=124",
+            "a=fmtp:114 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+            "a=fmtp:115 apt=114",
+            "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "a=fmtp:103 apt=102",
+            "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+            "a=fmtp:109 apt=108",
+        ] {
+            assert!(
+                hw_sdp.contains(required),
+                "HW offer missing {required:?}:\n{hw_sdp}"
+            );
+        }
+
+        // Portable SW decode (OpenH264): advertises Constrained Baseline + Baseline only (no High/Main).
+        let sw_sdp = offer_sdp(crate::backend::MediaCapabilities::default()).await;
+        for required in [
+            "a=rtpmap:45 AV1/90000",
+            "profile-level-id=42e01f",
+            "profile-level-id=42001f",
+            "a=fmtp:103 apt=102",
+            "a=fmtp:109 apt=108",
+        ] {
+            assert!(
+                sw_sdp.contains(required),
+                "SW offer missing {required:?}:\n{sw_sdp}"
+            );
+        }
+        for excluded in [
+            "profile-level-id=64001f",
+            "profile-level-id=640c1f",
+            "profile-level-id=4d001f",
+        ] {
+            assert!(
+                !sw_sdp.contains(excluded),
+                "SW offer must not advertise {excluded:?} for OpenH264:\n{sw_sdp}"
+            );
+        }
+
+        // Outbound PT selection matches encoder profile and falls back cleanly.
+        let full = chime_video_codec_parameters(crate::backend::MediaCapabilities {
+            hw_h264_encode: true,
+            hw_h264_decode: true,
+            hw_av1_decode: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            select_outbound_h264_payload_type(&full, true),
+            Some(H264_HIGH_PAYLOAD_TYPE)
+        );
+        assert_eq!(
+            select_outbound_h264_payload_type(&full, false),
+            Some(H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE)
+        );
+        let baseline_only = vec![RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: H264_FMTP_LINE.to_owned(),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: H264_PAYLOAD_TYPE,
+        }];
+        assert_eq!(
+            select_outbound_h264_payload_type(&baseline_only, true),
+            Some(H264_PAYLOAD_TYPE)
+        );
+
+        // Fallback payload-type MIME lookup covers every registered video PT.
+        assert_eq!(
+            fallback_video_mime_for_payload_type(AV1_PAYLOAD_TYPE),
+            MIME_TYPE_AV1
+        );
+        for pt in [
+            H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE,
+            H264_PAYLOAD_TYPE,
+            H264_MAIN_PAYLOAD_TYPE,
+            H264_HIGH_PAYLOAD_TYPE,
+            H264_CONSTRAINED_HIGH_PAYLOAD_TYPE,
+        ] {
+            assert_eq!(fallback_video_mime_for_payload_type(pt), MIME_TYPE_H264);
+        }
     }
 
     #[test]
