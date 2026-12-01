@@ -334,7 +334,9 @@ impl ChannelDetails {
                 cx,
             ))
             .child(self.render_created_card(&conversation, cx))
-            .child(self.render_permissions_card(&conversation, cx))
+            .when(is_channel, |col| {
+                col.child(self.render_permissions_card(&conversation, cx))
+            })
             .child(self.render_channel_actions(&conversation, can_manage, cx))
             .children(self.render_organizations_section(&conversation, cx));
 
@@ -400,6 +402,19 @@ impl ChannelDetails {
                             })),
                         ),
                 );
+        }
+
+        if conversation.is_mpim {
+            let label = self.fixtures.conversation_label(conversation);
+            return card("Group DM", None, border).child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(Icon::new(IconName::Users).flex_none().size(px(14.)))
+                    .child(div().min_w_0().truncate().child(label)),
+            );
         }
 
         let edit_name = can_rename.then(|| {
@@ -658,7 +673,11 @@ impl ChannelDetails {
                     .text_color(danger)
                     .hover(move |row| row.bg(danger.alpha(0.12)))
                     .child(Icon::new(IconName::LogOut).size(px(16.)))
-                    .child("Leave channel")
+                    .child(if conversation.is_mpim {
+                        "Leave group DM"
+                    } else {
+                        "Leave channel"
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(ChannelDetailsEvent::Leave(channel.clone()))
                     })),

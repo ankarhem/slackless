@@ -3541,3 +3541,151 @@ fn wired_leave_steps_off_channel_cmd_dot_thread_isolation_and_app_home_guard(
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_profile_message_opens_unopened_dm_and_group_dm_members_open_profile(
+    cx: &mut gpui::TestAppContext,
+) {
+    let people = [
+        user("U0ME", "me"),
+        user("U0BENNY", "benny"),
+        user("U0ALICE", "alice"),
+    ];
+    let (bridge, core) =
+        cx.update(|cx| make_wired_workspace("T0DM", "DM Co", &[("C0GEN", "general")], &people, cx));
+    // Add a Group DM (Mpim) with Me, Benny, and Alice, plus an existing open 1:1 DM with Alice
+    // (but NO 1:1 DM with Benny).
+    let mpim_id = ChannelId::from("G0MPIM");
+    let alice_dm_id = ChannelId::from("D0ALICE");
+    {
+        let mut s = core.store().lock().unwrap();
+        s.upsert_conversation(
+            &TeamId::from("T0DM"),
+            &Conversation {
+                id: mpim_id.clone(),
+                name: Some("mpdm-me--benny--alice-1".into()),
+                is_mpim: true,
+                is_open: true,
+                members: vec![
+                    UserId::from("U0ME"),
+                    UserId::from("U0BENNY"),
+                    UserId::from("U0ALICE"),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("upsert mpim");
+        s.upsert_conversation(
+            &TeamId::from("T0DM"),
+            &Conversation {
+                id: alice_dm_id.clone(),
+                is_im: true,
+                is_open: true,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+        )
+        .expect("upsert alice dm");
+    }
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Open the Group DM, verify header renders cleanly, open ChannelDetails onto Members,
+    //    and ensure clicking a member opens their profile panel.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.select(mpim_id.clone(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let _ = core.drain_commands();
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_channel_details(
+                &mpim_id,
+                crate::channel_details::DetailsTab::Members,
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Group DM details dialog must open onto the Members tab"
+        );
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::FetchChannelManagers { .. })
+        )),
+        "Group DM details must not request channel managers: {cmds:?}"
+    );
+
+    // Selecting Benny from the Group DM's member list closes the dialog and opens Benny's profile.
+    cx.update(|_, cx| {
+        let details = app.read(cx).details.clone();
+        details.update(cx, |_, cx| {
+            cx.emit(ChannelDetailsEvent::OpenProfile(UserId::from("U0BENNY")));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "opening a member's profile from Group DM details must close the dialog"
+        );
+        assert!(
+            matches!(app.read(cx).right_pane, RightPane::Profile { .. }),
+            "member click must open the profile right pane"
+        );
+    });
+    let _ = core.drain_commands();
+
+    // 2. Clicking "Message" on Benny's profile when Benny has no open DM in fixtures must
+    //    dispatch ChannelCommand::OpenDm { users: [U0BENNY] }.
+    cx.update(|_, cx| {
+        let profile = app.read(cx).profile.clone();
+        profile.update(cx, |_, cx| {
+            cx.emit(ProfileEvent::Message(UserId::from("U0BENNY")));
+        });
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::OpenDm { users })
+                if users == &[UserId::from("U0BENNY")]
+        )),
+        "Profile 'Message' for a user without an open DM must send OpenDm, got: {cmds:?}"
+    );
+
+    // 3. Clicking "Message" on Alice's profile (who already has an open DM) selects D0ALICE
+    //    directly without sending OpenDm.
+    cx.update(|_, cx| {
+        let profile = app.read(cx).profile.clone();
+        profile.update(cx, |_, cx| {
+            cx.emit(ProfileEvent::Message(UserId::from("U0ALICE")));
+        });
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::OpenDm { .. }))),
+        "Profile 'Message' for a user with an open DM should open it locally: {cmds:?}"
+    );
+    cx.update(|_, cx| {
+        assert_eq!(app.read(cx).channel, alice_dm_id);
+    });
+
+    drop(root);
+}

@@ -223,6 +223,15 @@ impl App {
     pub(in crate::app) fn members_popover(&self, cx: &Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let (surface, ink) = (theme.foreground, theme.background);
+        let is_mpim = self
+            .fixtures
+            .conversation(&self.channel)
+            .is_some_and(|c| c.kind() == ConversationKind::Mpim);
+        let heading = if is_mpim {
+            "View all members of this group DM"
+        } else {
+            "View all members of this channel"
+        };
         div()
             .id("hdr-members-popover")
             .absolute()
@@ -250,11 +259,7 @@ impl App {
                             .line_height(relative(1.25))
                             .text_center()
                             .text_color(ink)
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("View all members of this channel"),
-                            )
+                            .child(div().font_weight(FontWeight::BOLD).child(heading))
                             .children(
                                 includes_line(&self.people_names())
                                     .map(|line| div().text_color(ink.opacity(0.65)).child(line)),

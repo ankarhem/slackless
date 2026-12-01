@@ -458,12 +458,17 @@ impl App {
             );
             details.set_follow_all_threads(following, cx);
         });
-        self.bridge.send(ChannelCommand::FetchChannelManagers {
-            channel: channel.clone(),
-        });
-        // Slack's title row: a private channel's lock, else the hash, beside the name in the
-        // dialog's bold display size (the close X is the dialog's own).
-        let title_name: SharedString = if conversation.is_private {
+        let is_mpim = conversation.kind() == ConversationKind::Mpim;
+        if !is_mpim {
+            self.bridge.send(ChannelCommand::FetchChannelManagers {
+                channel: channel.clone(),
+            });
+        }
+        // Slack's title row: group DM participants with a Users icon, a private channel's lock,
+        // else the hash beside the name in the dialog's bold display size.
+        let title_name: SharedString = if is_mpim {
+            self.fixtures.conversation_label(&conversation).into()
+        } else if conversation.is_private {
             conversation
                 .name
                 .as_deref()
@@ -480,7 +485,13 @@ impl App {
             )
             .into()
         };
-        let title_private = conversation.is_private;
+        let title_icon = if is_mpim {
+            Some(IconName::Users)
+        } else if conversation.is_private {
+            Some(IconName::Lock)
+        } else {
+            None
+        };
         let details = self.details.clone();
         let focus_find_people = Rc::new(Cell::new(true));
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -489,17 +500,16 @@ impl App {
                 details.read(cx).find_people_focus(cx).focus(window, cx);
             }
             let mut title = h_flex()
+                .flex_1()
+                .min_w_0()
                 .items_center()
                 .gap_1p5()
                 .text_size(px(22.))
                 .font_weight(FontWeight::BOLD);
-            title = if title_private {
-                title
-                    .child(Icon::new(IconName::Lock))
-                    .child(title_name.clone())
-            } else {
-                title.child(title_name.clone())
-            };
+            if let Some(icon) = title_icon {
+                title = title.child(Icon::new(icon).flex_none());
+            }
+            title = title.child(div().min_w_0().truncate().child(title_name.clone()));
             // Slack's 580pt dialog: its rules run edge to edge, so the content pads itself and
             // the title row carries the close X.
             let title_row = h_flex()

@@ -163,6 +163,9 @@ impl App {
         let peer = conversation
             .filter(|c| c.kind() == ConversationKind::Im)
             .and_then(|c| c.user.clone());
+        let mpim_channel = conversation
+            .filter(|c| c.kind() == ConversationKind::Mpim)
+            .map(|c| c.id.clone());
         let link = channel.as_ref().map(|id| self.conversation_link(id));
         Button::new("hdr-more")
             .ghost()
@@ -177,6 +180,23 @@ impl App {
                             .on_click(move |_, _, cx| {
                                 let _ =
                                     this.update(cx, |app, cx| app.open_profile(user.clone(), cx));
+                            }),
+                    );
+                }
+                if let Some(mpim_ch) = mpim_channel.clone() {
+                    let this = this.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("View members")
+                            .icon(IconName::Users)
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |app, cx| {
+                                    app.open_channel_details(
+                                        &mpim_ch,
+                                        channel_details::DetailsTab::Members,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             }),
                     );
                 }

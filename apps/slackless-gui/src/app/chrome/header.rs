@@ -68,16 +68,22 @@ impl App {
             .map(|c| conversation_avatar(&self.fixtures, c, 24., background, cx))
             .unwrap_or_else(div);
         // Slack's members chip: hover shows the "View all members" popover, a click opens
-        // the details dialog straight onto its Members tab.
-        let members_channel = channel.map(|c| c.id.clone());
-        let members = conversation
-            .filter(|c| {
-                matches!(
-                    c.kind(),
-                    ConversationKind::PublicChannel | ConversationKind::PrivateChannel
-                )
+        // the details dialog straight onto its Members tab (for channels and group DMs).
+        let mpim = conversation.filter(|c| c.kind() == ConversationKind::Mpim);
+        let members_target = channel.or(mpim);
+        let members_channel = members_target.map(|c| c.id.clone());
+        let members = members_target
+            .and_then(|c| {
+                self.ws
+                    .member_counts
+                    .get(&c.id)
+                    .copied()
+                    .or(c.num_members)
+                    .or_else(|| {
+                        (c.kind() == ConversationKind::Mpim && !c.members.is_empty())
+                            .then_some(c.members.len() as u32)
+                    })
             })
-            .and_then(|c| self.ws.member_counts.get(&c.id).copied().or(c.num_members))
             .map(|count| {
                 let popover_open = self.members_hover.0 || self.members_hover.1;
                 div()
@@ -150,8 +156,11 @@ impl App {
         let peer_user = conversation
             .filter(|c| c.kind() == ConversationKind::Im)
             .and_then(|c| c.user.clone());
-        // Channels: the name tile opens the details dialog, as in Slack.
-        let details_channel = channel.map(|c| c.id.clone());
+        // Channels open the About tab; group DMs open straight onto Members so clicking the
+        // header lets you inspect participants and jump to any member's profile.
+        let details_target = channel
+            .map(|c| (c.id.clone(), channel_details::DetailsTab::About))
+            .or_else(|| mpim.map(|c| (c.id.clone(), channel_details::DetailsTab::Members)));
         // Slack Connect / Enterprise Grid external-org & channel-owner header badges
         // (`F-COLLAB-800`, `806`, `828`).
         let connect_badge: Option<AnyElement> = if let Some(c) = channel {
@@ -337,16 +346,11 @@ impl App {
                     cx.listener(move |this, _, _, cx| this.open_profile(user.clone(), cx)),
                 )
             })
-            .when_some(details_channel, |name, channel| {
+            .when_some(details_target, |name, (channel, tab)| {
                 name.cursor_pointer()
                     .hover(|el| el.bg(accent))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_channel_details(
-                            &channel,
-                            channel_details::DetailsTab::About,
-                            window,
-                            cx,
-                        )
+                        this.open_channel_details(&channel, tab, window, cx)
                     }))
             });
 
