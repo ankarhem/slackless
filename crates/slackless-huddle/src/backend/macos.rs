@@ -494,6 +494,7 @@ impl MediaBackend for MacOsMediaBackend {
         config: CameraConfig,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> Result<Box<dyn CameraHandle>> {
         start_camera_with(
             config,
@@ -501,7 +502,7 @@ impl MediaBackend for MacOsMediaBackend {
             on_preview,
             list_macos_cameras,
             |cfg, h264_tx, on_preview| {
-                AvVtCameraCapture::start(&cfg, h264_tx, on_preview)
+                AvVtCameraCapture::start(&cfg, h264_tx, on_preview, perf)
                     .map(|hw| Box::new(hw) as Box<dyn CameraHandle>)
             },
         )

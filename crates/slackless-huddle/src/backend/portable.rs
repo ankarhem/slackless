@@ -236,6 +236,7 @@ impl SoftwareCamera {
         config: CameraConfig,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let blur = Arc::new(AtomicBool::new(config.blur_background));
@@ -243,6 +244,7 @@ impl SoftwareCamera {
         let run_flag = Arc::clone(&running);
         let blur_flag = Arc::clone(&blur);
         let kf_flag = Arc::clone(&force_kf);
+        let perf_worker = Arc::clone(&perf);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let idx = config.device_index.unwrap_or(0) as u32;
         let max_w = config.max_w;
@@ -289,9 +291,12 @@ impl SoftwareCamera {
                             if kf_flag.swap(false, Ordering::Relaxed) {
                                 enc.force_keyframe();
                             }
+                            let t0 = Instant::now();
                             if let Ok(h264) = enc.encode_rgb(&rgb, w as usize, h as usize)
                                 && !h264.is_empty()
                             {
+                                let enc_us = t0.elapsed().as_micros() as u64;
+                                perf_worker.record_tx_frame(w, h, h264.len() as u64, enc_us);
                                 let _ = outbound_h264_tx.send(h264);
                             }
                         }
@@ -312,6 +317,7 @@ impl SoftwareCamera {
             return Err(err);
         }
 
+        perf.set_tx_backend("nokhwa + OpenH264 Camera (SW)");
         Ok(Self {
             running,
             blur,
@@ -569,11 +575,13 @@ impl MediaBackend for PortableMediaBackend {
         config: CameraConfig,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> Result<Box<dyn CameraHandle>> {
         Ok(Box::new(SoftwareCamera::start(
             config,
             outbound_h264_tx,
             on_preview,
+            perf,
         )?))
     }
 

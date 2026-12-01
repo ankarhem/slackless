@@ -911,6 +911,7 @@ pub(crate) fn start_camera_capture(
     compact: bool,
     outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
     on_preview: VideoFrameSink,
+    perf: Arc<crate::metrics::HuddlePerfCounters>,
 ) -> Result<Box<dyn CameraHandle>> {
     let (max_w, max_h, bitrate_bps) = if compact {
         (640, 480, 500_000)
@@ -928,6 +929,7 @@ pub(crate) fn start_camera_capture(
         },
         outbound_h264_tx,
         on_preview,
+        perf,
     )
 }
 

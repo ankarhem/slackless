@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{SdkIndexFrame, SdkTrackMapping, SdkVideoSubscriptionConfiguration};
+use crate::proto::{
+    SdkIndexFrame, SdkSignalFrame, SdkTrackMapping, SdkVideoSubscriptionConfiguration,
+};
 use crate::signaling::RemoteVideoSource;
 use crate::{HuddleError, Result};
 
@@ -534,6 +536,38 @@ pub fn record_index(index: &SdkIndexFrame, deduped: &[RemoteVideoSource], audio_
         codec_intersection: index.supported_receive_codec_intersection.clone(),
         sources: deduped.iter().map(RecordedVideoSource::from).collect(),
     });
+}
+
+/// Convenience helper for recording an outbound Chime `SUBSCRIBE` frame + sanitized SDP offer.
+pub fn record_subscribe(
+    renegotiation: bool,
+    send_video: bool,
+    frame: &SdkSignalFrame,
+    sdp_offer: &str,
+) {
+    if let Some(sub_body) = frame.sub.as_ref() {
+        record_global(FlightEvent::Subscribe {
+            renegotiation,
+            send_video,
+            duplex: sub_body.duplex.unwrap_or(0),
+            receive_stream_ids: sub_body.receive_stream_ids.clone(),
+            subscriptions: sub_body
+                .video_subscription_configuration
+                .iter()
+                .map(RecordedVideoSub::from)
+                .collect(),
+            sdp_offer: sanitize_sdp(sdp_offer),
+        });
+    }
+}
+
+/// Convenience helper for recording an outbound Chime `REMOTE_VIDEO_UPDATE` unsubscribe.
+pub fn record_remote_video_update(removed_mids: &[String]) {
+    if !removed_mids.is_empty() {
+        record_global(FlightEvent::RemoteVideoUpdate {
+            removed_mids: removed_mids.to_vec(),
+        });
+    }
 }
 
 /// Return the JSONL trace of the active or most recent huddle session (falling back to the last

@@ -63,6 +63,7 @@ impl<M: MediaDevices> SessionRuntime<'_, M> {
             compact,
             self.outbound_h264_tx.clone(),
             self.preview_sink(VideoTileKey::LocalCamera),
+            Arc::clone(&self.perf),
         );
         let done_tx = self.bg_done_tx.clone();
         tokio::spawn(async move {

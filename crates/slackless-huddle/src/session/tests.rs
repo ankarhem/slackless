@@ -759,6 +759,7 @@ mod state_machine {
             compact: bool,
             _outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
             _on_preview: VideoFrameSink,
+            perf: Arc<HuddlePerfCounters>,
         ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send>> {
             if self.fail_camera {
                 return Box::pin(async {
@@ -768,6 +769,8 @@ mod state_machine {
             self.camera_active = true;
             self.camera_blur = blur;
             self.camera_compact = compact;
+            perf.set_tx_backend("MockCamera (HW)");
+            perf.record_tx_frame(1280, 720, 4_096, 500);
             Box::pin(async { Ok(()) })
         }
 
@@ -1864,6 +1867,112 @@ mod state_machine {
     }
 
     #[tokio::test]
+    async fn camera_toggle_and_audio_only_record_flight_events_and_update_tx_perf() {
+        use crate::flight_recorder::{
+            FlightEvent, HuddleFlightRecorder, parse_trace_jsonl, set_active_recorder,
+        };
+
+        let recorder = HuddleFlightRecorder::new_in_memory();
+        set_active_recorder(Some(Arc::clone(&recorder)));
+
+        let creds = test_creds();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (mut rt, mut bg_rx) = make_runtime(&creds, &tx, FakeMedia::default());
+        let mut config = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot::default();
+        let rtc = FakeRtc::default();
+        let mut sig = FakeSignal::default();
+
+        // Seed an active remote video source on mid 2 so audio-only triggers REMOTE_VIDEO_UPDATE.
+        rt.remote_sources.push((
+            "2".to_owned(),
+            RemoteVideoSource {
+                stream_id: 7,
+                group_id: 1,
+                attendee_id: "att-peer".to_owned(),
+                user_id: UserId::from("U0PEER"),
+                is_content: false,
+                max_bitrate_kbps: 1400,
+            },
+        ));
+
+        // 1. Enable camera -> populates TX perf counters and records renegotiation SUBSCRIBE (send_video=true, duplex=3).
+        handle_control(
+            Some(HuddleControl::SetCamera {
+                enabled: true,
+                device_index: Some(0),
+                blur: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        assert!(snap.video);
+        let perf_on = rt.perf.sample(1.0, 0, 0);
+        assert_eq!(perf_on.tx_backend.as_deref(), Some("MockCamera (HW)"));
+        assert_eq!(perf_on.tx_resolution.as_deref(), Some("1280x720"));
+        assert!(perf_on.tx_kbps > 0);
+
+        // Clear in-flight guard (as if SUBSCRIBE_ACK arrived) before toggling audio-only.
+        rt.subscribe_in_flight = None;
+
+        // 2. Switch to audio-only -> stops camera, clears TX perf, records SUBSCRIBE (send_video=false, duplex=1)
+        //    and REMOTE_VIDEO_UPDATE (removed_mids=["2"]).
+        handle_control(
+            Some(HuddleControl::SetAudioOnly(true)),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        assert!(!snap.video && snap.audio_only);
+        let perf_off = rt.perf.sample(1.0, 0, 0);
+        assert_eq!(perf_off.tx_backend, None);
+        assert_eq!(perf_off.tx_resolution, None);
+
+        let records = parse_trace_jsonl(&recorder.to_jsonl()).expect("valid flight trace JSONL");
+        set_active_recorder(None);
+
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.event,
+                FlightEvent::Subscribe {
+                    renegotiation: true,
+                    send_video: true,
+                    duplex: 3,
+                    ..
+                }
+            )),
+            "camera enable must record FlightEvent::Subscribe with send_video=true: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.event,
+                FlightEvent::Subscribe {
+                    renegotiation: true,
+                    send_video: false,
+                    duplex: 1,
+                    ..
+                }
+            )),
+            "camera disable must record FlightEvent::Subscribe with send_video=false: {records:?}"
+        );
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.event,
+                FlightEvent::RemoteVideoUpdate { removed_mids } if removed_mids == &["2"]
+            )),
+            "audio-only unsubscribe must record FlightEvent::RemoteVideoUpdate: {records:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn signaling_error_branches_and_video_decoder_thread_pipeline_reach_full_coverage() {
         use crate::session::video_rx::{VideoDecoderThreadArgs, spawn_video_decoder_thread};
 
@@ -2674,6 +2783,7 @@ mod handshake_and_connected_loop_tests {
             _compact: bool,
             outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
             on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
         ) -> BoxFuture<'static, Result<()>> {
             let gate = self.restart_gate.take();
             let h264_slot = Arc::clone(&self.outbound_h264_tx_slot);

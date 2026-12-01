@@ -204,6 +204,7 @@ pub trait MediaBackend: Send + Sync {
         config: CameraConfig,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> Result<Box<dyn CameraHandle>>;
 
     /// Start preview-only camera capture (for Preferences preview and video clip recording).

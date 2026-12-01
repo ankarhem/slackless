@@ -88,6 +88,7 @@ pub(super) trait MediaDevices: 'static {
         compact: bool,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> BoxFuture<'static, Result<Self::Camera>>;
 
     fn install_camera(&mut self, camera: Self::Camera);
@@ -261,12 +262,20 @@ impl MediaDevices for LiveMediaDevices {
         compact: bool,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> BoxFuture<'static, Result<Box<dyn CameraHandle>>> {
         let prev = self.camera_capture.take();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 drop(prev);
-                start_camera_capture(device_index, blur, compact, outbound_h264_tx, on_preview)
+                start_camera_capture(
+                    device_index,
+                    blur,
+                    compact,
+                    outbound_h264_tx,
+                    on_preview,
+                    perf,
+                )
             })
             .await
             .map_err(|e| HuddleError::Video(format!("camera start task panicked: {e}")))?

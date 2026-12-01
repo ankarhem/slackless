@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
@@ -13,6 +14,7 @@ use super::ffi::{
     slackless_cam_capture_stop, slackless_list_cameras,
 };
 use crate::backend::{CameraConfig, VideoFrameSink};
+use crate::metrics::HuddlePerfCounters;
 use crate::video::{CameraDeviceInfo, VideoFrame};
 use crate::{HuddleError, Result};
 
@@ -64,12 +66,16 @@ impl AvVtCameraCapture {
         config: &CameraConfig,
         outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
         on_preview: VideoFrameSink,
+        perf: Arc<HuddlePerfCounters>,
     ) -> Result<Self> {
-        Self::start_inner(
+        let cap = Self::start_inner(
             config,
             Some(outbound_h264_tx),
             Box::new(move |frame| on_preview(frame)),
-        )
+            Some(Arc::clone(&perf)),
+        )?;
+        perf.set_tx_backend("AVFoundation + VideoToolbox H.264 High (HW)");
+        Ok(cap)
     }
 
     /// Start native `AVCaptureSession` (`420f`) frame delivery without allocating a `VideoToolbox`
@@ -91,13 +97,14 @@ impl AvVtCameraCapture {
             bitrate_bps: 0,
             blur_background,
         };
-        Self::start_inner(&config, None, Box::new(on_preview))
+        Self::start_inner(&config, None, Box::new(on_preview), None)
     }
 
     fn start_inner(
         config: &CameraConfig,
         outbound_h264_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
         on_preview: Box<dyn Fn(VideoFrame) + Send + Sync>,
+        perf: Option<Arc<HuddlePerfCounters>>,
     ) -> Result<Self> {
         let h264_cb = outbound_h264_tx
             .is_some()
@@ -105,7 +112,7 @@ impl AvVtCameraCapture {
         let ctx = NonNull::from(Box::leak(Box::new(CaptureCallbackCtx {
             outbound_h264_tx,
             on_preview,
-            perf: None,
+            perf,
         })));
         let mut err_buf = [0 as c_char; 512];
         let dev_idx = config.device_index.map(|i| i as i32).unwrap_or(0);

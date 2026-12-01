@@ -233,20 +233,7 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
             snap.video,
             &[],
         )?;
-        if let Some(sub_body) = sub.sub.as_ref() {
-            crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::Subscribe {
-                renegotiation: false,
-                duplex: sub_body.duplex.unwrap_or(0),
-                send_video: snap.video,
-                receive_stream_ids: sub_body.receive_stream_ids.clone(),
-                subscriptions: sub_body
-                    .video_subscription_configuration
-                    .iter()
-                    .map(crate::flight_recorder::RecordedVideoSub::from)
-                    .collect(),
-                sdp_offer: crate::flight_recorder::sanitize_sdp(&sdp_offer),
-            });
-        }
+        crate::flight_recorder::record_subscribe(false, snap.video, &sub, &sdp_offer);
         signal.send_frame(&sub).await?;
 
         let sub_ack = {

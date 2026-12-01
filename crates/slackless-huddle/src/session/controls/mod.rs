@@ -57,6 +57,7 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
             return;
         }
     };
+    crate::flight_recorder::record_subscribe(true, video, &frame, &offer);
     if let Err(err) = signal.send_frame(&frame).await {
         tracing::warn!(%err, video, "failed to send the camera SUBSCRIBE");
     } else {
@@ -190,6 +191,9 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
         } else {
             tokio::spawn(self.state.media.stop_camera());
             self.close_local_camera_tile();
+            if !self.snap.sharing {
+                self.state.perf.clear_tx();
+            }
             send_camera_subscription(self.config, self.peer, self.signal, self.state, false).await;
         }
         self.publish_state();
@@ -254,6 +258,9 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             tokio::spawn(self.state.media.stop_camera());
             self.close_local_camera_tile();
             if had_video {
+                if !self.snap.sharing {
+                    self.state.perf.clear_tx();
+                }
                 send_camera_subscription(self.config, self.peer, self.signal, self.state, false)
                     .await;
             }
@@ -264,6 +271,7 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
                 .map(|(m, _)| m.clone())
                 .collect();
             if !removed_mids.is_empty() {
+                crate::flight_recorder::record_remote_video_update(&removed_mids);
                 let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
                 if let Err(err) = self.signal.send_frame(&upd).await {
                     tracing::warn!(%err, "failed to send audio-only REMOTE_VIDEO_UPDATE");
