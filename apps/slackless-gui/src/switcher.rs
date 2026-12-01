@@ -7,6 +7,7 @@
 //! emits `SwitcherEvent::Open(ChannelId)`
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +19,10 @@ use gpui_kit::component::input::{Enter, Escape, InputEvent, MoveDown, MoveUp, Te
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use slackless_core::api::EdgeSearchResults;
 use slackless_core::types::{ChannelId, Conversation, ConversationKind, User, UserId};
@@ -28,8 +30,14 @@ use slackless_core::types::{ChannelId, Conversation, ConversationKind, User, Use
 use crate::avatars::{conversation_avatar, user_chip};
 use crate::fixtures::Fixtures;
 
-/// Most rows listed at once.
-const MAX_ROWS: usize = 12;
+/// Maximum rows kept for an empty query (frecency-ordered recent conversations/people).
+const EMPTY_QUERY_MAX_ROWS: usize = 50;
+/// Maximum rows kept for a non-empty filter query (scrollable in the switcher).
+const MAX_QUERY_ROWS: usize = 200;
+/// Rows visible at once before the switcher list scrolls.
+const MAX_VISIBLE_ROWS: usize = 10;
+/// Uniform height of one switcher row (including vertical separation).
+const ROW_HEIGHT: f32 = 34.;
 
 pub enum SwitcherEvent {
     Open(ChannelId),
@@ -71,16 +79,26 @@ struct Candidate {
     sort_key: String,
     /// Where the matched name starts in `sort_key` (past a channel's "# ").
     name_at: usize,
-    /// A person's handle, lowercased: they match by it too.
-    handle: Option<String>,
+    /// Alternate lowercased names for a person or 1:1 DM (handle, display name, real name).
+    extra_keys: Vec<String>,
     /// Conversations, people, unjoined channels, remote people: the order of rows that tie.
     group: u8,
+    /// A group DM (`ConversationKind::Mpim`): single-name queries rank below direct person/DM
+    /// matches so a colleague with many group DMs is never crowded out of Cmd+K.
+    is_mpim: bool,
     /// A remote Edge result, listed even when only Slack matched it.
     remote: bool,
 }
 
 impl Candidate {
-    fn new(pick: Pick, label: String, handle: Option<&str>, group: u8, remote: bool) -> Self {
+    fn new(
+        pick: Pick,
+        label: String,
+        extra_keys: Vec<String>,
+        group: u8,
+        is_mpim: bool,
+        remote: bool,
+    ) -> Self {
         let sort_key = label.to_lowercase();
         let name_at = sort_key.len() - sort_key.trim_start_matches("# ").len();
         Self {
@@ -88,16 +106,40 @@ impl Candidate {
             label,
             sort_key,
             name_at,
-            handle: handle.map(str::to_lowercase),
+            extra_keys,
             group,
+            is_mpim,
             remote,
         }
     }
 }
 
+/// Alternate lowercased search keys for `user` (handle, display name, real name) that differ from
+/// the candidate's primary lowercased label.
+fn user_extra_keys(user: &User, primary_label: &str) -> Vec<String> {
+    let primary = primary_label.to_lowercase();
+    let mut keys = Vec::new();
+    for raw in [
+        Some(user.name.as_str()),
+        user.profile.display_name.as_deref(),
+        user.profile.real_name.as_deref(),
+        user.real_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lower = raw.trim().to_lowercase();
+        if !lower.is_empty() && lower != primary && !keys.contains(&lower) {
+            keys.push(lower);
+        }
+    }
+    keys
+}
+
 pub struct QuickSwitcher {
     fixtures: Arc<Fixtures>,
     input: Entity<TextareaState>,
+    scroll: UniformListScrollHandle,
     query: String,
     selected: usize,
     /// What the filter matches in `fixtures`, built on the first match after a snapshot.
@@ -150,6 +192,7 @@ impl QuickSwitcher {
             QuickSwitcher {
                 fixtures,
                 input,
+                scroll: UniformListScrollHandle::new(),
                 query: String::new(),
                 selected: 0,
                 candidates: None,
@@ -210,6 +253,7 @@ impl QuickSwitcher {
         self.query = query;
         self.selected = 0;
         self.rows = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     /// Clear the filter and focus the field; call when the dialog opens.
@@ -312,7 +356,7 @@ impl QuickSwitcher {
 
     /// Conversations and colleagues matching the filter, ranked by match quality (exact > prefix >
     /// word prefix > substring) and frecency, merging live remote Edge results for unjoined
-    /// channels and colleagues not yet in local fixtures. Only the [`MAX_ROWS`] shown are sorted.
+    /// channels and colleagues not yet in local fixtures.
     fn rank(&mut self) -> Vec<(Target, String)> {
         let fixtures = Arc::clone(&self.fixtures);
         let local = Rc::clone(
@@ -334,13 +378,21 @@ impl QuickSwitcher {
             .enumerate()
             .filter(|(_, c)| !q.is_empty() || c.group != 2)
             .filter_map(|(ix, c)| {
-                let name_tier = match_tier(q, &c.sort_key[c.name_at..]);
-                let handle_tier = c.handle.as_deref().and_then(|handle| match_tier(q, handle));
-                let tier = match (name_tier, handle_tier) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-                .or_else(|| c.remote.then_some(3))?;
+                let tier = if c.is_mpim {
+                    mpim_match_tier(q, &c.sort_key[c.name_at..])
+                } else {
+                    let name_tier = match_tier(q, &c.sort_key[c.name_at..]);
+                    let extra_tier = c
+                        .extra_keys
+                        .iter()
+                        .filter_map(|key| match_tier(q, key))
+                        .min();
+                    match (name_tier, extra_tier) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                    .or_else(|| c.remote.then_some(3))
+                }?;
                 let frecency = match &c.pick {
                     Pick::Conversation(id) => u32::MAX - self.frecency_score(id),
                     _ => u32::MAX,
@@ -348,9 +400,14 @@ impl QuickSwitcher {
                 Some(((tier, frecency, c.group, c.sort_key.as_str(), ix), c))
             })
             .collect();
-        if scored.len() > MAX_ROWS {
-            scored.select_nth_unstable_by(MAX_ROWS - 1, |a, b| a.0.cmp(&b.0));
-            scored.truncate(MAX_ROWS);
+        let limit = if q.is_empty() {
+            EMPTY_QUERY_MAX_ROWS
+        } else {
+            MAX_QUERY_ROWS
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, |a, b| a.0.cmp(&b.0));
+            scored.truncate(limit);
         }
         scored.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         scored
@@ -372,7 +429,7 @@ impl QuickSwitcher {
                     .as_deref()
                     .map(|n| format!("# {n}"))
                     .unwrap_or_else(|| c.id.to_string());
-                Candidate::new(Pick::RemoteChannel(ix), label, None, 2, true)
+                Candidate::new(Pick::RemoteChannel(ix), label, Vec::new(), 2, false, true)
             });
         let with_dm = |u: &User| {
             self.fixtures
@@ -390,7 +447,8 @@ impl QuickSwitcher {
             })
             .map(|(ix, u)| {
                 let name = self.fixtures.name_of(u).to_owned();
-                Candidate::new(Pick::RemoteUser(ix), name, Some(u.name.as_str()), 3, true)
+                let extra = user_extra_keys(u, &name);
+                Candidate::new(Pick::RemoteUser(ix), name, extra, 3, false, true)
             });
         channels.chain(people).collect()
     }
@@ -442,6 +500,8 @@ impl QuickSwitcher {
         } else {
             (cur + count - 1) % count
         };
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         self.schedule_selected_prefetch(cx);
         cx.notify();
     }
@@ -489,7 +549,19 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
     let mut all: Vec<Candidate> = conversations
         .map(|c| {
             let label = fixtures.conversation_label(c);
-            Candidate::new(Pick::Conversation(c.id.clone()), label, None, 0, false)
+            let extra = (c.kind() == ConversationKind::Im)
+                .then(|| c.user.as_ref().and_then(|u| fixtures.user(u)))
+                .flatten()
+                .map(|u| user_extra_keys(u, &label))
+                .unwrap_or_default();
+            Candidate::new(
+                Pick::Conversation(c.id.clone()),
+                label,
+                extra,
+                0,
+                c.kind() == ConversationKind::Mpim,
+                false,
+            )
         })
         .collect();
     all.extend(
@@ -497,7 +569,7 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
             .filter(|(_, c)| !c.is_archived && !known.contains(&c.id))
             .map(|(ix, c)| {
                 let label = fixtures.conversation_label(c);
-                Candidate::new(Pick::Directory(ix), label, None, 2, false)
+                Candidate::new(Pick::Directory(ix), label, Vec::new(), 2, false, false)
             }),
     );
     all.extend(
@@ -510,16 +582,50 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
                 } else {
                     fixtures.name_of(u).to_owned()
                 };
-                Candidate::new(
-                    Pick::Person(u.id.clone()),
-                    name,
-                    Some(u.name.as_str()),
-                    1,
-                    false,
-                )
+                let extra = user_extra_keys(u, &name);
+                Candidate::new(Pick::Person(u.id.clone()), name, extra, 1, false, false)
             }),
     );
     all
+}
+
+/// Match quality for a group DM's comma-joined participant list (`"alice, benny, carol"`).
+///
+/// - Empty query keeps tier `0` so recently visited group DMs still appear at the top by frecency.
+/// - Queries targeting multiple participants (e.g. `"benny, alice"` or `"benny alice"`) match at
+///   tier `1`/`2` so searching for a specific group DM surfaces it immediately.
+/// - Single-participant queries (e.g. `"benny"`) are placed at tier `3`/`4` so direct matches on
+///   that person (their 1:1 DM or `Person` entry) and channels always rank ahead of group DMs.
+fn mpim_match_tier(query: &str, key: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let members: Vec<&str> = key
+        .split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .collect();
+    let tokens: Vec<&str> = query
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() >= 2 && members.len() >= 2 {
+        let mut matched_members = HashSet::new();
+        let all_tokens_match = tokens.iter().all(|tok| {
+            let mut hit = false;
+            for (ix, member) in members.iter().enumerate() {
+                if match_tier(tok, member).is_some_and(|t| t <= 2) {
+                    matched_members.insert(ix);
+                    hit = true;
+                }
+            }
+            hit
+        });
+        if all_tokens_match && matched_members.len() >= 2 {
+            return Some(if key.starts_with(query) { 1 } else { 2 });
+        }
+    }
+    match_tier(query, key).map(|t| if t <= 2 { 3 } else { 4 })
 }
 
 /// How well lowercased `key` matches `query`: exact, prefix, word prefix, substring; an empty
@@ -541,8 +647,8 @@ fn match_tier(query: &str, key: &str) -> Option<u8> {
     }
 }
 
-impl Render for QuickSwitcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl QuickSwitcher {
+    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         let (muted, hover, active, active_fg, popover) = (
             theme.muted_foreground,
@@ -552,11 +658,10 @@ impl Render for QuickSwitcher {
             theme.popover,
         );
         let matches = self.matches();
-        let selected = self.selected.min(matches.len().saturating_sub(1));
+        let selected = self.clamped_selected(matches.len());
 
-        let rows: Vec<_> = matches
-            .iter()
-            .enumerate()
+        range
+            .filter_map(|ix| matches.get(ix).map(|row| (ix, row)))
             .map(|(ix, (target, label))| {
                 let on = ix == selected;
                 let (leading, kind) = match target {
@@ -643,58 +748,88 @@ impl Render for QuickSwitcher {
                     Target::Channel(ch) => Some(ch.clone()),
                     _ => None,
                 };
-                h_flex()
-                    .id(("switcher-row", ix))
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(on, |row| row.bg(active).text_color(active_fg))
-                    .when(!on, |row| row.hover(|el| el.bg(hover)))
-                    .when_some(hover_channel, |row, ch| {
-                        row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.schedule_channel_prefetch(ch.clone(), cx);
-                            }
-                        }))
-                    })
-                    .child(leading)
+                div()
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .py(px(1.))
                     .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(label.trim_start_matches("# ").to_owned()),
+                        h_flex()
+                            .id(("switcher-row", ix))
+                            .size_full()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(on, |row| row.bg(active).text_color(active_fg))
+                            .when(!on, |row| row.hover(|el| el.bg(hover)))
+                            .when_some(hover_channel, |row, ch| {
+                                row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.schedule_channel_prefetch(ch.clone(), cx);
+                                    }
+                                }))
+                            })
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(label.trim_start_matches("# ").to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if on { active_fg } else { muted })
+                                    .child(kind),
+                            )
+                            .on_click(cx.listener(move |_, _, _, cx| match &target_clone {
+                                Target::Channel(channel) => {
+                                    cx.emit(SwitcherEvent::Open(channel.clone()))
+                                }
+                                Target::RemoteChannel(channel) => {
+                                    cx.emit(SwitcherEvent::OpenRemoteChannel(channel.clone()))
+                                }
+                                Target::User(user) => {
+                                    cx.emit(SwitcherEvent::OpenUser(user.clone()))
+                                }
+                                Target::RemoteUser(user) => {
+                                    cx.emit(SwitcherEvent::OpenUser(user.id.clone()))
+                                }
+                            })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if on { active_fg } else { muted })
-                            .child(kind),
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| match &target_clone {
-                        Target::Channel(channel) => cx.emit(SwitcherEvent::Open(channel.clone())),
-                        Target::RemoteChannel(channel) => {
-                            cx.emit(SwitcherEvent::OpenRemoteChannel(channel.clone()))
-                        }
-                        Target::User(user) => cx.emit(SwitcherEvent::OpenUser(user.clone())),
-                        Target::RemoteUser(user) => {
-                            cx.emit(SwitcherEvent::OpenUser(user.id.clone()))
-                        }
-                    }))
+                    .into_any_element()
             })
-            .collect();
+            .collect()
+    }
+}
 
-        let empty = rows.is_empty().then(|| {
+impl Render for QuickSwitcher {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let count = self.matches().len();
+
+        let list = if count == 0 {
             div()
                 .px_3()
                 .py_4()
                 .text_sm()
                 .text_color(muted)
                 .child("No conversations match.")
-        });
+                .into_any_element()
+        } else {
+            let list_height = (count.min(MAX_VISIBLE_ROWS) as f32) * ROW_HEIGHT;
+            uniform_list(
+                "switcher-results",
+                count,
+                cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
+            )
+            .w_full()
+            .h(px(list_height))
+            .track_scroll(&self.scroll)
+            .into_any_element()
+        };
 
         v_flex()
             .id("quick-switcher")
@@ -727,10 +862,21 @@ impl Render for QuickSwitcher {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
-            .child(v_flex().gap_0p5().children(rows).children(empty))
-            .child(div().pt_1().text_xs().text_color(muted).child(
-                "\u{2191}\u{2193} to navigate \u{b7} \u{21B5} to open \u{b7} esc to dismiss",
-            ))
+            .child(list)
+            .child(
+                h_flex()
+                    .pt_1()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        "\u{2191}\u{2193} to navigate \u{b7} \u{21B5} to open \u{b7} esc to dismiss",
+                    )
+                    .when(count > MAX_VISIBLE_ROWS, |row| {
+                        row.child(format!("{count} results"))
+                    }),
+            )
     }
 }
 
@@ -1164,5 +1310,168 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn quick_switcher_ranks_person_and_remote_user_ahead_of_crowded_group_dms(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        fixtures.channels.clear();
+        fixtures.dms.clear();
+        fixtures.directory.clear();
+        fixtures.users_mut().clear();
+
+        let self_id = fixtures.self_user.clone();
+        fixtures.users_mut().push(User {
+            id: self_id.clone(),
+            name: "me".into(),
+            real_name: Some("Me".into()),
+            ..Default::default()
+        });
+        fixtures.users_mut().push(User {
+            id: UserId::from("U_BENNY"),
+            name: "benny".into(),
+            real_name: Some("Benny Andersson".into()),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Benny".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // Seed more than MAX_ROWS (15 > 12) Group DMs that all include Benny (alphabetically
+        // first so every label starts with "Benny, ..."), with high frecency scores.
+        let mut recent = Vec::new();
+        let mut visits = HashMap::new();
+        for i in 0..15 {
+            let peer_id = UserId::from(format!("U_PEER_{i:02}"));
+            let peer_name = if i == 3 {
+                "Zara".to_owned()
+            } else {
+                format!("Colleague {i:02}")
+            };
+            fixtures.users_mut().push(User {
+                id: peer_id.clone(),
+                name: format!("colleague{i:02}"),
+                real_name: Some(peer_name.clone()),
+                profile: slackless_core::types::Profile {
+                    display_name: Some(peer_name),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let ch_id = ChannelId::from(format!("G_MPIM_{i:02}"));
+            fixtures.dms.push(Conversation {
+                id: ch_id.clone(),
+                is_mpim: true,
+                is_open: true,
+                members: vec![self_id.clone(), UserId::from("U_BENNY"), peer_id],
+                ..Default::default()
+            });
+            recent.push(ch_id.clone());
+            visits.insert(ch_id, 50 - i as u32);
+        }
+
+        let fixtures = Arc::new(fixtures);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let entity = QuickSwitcher::new(fixtures.clone(), window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().unwrap();
+
+        switcher.update(cx, |s, cx| {
+            s.set_frecency(recent, visits, cx);
+
+            // Empty query still orders Group DMs by frecency.
+            assert!(
+                matches!(&s.matches()[0].0, Target::Channel(id) if id.as_str() == "G_MPIM_00"),
+                "empty query must preserve frecency order for Group DMs"
+            );
+
+            // Single-name query "benny" must surface Benny's personal DM entry ahead of all 15
+            // Group DMs, and keep all 16 matches in the scrollable list instead of truncating at
+            // MAX_VISIBLE_ROWS.
+            s.set_query("benny".into());
+            let benny_matches = s.matches();
+            assert_eq!(
+                benny_matches.len(),
+                16,
+                "all 16 matching rows must be kept for scrolling"
+            );
+            assert!(
+                matches!(&benny_matches[0].0, Target::User(u) if u.as_str() == "U_BENNY"),
+                "local Person must rank ahead of all Group DMs, got: {:?}",
+                benny_matches.iter().map(|(_, l)| l).collect::<Vec<_>>()
+            );
+
+            // Stepping down scrolls cleanly past MAX_VISIBLE_ROWS to reach the last match.
+            for _ in 0..15 {
+                s.step(1, cx);
+            }
+            assert_eq!(s.selected, 15);
+            s.step(1, cx);
+            assert_eq!(s.selected, 0);
+
+            // Remote users (when a colleague isn't cached locally) must also rank ahead of
+            // single-member Group DM matches.
+            let remote_benny = User {
+                id: UserId::from("U_BENNY_REMOTE"),
+                name: "benny.remote".into(),
+                real_name: Some("Benny Remote".into()),
+                profile: slackless_core::types::Profile {
+                    display_name: Some("Benny Remote".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            s.set_remote_results(
+                "benny",
+                EdgeSearchResults {
+                    channels: Vec::new(),
+                    users: vec![remote_benny],
+                },
+                cx,
+            );
+            let with_remote = s.matches();
+            let remote_pos = with_remote
+                .iter()
+                .position(|(t, _)| matches!(t, Target::RemoteUser(u) if u.id.as_str() == "U_BENNY_REMOTE"))
+                .expect("remote Benny must not be crowded out by Group DMs");
+            let first_mpim_pos = with_remote
+                .iter()
+                .position(|(t, _)| matches!(t, Target::Channel(id) if id.as_str().starts_with("G_MPIM_")))
+                .expect("Group DMs still appear below direct person matches");
+            assert!(
+                remote_pos < first_mpim_pos,
+                "remote person (pos {remote_pos}) must rank before Group DMs (pos {first_mpim_pos})"
+            );
+
+            // Multi-member queries ("benny zara" / "benny, zara") must surface that specific
+            // Group DM at the top.
+            for multi in ["benny zara", "benny, zara"] {
+                s.set_query(multi.into());
+                let m = s.matches();
+                assert!(
+                    matches!(&m[0].0, Target::Channel(id) if id.as_str() == "G_MPIM_03"),
+                    "multi-member query `{multi}` must surface G_MPIM_03 first, got: {:?}",
+                    m.iter().map(|(_, l)| l).collect::<Vec<_>>()
+                );
+            }
+
+            // Re-set to the 16-row query and verify the scrollable uniform_list draws cleanly.
+            s.set_query("benny".into());
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
     }
 }
