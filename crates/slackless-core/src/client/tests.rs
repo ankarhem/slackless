@@ -3922,6 +3922,63 @@ async fn open_dm_stores_and_announces_the_conversation() {
         .unwrap()
         .expect("the DM lands in the store");
     assert_eq!(stored.user, Some(UserId::from("U2")));
+    assert!(
+        stored.is_open,
+        "opening a DM must mark it open so sidebar and fixtures keep it visible"
+    );
+}
+
+#[tokio::test]
+async fn open_dm_reopens_previously_closed_dm_in_store() {
+    let (store, events, mut rx) = fake_core_parts();
+    store
+        .lock()
+        .unwrap()
+        .upsert_conversation(
+            &TeamId::from("T1"),
+            &Conversation {
+                id: ChannelId::from("D9"),
+                is_im: true,
+                is_open: false,
+                user: Some(UserId::from("U2")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut core = Core::new(
+        FakeBackend::default(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.handle(Command::Channel(ChannelCommand::OpenDm {
+        users: vec![UserId::from("U2")],
+    }))
+    .await;
+
+    assert_eq!(
+        next(&mut rx).await,
+        Event::Conversations(vec![ChannelId::from("D9")])
+    );
+    assert_eq!(
+        next(&mut rx).await,
+        Event::ConversationOpened(ChannelId::from("D9"))
+    );
+    let stored = store
+        .lock()
+        .unwrap()
+        .conversation(&TeamId::from("T1"), &ChannelId::from("D9"))
+        .unwrap()
+        .expect("reopened DM remains in the store");
+    assert_eq!(stored.user, Some(UserId::from("U2")));
+    assert!(
+        stored.is_open,
+        "reopening a previously closed DM must flip is_open to true"
+    );
 }
 
 #[tokio::test]

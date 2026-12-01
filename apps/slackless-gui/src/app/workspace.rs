@@ -601,15 +601,7 @@ pub(super) fn subscribe_workspace(
                     cx.notify();
                 }
                 ProfileEvent::Message(user) => {
-                    let dm = this
-                        .fixtures
-                        .dms
-                        .iter()
-                        .find(|c| c.user.as_ref() == Some(user))
-                        .map(|c| c.id.clone());
-                    if let Some(dm) = dm {
-                        this.select(dm, cx);
-                    }
+                    this.message_user(user, window, cx);
                 }
                 ProfileEvent::EditStatus => this.open_status_picker(window, cx),
                 ProfileEvent::EditProfile => this.open_profile_editor(window, cx),

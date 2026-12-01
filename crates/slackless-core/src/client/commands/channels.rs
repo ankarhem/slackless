@@ -214,7 +214,15 @@ impl<B: Backend> Core<B> {
     pub(super) fn open_dm(&self, users: Vec<UserId>) {
         let ctx = self.ctx();
         self.spawn("conversations.open", async move {
-            let dm = ctx.backend.open_dm(users).await?;
+            let mut dm = ctx.backend.open_dm(users.clone()).await?;
+            // `conversations.open` opens (or reopens) the DM even if Slack omits `is_open` in
+            // the response; keep `is_open = true` so reopened 1:1 IMs immediately surface in the
+            // DM list and survive `reload_live`'s open-DM filter.
+            dm.is_open = true;
+            if users.len() == 1 && dm.user.is_none() && !dm.is_mpim {
+                dm.is_im = true;
+                dm.user = users.into_iter().next();
+            }
             let channel = dm.id.clone();
             let ws = ctx.workspace.clone();
             with_store(&ctx.store, move |s| s.merge_conversation(&ws, &dm)).await?;
