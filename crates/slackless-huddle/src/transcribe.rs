@@ -128,14 +128,25 @@ pub struct ModelDownloadProgress {
 }
 
 pub(crate) fn data_root_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("slackless");
+    if let Ok(override_dir) = std::env::var("SLACKLESS_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("slackless");
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("slackless");
+        }
+    }
+    #[cfg(unix)]
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".local").join("share").join("slackless");
+    }
+    #[cfg(not(unix))]
+    if let Some(data) = dirs::data_dir() {
+        return data.join("slackless");
     }
     std::env::temp_dir().join("slackless")
 }
@@ -2901,19 +2912,10 @@ mod tests {
                 ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 14_000.0) as i16
             })
             .collect();
-        let wav_path = dir.join(format!("slackless-extract-src-{pid}.wav"));
-        let adts_path = dir.join(format!("slackless-extract-src-{pid}.aac"));
-        std::fs::write(&wav_path, encode_wav_pcm16(&tone_pcm, 48_000, 1)).expect("write tone WAV");
-        let status = Command::new("/usr/bin/afconvert")
-            .args(["-f", "adts", "-d", "aac", "-b", "96000"])
-            .arg(&wav_path)
-            .arg(&adts_path)
-            .status()
-            .expect("invoke afconvert");
-        let _ = std::fs::remove_file(&wav_path);
-        assert!(status.success(), "afconvert to ADTS AAC failed");
-        let adts_bytes = std::fs::read(&adts_path).expect("read ADTS AAC");
-        let _ = std::fs::remove_file(&adts_path);
+        let wav_bytes = encode_wav_pcm16(&tone_pcm, 48_000, 1);
+        let adts_bytes = crate::backend::platform_backend()
+            .transcode_wav_to_aac(&wav_bytes, crate::backend::AacOutputFormat::Adts)
+            .expect("transcode tone WAV to ADTS AAC");
         let aac_track = parse_adts_frames(&adts_bytes).expect("parse ADTS AAC frames");
 
         let av_mp4 = mux_h264_aac_mp4(w as u32, h as u32, fps, &frames, Some(&aac_track))

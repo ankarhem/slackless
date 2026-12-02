@@ -67,25 +67,13 @@ pub fn slack_lounge_music_filename(song_key: Option<&str>) -> &'static str {
 }
 
 fn slack_sound_cache_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Caches")
-            .join("Slackless")
-            .join("sounds");
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            return PathBuf::from(xdg).join("slackless").join("sounds");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("slackless")
-                .join("sounds");
-        }
+    let app_dir = if cfg!(target_os = "macos") {
+        "Slackless"
+    } else {
+        "slackless"
+    };
+    if let Some(cache) = dirs::cache_dir() {
+        return cache.join(app_dir).join("sounds");
     }
     std::env::temp_dir().join("slackless-sounds")
 }
@@ -187,18 +175,6 @@ pub fn play_huddle_chime(chime: HuddleChime, output_device: Option<&str>) -> Res
                 let volume = normalized_file_volume(&path, 0.080, 0.15, 10.0, 1.0);
                 if backend.play_routed_audio_oneshot(&path, device_name.as_deref(), volume) {
                     return;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let vol_arg = format!("{volume:.3}");
-                    if std::process::Command::new("/usr/bin/afplay")
-                        .args(["-v", &vol_arg])
-                        .arg(&path)
-                        .status()
-                        .is_ok_and(|s| s.success())
-                    {
-                        return;
-                    }
                 }
             }
             play_synthesized_huddle_chime(chime, device_name.as_deref());
@@ -319,37 +295,6 @@ impl AmbientMusicPlayer {
                         wake_worker.park_until_cleared(&run_flag);
                         routed.stop();
                         return;
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        let vol_arg = format!("{volume:.3}");
-                        while run_flag.load(Ordering::Relaxed) {
-                            let Ok(mut child) = std::process::Command::new("/usr/bin/afplay")
-                                .args(["-v", &vol_arg])
-                                .arg(&path)
-                                .spawn()
-                            else {
-                                break;
-                            };
-                            while run_flag.load(Ordering::Relaxed) {
-                                match child.try_wait() {
-                                    Ok(Some(_)) => break,
-                                    Ok(None) => wake_worker
-                                        .park_while(Duration::from_millis(80), || {
-                                            run_flag.load(Ordering::Relaxed)
-                                        }),
-                                    Err(_) => break,
-                                }
-                            }
-                            if !run_flag.load(Ordering::Relaxed) {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return;
-                            }
-                        }
-                        if !run_flag.load(Ordering::Relaxed) {
-                            return;
-                        }
                     }
                 }
                 // Offline / portable fallback: warm lo-fi 4-chord progression.

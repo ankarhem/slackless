@@ -137,6 +137,15 @@ pub trait SystemAudioTapHandle: Send {
     }
 }
 
+/// Container / bitstream format for OS-assisted WAV-to-AAC transcoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AacOutputFormat {
+    /// ISO-BMFF `.m4a` audio clip (`m4af`).
+    M4a,
+    /// Raw ADTS AAC frames (`adts`) suitable for MP4 muxing.
+    Adts,
+}
+
 /// Active OS-native routed looping audio file player.
 pub trait AudioLoopHandle: Send {
     fn stop(&mut self);
@@ -247,6 +256,10 @@ pub trait MediaBackend: Send + Sync {
     }
 
     /// Play a one-shot audio file routed to `device_name` via native OS audio engine.
+    ///
+    /// Implementations may block for the clip's duration and ignore `device_name` on fallback
+    /// paths (e.g. macOS `/usr/bin/afplay`), so callers invoke this on a dedicated background
+    /// thread.
     fn play_routed_audio_oneshot(
         &self,
         _path: &Path,
@@ -269,6 +282,11 @@ pub trait MediaBackend: Send + Sync {
     /// Whether this backend supports native routed audio file playback (MP3 chimes / lounge music).
     fn supports_routed_audio_files(&self) -> bool {
         false
+    }
+
+    /// Transcode PCM WAV bytes into AAC (`M4a` or `Adts`) using an OS-native encoder when available.
+    fn transcode_wav_to_aac(&self, _wav: &[u8], _format: AacOutputFormat) -> Option<Vec<u8>> {
+        None
     }
 
     /// Start an OS-native full-duplex 48 kHz mono audio stream with built-in hardware AEC/NS/AGC.

@@ -1,7 +1,7 @@
 //! Audio clip recording, resampling, WAV encoding, waveform downsampling, and AAC transcoding.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,12 +11,10 @@ use sonora::{AudioProcessing, StreamConfig as SonoraStreamConfig};
 
 use crate::audio::ring::{SpscRing, WorkerWake};
 use crate::audio::{FRAME_10MS, RateConverter, SAMPLE_RATE, build_input_stream_any_format};
+use crate::backend::{AacOutputFormat, platform_backend};
 use crate::{HuddleError, Result};
 
 use super::{LIVE_BARS, MAX_AUDIO_SAMPLES, RecordedClip, timestamp_slug};
-
-#[cfg(target_os = "macos")]
-static AFCONVERT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Live microphone clip recorder backed by `cpal` + lock-free SPSC ring + worker-thread `sonora`
 /// DSP (`F-CORE-127`).
@@ -345,54 +343,12 @@ pub fn downsample_waveform(samples: &[i16], bars: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Shared macOS `/usr/bin/afconvert` transcoder with atomic collision-free temp filenames.
-#[cfg(target_os = "macos")]
-fn transcode_wav_with_afconvert(wav: &[u8], file_format: &str, out_ext: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir();
-    let stamp = timestamp_slug();
-    let pid = std::process::id();
-    let seq = AFCONVERT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let wav_path = dir.join(format!("slackless-clip-{pid}-{stamp}-{seq}.wav"));
-    let out_path = dir.join(format!("slackless-clip-{pid}-{stamp}-{seq}.{out_ext}"));
-    std::fs::write(&wav_path, wav).ok()?;
-    let status = match std::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", file_format, "-d", "aac", "-b", "96000"])
-        .arg(&wav_path)
-        .arg(&out_path)
-        .status()
-    {
-        Ok(status) => status,
-        Err(_) => {
-            let _ = std::fs::remove_file(&wav_path);
-            let _ = std::fs::remove_file(&out_path);
-            return None;
-        }
-    };
-    let _ = std::fs::remove_file(&wav_path);
-    if !status.success() {
-        let _ = std::fs::remove_file(&out_path);
-        return None;
-    }
-    let bytes = std::fs::read(&out_path).ok();
-    let _ = std::fs::remove_file(&out_path);
-    bytes.filter(|b| !b.is_empty())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn transcode_wav_with_afconvert(
-    _wav: &[u8],
-    _file_format: &str,
-    _out_ext: &str,
-) -> Option<Vec<u8>> {
-    None
-}
-
 fn transcode_wav_to_m4a(wav: &[u8]) -> Option<Vec<u8>> {
-    transcode_wav_with_afconvert(wav, "m4af", "m4a")
+    platform_backend().transcode_wav_to_aac(wav, AacOutputFormat::M4a)
 }
 
 pub(super) fn transcode_wav_to_aac_adts(wav: &[u8]) -> Option<Vec<u8>> {
-    transcode_wav_with_afconvert(wav, "adts", "aac")
+    platform_backend().transcode_wav_to_aac(wav, AacOutputFormat::Adts)
 }
 
 /// Decoded raw AAC-LC frames ready for ISO-BMFF `mp4a`/`esds` track muxing.

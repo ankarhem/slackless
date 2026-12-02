@@ -573,7 +573,15 @@ impl MediaBackend for MacOsMediaBackend {
         device_name: Option<&str>,
         volume: f32,
     ) -> bool {
-        play_routed_audio_oneshot(path, device_name, volume)
+        if play_routed_audio_oneshot(path, device_name, volume) {
+            return true;
+        }
+        let vol_arg = format!("{volume:.3}");
+        std::process::Command::new("/usr/bin/afplay")
+            .args(["-v", &vol_arg])
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
     }
 
     fn start_routed_audio_loop(
@@ -582,12 +590,22 @@ impl MediaBackend for MacOsMediaBackend {
         device_name: Option<&str>,
         volume: f32,
     ) -> Option<Box<dyn AudioLoopHandle>> {
-        MacRoutedAudioLoop::start(path, device_name, volume)
-            .map(|l| Box::new(l) as Box<dyn AudioLoopHandle>)
+        if let Some(routed) = MacRoutedAudioLoop::start(path, device_name, volume) {
+            return Some(Box::new(routed) as Box<dyn AudioLoopHandle>);
+        }
+        AfplayLoopHandle::start(path, volume).map(|h| Box::new(h) as Box<dyn AudioLoopHandle>)
     }
 
     fn supports_routed_audio_files(&self) -> bool {
         true
+    }
+
+    fn transcode_wav_to_aac(&self, wav: &[u8], format: super::AacOutputFormat) -> Option<Vec<u8>> {
+        let (file_format, out_ext) = match format {
+            super::AacOutputFormat::M4a => ("m4af", "m4a"),
+            super::AacOutputFormat::Adts => ("adts", "aac"),
+        };
+        transcode_wav_with_afconvert(wav, file_format, out_ext)
     }
 
     fn start_hw_audio_duplex(
@@ -609,6 +627,135 @@ impl MediaBackend for MacOsMediaBackend {
             )
             .map(|v| Box::new(v) as Box<dyn HwAudioDuplexHandle>),
         )
+    }
+}
+
+static AFCONVERT_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn transcode_wav_with_afconvert(wav: &[u8], file_format: &str, out_ext: &str) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let seq = AFCONVERT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let wav_path = dir.join(format!("slackless-clip-{pid}-{seq}.wav"));
+    let out_path = dir.join(format!("slackless-clip-{pid}-{seq}.{out_ext}"));
+    std::fs::write(&wav_path, wav).ok()?;
+    let status = match std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", file_format, "-d", "aac", "-b", "96000"])
+        .arg(&wav_path)
+        .arg(&out_path)
+        .status()
+    {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = std::fs::remove_file(&wav_path);
+            let _ = std::fs::remove_file(&out_path);
+            return None;
+        }
+    };
+    let _ = std::fs::remove_file(&wav_path);
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return None;
+    }
+    let bytes = std::fs::read(&out_path).ok();
+    let _ = std::fs::remove_file(&out_path);
+    bytes.filter(|b| !b.is_empty())
+}
+
+/// Fallback looping player backed by `/usr/bin/afplay` when `AVAudioEngine` cannot start.
+struct AfplayLoopHandle {
+    running: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<crate::audio::ring::WorkerWake>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AfplayLoopHandle {
+    fn start(path: &Path, volume: f32) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        let vol_arg = format!("{volume:.3}");
+        // Spawn the first `afplay` process synchronously so launch failures return `None` and
+        // callers fall back to the synthesized lounge loop instead of waiting in silence.
+        let first_child = std::process::Command::new("/usr/bin/afplay")
+            .args(["-v", &vol_arg])
+            .arg(path)
+            .spawn()
+            .ok()?;
+        let path = path.to_path_buf();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let run_flag = Arc::clone(&running);
+        let wake = Arc::new(crate::audio::ring::WorkerWake::default());
+        let wake_worker = Arc::clone(&wake);
+        let worker = match std::thread::Builder::new()
+            .name("slackless-afplay-loop".to_owned())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                wake_worker.register();
+                let mut next_child = Some(first_child);
+                while run_flag.load(Ordering::Relaxed) {
+                    let mut child = match next_child.take() {
+                        Some(child) => child,
+                        None => match std::process::Command::new("/usr/bin/afplay")
+                            .args(["-v", &vol_arg])
+                            .arg(&path)
+                            .spawn()
+                        {
+                            Ok(child) => child,
+                            Err(_) => break,
+                        },
+                    };
+                    while run_flag.load(Ordering::Relaxed) {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => wake_worker
+                                .park_while(std::time::Duration::from_millis(80), || {
+                                    run_flag.load(Ordering::Relaxed)
+                                }),
+                            Err(_) => break,
+                        }
+                    }
+                    if !run_flag.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+                if let Some(mut child) = next_child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }) {
+            Ok(worker) => worker,
+            Err(_) => {
+                // Worker failed to spawn; note `first_child` was moved into the closure and
+                // dropped without wait — thread spawn errors are exceptional.
+                return None;
+            }
+        };
+        Some(Self {
+            running,
+            wake,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl AudioLoopHandle for AfplayLoopHandle {
+    fn stop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.wake.wake_now();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for AfplayLoopHandle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

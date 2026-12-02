@@ -204,29 +204,25 @@ pub struct FlightRecord {
 /// alongside `slackless.log`.
 pub fn default_trace_path() -> PathBuf {
     #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("Slackless")
-                .join("huddle-last.jsonl");
-        }
+    if let Some(home) = dirs::home_dir() {
+        return home
+            .join("Library")
+            .join("Logs")
+            .join("Slackless")
+            .join("huddle-last.jsonl");
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), unix))]
+    if let Some(state) =
+        dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
     {
-        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(xdg)
-                .join("slackless")
-                .join("huddle-last.jsonl");
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("slackless")
-                .join("huddle-last.jsonl");
-        }
+        return state.join("slackless").join("huddle-last.jsonl");
+    }
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        return local
+            .join("slackless")
+            .join("logs")
+            .join("huddle-last.jsonl");
     }
     std::env::temp_dir().join("slackless-huddle-last.jsonl")
 }
