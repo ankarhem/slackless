@@ -230,21 +230,54 @@ pub fn parse_release_highlights(body: &str) -> Vec<String> {
     out
 }
 
-fn release_from_gh(rel: GhRelease, channel: UpdateChannel) -> Result<Option<ReleaseInfo>, String> {
+/// Release artifact target whose archive format the auto-updater knows how to download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseTarget {
+    /// Apple Silicon macOS `.app.tar.gz` bundle.
+    MacosArm64,
+}
+
+impl ReleaseTarget {
+    /// Suffix expected on GitHub Release assets for this target.
+    const fn asset_suffix(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "-macos-arm64.app.tar.gz",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "macOS arm64 app",
+        }
+    }
+}
+
+/// Return the active build's [`ReleaseTarget`], or `None` on targets that do not yet ship
+/// self-updating GitHub Release archives.
+pub const fn current_release_target() -> Option<ReleaseTarget> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(ReleaseTarget::MacosArm64)
+    } else {
+        None
+    }
+}
+
+fn release_from_gh(
+    rel: GhRelease,
+    channel: UpdateChannel,
+    target: ReleaseTarget,
+) -> Result<Option<ReleaseInfo>, String> {
     if rel.draft || (rel.prerelease && !channel.is_beta()) {
         return Ok(None);
     }
-    let expected_name = format!("Slackless-{}-macos-arm64.app.tar.gz", rel.tag_name);
+    let suffix = target.asset_suffix();
+    let expected_name = format!("Slackless-{}{suffix}", rel.tag_name);
     let asset = rel
         .assets
         .iter()
         .find(|a| a.name == expected_name)
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.ends_with("-macos-arm64.app.tar.gz"))
-        })
-        .ok_or_else(|| format!("release {} has no macOS arm64 app archive", rel.tag_name))?;
+        .or_else(|| rel.assets.iter().find(|a| a.name.ends_with(suffix)))
+        .ok_or_else(|| format!("release {} has no {} archive", rel.tag_name, target.label()))?;
 
     let sha256_url = rel
         .assets
@@ -269,24 +302,25 @@ fn release_from_gh(rel: GhRelease, channel: UpdateChannel) -> Result<Option<Rele
     }))
 }
 
-/// Parse a GitHub Releases JSON payload into [`ReleaseInfo`] for `channel`.
+/// Parse a GitHub Releases JSON payload into [`ReleaseInfo`] for `channel` and `target`.
 /// Draft payloads always return `Ok(None)`; pre-release payloads return `Ok(None)` on
 /// [`UpdateChannel::Stable`] and `Ok(Some(_))` on [`UpdateChannel::Beta`].
-pub fn parse_github_release_for_channel(
+pub fn parse_github_release_for_target(
     payload: &[u8],
     channel: UpdateChannel,
+    target: ReleaseTarget,
 ) -> Result<Option<ReleaseInfo>, String> {
     let rel: GhRelease =
         serde_json::from_slice(payload).map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
-    release_from_gh(rel, channel)
+    release_from_gh(rel, channel, target)
 }
 
-/// Parse a GitHub `/releases` array payload, selecting the newest non-draft release matching
-/// `channel` (including pre-releases when [`UpdateChannel::Beta`] is selected, skipping drafts
-/// and releases lacking a macOS arm64 archive).
-pub fn parse_github_releases_list(
+/// Parse a GitHub `/releases` array payload for `target`, selecting the newest non-draft release
+/// matching `channel`.
+pub fn parse_github_releases_list_for_target(
     payload: &[u8],
     channel: UpdateChannel,
+    target: ReleaseTarget,
 ) -> Result<Option<ReleaseInfo>, String> {
     let releases: Vec<GhRelease> = serde_json::from_slice(payload)
         .map_err(|e| format!("invalid GitHub releases list JSON: {e}"))?;
@@ -295,7 +329,7 @@ pub fn parse_github_releases_list(
         if rel.draft || (rel.prerelease && !channel.is_beta()) {
             continue;
         }
-        let Ok(Some(info)) = release_from_gh(rel, channel) else {
+        let Ok(Some(info)) = release_from_gh(rel, channel, target) else {
             continue;
         };
         let replace = match &best {
@@ -371,6 +405,7 @@ fn build_updater_client(user_agent: &str, timeout: Duration) -> Result<reqwest::
 async fn fetch_release_from_url_for_channel(
     url: &str,
     channel: UpdateChannel,
+    target: ReleaseTarget,
     is_list: bool,
     user_agent: &str,
 ) -> Result<Option<ReleaseInfo>, String> {
@@ -393,27 +428,32 @@ async fn fetch_release_from_url_for_channel(
         .await
         .map_err(|e| format!("failed reading GitHub Releases response: {e}"))?;
     if is_list {
-        parse_github_releases_list(&bytes, channel)
+        parse_github_releases_list_for_target(&bytes, channel, target)
     } else {
-        parse_github_release_for_channel(&bytes, channel)
+        parse_github_release_for_target(&bytes, channel, target)
     }
 }
 
 /// Query GitHub Releases for `repo` on `channel` (`Stable` -> `/releases/latest`, `Beta` ->
 /// `/releases?per_page=20` including pre-releases; `F-SHELL-164`).
+///
+/// Returns `Ok(None)` without network traffic on platforms with no published release target.
 pub async fn fetch_latest_release_for_channel(
     repo: &str,
     channel: UpdateChannel,
     user_agent: &str,
 ) -> Result<Option<ReleaseInfo>, String> {
+    let Some(target) = current_release_target() else {
+        return Ok(None);
+    };
     match channel {
         UpdateChannel::Stable => {
             let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-            fetch_release_from_url_for_channel(&url, channel, false, user_agent).await
+            fetch_release_from_url_for_channel(&url, channel, target, false, user_agent).await
         }
         UpdateChannel::Beta => {
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
-            fetch_release_from_url_for_channel(&url, channel, true, user_agent).await
+            fetch_release_from_url_for_channel(&url, channel, target, true, user_agent).await
         }
     }
 }
@@ -1190,7 +1230,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            parse_github_release_for_channel(draft.as_bytes(), Stable),
+            parse_github_release_for_target(draft.as_bytes(), Stable, ReleaseTarget::MacosArm64),
             Ok(None)
         );
 
@@ -1203,7 +1243,7 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            parse_github_release_for_channel(pre.as_bytes(), Stable),
+            parse_github_release_for_target(pre.as_bytes(), Stable, ReleaseTarget::MacosArm64),
             Ok(None)
         );
 
@@ -1225,9 +1265,10 @@ mod tests {
             ]
         })
         .to_string();
-        let rel = parse_github_release_for_channel(good.as_bytes(), Stable)
-            .expect("valid release")
-            .expect("published release");
+        let rel =
+            parse_github_release_for_target(good.as_bytes(), Stable, ReleaseTarget::MacosArm64)
+                .expect("valid release")
+                .expect("published release");
         assert_eq!(rel.version, "2026.11.25-02");
         assert_eq!(rel.notes, vec!["Faster search"]);
         assert_eq!(
@@ -1546,15 +1587,23 @@ mod tests {
         ])
         .to_string();
 
-        let stable = parse_github_releases_list(list.as_bytes(), UpdateChannel::Stable)
-            .expect("valid list")
-            .expect("stable release");
+        let stable = parse_github_releases_list_for_target(
+            list.as_bytes(),
+            UpdateChannel::Stable,
+            ReleaseTarget::MacosArm64,
+        )
+        .expect("valid list")
+        .expect("stable release");
         assert_eq!(stable.version, "2026.11.25-02");
         assert!(!stable.is_prerelease);
 
-        let beta = parse_github_releases_list(list.as_bytes(), UpdateChannel::Beta)
-            .expect("valid list")
-            .expect("beta release");
+        let beta = parse_github_releases_list_for_target(
+            list.as_bytes(),
+            UpdateChannel::Beta,
+            ReleaseTarget::MacosArm64,
+        )
+        .expect("valid list")
+        .expect("beta release");
         assert_eq!(beta.version, "2026.11.26-01-beta.2");
         assert!(beta.is_prerelease);
         assert_eq!(beta.notes, vec!["Beta preview feature"]);
@@ -1577,9 +1626,13 @@ mod tests {
             }
         ])
         .to_string();
-        let chosen = parse_github_releases_list(stable_newer.as_bytes(), UpdateChannel::Beta)
-            .expect("valid")
-            .expect("release");
+        let chosen = parse_github_releases_list_for_target(
+            stable_newer.as_bytes(),
+            UpdateChannel::Beta,
+            ReleaseTarget::MacosArm64,
+        )
+        .expect("valid")
+        .expect("release");
         assert_eq!(chosen.version, "2026.11.26-01");
         assert!(!chosen.is_prerelease);
 
@@ -1608,10 +1661,13 @@ mod tests {
             }
         ])
         .to_string();
-        let chosen_beta =
-            parse_github_releases_list(with_nonstandard.as_bytes(), UpdateChannel::Beta)
-                .expect("valid")
-                .expect("release");
+        let chosen_beta = parse_github_releases_list_for_target(
+            with_nonstandard.as_bytes(),
+            UpdateChannel::Beta,
+            ReleaseTarget::MacosArm64,
+        )
+        .expect("valid")
+        .expect("release");
         assert_eq!(chosen_beta.version, "2026.11.26-01");
 
         // And a valid release arriving AFTER a leading unparseable tag replaces it.
@@ -1632,10 +1688,13 @@ mod tests {
             }
         ])
         .to_string();
-        let chosen_after =
-            parse_github_releases_list(unparseable_first.as_bytes(), UpdateChannel::Beta)
-                .expect("valid")
-                .expect("release");
+        let chosen_after = parse_github_releases_list_for_target(
+            unparseable_first.as_bytes(),
+            UpdateChannel::Beta,
+            ReleaseTarget::MacosArm64,
+        )
+        .expect("valid")
+        .expect("release");
         assert_eq!(chosen_after.version, "2026.11.26-01");
 
         // Hyphenated pre-release tags (`v1.2.3-beta-2`, `2026.11.25-01-rc-1`) compare properly.
