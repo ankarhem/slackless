@@ -505,85 +505,75 @@ impl App {
         if !tick.is_multiple_of(6) || self.self_state.focused() {
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            cx.spawn_in(window, async move |this, cx| {
-                let busy = cx
-                    .background_executor()
-                    .spawn(async move { probe_macos_calendar_busy() })
-                    .await;
-                let Some(is_busy) = busy else {
-                    return;
-                };
-                let _ = this.update(cx, |app, cx| {
-                    if app.self_state.focused()
-                        || !app.preferences.read(cx).settings().calendar_status_sync
-                    {
-                        return;
-                    }
-                    if is_busy {
-                        if app.self_state.status.is_none() {
-                            let status = crate::status::UserStatus {
-                                emoji: "spiral_calendar_pad".to_owned(),
-                                text: "In a meeting".to_owned(),
-                                clear_after: 0,
-                                pause: false,
-                                expiration: None,
-                                source: crate::status::StatusSource::Calendar,
-                            };
-                            app.self_state.set_status(Some(status.clone()));
-                            app.calendar_status_active = true;
-                            if !app.fixtures.sample {
-                                app.send_status_to_slack(Some(&status));
-                            }
-                            app.push_self_state(cx);
-                        }
-                    } else if app.calendar_status_active {
-                        app.calendar_status_active = false;
-                        if app.self_state.status.as_ref().is_some_and(|s| {
-                            s.text == "In a meeting" && s.emoji == "spiral_calendar_pad"
-                        }) {
-                            app.self_state.set_status(None);
-                            if !app.fixtures.sample {
-                                app.send_status_to_slack(None);
-                            }
-                            app.push_self_state(cx);
-                        }
-                    }
-                });
-            })
-            .detach();
+        use slackless_platform::CalendarProvider as _;
+        if !slackless_platform::current().is_calendar_supported() {
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let busy = cx
+                .background_executor()
+                .spawn(async move { slackless_platform::current().is_calendar_busy() })
+                .await;
+            let Some(is_busy) = busy else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.self_state.focused()
+                    || !app.preferences.read(cx).settings().calendar_status_sync
+                {
+                    return;
+                }
+                if is_busy {
+                    if app.self_state.status.is_none() {
+                        let status = crate::status::UserStatus {
+                            emoji: "spiral_calendar_pad".to_owned(),
+                            text: "In a meeting".to_owned(),
+                            clear_after: 0,
+                            pause: false,
+                            expiration: None,
+                            source: crate::status::StatusSource::Calendar,
+                        };
+                        app.self_state.set_status(Some(status.clone()));
+                        app.calendar_status_active = true;
+                        if !app.fixtures.sample {
+                            app.send_status_to_slack(Some(&status));
+                        }
+                        app.push_self_state(cx);
+                    }
+                } else if app.calendar_status_active {
+                    app.calendar_status_active = false;
+                    if app.self_state.status.as_ref().is_some_and(|s| {
+                        s.text == "In a meeting" && s.emoji == "spiral_calendar_pad"
+                    }) {
+                        app.self_state.set_status(None);
+                        if !app.fixtures.sample {
+                            app.send_status_to_slack(None);
+                        }
+                        app.push_self_state(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }
 
 /// Open `url` in the browser selected in Preferences -> Advanced (`0 = Default`, `1 = Safari`,
-/// `2 = Firefox`). Falls back to the system default handler on non-macOS or launch errors.
+/// `2 = Firefox`). Falls back to the system default handler when unsupported or on launch errors.
 /// [`App::open_external_url`] already applied the protocol allowlist (its scheme is allowed, or
 /// the user chose Open link), so this goes past `open_url`'s own check.
 fn launch_external_url(url: &str, browser_choice: usize, cx: &mut gpui::App) {
-    #[cfg(target_os = "macos")]
+    use slackless_platform::{BrowserApp, ShellOpener as _};
+    let browser = match browser_choice {
+        1 => Some(BrowserApp::Safari),
+        2 => Some(BrowserApp::Firefox),
+        _ => None,
+    };
+    if let Some(browser) = browser
+        && slackless_platform::current().open_url_in_browser(url, browser)
     {
-        let app_name = match browser_choice {
-            1 => Some("Safari"),
-            2 => Some("Firefox"),
-            _ => None,
-        };
-        if let Some(app_name) = app_name
-            && let Ok(mut child) = std::process::Command::new("open")
-                .args(["-a", app_name, "--", url])
-                .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return;
-        }
+        return;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = browser_choice;
     crate::zoom::open_trusted_url(url, cx);
 }
 
@@ -597,45 +587,6 @@ pub(in crate::app) fn is_workflow_trigger_url(url: &str) -> bool {
         return false;
     };
     (host == "slack.com" || host.ends_with(".slack.com")) && path.starts_with("shortcuts/Ft")
-}
-
-/// Read-only macOS Calendar.app probe: returns `Some(true)` if a non-all-day event is active
-/// right now, `Some(false)` if free, or `None` if Calendar is unavailable or permission denied.
-#[cfg(target_os = "macos")]
-fn probe_macos_calendar_busy() -> Option<bool> {
-    const SCRIPT: &str = r#"
-tell application "System Events"
-    if not (exists process "Calendar") then return "FREE"
-end tell
-tell application "Calendar"
-    set nowDate to current date
-    repeat with c in calendars
-        try
-            set evs to (every event of c whose start date <= nowDate and end date >= nowDate)
-            repeat with e in evs
-                if (allday event of e) is false then
-                    return "BUSY"
-                end if
-            end repeat
-        end try
-    end repeat
-end tell
-return "FREE"
-"#;
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(SCRIPT)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match stdout.trim() {
-        "BUSY" => Some(true),
-        "FREE" => Some(false),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

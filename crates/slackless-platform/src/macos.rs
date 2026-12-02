@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError};
@@ -25,9 +26,9 @@ use objc2_foundation::{
 };
 
 use crate::{
-    AboutPanel, AttentionRequester, BadgeSetter, FullScreenItem, IconSetter, Misspelling,
-    MouseNavDirection, Notifier, SoundPlayer, SpellChecker, StatusBarAction, StatusBarItem,
-    StatusBarState,
+    AboutPanel, AttentionRequester, BadgeSetter, BrowserApp, CalendarProvider, FullScreenItem,
+    IconSetter, LaunchAtLogin, Misspelling, MouseNavDirection, Notifier, ShellOpener, SoundPlayer,
+    SpellChecker, StatusBarAction, StatusBarItem, StatusBarState,
 };
 
 /// macOS integration. Cheap to construct; AppKit is only touched when a capability needs it,
@@ -566,6 +567,149 @@ pub(crate) fn install_screen_lock_monitor(on_lock: impl Fn() + Send + Sync + 'st
     });
 }
 
+fn spawn_detached(mut cmd: Command) -> Result<(), String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            tracing::warn!(%program, %status, "Detached OS launcher exited with non-zero status");
+        }
+    });
+    Ok(())
+}
+
+fn macos_browser_app_name(browser: BrowserApp) -> &'static str {
+    match browser {
+        BrowserApp::Safari => "Safari",
+        BrowserApp::Firefox => "Firefox",
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn launch_agent_plist_xml(label: &str, exe_path: &str) -> String {
+    let label = xml_escape(label);
+    let exe = xml_escape(exe_path);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+\t<key>Label</key>\n\
+\t<string>{label}</string>\n\
+\t<key>ProgramArguments</key>\n\
+\t<array>\n\
+\t\t<string>{exe}</string>\n\
+\t</array>\n\
+\t<key>RunAtLoad</key>\n\
+\t<true/>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+fn parse_calendar_probe_output(stdout: &str) -> Option<bool> {
+    match stdout.trim() {
+        "BUSY" => Some(true),
+        "FREE" => Some(false),
+        _ => None,
+    }
+}
+
+impl ShellOpener for MacPlatform {
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        let mut cmd = Command::new("open");
+        cmd.arg("--").arg(path);
+        spawn_detached(cmd)
+    }
+
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
+        let mut cmd = Command::new("open");
+        cmd.arg("-R").arg("--").arg(path);
+        spawn_detached(cmd)
+    }
+
+    fn open_url_in_browser(&self, url: &str, browser: BrowserApp) -> bool {
+        let mut cmd = Command::new("open");
+        cmd.args(["-a", macos_browser_app_name(browser), "--", url]);
+        spawn_detached(cmd).is_ok()
+    }
+}
+
+impl LaunchAtLogin for MacPlatform {
+    fn set_launch_at_login(&self, enabled: bool) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = PathBuf::from(home).join("Library/LaunchAgents");
+        let plist = dir.join("dev.slackless.gui.plist");
+        if !enabled {
+            let _ = std::fs::remove_file(plist);
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let xml = launch_agent_plist_xml("dev.slackless.gui", &exe.to_string_lossy());
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(plist, xml);
+    }
+}
+
+impl CalendarProvider for MacPlatform {
+    fn is_calendar_supported(&self) -> bool {
+        true
+    }
+
+    fn is_calendar_busy(&self) -> Option<bool> {
+        const SCRIPT: &str = r#"
+tell application "System Events"
+    if not (exists process "Calendar") then return "FREE"
+end tell
+tell application "Calendar"
+    set nowDate to current date
+    repeat with c in calendars
+        try
+            set evs to (every event of c whose start date <= nowDate and end date >= nowDate)
+            repeat with e in evs
+                if (allday event of e) is false then
+                    return "BUSY"
+                end if
+            end repeat
+        end try
+    end repeat
+end tell
+return "FREE"
+"#;
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(SCRIPT)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_calendar_probe_output(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +783,21 @@ mod tests {
                 StatusBarAction::Quit,
             ]
         );
+    }
+
+    #[test]
+    fn launch_agent_plist_escapes_xml_and_calendar_probe_parses_states() {
+        let xml = launch_agent_plist_xml("dev.slackless.gui", "/Applications/A&B <1>/Slackless");
+        assert!(xml.contains("<string>dev.slackless.gui</string>"));
+        assert!(xml.contains("<string>/Applications/A&amp;B &lt;1&gt;/Slackless</string>"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
+
+        assert_eq!(parse_calendar_probe_output("BUSY\n"), Some(true));
+        assert_eq!(parse_calendar_probe_output("  FREE  "), Some(false));
+        assert_eq!(parse_calendar_probe_output(""), None);
+        assert_eq!(parse_calendar_probe_output("permission denied"), None);
+
+        assert_eq!(macos_browser_app_name(BrowserApp::Safari), "Safari");
+        assert_eq!(macos_browser_app_name(BrowserApp::Firefox), "Firefox");
     }
 }

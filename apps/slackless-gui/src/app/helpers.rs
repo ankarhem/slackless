@@ -185,47 +185,16 @@ pub(super) fn is_suspicious_url(raw: &str) -> bool {
     !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
-/// Enable or disable Launch at login on macOS via a standard user LaunchAgent plist
-/// (`~/Library/LaunchAgents/dev.slackless.gui.plist`). No-op on other OSes.
+/// Enable or disable Launch at login through [`slackless_platform::LaunchAtLogin`].
+/// No-op during tests or on platforms without a backend yet.
 pub(super) fn sync_launch_at_login(enabled: bool) {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(not(test))]
     {
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let dir = std::path::PathBuf::from(home).join("Library/LaunchAgents");
-        let plist = dir.join("dev.slackless.gui.plist");
-        if !enabled {
-            let _ = std::fs::remove_file(plist);
-            return;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let exe_str = exe.to_string_lossy();
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\">\n\
-<dict>\n\
-\t<key>Label</key>\n\
-\t<string>dev.slackless.gui</string>\n\
-\t<key>ProgramArguments</key>\n\
-\t<array>\n\
-\t\t<string>{exe_str}</string>\n\
-\t</array>\n\
-\t<key>RunAtLoad</key>\n\
-\t<true/>\n\
-</dict>\n\
-</plist>\n"
-        );
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(plist, xml);
+        use slackless_platform::LaunchAtLogin as _;
+        slackless_platform::current().set_launch_at_login(enabled);
     }
-    #[cfg(any(not(target_os = "macos"), test))]
-    {
-        let _ = enabled;
-    }
+    #[cfg(test)]
+    let _ = enabled;
 }
 
 /// Whether `text` (Slack's mrkdwn) is for `me`: it mentions them (`<@U…>`), broadcasts

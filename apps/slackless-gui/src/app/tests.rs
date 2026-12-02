@@ -3838,6 +3838,29 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
         }
         fn learn_word(&self, _word: &str) {}
     }
+    impl slackless_platform::ShellOpener for RecordingPlatform {
+        fn open_file(&self, _path: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn reveal_in_file_manager(&self, _path: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_url_in_browser(
+            &self,
+            _url: &str,
+            _browser: slackless_platform::BrowserApp,
+        ) -> bool {
+            false
+        }
+    }
+    impl slackless_platform::LaunchAtLogin for RecordingPlatform {
+        fn set_launch_at_login(&self, _enabled: bool) {}
+    }
+    impl slackless_platform::CalendarProvider for RecordingPlatform {
+        fn is_calendar_busy(&self) -> Option<bool> {
+            None
+        }
+    }
 
     let mut fx = fixtures::load();
     let dm = fx.dms[0].id.clone();

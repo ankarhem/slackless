@@ -5,10 +5,10 @@ use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 
 use gpui_kit::gpui::{App, AsyncWindowContext, Global, Window};
 use slackless_core::Fetcher;
+use slackless_platform::ShellOpener as _;
 
 /// Saves message files into the user's Downloads folder, as Slack's app does, through the
 /// core's signed-in client (Slack's file hosts need the session cookie).
@@ -136,45 +136,17 @@ pub fn clear_finished_downloads(cx: &mut App) {
         .retain(|item| matches!(item.status, DownloadStatus::InProgress));
 }
 
-fn spawn_detached(mut cmd: ProcessCommand) {
-    if let Ok(mut child) = cmd.spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
-/// Reveal `path` in Finder (macOS) or its parent folder.
+/// Reveal `path` in Finder (macOS) or the OS file manager.
 pub fn reveal_in_finder(path: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = ProcessCommand::new("open");
-        cmd.arg("-R").arg("--").arg(path);
-        spawn_detached(cmd);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(parent) = path.parent() {
-            let mut cmd = ProcessCommand::new("xdg-open");
-            cmd.arg(parent);
-            spawn_detached(cmd);
-        }
+    if let Err(err) = slackless_platform::current().reveal_in_file_manager(path) {
+        tracing::warn!(path = %path.display(), %err, "Failed to reveal file in file manager");
     }
 }
 
 /// Open `path` with the OS default application.
 pub fn open_local_file(path: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = ProcessCommand::new("open");
-        cmd.arg("--").arg(path);
-        spawn_detached(cmd);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut cmd = ProcessCommand::new("xdg-open");
-        cmd.arg(path);
-        spawn_detached(cmd);
+    if let Err(err) = slackless_platform::current().open_file(path) {
+        tracing::warn!(path = %path.display(), %err, "Failed to open local file");
     }
 }
 

@@ -457,14 +457,9 @@ pub fn trigger_canvas_print(doc: &CanvasDoc) -> Result<PathBuf, String> {
                     tracing::warn!(path = %path_bg.display(), %err, "Failed to write print HTML");
                     return;
                 }
-                match std::process::Command::new("open").arg(&path_bg).status() {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => {
-                        tracing::warn!(%status, path = %path_bg.display(), "Print preview launch exited non-zero");
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, path = %path_bg.display(), "Failed to launch print preview");
-                    }
+                use slackless_platform::ShellOpener as _;
+                if let Err(err) = slackless_platform::current().open_file(&path_bg) {
+                    tracing::warn!(path = %path_bg.display(), %err, "Failed to open print HTML");
                 }
             })
             .map_err(|e| format!("Failed to schedule print preview: {e}"))?;

@@ -346,6 +346,49 @@ pub trait SpellChecker {
     fn learn_word(&self, word: &str);
 }
 
+/// A specific web browser requested by the user in Preferences -> Advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserApp {
+    Safari,
+    Firefox,
+}
+
+/// Launch local files, reveal paths in the OS file manager, or open URLs in a chosen browser.
+///
+/// macOS: `open -- <path>`, `open -R -- <path>`, `open -a <app> -- <url>`.
+pub trait ShellOpener {
+    /// Open `path` with the OS default application (non-blocking).
+    fn open_file(&self, path: &std::path::Path) -> std::result::Result<(), String>;
+
+    /// Reveal `path` in the OS file manager (Finder on macOS, parent dir via `xdg-open` on Unix).
+    fn reveal_in_file_manager(&self, path: &std::path::Path) -> std::result::Result<(), String>;
+
+    /// Open `url` in a specific browser application. Returns `true` if the launch was accepted,
+    /// or `false` if unsupported / failed so the caller can fall back to the default handler.
+    fn open_url_in_browser(&self, url: &str, browser: BrowserApp) -> bool;
+}
+
+/// Register or unregister the app to start automatically on OS login (`F-SHELL-154`).
+///
+/// macOS: writes/removes `~/Library/LaunchAgents/dev.slackless.gui.plist`.
+pub trait LaunchAtLogin {
+    fn set_launch_at_login(&self, enabled: bool);
+}
+
+/// Read-only OS calendar busy probe for automatic `"In a meeting"` status sync (`F-SHELL-024`).
+///
+/// macOS: probes Calendar.app via `osascript` only when Calendar is running.
+pub trait CalendarProvider {
+    /// Whether this platform implements live OS calendar probing.
+    fn is_calendar_supported(&self) -> bool {
+        false
+    }
+
+    /// Returns `Some(true)` if a non-all-day event is active right now, `Some(false)` if free,
+    /// or `None` if unavailable or permission denied.
+    fn is_calendar_busy(&self) -> Option<bool>;
+}
+
 /// Cohesive desktop OS integration supertrait combining every platform capability.
 ///
 /// Front-ends can accept `impl DesktopPlatform` or `dyn DesktopPlatform` instead of listing
@@ -360,6 +403,9 @@ pub trait DesktopPlatform:
     + StatusBarItem
     + AttentionRequester
     + SpellChecker
+    + ShellOpener
+    + LaunchAtLogin
+    + CalendarProvider
     + Send
     + Sync
     + 'static
@@ -376,6 +422,9 @@ impl<T> DesktopPlatform for T where
         + StatusBarItem
         + AttentionRequester
         + SpellChecker
+        + ShellOpener
+        + LaunchAtLogin
+        + CalendarProvider
         + Send
         + Sync
         + 'static

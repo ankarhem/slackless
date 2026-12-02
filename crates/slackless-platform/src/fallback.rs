@@ -2,9 +2,12 @@
 //!
 //! All capabilities are true no-ops until platform ports begin.
 
+use std::path::Path;
+
 use crate::{
-    AboutPanel, AttentionRequester, BadgeSetter, FullScreenItem, IconSetter, Misspelling, Notifier,
-    SoundPlayer, SpellChecker, StatusBarAction, StatusBarItem, StatusBarState,
+    AboutPanel, AttentionRequester, BadgeSetter, BrowserApp, CalendarProvider, FullScreenItem,
+    IconSetter, LaunchAtLogin, Misspelling, Notifier, ShellOpener, SoundPlayer, SpellChecker,
+    StatusBarAction, StatusBarItem, StatusBarState,
 };
 
 /// No-op backend for platforms without a port yet (and for headless tests).
@@ -72,6 +75,69 @@ impl SpellChecker for FallbackPlatform {
     fn learn_word(&self, _word: &str) {}
 }
 
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn reveal_target_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_xdg_open(target: &Path) -> Result<(), String> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map_err(|err| format!("failed to spawn `xdg-open`: {err}"))?;
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            tracing::warn!(%status, "Detached `xdg-open` exited with non-zero status");
+        }
+    });
+    Ok(())
+}
+
+impl ShellOpener for FallbackPlatform {
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            spawn_xdg_open(path)
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            let _ = path;
+            Err("shell open is not supported on this platform".to_owned())
+        }
+    }
+
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            spawn_xdg_open(reveal_target_dir(path))
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            let _ = path;
+            Err("reveal in file manager is not supported on this platform".to_owned())
+        }
+    }
+
+    fn open_url_in_browser(&self, _url: &str, _browser: BrowserApp) -> bool {
+        false
+    }
+}
+
+impl LaunchAtLogin for FallbackPlatform {
+    fn set_launch_at_login(&self, _enabled: bool) {}
+}
+
+impl CalendarProvider for FallbackPlatform {
+    fn is_calendar_busy(&self) -> Option<bool> {
+        None
+    }
+}
+
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn install_mouse_nav_monitor(
     _on_nav: impl Fn(crate::MouseNavDirection) + Send + Sync + 'static,
@@ -109,6 +175,28 @@ mod tests {
         assert!(p.check_spelling("helo", Some("en_US")).is_empty());
         assert!(p.spelling_guesses("helo", None).is_empty());
         p.learn_word("slackless");
+        assert_eq!(
+            reveal_target_dir(Path::new("/tmp/downloads/report.pdf")),
+            Path::new("/tmp/downloads")
+        );
+        assert_eq!(
+            reveal_target_dir(Path::new("report.pdf")),
+            Path::new("report.pdf")
+        );
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            assert!(p.open_file(Path::new("/tmp/test.txt")).is_err());
+            assert!(
+                p.reveal_in_file_manager(Path::new("/tmp/test.txt"))
+                    .is_err()
+            );
+        }
+        assert!(!p.open_url_in_browser("https://example.com", BrowserApp::Safari));
+        assert!(!p.open_url_in_browser("https://example.com", BrowserApp::Firefox));
+        p.set_launch_at_login(true);
+        p.set_launch_at_login(false);
+        assert!(!p.is_calendar_supported());
+        assert_eq!(p.is_calendar_busy(), None);
 
         install_mouse_nav_monitor(|_| {});
         install_screen_lock_monitor(|| {});
