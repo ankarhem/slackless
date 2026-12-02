@@ -1486,8 +1486,8 @@ fn build_canvas_key_handler(
             }
             return;
         }
-        if (k == "." && !ks.modifiers.control && !ks.modifiers.alt)
-            || (k == "." && ks.modifiers.platform && ks.modifiers.shift)
+        if (k == "." && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
+            || (k == "." && ks.modifiers.secondary(cx) && ks.modifiers.shift)
         {
             let count = doc_kb.blocks.len();
             mutate_ui(

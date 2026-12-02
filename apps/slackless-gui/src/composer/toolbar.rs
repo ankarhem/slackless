@@ -71,17 +71,20 @@ pub(super) const TOOLBAR: [Slot; 14] = [
 /// (verified against official Slack macOS: 10 shortcut buttons + single-row `"Divider"`;
 /// `¶▾` has no hover tooltip).
 fn slot_tip(tool: Tool) -> Option<(&'static str, &'static [&'static str])> {
+    use crate::shortcuts::{ALT_WORD, PRIMARY_MOD};
     Some(match tool {
-        Tool::Style(style) if style == Style::BOLD => ("Bold", &["⌘", "B"]),
-        Tool::Style(style) if style == Style::ITALIC => ("Italic", &["⌘", "I"]),
-        Tool::Style(style) if style == Style::UNDERLINE => ("Underline", &["⌘", "U"]),
-        Tool::Style(style) if style == Style::STRIKE => ("Strikethrough", &["⌘", "Shift", "X"]),
-        Tool::Link => ("Link", &["⌘", "Shift", "U"]),
-        Tool::Block(LineKind::Ordered) => ("Ordered list", &["⌘", "Shift", "7"]),
-        Tool::Block(LineKind::Bullet) => ("Bulleted list", &["⌘", "Shift", "8"]),
-        Tool::Block(LineKind::Quote) => ("Blockquote", &["⌘", "Shift", "9"]),
-        Tool::Style(style) if style == Style::CODE => ("Code", &["⌘", "Shift", "C"]),
-        Tool::Block(LineKind::Code) => ("Code block", &["⌘", "Option", "Shift", "C"]),
+        Tool::Style(style) if style == Style::BOLD => ("Bold", &[PRIMARY_MOD, "B"]),
+        Tool::Style(style) if style == Style::ITALIC => ("Italic", &[PRIMARY_MOD, "I"]),
+        Tool::Style(style) if style == Style::UNDERLINE => ("Underline", &[PRIMARY_MOD, "U"]),
+        Tool::Style(style) if style == Style::STRIKE => {
+            ("Strikethrough", &[PRIMARY_MOD, "Shift", "X"])
+        }
+        Tool::Link => ("Link", &[PRIMARY_MOD, "Shift", "U"]),
+        Tool::Block(LineKind::Ordered) => ("Ordered list", &[PRIMARY_MOD, "Shift", "7"]),
+        Tool::Block(LineKind::Bullet) => ("Bulleted list", &[PRIMARY_MOD, "Shift", "8"]),
+        Tool::Block(LineKind::Quote) => ("Blockquote", &[PRIMARY_MOD, "Shift", "9"]),
+        Tool::Style(style) if style == Style::CODE => ("Code", &[PRIMARY_MOD, "Shift", "C"]),
+        Tool::Block(LineKind::Code) => ("Code block", &[PRIMARY_MOD, ALT_WORD, "Shift", "C"]),
         Tool::Divider => ("Divider", &[]),
         Tool::Style(_)
         | Tool::Block(
@@ -958,15 +961,23 @@ impl Composer {
                     },
                 ))
                 .item(
-                    make_row(IconName::FileType, "Text snippet", None, Some("⌘⇧Enter")).on_click(
-                        move |_, window, cx| {
-                            if let Some(this) = t3.upgrade() {
-                                this.update(cx, |composer, cx| {
-                                    composer.open_text_snippet(window, cx);
-                                });
-                            }
-                        },
-                    ),
+                    make_row(
+                        IconName::FileType,
+                        "Text snippet",
+                        None,
+                        Some(if cfg!(target_os = "macos") {
+                            "⌘⇧Enter"
+                        } else {
+                            "Ctrl+Shift+Enter"
+                        }),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(this) = t3.upgrade() {
+                            this.update(cx, |composer, cx| {
+                                composer.open_text_snippet(window, cx);
+                            });
+                        }
+                    }),
                 )
                 .item(make_row(IconName::Play, "Workflow", None, None).on_click(
                     move |_, window, cx| {
@@ -982,7 +993,11 @@ impl Composer {
                         IconName::LaptopMinimal,
                         "Upload from your computer",
                         None,
-                        Some("⌘O"),
+                        Some(if cfg!(target_os = "macos") {
+                            "⌘O"
+                        } else {
+                            "Ctrl+O"
+                        }),
                     )
                     .on_click(move |_, _, cx| {
                         if let Some(this) = t5.upgrade() {
@@ -1416,7 +1431,7 @@ impl Composer {
             let send_keys: &'static [&'static str] = if self.enter_sends {
                 &["Return"]
             } else {
-                &["⌘", "Return"]
+                &[crate::shortcuts::PRIMARY_MOD, "Return"]
             };
             let scheduling = self.scheduling;
             let send = div()
@@ -1498,19 +1513,20 @@ mod tests {
                 Slot::Divider | Slot::Styles => None,
             })
             .collect();
+        use crate::shortcuts::{ALT_WORD, PRIMARY_MOD};
         assert_eq!(
             tipped,
             [
-                ("Bold", &["⌘", "B"][..]),
-                ("Italic", &["⌘", "I"][..]),
-                ("Underline", &["⌘", "U"][..]),
-                ("Strikethrough", &["⌘", "Shift", "X"][..]),
-                ("Link", &["⌘", "Shift", "U"][..]),
-                ("Ordered list", &["⌘", "Shift", "7"][..]),
-                ("Bulleted list", &["⌘", "Shift", "8"][..]),
-                ("Blockquote", &["⌘", "Shift", "9"][..]),
-                ("Code", &["⌘", "Shift", "C"][..]),
-                ("Code block", &["⌘", "Option", "Shift", "C"][..]),
+                ("Bold", &[PRIMARY_MOD, "B"][..]),
+                ("Italic", &[PRIMARY_MOD, "I"][..]),
+                ("Underline", &[PRIMARY_MOD, "U"][..]),
+                ("Strikethrough", &[PRIMARY_MOD, "Shift", "X"][..]),
+                ("Link", &[PRIMARY_MOD, "Shift", "U"][..]),
+                ("Ordered list", &[PRIMARY_MOD, "Shift", "7"][..]),
+                ("Bulleted list", &[PRIMARY_MOD, "Shift", "8"][..]),
+                ("Blockquote", &[PRIMARY_MOD, "Shift", "9"][..]),
+                ("Code", &[PRIMARY_MOD, "Shift", "C"][..]),
+                ("Code block", &[PRIMARY_MOD, ALT_WORD, "Shift", "C"][..]),
                 ("Divider", &[][..]),
             ]
         );

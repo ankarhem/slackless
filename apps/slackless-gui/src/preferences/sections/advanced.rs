@@ -73,7 +73,11 @@ impl Preferences {
         );
         let search_in_ch = self.checkbox(
             "adv-search-in-channel",
-            "\u{2318}F searches the current conversation instead of all of Slack",
+            if cfg!(target_os = "macos") {
+                "\u{2318}F searches the current conversation instead of all of Slack"
+            } else {
+                "Ctrl+F searches the current conversation instead of all of Slack"
+            },
             |s| &mut s.search_in_channel,
             cx,
         );

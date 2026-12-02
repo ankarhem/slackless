@@ -49,14 +49,15 @@ actions!(
 /// and routed to the open menu's message ([`MenuTarget`]).
 pub fn bind_menu_keys(cx: &mut App) {
     const MENU: Option<&str> = Some("PopupMenu");
-    cx.bind_keys([
+    let bindings = [
         KeyBinding::new("e", EditMessage, MENU),
         KeyBinding::new("u", MarkMessageUnread, MENU),
-        KeyBinding::new("shift-cmd-s", SaveMessage, MENU),
+        crate::shortcuts::bind("shift-secondary-s", SaveMessage, MENU, cx),
         KeyBinding::new("l", CopyMessageLink, MENU),
-        KeyBinding::new("cmd-c", CopyMessageText, MENU),
+        crate::shortcuts::bind("secondary-c", CopyMessageText, MENU, cx),
         KeyBinding::new("backspace", DeleteMessage, MENU),
-    ]);
+    ];
+    cx.bind_keys(bindings);
     cx.on_action(|_: &EditMessage, cx| shortcut(MessageAction::Edit, cx));
     cx.on_action(|_: &MarkMessageUnread, cx| shortcut(MessageAction::MarkUnread, cx));
     cx.on_action(|_: &SaveMessage, cx| shortcut(MessageAction::SaveForLater, cx));

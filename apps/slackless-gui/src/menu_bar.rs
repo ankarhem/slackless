@@ -61,15 +61,26 @@ pub struct MenuBar {
 }
 
 pub fn init(cx: &mut App) {
+    use crate::shortcuts::bind;
     platform::current().drop_system_full_screen_item();
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
-    ]);
+    let is_mac = cx.platform_info().is_mac();
+    let mut bindings = vec![
+        bind("secondary-q", Quit, None, cx),
+        bind("secondary-m", Minimize, None, cx),
+        bind("secondary-w", CloseWindow, None, cx),
+        KeyBinding::new(
+            if is_mac { "ctrl-cmd-f" } else { "f11" },
+            ToggleFullScreen,
+            None,
+        ),
+    ];
+    // Hide / Hide Others are macOS app-menu conventions (`cx.hide_other_apps()` is unimplemented
+    // on Windows and `Ctrl+Alt` collides with AltGr on non-US keyboards).
+    if is_mac {
+        bindings.push(bind("secondary-h", Hide, None, cx));
+        bindings.push(bind("alt-secondary-h", HideOthers, None, cx));
+    }
+    cx.bind_keys(bindings);
     cx.on_action(|_: &About, _| platform::current().show_about());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());

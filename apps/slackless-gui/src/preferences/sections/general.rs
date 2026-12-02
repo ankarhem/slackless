@@ -391,7 +391,11 @@ impl Preferences {
         v_flex()
             .child(self.group(
                 "Zoom",
-                Some("Use \u{2318}+ / \u{2318}- to zoom anywhere in Slack."),
+                Some(if cfg!(target_os = "macos") {
+                    "Use \u{2318}+ / \u{2318}- to zoom anywhere in Slack."
+                } else {
+                    "Use Ctrl++ / Ctrl+- to zoom anywhere in Slack."
+                }),
                 zoom,
                 cx,
             ))

@@ -213,6 +213,12 @@ impl ImageViewer {
     ) -> ViewerKeyOutcome {
         let mods = keystroke.modifiers;
         let no_cmd = !mods.platform && !mods.control && !mods.alt;
+        let non_primary_mod = if cx.platform_info().is_mac() {
+            mods.control
+        } else {
+            mods.platform
+        };
+        let primary_only = mods.secondary(cx) && !non_primary_mod && !mods.alt && !mods.shift;
         match keystroke.key.as_str() {
             "escape" => ViewerKeyOutcome::Close,
             "left" if mods.shift && no_cmd => {
@@ -281,15 +287,15 @@ impl ImageViewer {
                 }
                 ViewerKeyOutcome::Handled
             }
-            "+" | "=" if !mods.control && !mods.alt => {
+            "+" | "=" if !non_primary_mod && !mods.alt => {
                 self.zoom_step(1, window, cx);
                 ViewerKeyOutcome::Handled
             }
-            "-" | "_" if !mods.control && !mods.alt => {
+            "-" | "_" if !non_primary_mod && !mods.alt => {
                 self.zoom_step(-1, window, cx);
                 ViewerKeyOutcome::Handled
             }
-            "0" if !mods.control && !mods.alt => {
+            "0" if !non_primary_mod && !mods.alt => {
                 self.reset_zoom(window, cx);
                 ViewerKeyOutcome::Handled
             }
@@ -299,14 +305,14 @@ impl ImageViewer {
                 }
                 ViewerKeyOutcome::Handled
             }
-            "c" if mods.platform && !mods.control && !mods.alt => {
+            "c" if primary_only => {
                 if self.is_pdf() && self.copy_pdf_selection(cx) {
                     ViewerKeyOutcome::Handled
                 } else {
                     ViewerKeyOutcome::Ignored
                 }
             }
-            "a" if mods.platform && !mods.control && !mods.alt => {
+            "a" if primary_only => {
                 if self.is_pdf() && self.select_all_pdf_page(cx) {
                     ViewerKeyOutcome::Handled
                 } else {

@@ -7,8 +7,75 @@
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    Action, App, Div, FontWeight, InteractiveElement as _, KeyBinding, KeyBindingContextPredicate,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, div, px,
+};
+
+/// Build a GPUI [`KeyBinding`] using [`KeyBinding::load`] so `"secondary-"` resolves natively to
+/// `Cmd` on macOS and `Ctrl` on Linux/Windows via `cx.platform_info().os`.
+pub fn bind(combo: &str, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
+    let predicate = context.map(|ctx| {
+        KeyBindingContextPredicate::parse(ctx)
+            .expect("static keybinding context predicate")
+            .into()
+    });
+    KeyBinding::load(combo, Box::new(action), predicate, false, None, cx)
+        .expect("static keybinding")
+}
+
+/// Format a primary-modifier keystroke string (`"cmd-<suffix>"` on macOS, `"ctrl-<suffix>"`
+/// elsewhere) for tests that simulate platform-native secondary chords.
+#[cfg(test)]
+pub fn primary_key(cx: &App, suffix: &str) -> String {
+    let prefix = if cx.platform_info().is_mac() {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    format!("{prefix}-{suffix}")
+}
+
+/// Platform-native primary command modifier keycap (`⌘` on macOS, `Ctrl` on Linux/Windows).
+pub const PRIMARY_MOD: &str = if cfg!(target_os = "macos") {
+    "\u{2318}"
+} else {
+    "Ctrl"
+};
+/// Platform-native Shift modifier keycap (`⇧` on macOS, `Shift` on Linux/Windows).
+pub const SHIFT_MOD: &str = if cfg!(target_os = "macos") {
+    "\u{21e7}"
+} else {
+    "Shift"
+};
+/// Platform-native Alt / Option modifier keycap (`⌥` on macOS, `Alt` on Linux/Windows).
+pub const ALT_MOD: &str = if cfg!(target_os = "macos") {
+    "\u{2325}"
+} else {
+    "Alt"
+};
+/// Platform-native spelled-out Alt / Option word for tooltips (`Option` on macOS, `Alt` elsewhere).
+pub const ALT_WORD: &str = if cfg!(target_os = "macos") {
+    "Option"
+} else {
+    "Alt"
+};
+/// Platform-native Control modifier keycap (`⌃` on macOS, `Ctrl` on Linux/Windows).
+pub const CTRL_MOD: &str = if cfg!(target_os = "macos") {
+    "\u{2303}"
+} else {
+    "Ctrl"
+};
+
+const CONV_TAB_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &[CTRL_MOD, "1\u{2013}9"]
+} else {
+    &[ALT_MOD, "1\u{2013}9"]
+};
+
+const FULLSCREEN_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &[CTRL_MOD, PRIMARY_MOD, "F"]
+} else {
+    &["F11"]
 };
 
 /// `(keys, what it does, handled by this app)`.
@@ -18,73 +85,73 @@ const GROUPS: [(&str, &[Shortcut]); 5] = [
     (
         "Navigation",
         &[
-            (&["\u{2318}", "K"], "Jump to a conversation", true),
-            (&["\u{2318}", "J"], "Jump to unread messages", true),
-            (&["\u{2318}", "\u{21e7}", "H"], "Open Home", true),
-            (&["\u{2318}", "\u{21e7}", "K"], "Open direct messages", true),
-            (&["\u{2318}", "\u{21e7}", "M"], "Open activity", true),
-            (&["\u{2318}", "\u{21e7}", "A"], "Open All unreads", true),
+            (&[PRIMARY_MOD, "K"], "Jump to a conversation", true),
+            (&[PRIMARY_MOD, "J"], "Jump to unread messages", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "H"], "Open Home", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "K"], "Open direct messages", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "M"], "Open activity", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "A"], "Open All unreads", true),
             (
-                &["\u{2318}", "\u{21e7}", "B"],
+                &[PRIMARY_MOD, SHIFT_MOD, "B"],
                 "Open Catch-Up briefing",
                 true,
             ),
-            (&["\u{2318}", "\u{21e7}", "T"], "Open threads", true),
-            (&["\u{2318}", "\u{21e7}", "D"], "Open drafts & sent", true),
-            (&["\u{2318}", "\u{21e7}", "L"], "Browse channels", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "T"], "Open threads", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "D"], "Open drafts & sent", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "L"], "Browse channels", true),
             (
-                &["\u{2318}", "\u{21e7}", "E"],
+                &[PRIMARY_MOD, SHIFT_MOD, "E"],
                 "Open people & user groups",
                 true,
             ),
-            (&["\u{2318}", "\u{21e7}", "J"], "View all downloads", true),
-            (&["\u{2318}", "G"], "Search", true),
-            (&["\u{2318}", "F"], "Search current conversation", true),
-            (&["\u{2318}", "["], "Go back in history", true),
-            (&["\u{2318}", "]"], "Go forward in history", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "J"], "View all downloads", true),
+            (&[PRIMARY_MOD, "G"], "Search", true),
+            (&[PRIMARY_MOD, "F"], "Search current conversation", true),
+            (&[PRIMARY_MOD, "["], "Go back in history", true),
+            (&[PRIMARY_MOD, "]"], "Go forward in history", true),
             (
-                &["\u{2325}", "\u{2191}/\u{2193}"],
+                &[ALT_MOD, "\u{2191}/\u{2193}"],
                 "Previous / next conversation",
                 true,
             ),
             (
-                &["\u{2325}", "\u{21e7}", "\u{2191}/\u{2193}"],
+                &[ALT_MOD, SHIFT_MOD, "\u{2191}/\u{2193}"],
                 "Previous / next unread conversation",
                 true,
             ),
-            (&["\u{2318}", "1\u{2026}9"], "Switch workspace", true),
-            (&["\u{2318}", "{ / }"], "Previous / next workspace", true),
-            (&["\u{2303}", "Tab"], "Next / previous navigation tab", true),
+            (&[PRIMARY_MOD, "1\u{2026}9"], "Switch workspace", true),
+            (&[PRIMARY_MOD, "{ / }"], "Previous / next workspace", true),
+            (&[CTRL_MOD, "Tab"], "Next / previous navigation tab", true),
             (&["F6"], "Cycle focus between panes", true),
         ],
     ),
     (
         "Messages",
         &[
-            (&["\u{2318}", "N"], "New message", true),
+            (&[PRIMARY_MOD, "N"], "New message", true),
             (
-                &["\u{2318}", "\u{21e7}", "\u{21b5}"],
+                &[PRIMARY_MOD, SHIFT_MOD, "\u{21b5}"],
                 "Create a text or code snippet",
                 true,
             ),
             (&["\u{21b5}"], "Send message", true),
-            (&["\u{21e7}", "\u{21b5}"], "New line in message", true),
+            (&[SHIFT_MOD, "\u{21b5}"], "New line in message", true),
             (&["/"], "Slash commands (at the start of a message)", true),
             (&["\u{2191}"], "Edit your last message", true),
             (
-                &["\u{2318}", "\u{21e7}", "\u{232b}"],
+                &[PRIMARY_MOD, SHIFT_MOD, "\u{232b}"],
                 "Unsend your last message",
                 true,
             ),
             (
-                &["\u{2318}", "\u{21e7}", "\\"],
+                &[PRIMARY_MOD, SHIFT_MOD, "\\"],
                 "Add a reaction to the last message",
                 false,
             ),
             (&["Esc"], "Mark conversation as read", true),
-            (&["\u{21e7}", "Esc"], "Mark all messages as read", true),
+            (&[SHIFT_MOD, "Esc"], "Mark all messages as read", true),
             (
-                &["\u{2318}", "\u{21e7}", "Space"],
+                &[PRIMARY_MOD, SHIFT_MOD, "Space"],
                 "Mute or unmute active huddle",
                 true,
             ),
@@ -116,46 +183,42 @@ const GROUPS: [(&str, &[Shortcut]); 5] = [
     (
         "Formatting",
         &[
-            (&["\u{2318}", "B"], "Bold", true),
-            (&["\u{2318}", "I"], "Italic", true),
-            (&["\u{2318}", "U"], "Underline", true),
-            (&["\u{2318}", "\u{21e7}", "X"], "Strikethrough", true),
-            (&["\u{2318}", "\u{21e7}", "C"], "Code", true),
-            (
-                &["\u{2318}", "\u{2325}", "\u{21e7}", "C"],
-                "Code block",
-                true,
-            ),
-            (&["\u{2318}", "\\"], "Clear formatting", true),
-            (&["\u{2318}", "\u{21e7}", "U"], "Link", true),
-            (&["\u{2318}", "\u{21e7}", "7"], "Numbered list", true),
-            (&["\u{2318}", "\u{21e7}", "8"], "Bulleted list", true),
-            (&["\u{2318}", "\u{21e7}", "9"], "Quote", true),
+            (&[PRIMARY_MOD, "B"], "Bold", true),
+            (&[PRIMARY_MOD, "I"], "Italic", true),
+            (&[PRIMARY_MOD, "U"], "Underline", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "X"], "Strikethrough", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "C"], "Code", true),
+            (&[PRIMARY_MOD, ALT_MOD, SHIFT_MOD, "C"], "Code block", true),
+            (&[PRIMARY_MOD, "\\"], "Clear formatting", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "U"], "Link", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "7"], "Numbered list", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "8"], "Bulleted list", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "9"], "Quote", true),
         ],
     ),
     (
         "General",
         &[
-            (&["\u{2318}", ","], "Preferences", true),
-            (&["\u{2318}", "\u{21e7}", "Y"], "Set a status", true),
+            (&[PRIMARY_MOD, ","], "Preferences", true),
+            (&[PRIMARY_MOD, SHIFT_MOD, "Y"], "Set a status", true),
             (
-                &["\u{2318}", "\u{21e7}", "S"],
+                &[PRIMARY_MOD, SHIFT_MOD, "S"],
                 "Toggle workspace switcher",
                 true,
             ),
-            (&["\u{2318}", "."], "Toggle right sidebar", true),
-            (&["\u{2303}", "1\u{2013}9"], "Switch conversation tab", true),
-            (&["\u{2318}", "/"], "Keyboard shortcuts", true),
-            (&["\u{2303}", "\u{2318}", "F"], "Toggle full screen", true),
-            (&["\u{2318}", "+ / -"], "Zoom in / out", true),
-            (&["\u{2318}", "0"], "Actual size", true),
+            (&[PRIMARY_MOD, "."], "Toggle right sidebar", true),
+            (CONV_TAB_KEYS, "Switch conversation tab", true),
+            (&[PRIMARY_MOD, "/"], "Keyboard shortcuts", true),
+            (FULLSCREEN_KEYS, "Toggle full screen", true),
+            (&[PRIMARY_MOD, "+ / -"], "Zoom in / out", true),
+            (&[PRIMARY_MOD, "0"], "Actual size", true),
             (
-                &["\u{2303}", "\u{21e7}", "U"],
+                &[CTRL_MOD, SHIFT_MOD, "U"],
                 "Cross-workspace unread summary",
                 true,
             ),
             (
-                &["\u{2303}", "\u{21e7}", "R"],
+                &[CTRL_MOD, SHIFT_MOD, "R"],
                 "Replay focused message announcement",
                 true,
             ),
@@ -239,4 +302,37 @@ pub fn shortcuts_view(cx: &App) -> Stateful<Div> {
                         .child(formatting),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_groups_have_non_empty_labels_and_primary_modifier() {
+        assert_eq!(GROUPS.len(), 5);
+        let mut saw_primary_mod = false;
+        for (title, rows) in GROUPS {
+            assert!(!title.is_empty());
+            assert!(!rows.is_empty());
+            for (keys, desc, _) in rows {
+                assert!(!keys.is_empty(), "shortcut {desc:?} must list keys");
+                assert!(!desc.is_empty());
+                if keys.contains(&PRIMARY_MOD) {
+                    saw_primary_mod = true;
+                }
+                for pair in keys.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "shortcut {desc:?} must not repeat keycap {:?}",
+                        pair[0]
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_primary_mod,
+            "shortcuts sheet must include primary modifier shortcuts"
+        );
+    }
 }

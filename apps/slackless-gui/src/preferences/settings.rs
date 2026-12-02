@@ -233,7 +233,11 @@ pub(super) const MARK_READ: [&str; 3] = [
 /// Option 0 is `enter_sends == true`.
 pub(super) const ENTER_OPTIONS: [&str; 2] = [
     "Send the message (Shift+Enter starts a new line)",
-    "Start a new line (\u{2318}+Enter sends)",
+    if cfg!(target_os = "macos") {
+        "Start a new line (\u{2318}+Enter sends)"
+    } else {
+        "Start a new line (Ctrl+Enter sends)"
+    },
 ];
 pub(super) const OPEN_LINKS: [&str; 3] = ["Default browser", "Safari", "Firefox"];
 /// Opt-in huddle transcription provider selector (Preferences -> Audio & video).

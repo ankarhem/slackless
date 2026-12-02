@@ -164,8 +164,15 @@ fn composer_typing_and_editing_are_not_swallowed_by_app_message_shortcuts(
         "backspace and right arrow must reach the focused composer"
     );
 
-    // Select all + Cmd+B bolds the draft in place.
-    cx.simulate_keystrokes("cmd-a cmd-b");
+    // Select all + Secondary+B bolds the draft in place.
+    let select_and_bold = cx.update(|_, cx| {
+        format!(
+            "{} {}",
+            crate::shortcuts::primary_key(cx, "a"),
+            crate::shortcuts::primary_key(cx, "b")
+        )
+    });
+    cx.simulate_keystrokes(&select_and_bold);
     cx.run_until_parked();
     let bolded = app.read_with(cx, |app, cx| app.composer.read(cx).text());
     assert_eq!(bolded, "*etfpaur!*");
@@ -1445,7 +1452,8 @@ fn qa_image_viewer_keyboard_zoom_step_and_zero_subscription_leak(cx: &mut gpui::
             .showing_transcript()),
         "`c` must open the transcript drawer on a video"
     );
-    cx.simulate_keystrokes("cmd-c");
+    let copy_combo = cx.update(|_, cx| crate::shortcuts::primary_key(cx, "c"));
+    cx.simulate_keystrokes(&copy_combo);
     cx.run_until_parked();
     assert!(
         app.read_with(cx, |app, cx| app
@@ -4000,13 +4008,14 @@ fn cmd_k_quick_switcher_keyboard_navigation_and_switch_channel(cx: &mut gpui::Te
         let _ = window.draw(cx);
     });
 
-    // Open Cmd+K switcher through the real App handler (including deferred focus) and draw.
-    cx.simulate_keystrokes("cmd-k");
+    // Open Secondary+K switcher through the real App handler (including deferred focus) and draw.
+    let quick_switch = cx.update(|_, cx| crate::shortcuts::primary_key(cx, "k"));
+    cx.simulate_keystrokes(&quick_switch);
     cx.run_until_parked();
     cx.update(|window, cx| {
         assert!(
             window.has_active_dialog(cx),
-            "cmd-k must open switcher dialog"
+            "secondary-k must open switcher dialog"
         );
         let _ = window.draw(cx);
     });
@@ -4030,8 +4039,8 @@ fn cmd_k_quick_switcher_keyboard_navigation_and_switch_channel(cx: &mut gpui::Te
         );
     });
 
-    // Opening Cmd+K again and pressing Escape must dismiss the dialog cleanly.
-    cx.simulate_keystrokes("cmd-k");
+    // Opening Secondary+K again and pressing Escape must dismiss the dialog cleanly.
+    cx.simulate_keystrokes(&quick_switch);
     cx.run_until_parked();
     cx.update(|window, cx| {
         assert!(window.has_active_dialog(cx));

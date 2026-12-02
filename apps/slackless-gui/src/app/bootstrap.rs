@@ -29,34 +29,35 @@ struct FeatureViews {
     list_search: Entity<TextareaState>,
 }
 
-fn bind_app_keybindings(cx: &mut Context<App>) {
+pub(super) fn bind_app_keybindings(cx: &mut gpui_kit::gpui::App) {
+    use crate::shortcuts::bind;
     crate::actions::bind_menu_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", QuickSwitch, None),
-        KeyBinding::new("cmd-j", JumpToUnread, None),
-        KeyBinding::new("cmd-shift-h", OpenHome, None),
-        KeyBinding::new("cmd-[", NavigateBack, None),
-        KeyBinding::new("cmd-]", NavigateForward, None),
-        KeyBinding::new("cmd-,", OpenPreferences, None),
-        KeyBinding::new("cmd-/", ShowShortcuts, None),
-        KeyBinding::new("cmd-n", NewMessage, None),
-        KeyBinding::new("cmd-shift-k", OpenDms, None),
+    let bindings = [
+        bind("secondary-k", QuickSwitch, None, cx),
+        bind("secondary-j", JumpToUnread, None, cx),
+        bind("secondary-shift-h", OpenHome, None, cx),
+        bind("secondary-[", NavigateBack, None, cx),
+        bind("secondary-]", NavigateForward, None, cx),
+        bind("secondary-,", OpenPreferences, None, cx),
+        bind("secondary-/", ShowShortcuts, None, cx),
+        bind("secondary-n", NewMessage, None, cx),
+        bind("secondary-shift-k", OpenDms, None, cx),
         // Slack's Activity shortcut: Cmd+Shift+A is Slack's All Unreads, which
         // its own menu labels "All Unreads"; Activity keeps Cmd+Shift+M.
-        KeyBinding::new("cmd-shift-m", OpenActivity, None),
-        KeyBinding::new("cmd-shift-a", OpenUnreads, None),
-        KeyBinding::new("cmd-shift-b", OpenCatchUp, None),
-        KeyBinding::new("cmd-shift-t", OpenThreads, None),
-        KeyBinding::new("cmd-shift-d", OpenDrafts, None),
-        KeyBinding::new("cmd-shift-e", OpenPeople, None),
-        KeyBinding::new("cmd-shift-j", OpenDownloads, None),
-        KeyBinding::new("cmd-shift-l", OpenChannelBrowser, None),
-        KeyBinding::new("cmd-shift-y", SetStatus, None),
-        KeyBinding::new("cmd-g", FocusSearch, None),
-        KeyBinding::new("cmd-f", SearchConversation, None),
-        KeyBinding::new("cmd-shift-s", ToggleWorkspaceRail, None),
-        KeyBinding::new("cmd-.", ToggleRightPane, None),
-        KeyBinding::new("cmd-shift-backspace", UnsendLastMessage, None),
+        bind("secondary-shift-m", OpenActivity, None, cx),
+        bind("secondary-shift-a", OpenUnreads, None, cx),
+        bind("secondary-shift-b", OpenCatchUp, None, cx),
+        bind("secondary-shift-t", OpenThreads, None, cx),
+        bind("secondary-shift-d", OpenDrafts, None, cx),
+        bind("secondary-shift-e", OpenPeople, None, cx),
+        bind("secondary-shift-j", OpenDownloads, None, cx),
+        bind("secondary-shift-l", OpenChannelBrowser, None, cx),
+        bind("secondary-shift-y", SetStatus, None, cx),
+        bind("secondary-g", FocusSearch, None, cx),
+        bind("secondary-f", SearchConversation, None, cx),
+        bind("secondary-shift-s", ToggleWorkspaceRail, None, cx),
+        bind("secondary-.", ToggleRightPane, None, cx),
+        bind("secondary-shift-backspace", UnsendLastMessage, None, cx),
         KeyBinding::new("ctrl-tab", NextNavTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevNavTab, None),
         KeyBinding::new("ctrl-down", NextSection, None),
@@ -64,12 +65,12 @@ fn bind_app_keybindings(cx: &mut Context<App>) {
         KeyBinding::new("f6", FocusNextPane, None),
         KeyBinding::new("shift-f6", FocusPrevPane, None),
         // Slack's View menu shows Cmd++; Cmd+= (no Shift) zooms in too.
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ActualSize, None),
-        KeyBinding::new("cmd-}", NextWorkspace, None),
-        KeyBinding::new("cmd-{", PreviousWorkspace, None),
+        bind("secondary-+", ZoomIn, None, cx),
+        bind("secondary-=", ZoomIn, None, cx),
+        bind("secondary--", ZoomOut, None, cx),
+        bind("secondary-0", ActualSize, None, cx),
+        bind("secondary-}", NextWorkspace, None, cx),
+        bind("secondary-{", PreviousWorkspace, None, cx),
         KeyBinding::new("alt-up", PreviousConversation, None),
         KeyBinding::new("alt-down", NextConversation, None),
         KeyBinding::new("alt-shift-up", PreviousUnread, None),
@@ -79,10 +80,11 @@ fn bind_app_keybindings(cx: &mut Context<App>) {
         // insertion, so an unscoped single-key binding would swallow those letters
         // (and Backspace / Right / Escape) in the composer and every text field.
         KeyBinding::new("shift-escape", MarkAllRead, None),
-        KeyBinding::new("cmd-shift-space", ToggleHuddleMute, None),
+        bind("secondary-shift-space", ToggleHuddleMute, None, cx),
         KeyBinding::new("ctrl-shift-u", CrossWorkspaceSummary, None),
         KeyBinding::new("ctrl-shift-r", ReplayFocusedMessage, None),
-    ]);
+    ];
+    cx.bind_keys(bindings);
     const OUTSIDE_INPUT: Option<&str> =
         Some("App && !Input && !PopupMenu && !Dialog && !Popover && !Select");
     cx.bind_keys([
@@ -109,15 +111,32 @@ fn bind_app_keybindings(cx: &mut Context<App>) {
         KeyBinding::new("end", JumpToNewest, OUTSIDE_INPUT),
     ]);
     let workspace_keys = [
-        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+        "secondary-1",
+        "secondary-2",
+        "secondary-3",
+        "secondary-4",
+        "secondary-5",
+        "secondary-6",
+        "secondary-7",
+        "secondary-8",
+        "secondary-9",
     ];
-    cx.bind_keys(
-        (workspace_keys.into_iter().enumerate())
-            .map(|(ix, keys)| KeyBinding::new(keys, SwitchWorkspace(ix), None)),
-    );
-    let tab_keys = [
-        "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
-    ];
+    let workspace_bindings: Vec<KeyBinding> = workspace_keys
+        .into_iter()
+        .enumerate()
+        .map(|(ix, keys)| bind(keys, SwitchWorkspace(ix), None, cx))
+        .collect();
+    cx.bind_keys(workspace_bindings);
+    let tab_keys = if cx.platform_info().is_mac() {
+        [
+            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+            "ctrl-9",
+        ]
+    } else {
+        [
+            "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
+        ]
+    };
     cx.bind_keys(
         (tab_keys.into_iter().enumerate())
             .map(|(ix, keys)| KeyBinding::new(keys, SelectConversationTab(ix), None)),

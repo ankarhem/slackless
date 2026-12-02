@@ -333,7 +333,11 @@ impl Render for UserMenu {
                 div()
                     .text_size(px(13.))
                     .text_color(if prefs_hot { on_blue } else { muted })
-                    .child("\u{2318},"),
+                    .child(if cfg!(target_os = "macos") {
+                        "\u{2318},"
+                    } else {
+                        "Ctrl+,"
+                    }),
             )
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hovered = hovered.then_some("menu-prefs");
@@ -364,7 +368,11 @@ impl Render for UserMenu {
                 div()
                     .text_size(px(13.))
                     .text_color(if downloads_hot { on_blue } else { muted })
-                    .child("\u{2318}\u{21e7}J"),
+                    .child(if cfg!(target_os = "macos") {
+                        "\u{2318}\u{21e7}J"
+                    } else {
+                        "Ctrl+Shift+J"
+                    }),
             )
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hovered = hovered.then_some("menu-downloads");

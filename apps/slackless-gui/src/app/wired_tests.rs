@@ -3794,3 +3794,333 @@ fn wired_edited_link_opens_diff_dialog_and_updater_allows_recheck_when_available
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_primary_keyboard_shortcuts_dispatch_all_shell_actions(cx: &mut gpui::TestAppContext) {
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (b1, _c1) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0KB1",
+            "Alpha",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let (b2, _c2) =
+        cx.update(|cx| make_wired_workspace("T0KB2", "Beta", &[("C0BETA", "beta")], &people, cx));
+    let mut fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    let is_mac = cx.update(|_, cx| cx.platform_info().is_mac());
+    let pri = move |suffix: &str| {
+        if is_mac {
+            format!("cmd-{suffix}")
+        } else {
+            format!("ctrl-{suffix}")
+        }
+    };
+
+    // Focus the App shell so global shortcuts dispatch through GPUI's keymap.
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        let _ = window.draw(cx);
+    });
+
+    // 1. Dialog / window shortcuts: Secondary+K (Quick Switcher), Secondary+/ (Shortcuts),
+    //    Secondary+Shift+L (Channel Browser), Secondary+, (Preferences window).
+    for (suffix, label) in [
+        ("k", "QuickSwitch"),
+        ("/", "ShowShortcuts"),
+        ("shift-l", "OpenChannelBrowser"),
+    ] {
+        let combo = pri(suffix);
+        cx.simulate_keystrokes(&combo);
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "{combo} ({label}) must open its dialog"
+        );
+        cx.update(|window, cx| {
+            window.close_dialog(cx);
+            app.read(cx).focus.clone().focus(window, cx);
+        });
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes(&pri(","));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| {
+            app.read(cx).prefs_window.is_some() || window.has_active_dialog(cx)
+        }),
+        "secondary-, (OpenPreferences) must open Preferences"
+    );
+    cx.update(|window, cx| {
+        if let Some(handle) = app.update(cx, |a, _| a.prefs_window.take()) {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+        window.close_dialog(cx);
+        app.read(cx).focus.clone().focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    // 2. Sidebar & full-column navigation shortcuts.
+    cx.simulate_keystrokes(&pri("shift-k"));
+    assert_eq!(
+        cx.update(|_, cx| app.read(cx).sidebar.read(cx).active_nav()),
+        NavItem::Dms
+    );
+
+    cx.simulate_keystrokes(&pri("shift-m"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Activity);
+
+    cx.simulate_keystrokes(&pri("shift-a"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Unreads);
+
+    cx.simulate_keystrokes(&pri("shift-b"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::CatchUp);
+
+    cx.simulate_keystrokes(&pri("shift-t"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Threads);
+
+    cx.simulate_keystrokes(&pri("shift-d"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Drafts);
+
+    cx.simulate_keystrokes(&pri("shift-e"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Directory);
+
+    cx.simulate_keystrokes(&pri("shift-h"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Channel);
+    assert_eq!(
+        cx.update(|_, cx| app.read(cx).sidebar.read(cx).active_nav()),
+        NavItem::Home
+    );
+
+    // 3. New Message (Secondary+N), Search (Secondary+G), Search Conversation (Secondary+F).
+    cx.simulate_keystrokes(&pri("n"));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Compose);
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_home(cx));
+        app.read(cx).focus.clone().focus(window, cx);
+    });
+
+    cx.simulate_keystrokes(&pri("g"));
+    assert!(app.read_with(cx, |a, _| a.search_menu_open));
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.fold_search_menu(window, cx));
+        app.read(cx).focus.clone().focus(window, cx);
+    });
+
+    cx.simulate_keystrokes(&pri("f"));
+    assert!(
+        cx.update(|_, cx| app.read(cx).search.read(cx).value().contains("in:")),
+        "secondary-f must prefill channel filter in search input"
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.fold_search_menu(window, cx);
+            a.search.update(cx, |s, cx| s.set_value("", window, cx));
+        });
+        app.read(cx).focus.clone().focus(window, cx);
+    });
+
+    // 4. Workspace rail toggle (Secondary+Shift+S).
+    let rail_before = cx.update(|_, cx| {
+        app.read(cx)
+            .preferences
+            .read(cx)
+            .settings()
+            .show_workspace_rail
+    });
+    cx.simulate_keystrokes(&pri("shift-s"));
+    assert_eq!(
+        cx.update(|_, cx| app
+            .read(cx)
+            .preferences
+            .read(cx)
+            .settings()
+            .show_workspace_rail),
+        !rail_before,
+        "secondary-shift-s must toggle workspace rail"
+    );
+    cx.simulate_keystrokes(&pri("shift-s"));
+    assert_eq!(
+        cx.update(|_, cx| app
+            .read(cx)
+            .preferences
+            .read(cx)
+            .settings()
+            .show_workspace_rail),
+        rail_before
+    );
+
+    // 5. Back / Forward navigation (Secondary+[ / Secondary+]).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ChannelId::from("C0GEN"), cx);
+            a.select(ChannelId::from("C0ENG"), cx);
+        });
+        app.read(cx).focus.clone().focus(window, cx);
+    });
+    assert_eq!(
+        app.read_with(cx, |a, _| a.channel.clone()),
+        ChannelId::from("C0ENG")
+    );
+    cx.simulate_keystrokes(&pri("["));
+    assert_eq!(
+        app.read_with(cx, |a, _| a.channel.clone()),
+        ChannelId::from("C0GEN"),
+        "secondary-[ must navigate back"
+    );
+    cx.simulate_keystrokes(&pri("]"));
+    assert_eq!(
+        app.read_with(cx, |a, _| a.channel.clone()),
+        ChannelId::from("C0ENG"),
+        "secondary-] must navigate forward"
+    );
+
+    // 6. Workspace switching (Secondary+2, Secondary+1, Secondary+}, Secondary+{).
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 0);
+    cx.simulate_keystrokes(&pri("2"));
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 1);
+    cx.simulate_keystrokes(&pri("1"));
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 0);
+    cx.simulate_keystrokes(&pri("}"));
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 1);
+    cx.simulate_keystrokes(&pri("{"));
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 0);
+
+    // 7. Zoom shortcuts (Secondary+=, Secondary+-, Secondary+0).
+    let base_zoom = cx.update(|_, cx| cx.global::<crate::zoom::Zoom>().factor());
+    cx.simulate_keystrokes(&pri("="));
+    assert!(
+        cx.update(|_, cx| cx.global::<crate::zoom::Zoom>().factor()) > base_zoom,
+        "secondary-= must zoom in"
+    );
+    cx.simulate_keystrokes(&pri("-"));
+    assert!(
+        (cx.update(|_, cx| cx.global::<crate::zoom::Zoom>().factor()) - base_zoom).abs() < 1e-4,
+        "secondary-- must zoom out"
+    );
+    cx.simulate_keystrokes(&pri("="));
+    cx.simulate_keystrokes(&pri("0"));
+    assert!(
+        (cx.update(|_, cx| cx.global::<crate::zoom::Zoom>().factor()) - base_zoom).abs() < 1e-4,
+        "secondary-0 must reset zoom"
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn keybindings_have_no_collisions_or_unsupported_actions_across_platforms(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{OperatingSystem, PlatformInfo};
+    use std::collections::HashMap;
+
+    for os in [
+        OperatingSystem::Mac,
+        OperatingSystem::Linux,
+        OperatingSystem::Windows,
+    ] {
+        let mut info = cx.update(|cx| cx.platform_info());
+        info.os = os;
+        cx.set_platform_info(PlatformInfo { os, ..info });
+        cx.update(|cx| {
+            cx.clear_key_bindings();
+            super::bootstrap::bind_app_keybindings(cx);
+            crate::menu_bar::init(cx);
+
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let mut seen: HashMap<(Option<String>, String), String> = HashMap::new();
+            let mut actions_by_name: HashMap<String, Vec<String>> = HashMap::new();
+
+            for binding in keymap.bindings() {
+                let pred = binding.predicate().map(|p| format!("{p}"));
+                let strokes = binding
+                    .keystrokes()
+                    .iter()
+                    .map(|ks| format!("{ks:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let action_name = binding.action().name().to_owned();
+
+                actions_by_name
+                    .entry(action_name.clone())
+                    .or_default()
+                    .push(strokes.clone());
+
+                if let Some(prev) = seen.insert((pred.clone(), strokes.clone()), action_name.clone())
+                {
+                    // Same action may intentionally have multiple aliases (e.g. ZoomIn on + and =),
+                    // but two distinct actions in the same context must never share a keystroke.
+                    assert_eq!(
+                        prev, action_name,
+                        "keybinding collision on {os:?} in context {pred:?} for {strokes}: {prev} vs {action_name}"
+                    );
+                }
+            }
+
+            let is_mac = os == OperatingSystem::Mac;
+            assert_eq!(
+                keymap.bindings_for_action(&crate::menu_bar::Hide).count(),
+                usize::from(is_mac),
+                "Hide binding presence must match macOS on {os:?}"
+            );
+            assert_eq!(
+                keymap
+                    .bindings_for_action(&crate::menu_bar::HideOthers)
+                    .count(),
+                usize::from(is_mac),
+                "HideOthers binding presence must match macOS on {os:?}"
+            );
+            let fs_bindings: Vec<_> = keymap
+                .bindings_for_action(&crate::menu_bar::ToggleFullScreen)
+                .collect();
+            assert_eq!(
+                fs_bindings.len(),
+                1,
+                "ToggleFullScreen must have 1 binding on {os:?}"
+            );
+            let fs_key = fs_bindings[0].keystrokes()[0].inner();
+            if is_mac {
+                assert_eq!(fs_key.key, "f");
+                assert!(fs_key.modifiers.control && fs_key.modifiers.platform);
+            } else {
+                assert_eq!(fs_key.key, "f11");
+            }
+            assert!(
+                actions_by_name.contains_key("message_menu::SaveMessage"),
+                "PopupMenu SaveMessage must be bound on {os:?}"
+            );
+            let ws_keys: Vec<_> = (0..9)
+                .map(|ix| {
+                    let action = SwitchWorkspace(ix);
+                    let binding = keymap
+                        .bindings_for_action(&action)
+                        .next()
+                        .unwrap_or_else(|| panic!("SwitchWorkspace({ix}) missing on {os:?}"));
+                    format!("{:?}", binding.keystrokes())
+                })
+                .collect();
+            let tab_keys: Vec<_> = (0..9)
+                .map(|ix| {
+                    let action = SelectConversationTab(ix);
+                    let binding = keymap
+                        .bindings_for_action(&action)
+                        .next()
+                        .unwrap_or_else(|| panic!("SelectConversationTab({ix}) missing on {os:?}"));
+                    format!("{:?}", binding.keystrokes())
+                })
+                .collect();
+            for (ix, (ws, tab)) in ws_keys.iter().zip(tab_keys.iter()).enumerate() {
+                assert_ne!(
+                    ws, tab,
+                    "SwitchWorkspace({ix}) and SelectConversationTab({ix}) collided on {os:?}: {ws}"
+                );
+            }
+        });
+    }
+}

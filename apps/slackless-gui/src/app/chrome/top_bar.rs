@@ -537,9 +537,11 @@ impl App {
             chrome_hover,
         )
         .tooltip(|window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(
-                "Toggle workspace switcher (\u{2318}\u{21E7}S)",
-            )
+            gpui_kit::component::tooltip::Tooltip::new(if cfg!(target_os = "macos") {
+                "Toggle workspace switcher (\u{2318}\u{21E7}S)"
+            } else {
+                "Toggle workspace switcher (Ctrl+Shift+S)"
+            })
             .build(window, cx)
         })
         .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));

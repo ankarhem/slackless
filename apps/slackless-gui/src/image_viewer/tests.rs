@@ -593,16 +593,30 @@ fn viewer_keystroke_isolation_handles_image_video_and_pdf(cx: &mut gpui::TestApp
             iv.update(cx, |v, cx| v.handle_keystroke(&ks("space"), window, cx)),
             ViewerKeyOutcome::Handled
         );
+        let pri_ks = |cx: &gpui::App, mac: &'static str, other: &'static str| {
+            gpui::Keystroke::parse(if cx.platform_info().is_mac() {
+                mac
+            } else {
+                other
+            })
+            .unwrap()
+        };
         assert_eq!(
             iv.update(cx, |v, cx| v.handle_keystroke(&ks("c"), window, cx)),
             ViewerKeyOutcome::Ignored
         );
         assert_eq!(
-            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-c"), window, cx)),
+            iv.update(cx, |v, cx| {
+                let combo = pri_ks(cx, "cmd-c", "ctrl-c");
+                v.handle_keystroke(&combo, window, cx)
+            }),
             ViewerKeyOutcome::Ignored
         );
         assert_eq!(
-            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-left"), window, cx)),
+            iv.update(cx, |v, cx| {
+                let combo = pri_ks(cx, "cmd-left", "ctrl-left");
+                v.handle_keystroke(&combo, window, cx)
+            }),
             ViewerKeyOutcome::Ignored
         );
         assert_eq!(
@@ -610,14 +624,17 @@ fn viewer_keystroke_isolation_handles_image_video_and_pdf(cx: &mut gpui::TestApp
             ViewerKeyOutcome::Close
         );
 
-        // Step to video item: plain `c` toggles transcript, `Cmd+C` still passes through.
+        // Step to video item: plain `c` toggles transcript, `Secondary+C` still passes through.
         assert_eq!(
             iv.update(cx, |v, cx| v.handle_keystroke(&ks("right"), window, cx)),
             ViewerKeyOutcome::Handled
         );
         assert!(iv.read(cx).is_video());
         assert_eq!(
-            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-c"), window, cx)),
+            iv.update(cx, |v, cx| {
+                let combo = pri_ks(cx, "cmd-c", "ctrl-c");
+                v.handle_keystroke(&combo, window, cx)
+            }),
             ViewerKeyOutcome::Ignored
         );
         assert!(!iv.read(cx).showing_transcript());
@@ -727,13 +744,24 @@ fn viewer_extracts_selects_and_copies_pdf_text(cx: &mut gpui::TestAppContext) {
         Host(entity)
     });
     cx.run_until_parked();
-    let ks = |spec: &'static str| gpui::Keystroke::parse(spec).unwrap();
     cx.update(|window, cx| {
         let iv = host.read(cx).0.clone();
         assert!(!iv.read(cx).has_pdf_selection());
-        // Cmd+A selects all extracted text on the active PDF page.
+        // Secondary+A selects all extracted text on the active PDF page.
+        let select_all = gpui::Keystroke::parse(if cx.platform_info().is_mac() {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        })
+        .unwrap();
+        let copy = gpui::Keystroke::parse(if cx.platform_info().is_mac() {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        })
+        .unwrap();
         assert_eq!(
-            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-a"), window, cx)),
+            iv.update(cx, |v, cx| v.handle_keystroke(&select_all, window, cx)),
             ViewerKeyOutcome::Handled
         );
         assert!(iv.read(cx).has_pdf_selection());
@@ -742,9 +770,9 @@ fn viewer_extracts_selects_and_copies_pdf_text(cx: &mut gpui::TestAppContext) {
             Some("Hello PDF\nSelectable text")
         );
         let _ = window.draw(cx);
-        // Cmd+C copies the selected PDF text to the clipboard.
+        // Secondary+C copies the selected PDF text to the clipboard.
         assert_eq!(
-            iv.update(cx, |v, cx| v.handle_keystroke(&ks("cmd-c"), window, cx)),
+            iv.update(cx, |v, cx| v.handle_keystroke(&copy, window, cx)),
             ViewerKeyOutcome::Handled
         );
         assert_eq!(
