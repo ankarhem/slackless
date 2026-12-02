@@ -66,11 +66,11 @@ impl App {
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "auto-update check failed");
-                        app.update_state = if manual {
-                            UpdateState::Error(err)
-                        } else {
-                            UpdateState::Idle
-                        };
+                        if manual {
+                            app.update_state = UpdateState::Error(err);
+                        } else if !matches!(app.update_state, UpdateState::Available(_)) {
+                            app.update_state = UpdateState::Idle;
+                        }
                     }
                 }
                 app.sync_update_ui(cx);
@@ -246,6 +246,16 @@ impl App {
                                 .on_click(move |_, _, cx| {
                                     cx.open_url(&notes_url);
                                 }),
+                        )
+                        .child(
+                            Button::new("update-banner-recheck")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Check for newer updates")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates(true, cx);
+                                })),
                         )
                         .child(
                             Button::new("update-banner-dismiss")

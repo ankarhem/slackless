@@ -1693,18 +1693,29 @@ fn hydrate_initial_channel(app: &Entity<App>, window: &mut Window, cx: &mut gpui
         app.update_menus(cx);
         app.sync_window_title_in(window);
     });
-    // One-shot startup auto-update check (`F-SHELL-163`) on stamped CalVer `.app` releases
-    // only — skipped on local dev builds (`0.1.0` / `-dev`) and unbundled runs.
+    // Startup + once-daily automatic update check (`F-SHELL-163`) on stamped CalVer `.app`
+    // releases only — skipped on local dev builds (`0.1.0` / `-dev`) and unbundled runs.
     if !app.read(cx).fixtures.sample
         && crate::updater::current_app_bundle().is_some()
         && !crate::updater::is_dev_build()
     {
+        const DAILY_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
         let upd_app = app.downgrade();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _ = upd_app.update(cx, |app, cx| {
-                app.check_for_updates(false, cx);
-            });
+            loop {
+                let alive = upd_app
+                    .update(cx, |app, cx| {
+                        app.check_for_updates(false, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(DAILY_UPDATE_CHECK_INTERVAL)
+                    .await;
+            }
         })
         .detach();
     }

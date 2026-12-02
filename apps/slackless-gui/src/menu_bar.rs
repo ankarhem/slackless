@@ -30,6 +30,7 @@ actions!(
     [
         About,
         CheckForUpdates,
+        DownloadUpdate,
         Quit,
         Hide,
         HideOthers,
@@ -52,8 +53,11 @@ pub struct MenuBar {
     pub workspaces: Vec<SharedString>,
     /// The History menu's places, newest first: Slack's label and the conversation.
     pub recent: Vec<(SharedString, ChannelId)>,
-    /// Label of the update item (`Check for Updates…` -> `Download Update (<ver>)…`).
+    /// Label of the update-check item (`Check for Updates…` or `Checking for Updates…`).
     pub update_label: SharedString,
+    /// Optional separate download item shown alongside `Check for Updates…` once a newer release
+    /// has been found (`Download Update (<ver>)…` / `Downloading Update (<ver>)…`).
+    pub download_update_label: Option<SharedString>,
 }
 
 pub fn init(cx: &mut App) {
@@ -91,29 +95,35 @@ fn on_window(cx: &mut App, command: fn(&Window)) {
 /// Install Slack's menus with `bar`'s workspaces and places.
 pub fn set(bar: &MenuBar, cx: &mut App) {
     let workspaces = bar.workspaces.iter().enumerate();
-    cx.set_menus([
-        Menu::new("Slackless").items([
-            MenuItem::action("About Slackless", About),
-            MenuItem::action(bar.update_label.clone(), CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::action("Preferences\u{2026}", OpenPreferences),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Hide Slackless", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
-            MenuItem::separator(),
-            MenuItem::submenu(
-                Menu::new("Sign Out").items(
-                    workspaces
-                        .clone()
-                        .map(|(ix, name)| MenuItem::action(name.clone(), SignOut(ix))),
-                ),
+    let mut app_items = vec![
+        MenuItem::action("About Slackless", About),
+        MenuItem::action(bar.update_label.clone(), CheckForUpdates),
+    ];
+    if let Some(download_label) = &bar.download_update_label {
+        app_items.push(MenuItem::action(download_label.clone(), DownloadUpdate));
+    }
+    app_items.extend([
+        MenuItem::separator(),
+        MenuItem::action("Preferences\u{2026}", OpenPreferences),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Slackless", Hide),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+        MenuItem::submenu(
+            Menu::new("Sign Out").items(
+                workspaces
+                    .clone()
+                    .map(|(ix, name)| MenuItem::action(name.clone(), SignOut(ix))),
             ),
-            MenuItem::separator(),
-            MenuItem::action("Quit Slackless", Quit),
-        ]),
+        ),
+        MenuItem::separator(),
+        MenuItem::action("Quit Slackless", Quit),
+    ]);
+    cx.set_menus([
+        Menu::new("Slackless").items(app_items),
         Menu::new("File").items([
             MenuItem::action("New Message", NewMessage),
             MenuItem::action("Create a Channel\u{2026}", CreateChannelAction),

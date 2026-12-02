@@ -993,11 +993,12 @@ impl App {
         }))
         .on_action(
             cx.listener(|this, _: &crate::menu_bar::CheckForUpdates, _, cx| {
-                if this.available_update.is_some() {
-                    this.install_available_update(cx);
-                } else {
-                    this.check_for_updates(true, cx);
-                }
+                this.check_for_updates(true, cx);
+            }),
+        )
+        .on_action(
+            cx.listener(|this, _: &crate::menu_bar::DownloadUpdate, _, cx| {
+                this.install_available_update(cx);
             }),
         )
         .on_action(

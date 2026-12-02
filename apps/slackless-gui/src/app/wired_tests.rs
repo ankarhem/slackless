@@ -3689,3 +3689,108 @@ fn wired_profile_message_opens_unopened_dm_and_group_dm_members_open_profile(
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_edited_link_opens_diff_dialog_and_updater_allows_recheck_when_available(
+    cx: &mut gpui::TestAppContext,
+) {
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace("T0UPD", "Update Co", &[("C0GEN", "general")], &people, cx)
+    });
+    let ch = ChannelId::from("C0GEN");
+    let ts = Ts::from("1700000100.000100");
+    {
+        let mut s = core.store().lock().unwrap();
+        s.upsert_message(
+            &TeamId::from("T0UPD"),
+            &ch,
+            &Message {
+                channel: Some(ch.clone()),
+                ts: ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "original text".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert original");
+        s.upsert_message(
+            &TeamId::from("T0UPD"),
+            &ch,
+            &Message {
+                channel: Some(ch.clone()),
+                ts: ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "updated text".into(),
+                edited: Some(slackless_core::types::Edited {
+                    user: Some(UserId::from("U0ALICE")),
+                    ts: Ts::from("1700000200.000200"),
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert edited");
+    }
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+
+    // 1. Clicking `(edited)` emits `LinkTarget::EditHistory`, which opens the diff dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_link(
+                LinkTarget::EditHistory {
+                    channel: ch.clone(),
+                    ts: ts.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "activating LinkTarget::EditHistory must open the edit-history diff dialog"
+        );
+        window.close_dialog(cx);
+    });
+
+    // 2. When an update is already available, the app menu still exposes `Check for Updates…`
+    //    separately from `Download Update (<ver>)…` so users can check for an even newer release.
+    let info = crate::updater::ReleaseInfo {
+        version: "2026.12.02-01".to_owned(),
+        html_url: "https://github.com/ankarhem/slackless/releases/tag/v2026.12.02-01".to_owned(),
+        asset_name: "Slackless-2026.12.02-01-macos-arm64.app.tar.gz".to_owned(),
+        download_url: "https://example.com/archive.tar.gz".to_owned(),
+        sha256_url: None,
+        notes: vec!["Release notes".to_owned()],
+        is_prerelease: false,
+    };
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.available_update = Some(info.clone());
+            app.update_state = crate::updater::UpdateState::Available(info.clone());
+            app.update_menus(cx);
+            let bar = app.menu_bar.as_ref().expect("menu bar populated");
+            assert_eq!(bar.update_label.as_ref(), "Check for Updates\u{2026}");
+            assert_eq!(
+                bar.download_update_label.as_deref(),
+                Some("Download Update (2026.12.02-01)\u{2026}")
+            );
+            app.preferences.update(cx, |prefs, cx| {
+                prefs.set_update_state(
+                    crate::updater::UpdateState::Available(info.clone()),
+                    Some(info.clone()),
+                    cx,
+                );
+                prefs.show(crate::preferences::Section::Advanced, cx);
+            });
+        });
+        let _ = window.draw(cx);
+    });
+
+    drop(root);
+}

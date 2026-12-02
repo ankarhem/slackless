@@ -70,6 +70,16 @@ impl Preferences {
                         )
                         .child(
                             self.btn(
+                                Button::new("adv-upd-recheck")
+                                    .outline()
+                                    .label("Check again"),
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PreferencesEvent::CheckForUpdates);
+                            })),
+                        )
+                        .child(
+                            self.btn(
                                 Button::new("adv-upd-download")
                                     .primary()
                                     .label("Download & restart"),
@@ -137,6 +147,18 @@ impl Preferences {
                             )
                             .child(
                                 self.btn(
+                                    Button::new("adv-upd-recheck-cached")
+                                        .outline()
+                                        .label("Check again"),
+                                )
+                                .on_click(cx.listener(
+                                    |_, _, _, cx| {
+                                        cx.emit(PreferencesEvent::CheckForUpdates);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.btn(
                                     Button::new("adv-upd-download-cached")
                                         .primary()
                                         .label("Download & restart"),
@@ -159,9 +181,9 @@ impl Preferences {
                     .to_owned(),
                     Some(SharedString::from(current)),
                     if dev {
-                        "Automatic startup checks are paused on dev builds."
+                        "Automatic update checks are paused on dev builds."
                     } else {
-                        "Checks automatically on startup."
+                        "Checks automatically on startup and once daily."
                     }
                     .to_owned(),
                     false,
@@ -242,7 +264,7 @@ impl Preferences {
         }
         self.group(
             "Software updates",
-            Some("Checks for new releases on startup or when requested; updates both Slackless.app and the CLI together."),
+            Some("Checks for new releases on startup, once daily, or when requested; updates both Slackless.app and the CLI together."),
             body,
             cx,
         )
