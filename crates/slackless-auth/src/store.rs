@@ -30,10 +30,11 @@ impl SessionStore {
     /// Keychain on macOS.
     pub fn new() -> Result<Self> {
         let dir = dirs::config_dir().ok_or(AuthError::NoConfigDir)?;
+        let keychain = Arc::new(SecurityKeychain);
         Ok(Self {
             path: dir.join("slackless").join("sessions.json"),
-            use_keychain: cfg!(target_os = "macos"),
-            keychain: Arc::new(SecurityKeychain),
+            use_keychain: keychain.is_available(),
+            keychain,
         })
     }
 

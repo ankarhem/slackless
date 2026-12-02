@@ -24,14 +24,32 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
+    /// Human-readable description of where [`SecretStore::new`] persists secrets on this OS
+    /// (`"Keychain"` when the native keyring backend is active, `"a private config file"` when
+    /// using the file fallback).
+    pub fn storage_label() -> &'static str {
+        if Self::uses_native_keyring() {
+            "Keychain"
+        } else {
+            "a private config file"
+        }
+    }
+
+    /// Whether [`SecretStore::new`] stores secrets in a native OS keyring rather than a private
+    /// file in the config directory.
+    pub fn uses_native_keyring() -> bool {
+        SecurityKeychain.is_available()
+    }
+
     /// Default secret store (`<config dir>/slackless/secrets.json` fallback, macOS Keychain
     /// primary on macOS).
     pub fn new() -> Result<Self> {
         let dir = dirs::config_dir().ok_or(AuthError::NoConfigDir)?;
+        let keychain = Arc::new(SecurityKeychain);
         Ok(Self {
             path: dir.join("slackless").join("secrets.json"),
-            use_keychain: cfg!(target_os = "macos"),
-            keychain: Arc::new(SecurityKeychain),
+            use_keychain: keychain.is_available(),
+            keychain,
         })
     }
 

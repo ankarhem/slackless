@@ -256,23 +256,41 @@ fn capture_script() -> String {
     )
 }
 
-/// Safari's user agent at the installed Safari's version. WKWebView's default omits
-/// `Version/… Safari/…`, and Slack's sign-in page rejects that, and outdated versions, as an
-/// unsupported browser.
+/// Optional custom user agent for Slack's embedded sign-in webview.
+///
+/// - macOS (`WKWebView`): omits `Version/… Safari/…` by default, which Slack rejects, so we read
+///   the installed Safari version from its `Info.plist`.
+/// - Linux (`WebKitGTK`): uses the matching WebKit/Safari UA without touching `/Applications`.
+/// - Windows (`WebView2`): returns `None` so Edge WebView2 keeps its own self-updating UA.
 #[cfg(feature = "webview")]
-fn user_agent() -> String {
-    let version = std::fs::read_to_string("/Applications/Safari.app/Contents/Info.plist")
-        .ok()
-        .and_then(|plist| plist_string(&plist, "CFBundleShortVersionString"))
-        .unwrap_or_else(|| "26.0".to_owned());
-    format!(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
-         (KHTML, like Gecko) Version/{version} Safari/605.1.15"
-    )
+fn user_agent() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let version = std::fs::read_to_string("/Applications/Safari.app/Contents/Info.plist")
+            .ok()
+            .and_then(|plist| plist_string(&plist, "CFBundleShortVersionString"))
+            .unwrap_or_else(|| "26.0".to_owned());
+        Some(format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+             (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+        ))
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        Some(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+             (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+                .to_owned(),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        None
+    }
 }
 
 /// The `<string>` value immediately following `key` in an XML property list.
-#[cfg(any(test, feature = "webview"))]
+#[cfg(any(test, all(feature = "webview", target_os = "macos")))]
 fn plist_string(plist: &str, key: &str) -> Option<String> {
     let (_, after) = plist.split_once(&format!("<key>{key}</key>"))?;
     let value = after.trim_start().strip_prefix("<string>")?;
@@ -314,9 +332,11 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
     let popups = event_loop.create_proxy();
     let script = capture_script();
     let reported_foreign_page = std::cell::Cell::new(false);
-    let webview = WebViewBuilder::new()
-        .with_url(request.url())
-        .with_user_agent(user_agent())
+    let mut builder = WebViewBuilder::new().with_url(request.url());
+    if let Some(ua) = user_agent() {
+        builder = builder.with_user_agent(ua);
+    }
+    let webview = builder
         .with_initialization_script(&script)
         // The launcher page opens `slack://` links: never hand the session to the desktop app.
         .with_navigation_handler(|url| is_allowed_navigation_url(&url))

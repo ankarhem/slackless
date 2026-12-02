@@ -358,7 +358,9 @@ fn run_window(mtm: MainThreadMarker, url: &str) -> Result<Vec<Session>> {
         }
 
         let webview = WKWebView::initWithFrame_configuration(mtm.alloc(), frame, &configuration);
-        webview.setCustomUserAgent(Some(&NSString::from_str(&user_agent())));
+        if let Some(ua) = user_agent() {
+            webview.setCustomUserAgent(Some(&NSString::from_str(&ua)));
+        }
         webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         webview.loadRequest(&NSURLRequest::requestWithURL(&url));

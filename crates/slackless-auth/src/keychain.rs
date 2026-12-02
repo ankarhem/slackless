@@ -30,6 +30,8 @@ const ITEM_NOT_FOUND: i32 = 44;
 
 /// Seam over the OS Keychain so the stores can be tested without touching the login Keychain.
 pub(crate) trait KeychainBackend: fmt::Debug + Send + Sync {
+    /// Whether this backend is backed by an active OS keyring on the current platform.
+    fn is_available(&self) -> bool;
     fn set(&self, account: &str, blob: &str) -> Result<()>;
     fn get(&self, account: &str) -> Result<Option<String>>;
     fn delete(&self, account: &str) -> Result<()>;
@@ -40,6 +42,10 @@ pub(crate) trait KeychainBackend: fmt::Debug + Send + Sync {
 pub(crate) struct SecurityKeychain;
 
 impl KeychainBackend for SecurityKeychain {
+    fn is_available(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     fn set(&self, account: &str, blob: &str) -> Result<()> {
         keychain_set(account, blob)
     }
@@ -263,6 +269,10 @@ impl MockKeychain {
 
 #[cfg(test)]
 impl KeychainBackend for MockKeychain {
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn set(&self, account: &str, blob: &str) -> Result<()> {
         let account = validate_account(account)?.to_owned();
         self.ops
