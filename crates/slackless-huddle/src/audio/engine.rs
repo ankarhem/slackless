@@ -136,8 +136,8 @@ impl AudioEngine {
                             Arc::clone(&aec_render_tap),
                         )?;
                         Ok(AudioIoBackend::Cpal {
-                            in_stream,
-                            out_stream,
+                            in_stream: Box::new(in_stream),
+                            out_stream: Box::new(out_stream),
                             apm: Box::new(build_sonora(init_aec, init_ns, init_agc)),
                         })
                     })()
@@ -421,8 +421,8 @@ fn run_audio_dsp_loop(args: AudioDspLoopArgs) {
                             );
                             hw_retry_failures = 0;
                             io = Some(AudioIoBackend::Cpal {
-                                in_stream,
-                                out_stream,
+                                in_stream: Box::new(in_stream),
+                                out_stream: Box::new(out_stream),
                                 apm: Box::new(build_sonora(cur_aec, cur_ns, cur_agc)),
                             });
                         }
@@ -486,7 +486,7 @@ fn run_audio_dsp_loop(args: AudioDspLoopArgs) {
                             let _ = in_stream.pause();
                             match open_input_stream(None, Arc::clone(&capture_ring)) {
                                 Ok(next_stream) => {
-                                    *in_stream = next_stream;
+                                    **in_stream = next_stream;
                                     last_default_in = now_in;
                                 }
                                 Err(_) => {
@@ -507,7 +507,7 @@ fn run_audio_dsp_loop(args: AudioDspLoopArgs) {
                                 Arc::clone(&aec_render_tap),
                             ) {
                                 Ok(next_stream) => {
-                                    *out_stream = next_stream;
+                                    **out_stream = next_stream;
                                     last_default_out = now_out;
                                 }
                                 Err(_) => {

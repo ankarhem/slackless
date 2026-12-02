@@ -82,8 +82,8 @@ pub(super) enum AudioIoBackend {
     Hardware(Box<dyn HwAudioDuplexHandle>),
     /// Cross-platform portable fallback (`cpal` + pure-Rust `sonora` AEC3/NS/AGC2).
     Cpal {
-        in_stream: Stream,
-        out_stream: Stream,
+        in_stream: Box<Stream>,
+        out_stream: Box<Stream>,
         apm: Box<AudioProcessing>,
     },
 }
