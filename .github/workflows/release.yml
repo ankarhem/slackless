@@ -15,47 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test Workspace (macOS arm64)
-    runs-on: macos-15
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-      CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: "0"
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain (rust-toolchain.toml)
-        shell: bash
-        run: |
-          set -euo pipefail
-          # With no arguments rustup installs the channel and components pinned in rust-toolchain.toml.
-          rustup set profile minimal
-          rustup toolchain install --no-self-update
-          rustup show active-toolchain
-          rustc --version
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ci-v3
-
-      - name: Ensure native build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v cmake >/dev/null || brew install cmake
-          command -v pkg-config >/dev/null || brew install pkg-config
-
-      - name: Run workspace tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --profile ci-test --workspace
+  ci:
+    name: CI (All Platforms)
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build macOS Artifacts (arm64)
@@ -235,7 +197,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [test, build]
+    needs: [ci, build]
     permissions:
       contents: write # gh release create (tag + release)
     env:

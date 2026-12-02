@@ -1,10 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,8 +24,8 @@ jobs:
       - name: Check dependencies (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
 
-  test:
-    name: Test Workspace (macOS arm64)
+  check-macos:
+    name: Check & Test Workspace (macOS arm64)
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
