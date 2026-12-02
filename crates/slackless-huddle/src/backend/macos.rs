@@ -628,6 +628,40 @@ impl MediaBackend for MacOsMediaBackend {
             .map(|v| Box::new(v) as Box<dyn HwAudioDuplexHandle>),
         )
     }
+
+    fn extract_audio_16k_mono(
+        &self,
+        path: &Path,
+        max_samples: usize,
+    ) -> Option<std::result::Result<Vec<f32>, String>> {
+        use std::ffi::CString;
+
+        let path_str = path.to_str()?;
+        let c_path = CString::new(path_str).ok()?;
+        let mut ptr: *mut f32 = std::ptr::null_mut();
+        let mut len: usize = 0;
+
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 string; `ptr` and `len` are stack locals.
+        let ok = unsafe {
+            crate::macos::ffi::slackless_extract_audio_16k_mono(c_path.as_ptr(), &mut ptr, &mut len)
+        };
+        if !ok {
+            return None;
+        }
+        if ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was allocated by `slackless_extract_audio_16k_mono`.
+                unsafe { crate::macos::ffi::slackless_free_f32_buf(ptr) };
+            }
+            return Some(Ok(Vec::new()));
+        }
+        let clamped_len = len.min(max_samples);
+        // SAFETY: `ptr` is valid for `len >= clamped_len` initialized `f32` samples until freed below.
+        let samples = unsafe { std::slice::from_raw_parts(ptr, clamped_len) }.to_vec();
+        // SAFETY: `ptr` was allocated with `malloc`/`realloc` inside `slackless_extract_audio_16k_mono`.
+        unsafe { crate::macos::ffi::slackless_free_f32_buf(ptr) };
+        Some(Ok(samples))
+    }
 }
 
 static AFCONVERT_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -1990,102 +1990,52 @@ fn downmix_wav<S: hound::Sample>(
     mono
 }
 
-#[cfg(target_os = "macos")]
-fn extract_audio_16k_mono_macos(path: &Path) -> Option<Vec<f32>> {
-    use std::ffi::CString;
+/// Read the first 12 bytes of `path` to detect a RIFF/WAVE container without loading large video
+/// files into memory.
+fn is_riff_wave_file(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
 
-    let path_str = path.to_str()?;
-    let c_path = CString::new(path_str).ok()?;
-    let mut ptr: *mut f32 = std::ptr::null_mut();
-    let mut len: usize = 0;
-
-    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 string; `ptr` and `len` are stack locals.
-    let ok = unsafe {
-        crate::macos::ffi::slackless_extract_audio_16k_mono(c_path.as_ptr(), &mut ptr, &mut len)
-    };
-    if !ok {
-        return None;
-    }
-    if ptr.is_null() || len == 0 {
-        if !ptr.is_null() {
-            // SAFETY: `ptr` was allocated by `slackless_extract_audio_16k_mono`.
-            unsafe { crate::macos::ffi::slackless_free_f32_buf(ptr) };
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 12];
+    let mut read = 0usize;
+    while read < header.len() {
+        let n = file.read(&mut header[read..])?;
+        if n == 0 {
+            return Ok(false);
         }
-        return Some(Vec::new());
+        read += n;
     }
-    // SAFETY: `ptr` is valid for `len` initialized `f32` samples until freed below.
-    let samples = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    // SAFETY: `ptr` was allocated with `malloc`/`realloc` inside `slackless_extract_audio_16k_mono`.
-    unsafe { crate::macos::ffi::slackless_free_f32_buf(ptr) };
-    Some(samples)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn extract_audio_16k_mono_ffmpeg(path: &Path) -> std::result::Result<Vec<f32>, String> {
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("ffmpeg unavailable for decoding {}: {e}", path.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffmpeg failed to extract audio from {}: {}",
-            path.display(),
-            stderr.trim()
-        ));
-    }
-    let mut samples = Vec::with_capacity((output.stdout.len() / 4).min(MAX_OFFLINE_AUDIO_SAMPLES));
-    for chunk in output
-        .stdout
-        .chunks_exact(4)
-        .take(MAX_OFFLINE_AUDIO_SAMPLES)
-    {
-        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        samples.push(if s.is_finite() {
-            s.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        });
-    }
-    Ok(samples)
+    Ok(&header[0..4] == b"RIFF" && &header[8..12] == b"WAVE")
 }
 
 /// Extract audio from any supported media file (MP4, MOV, M4A, MP3, WAV, AAC, etc.) as 16 kHz mono
 /// `f32` PCM samples suitable for local transcription.
 ///
-/// On macOS this uses native `AVAssetReader` (falling back to a pure-Rust WAV decoder if needed).
-/// On non-macOS platforms this decodes PCM/float WAV files directly and falls back to `ffmpeg`.
+/// PCM/float WAV files are decoded directly in pure Rust on every platform; all other containers
+/// (and exotic WAV encodings) delegate to [`crate::backend::MediaBackend::extract_audio_16k_mono`]
+/// (native `AVAssetReader` on macOS, `ffmpeg` on portable/Linux/Windows backends).
 pub fn extract_audio_16k_mono(path: &Path) -> std::result::Result<Vec<f32>, String> {
     if !path.is_file() {
         return Err(format!("media file not found: {}", path.display()));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(samples) = extract_audio_16k_mono_macos(path) {
-            return Ok(samples);
-        }
+    let mut wav_err = None;
+    if is_riff_wave_file(path).map_err(|e| format!("failed to read {}: {e}", path.display()))? {
         let bytes =
             std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-            return decode_wav_bytes_to_16k_mono(&bytes);
+        match decode_wav_bytes_to_16k_mono(&bytes) {
+            Ok(samples) => return Ok(samples),
+            Err(err) => wav_err = Some(err),
         }
-        Err(format!("no readable audio track in {}", path.display()))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    if let Some(res) =
+        crate::backend::platform_backend().extract_audio_16k_mono(path, MAX_OFFLINE_AUDIO_SAMPLES)
     {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-            return decode_wav_bytes_to_16k_mono(&bytes);
-        }
-        extract_audio_16k_mono_ffmpeg(path)
+        return res;
     }
+
+    Err(wav_err.unwrap_or_else(|| format!("no readable audio track in {}", path.display())))
 }
 
 /// Resolve which ready local transcription provider to use for offline media file transcription.

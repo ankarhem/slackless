@@ -289,6 +289,20 @@ pub trait MediaBackend: Send + Sync {
         None
     }
 
+    /// Extract 16 kHz mono `f32` PCM samples from an audio/video file (MP4, MOV, M4A, MP3, AAC,
+    /// etc.) using the platform's native decoder (e.g. macOS `AVAssetReader`) or portable helper
+    /// (e.g. `ffmpeg`), capped at `max_samples`.
+    ///
+    /// Returns `None` when the backend has no decoder for the file (or the file has no readable
+    /// audio track) so callers can surface a clean error or try fallback decoding.
+    fn extract_audio_16k_mono(
+        &self,
+        _path: &Path,
+        _max_samples: usize,
+    ) -> Option<std::result::Result<Vec<f32>, String>> {
+        None
+    }
+
     /// Start an OS-native full-duplex 48 kHz mono audio stream with built-in hardware AEC/NS/AGC.
     /// Returns `None` when the caller should use the portable `cpal + sonora` pipeline instead.
     fn start_hw_audio_duplex(

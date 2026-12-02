@@ -607,6 +607,54 @@ impl MediaBackend for PortableMediaBackend {
     ) -> Option<Box<dyn AudioDeviceMonitorHandle>> {
         None
     }
+
+    fn extract_audio_16k_mono(
+        &self,
+        path: &std::path::Path,
+        max_samples: usize,
+    ) -> Option<std::result::Result<Vec<f32>, String>> {
+        use std::process::{Command, Stdio};
+
+        let output = match Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => output,
+            Err(e) => {
+                return Some(Err(format!(
+                    "ffmpeg unavailable for decoding {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Some(Err(format!(
+                "ffmpeg failed to extract audio from {}: {}",
+                path.display(),
+                stderr.trim()
+            )));
+        }
+        Some(Ok(decode_f32le_samples(&output.stdout, max_samples)))
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn decode_f32le_samples(bytes: &[u8], max_samples: usize) -> Vec<f32> {
+    let mut samples = Vec::with_capacity((bytes.len() / 4).min(max_samples));
+    for &chunk in bytes.as_chunks::<4>().0.iter().take(max_samples) {
+        let s = f32::from_le_bytes(chunk);
+        samples.push(if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
+    }
+    samples
 }
 
 #[cfg(test)]
@@ -642,5 +690,18 @@ mod tests {
         assert_eq!(dec.backend_name(), "AV1 (rav1d SW)");
         assert!(dec.decode_unit(&[]).is_none());
         assert!(dec.decode_unit(&[0xFF, 0xFE, 0xFD, 0xFC]).is_none());
+    }
+
+    #[test]
+    fn decode_f32le_samples_clamps_sanitizes_and_respects_cap() {
+        let mut bytes = Vec::new();
+        for sample in [0.5f32, -2.5, 3.0, f32::NAN, f32::INFINITY, 0.25] {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        // Trailing partial byte is ignored cleanly.
+        bytes.push(0xAA);
+
+        let decoded = decode_f32le_samples(&bytes, 5);
+        assert_eq!(decoded, vec![0.5, -1.0, 1.0, 0.0, 0.0]);
     }
 }
