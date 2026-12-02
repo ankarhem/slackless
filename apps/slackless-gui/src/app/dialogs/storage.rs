@@ -27,7 +27,7 @@ impl App {
     }
 
     /// Open Slack's in-app Downloads list (`Cmd+Shift+J`): shows every file downloaded in this
-    /// session with Open / Show in Finder / Retry controls plus a shortcut to the downloads folder.
+    /// session with Open / reveal-in-file-manager / Retry controls plus a shortcut to the downloads folder.
     pub(in crate::app) fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let downloads_dir = Some(self.default_export_dir(cx));
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -97,6 +97,9 @@ impl App {
                     let actions = match &item.status {
                         crate::media::DownloadStatus::InProgress => h_flex().into_any_element(),
                         crate::media::DownloadStatus::Completed(path) => {
+                            use slackless_platform::ShellOpener as _;
+                            let can_reveal =
+                                slackless_platform::current().supports_reveal_in_file_manager();
                             let open_path = path.clone();
                             let reveal_path = path.clone();
                             h_flex()
@@ -111,16 +114,18 @@ impl App {
                                             crate::media::open_local_file(&open_path);
                                         }),
                                 )
-                                .child(
-                                    Button::new(("dl-reveal", item.id))
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(IconName::Folder)
-                                        .tooltip("Show in Finder")
-                                        .on_click(move |_, _, _| {
-                                            crate::media::reveal_in_finder(&reveal_path);
-                                        }),
-                                )
+                                .when(can_reveal, |row| {
+                                    row.child(
+                                        Button::new(("dl-reveal", item.id))
+                                            .ghost()
+                                            .with_size(Size::XSmall)
+                                            .icon(IconName::Folder)
+                                            .tooltip(crate::ui::SHOW_IN_FILE_MANAGER)
+                                            .on_click(move |_, _, _| {
+                                                crate::media::reveal_in_finder(&reveal_path);
+                                            }),
+                                    )
+                                })
                                 .into_any_element()
                         }
                         crate::media::DownloadStatus::Failed(_) => {
@@ -1415,9 +1420,7 @@ impl App {
         if !custom.is_empty() {
             std::path::PathBuf::from(custom)
         } else {
-            std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join("Downloads"))
-                .unwrap_or_else(std::env::temp_dir)
+            slackless_platform::paths::downloads_dir().unwrap_or_else(std::env::temp_dir)
         }
     }
 

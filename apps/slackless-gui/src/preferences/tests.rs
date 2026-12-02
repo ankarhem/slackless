@@ -659,3 +659,13 @@ fn dock_bounce_settings_default_wire_and_parse_match_slack() {
         assert_eq!(s.mac_ssb_bounce_wire(), expect_wire, "raw={raw:?}");
     }
 }
+
+#[test]
+fn open_links_options_match_browser_choice_mapping() {
+    assert_eq!(settings::OPEN_LINKS.len(), settings::BROWSER_CHOICES.len());
+    assert_eq!(browser_choice_app(0), None);
+    for (ix, &(_, expected)) in settings::BROWSER_CHOICES.iter().enumerate() {
+        assert_eq!(browser_choice_app(ix), expected);
+    }
+    assert_eq!(browser_choice_app(99), None);
+}

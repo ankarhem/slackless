@@ -239,7 +239,35 @@ pub(super) const ENTER_OPTIONS: [&str; 2] = [
         "Start a new line (Ctrl+Enter sends)"
     },
 ];
-pub(super) const OPEN_LINKS: [&str; 3] = ["Default browser", "Safari", "Firefox"];
+/// Single source of truth for Preferences -> Advanced "Open links in" choices and their
+/// [`slackless_platform::BrowserApp`] mapping. Non-macOS targets expose only `"Default browser"`
+/// until platform-specific browser launchers are implemented.
+pub(super) const BROWSER_CHOICES: &[(&str, Option<slackless_platform::BrowserApp>)] =
+    if cfg!(target_os = "macos") {
+        &[
+            ("Default browser", None),
+            ("Safari", Some(slackless_platform::BrowserApp::Safari)),
+            ("Firefox", Some(slackless_platform::BrowserApp::Firefox)),
+        ]
+    } else {
+        &[("Default browser", None)]
+    };
+
+/// Labels matching [`BROWSER_CHOICES`] for the Preferences dropdown.
+pub(super) const OPEN_LINKS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        BROWSER_CHOICES[0].0,
+        BROWSER_CHOICES[1].0,
+        BROWSER_CHOICES[2].0,
+    ]
+} else {
+    &[BROWSER_CHOICES[0].0]
+};
+
+/// Map the persisted `open_links` preference index onto a [`slackless_platform::BrowserApp`].
+pub fn browser_choice_app(choice: usize) -> Option<slackless_platform::BrowserApp> {
+    BROWSER_CHOICES.get(choice).and_then(|(_, app)| *app)
+}
 /// Opt-in huddle transcription provider selector (Preferences -> Audio & video).
 pub const TRANSCRIPTION_PROVIDERS: [&str; 3] = [
     "Slack built-in (AWS Transcribe)",

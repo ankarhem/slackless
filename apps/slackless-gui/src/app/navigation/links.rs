@@ -558,18 +558,13 @@ impl App {
     }
 }
 
-/// Open `url` in the browser selected in Preferences -> Advanced (`0 = Default`, `1 = Safari`,
-/// `2 = Firefox`). Falls back to the system default handler when unsupported or on launch errors.
+/// Open `url` in the browser selected in Preferences -> Advanced (`OPEN_LINKS`). Falls back to
+/// the system default handler when unsupported or on launch errors.
 /// [`App::open_external_url`] already applied the protocol allowlist (its scheme is allowed, or
 /// the user chose Open link), so this goes past `open_url`'s own check.
 fn launch_external_url(url: &str, browser_choice: usize, cx: &mut gpui::App) {
-    use slackless_platform::{BrowserApp, ShellOpener as _};
-    let browser = match browser_choice {
-        1 => Some(BrowserApp::Safari),
-        2 => Some(BrowserApp::Firefox),
-        _ => None,
-    };
-    if let Some(browser) = browser
+    use slackless_platform::ShellOpener as _;
+    if let Some(browser) = crate::preferences::browser_choice_app(browser_choice)
         && slackless_platform::current().open_url_in_browser(url, browser)
     {
         return;

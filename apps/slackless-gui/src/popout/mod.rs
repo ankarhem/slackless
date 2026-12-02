@@ -15,8 +15,8 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Bounds, Context, DisplayId, Entity, EventEmitter, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, ScrollHandle,
-    SharedString, Styled as _, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, point, px, size,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    point, px, size,
 };
 use gpui_kit::open_window;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
@@ -172,11 +172,10 @@ fn popout_window_options(
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from(title.to_owned())),
-            traffic_light_position: Some(point(px(12.), px(14.))),
-            ..TitleBar::title_bar_options()
-        }),
+        titlebar: Some(crate::ui::titlebar_options(
+            Some(SharedString::from(title.to_owned())),
+            point(px(12.), px(14.)),
+        )),
         ..TitleBar::window_options()
     }
 }

@@ -3,8 +3,8 @@
 use gpui_kit::component::{ActiveTheme as _, TitleBar, h_flex, v_flex};
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, FontWeight,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, point, px, size,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
 };
 
 use super::Preferences;
@@ -52,11 +52,10 @@ pub fn open_preferences_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from("Preferences")),
-            traffic_light_position: Some(point(px(8.), px(12.))),
-            ..TitleBar::title_bar_options()
-        }),
+        titlebar: Some(crate::ui::titlebar_options(
+            Some(SharedString::from("Preferences")),
+            point(px(8.), px(12.)),
+        )),
         ..TitleBar::window_options()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {

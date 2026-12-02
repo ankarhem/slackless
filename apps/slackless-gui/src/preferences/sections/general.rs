@@ -357,6 +357,10 @@ impl Preferences {
             |s| &mut s.window_transparency,
             cx,
         );
+        let supports_announcements = {
+            use slackless_platform::SpeechAnnouncer as _;
+            slackless_platform::current().supports_announcements()
+        };
         let announce = self.checkbox(
             "a11y-announce",
             "Read incoming messages aloud with a screen reader",
@@ -420,7 +424,7 @@ impl Preferences {
                     ),
                     v_flex()
                         .gap_2()
-                        .child(announce)
+                        .when(supports_announcements, |col| col.child(announce))
                         .child(self.labeled("Message verbosity", verbosity)),
                     cx,
                 ),

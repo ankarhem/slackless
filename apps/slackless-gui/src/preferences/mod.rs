@@ -40,7 +40,8 @@ pub(crate) use settings::AiSummarySettings;
 pub use settings::{
     AppearanceMode, HOURS, MEDIA_CACHE_AGE_OPTIONS, MEDIA_CACHE_SIZE_OPTIONS, MESSAGE_VERBOSITY,
     MOBILE_HANDOFF, NOTIFY_LEVELS, SCHEDULE_DAYS, SOUND_FILES, Section, Settings, StorageInfo,
-    TRANSCRIPTION_PROVIDERS, format_accessible_message, format_cross_workspace_summary,
+    TRANSCRIPTION_PROVIDERS, browser_choice_app, format_accessible_message,
+    format_cross_workspace_summary,
 };
 pub(crate) use slackless_core::types::time::format_bytes;
 pub use window::open_preferences_window;
@@ -516,9 +517,10 @@ impl Preferences {
             });
             let ai_api_key_input = cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder(
-                        "Paste API key to store in Keychain (optional for Ollama/LM Studio)",
-                    )
+                    .placeholder(format!(
+                        "Paste API key to store in {} (optional for Ollama/LM Studio)",
+                        slackless_core::auth::SecretStore::storage_label()
+                    ))
                     .auto_grow(1, 1)
             });
             let mut subscriptions = vec![

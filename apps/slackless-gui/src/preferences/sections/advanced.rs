@@ -40,7 +40,7 @@ impl Preferences {
             |s| &mut s.debug_logging,
             cx,
         );
-        let links = self.select_w("adv-links", 220., &OPEN_LINKS, |s| &mut s.open_links, cx);
+        let links = self.select_w("adv-links", 220., OPEN_LINKS, |s| &mut s.open_links, cx);
         let remote_search = self.checkbox(
             "adv-remote-search",
             "Also search Slack remotely by default (slower; local FTS5 stays instant otherwise)",
@@ -342,7 +342,9 @@ impl Preferences {
                     .child(self.labeled("Allowed URL protocols (comma-separated)", protocol_input)),
                 cx,
             ))
-            .child(self.group("Open links in", None, links, cx))
+            .when(OPEN_LINKS.len() > 1, |col| {
+                col.child(self.group("Open links in", None, links, cx))
+            })
             .child(self.group(
                 "App",
                 None,
@@ -774,12 +776,13 @@ impl Preferences {
             .max_w(px(320.));
 
         let has_stored_key = self.ai_api_key_stored == Some(true);
-        let key_badge_label = if has_stored_key {
-            "Stored in Keychain"
+        let secret_store = slackless_core::auth::SecretStore::storage_label();
+        let key_badge_label: SharedString = if has_stored_key {
+            format!("Stored in {secret_store}").into()
         } else if provider.requires_api_key() {
-            "Required for OpenAI"
+            "Required for OpenAI".into()
         } else {
-            "Optional (not set)"
+            "Optional (not set)".into()
         };
         let key_badge_color = if has_stored_key {
             success
@@ -813,7 +816,7 @@ impl Preferences {
                         div()
                             .text_xs()
                             .text_color(fg)
-                            .child("API key (stored in Keychain)"),
+                            .child(format!("API key (stored in {secret_store})")),
                     )
                     .child(
                         div()
@@ -923,7 +926,11 @@ impl Preferences {
 
         self.group(
             "AI Summaries (Local / BYO-key)",
-            Some("Summarize threads, channels, Catch-Up briefings, and transcripts with local Ollama / LM Studio or your own OpenAI-compatible endpoint. API keys are kept in the OS Keychain and never logged."),
+            Some(if slackless_core::auth::SecretStore::uses_native_keyring() {
+                "Summarize threads, channels, Catch-Up briefings, and transcripts with local Ollama / LM Studio or your own OpenAI-compatible endpoint. API keys are kept in the OS Keychain and never logged."
+            } else {
+                "Summarize threads, channels, Catch-Up briefings, and transcripts with local Ollama / LM Studio or your own OpenAI-compatible endpoint. API keys are kept in a private config file and never logged."
+            }),
             v_flex()
                 .gap_2p5()
                 .child(enabled_cb)
@@ -948,7 +955,8 @@ impl Preferences {
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.ai_key_gen = self.ai_key_gen.wrapping_add(1);
         let key_gen = self.ai_key_gen;
-        self.ai_key_status_note = Some("Saving API key to Keychain\u{2026}".to_owned());
+        let store_name = slackless_core::auth::SecretStore::storage_label();
+        self.ai_key_status_note = Some(format!("Saving API key to {store_name}\u{2026}"));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -969,8 +977,7 @@ impl Preferences {
                 match outcome {
                     Ok(()) => {
                         prefs.ai_api_key_stored = Some(true);
-                        prefs.ai_key_status_note =
-                            Some("API key saved securely in Keychain.".to_owned());
+                        prefs.ai_key_status_note = Some(format!("API key saved in {store_name}."));
                         prefs.ai_test_status = None;
                     }
                     Err(err) => {
@@ -986,7 +993,8 @@ impl Preferences {
     fn clear_ai_api_key(&mut self, cx: &mut Context<Self>) {
         self.ai_key_gen = self.ai_key_gen.wrapping_add(1);
         let key_gen = self.ai_key_gen;
-        self.ai_key_status_note = Some("Removing API key from Keychain\u{2026}".to_owned());
+        let store_name = slackless_core::auth::SecretStore::storage_label();
+        self.ai_key_status_note = Some(format!("Removing API key from {store_name}\u{2026}"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome: Result<(), String> = cx
@@ -1007,7 +1015,7 @@ impl Preferences {
                     Ok(()) => {
                         prefs.ai_api_key_stored = Some(false);
                         prefs.ai_key_status_note =
-                            Some("API key removed from Keychain.".to_owned());
+                            Some(format!("API key removed from {store_name}."));
                         prefs.ai_test_status = None;
                     }
                     Err(err) => {

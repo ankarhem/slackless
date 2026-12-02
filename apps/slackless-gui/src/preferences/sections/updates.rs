@@ -264,7 +264,11 @@ impl Preferences {
         }
         self.group(
             "Software updates",
-            Some("Checks for new releases on startup, once daily, or when requested; updates both Slackless.app and the CLI together."),
+            Some(if cfg!(target_os = "macos") {
+                "Checks for new releases on startup, once daily, or when requested; updates both Slackless.app and the CLI together."
+            } else {
+                "Checks for new releases on startup, once daily, or when requested."
+            }),
             body,
             cx,
         )
@@ -371,8 +375,12 @@ impl Preferences {
                 muted,
                 "Unavailable".to_owned(),
                 None,
-                "Launch from an installed Slackless.app bundle to install the matching CLI."
-                    .to_owned(),
+                if cfg!(target_os = "macos") {
+                    "Launch from an installed Slackless.app bundle to install the matching CLI."
+                } else {
+                    "CLI symlink installation is only available in macOS app bundles."
+                }
+                .to_owned(),
                 h_flex(),
             ),
         };

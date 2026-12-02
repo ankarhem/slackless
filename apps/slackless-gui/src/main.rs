@@ -82,9 +82,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
-use gpui_kit::gpui::{
-    Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
-};
+use gpui_kit::gpui::{Application, Bounds, WindowBounds, WindowOptions, point, px, size};
 use gpui_kit::open_window;
 use slackless_platform::{self as platform, IconSetter as _};
 
@@ -220,10 +218,7 @@ fn main() {
             } else {
                 WindowBounds::Maximized(default_bounds)
             }),
-            titlebar: Some(TitlebarOptions {
-                traffic_light_position: Some(point(px(8.), px(12.))),
-                ..TitleBar::title_bar_options()
-            }),
+            titlebar: Some(ui::titlebar_options(None, point(px(8.), px(12.)))),
             // A restored window stays hidden until its saved frame is applied (below).
             show: saved_frame.is_none(),
             ..TitleBar::window_options()
