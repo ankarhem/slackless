@@ -273,6 +273,11 @@ mod imp {
 pub struct DesktopDrawOverlay;
 
 impl DesktopDrawOverlay {
+    /// Whether the current platform provides a native click-through desktop drawing overlay.
+    pub const fn is_supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
     /// Update (or hide when empty and pen mode is off) the click-through transparent desktop
     /// drawing overlay positioned over the shared monitor (`"monitor:<id>"`) or window
     /// (`"window:<id>"`).

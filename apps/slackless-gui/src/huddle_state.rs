@@ -16,7 +16,6 @@ use slackless_core::huddle::{
     HuddleReactionKind, HuddleSessionSnapshot, VideoFrame, VideoTileKey,
 };
 use slackless_core::types::{ChannelId, Ts, UserId};
-#[cfg(target_os = "macos")]
 use slackless_platform::{
     DesktopDrawOverlay, OverlayCursorState, OverlayDrawStroke, OverlayPenEvent,
 };
@@ -138,27 +137,17 @@ pub struct HuddleState {
     draw_hue: i32,
     user_hues: HashMap<UserId, i32>,
     captions: Rc<Vec<CaptionLine>>,
-    #[cfg(target_os = "macos")]
     overlay_visible: bool,
-    #[cfg(target_os = "macos")]
     overlay_fade_task: Option<gpui_kit::gpui::Task<()>>,
-    #[cfg(target_os = "macos")]
     desktop_pen_active: bool,
-    #[cfg(target_os = "macos")]
     desktop_pen_source: Option<String>,
-    #[cfg(target_os = "macos")]
     desktop_pen_task: Option<gpui_kit::gpui::Task<()>>,
-    #[cfg(target_os = "macos")]
     desktop_draw_down: bool,
-    #[cfg(target_os = "macos")]
     desktop_draw_pts: Vec<(f64, f64)>,
-    #[cfg(target_os = "macos")]
     desktop_draw_segs: Vec<HuddleDrawSegment>,
-    #[cfg(target_os = "macos")]
     desktop_draw_last_cursor_ms: u64,
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for HuddleState {
     fn drop(&mut self) {
         if self.overlay_visible || self.desktop_pen_active {
@@ -170,7 +159,6 @@ impl Drop for HuddleState {
 }
 
 /// Fade curve shared with the pop-out stage via [`crate::huddle_video::stroke_fade_curve`].
-#[cfg(target_os = "macos")]
 fn overlay_stroke_fade(ended_at_ms: Option<u64>, now_ms: u64) -> (f32, f32) {
     let (alpha, width_scale, _) = stroke_fade_curve(ended_at_ms, now_ms);
     (alpha, width_scale)
@@ -274,23 +262,14 @@ impl HuddleState {
                 draw_hue: 210,
                 user_hues: HashMap::new(),
                 captions: Rc::default(),
-                #[cfg(target_os = "macos")]
                 overlay_visible: false,
-                #[cfg(target_os = "macos")]
                 overlay_fade_task: None,
-                #[cfg(target_os = "macos")]
                 desktop_pen_active: false,
-                #[cfg(target_os = "macos")]
                 desktop_pen_source: None,
-                #[cfg(target_os = "macos")]
                 desktop_pen_task: None,
-                #[cfg(target_os = "macos")]
                 desktop_draw_down: false,
-                #[cfg(target_os = "macos")]
                 desktop_draw_pts: Vec::new(),
-                #[cfg(target_os = "macos")]
                 desktop_draw_segs: Vec::new(),
-                #[cfg(target_os = "macos")]
                 desktop_draw_last_cursor_ms: 0,
             }
         })
@@ -400,7 +379,6 @@ impl HuddleState {
             hue,
         };
         cx.emit(HuddleStateEvent::SendDraw(msg));
-        #[cfg(target_os = "macos")]
         if self.desktop_pen_active {
             // Re-sync the overlay perimeter accent color to match the new pen color.
             self.desktop_pen_active = false;
@@ -437,7 +415,6 @@ impl HuddleState {
         cx.emit(HuddleStateEvent::OpenAudioSettings);
     }
 
-    #[cfg(target_os = "macos")]
     fn finish_desktop_draw_stroke(&mut self, cx: &mut Context<Self>) {
         if !self.desktop_draw_down {
             return;
@@ -462,7 +439,6 @@ impl HuddleState {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn handle_desktop_pen_event(&mut self, event: OverlayPenEvent, cx: &mut Context<Self>) {
         if matches!(event, OverlayPenEvent::Escape) {
             if self.desktop_draw_down {
@@ -569,8 +545,10 @@ impl HuddleState {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn sync_desktop_pen_mode(&mut self, cx: &mut Context<Self>) {
+        if !DesktopDrawOverlay::is_supported() {
+            return;
+        }
         let wanted_source = (self.draw_mode && self.session.sharing)
             .then(|| self.session.share_source_id.clone())
             .flatten()
@@ -619,11 +597,10 @@ impl HuddleState {
         }));
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn sync_desktop_pen_mode(&mut self, _cx: &mut Context<Self>) {}
-
-    #[cfg(target_os = "macos")]
     fn sync_desktop_draw_overlay(&mut self, cx: &mut Context<Self>) {
+        if !DesktopDrawOverlay::is_supported() {
+            return;
+        }
         let Some(source_id) = self
             .session
             .sharing
@@ -735,9 +712,6 @@ impl HuddleState {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn sync_desktop_draw_overlay(&mut self, _cx: &mut Context<Self>) {}
-
     pub fn update_session(&mut self, mut session: HuddleSessionSnapshot, cx: &mut Context<Self>) {
         let core_room_meta = RoomMeta::of(&session);
         if session.call_id == self.session.call_id {
@@ -834,7 +808,6 @@ impl HuddleState {
             vs.clear(cx);
         });
         self.draw_mode = false;
-        #[cfg(target_os = "macos")]
         {
             self.desktop_pen_task = None;
             self.desktop_pen_source = None;
@@ -1178,7 +1151,6 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn overlay_stroke_fade_covers_active_hold_smoothstep_and_expired() {
         assert_eq!(overlay_stroke_fade(None, 10_000), (1.0, 1.0));
@@ -1593,5 +1565,59 @@ mod tests {
             log.contains(&"leave".to_owned()),
             "request_leave must emit HuddleStateEvent::Leave: {log:?}"
         );
+    }
+
+    #[gpui::test]
+    fn desktop_overlay_pen_mode_events_drive_strokes_and_escape(cx: &mut TestAppContext) {
+        let (state, events) = make_state(cx);
+        let draw_msgs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<HuddleDrawMessage>::new()));
+        let draw_msgs_sub = draw_msgs.clone();
+        cx.update(|cx| {
+            cx.subscribe(&state, move |_, ev, _| {
+                if let HuddleStateEvent::SendDraw(msg) = ev {
+                    draw_msgs_sub.borrow_mut().push(msg.clone());
+                }
+            })
+            .detach();
+            state.update(cx, |s, cx| {
+                // Keep `share_source_id: None` so the test exercises the full pen-event state
+                // machine without calling the real macOS overlay FFI or mutating process-wide
+                // overlay pen handler globals.
+                let mut sharing = s.session().clone();
+                sharing.sharing = true;
+                sharing.share_source_id = None;
+                s.update_session(sharing, cx);
+                s.set_draw_mode(true, cx);
+                assert!(s.draw_mode());
+
+                s.handle_desktop_pen_event(OverlayPenEvent::Down { x: 0.1, y: 0.1 }, cx);
+                s.handle_desktop_pen_event(OverlayPenEvent::Drag { x: 0.25, y: 0.2 }, cx);
+                s.handle_desktop_pen_event(OverlayPenEvent::Drag { x: 0.4, y: 0.35 }, cx);
+                s.handle_desktop_pen_event(OverlayPenEvent::Up { x: 0.5, y: 0.5 }, cx);
+                s.handle_desktop_pen_event(OverlayPenEvent::Move { x: 0.6, y: 0.6 }, cx);
+                s.handle_desktop_pen_event(OverlayPenEvent::Escape, cx);
+                assert!(
+                    !s.draw_mode(),
+                    "Escape from desktop pen overlay must disable draw_mode"
+                );
+            });
+        });
+        let sent = draw_msgs.borrow();
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, HuddleDrawMessage::New { .. })),
+            "desktop pen drag must emit HuddleDrawMessage::New, got: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, HuddleDrawMessage::End { .. })),
+            "desktop pen up must emit HuddleDrawMessage::End, got: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, HuddleDrawMessage::Position { .. })),
+            "desktop pen move must emit HuddleDrawMessage::Position, got: {sent:?}"
+        );
+        assert!(events.borrow().contains(&"send_draw".to_owned()));
     }
 }
