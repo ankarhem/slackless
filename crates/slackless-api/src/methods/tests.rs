@@ -350,48 +350,20 @@ fn rooms_join_wire_parses_chime_free_willy_credentials() {
 /// never in CI:
 ///
 /// ```text
+/// SLACKLESS_TEST_DOMAIN=myworkspace \
+/// SLACKLESS_TEST_XOXC=xoxc-... \
+/// SLACKLESS_TEST_COOKIE=xoxd-... \
 /// CARGO_BUILD_JOBS=4 direnv exec . cargo test -p slackless-api activity_feed_live \
 ///     -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "probes the live workspace; run manually (see the test docs)"]
 fn activity_feed_live() {
-    use std::process::Command;
-
-    let sessions: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Application Support/slackless/sessions.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let team = sessions[0]["team_id"].as_str().unwrap().to_owned();
-    let url = sessions[0]["workspace_url"].as_str().unwrap().to_owned();
-    let secret = Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "slackless",
-            "-a",
-            &team,
-            "-w",
-        ])
-        .output()
-        .unwrap();
-    let secret: Value = serde_json::from_slice(secret.stdout.trim_ascii_end()).unwrap();
-    let host = url::Url::parse(&url)
-        .unwrap()
-        .host_str()
-        .unwrap()
-        .to_owned();
-    let domain = host.strip_suffix(".slack.com").unwrap_or(&host);
-    let api = SlackApi::for_workspace(
-        domain,
-        secret["xoxc"].as_str().unwrap(),
-        secret["d"].as_str().unwrap(),
-    )
-    .unwrap();
+    let domain = std::env::var("SLACKLESS_TEST_DOMAIN")
+        .expect("set SLACKLESS_TEST_DOMAIN (workspace subdomain without .slack.com)");
+    let xoxc = std::env::var("SLACKLESS_TEST_XOXC").expect("set SLACKLESS_TEST_XOXC");
+    let cookie = std::env::var("SLACKLESS_TEST_COOKIE").expect("set SLACKLESS_TEST_COOKIE");
+    let api = SlackApi::for_workspace(&domain, &xoxc, &cookie).unwrap();
 
     // Param bisection: which type lists Slack accepts.
     let rt = tokio::runtime::Builder::new_current_thread()
