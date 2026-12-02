@@ -22,6 +22,14 @@ impl App {
             {
                 self.open_thread(channel, thread_ts, cx);
             }
+            LinkTarget::EditHistory { channel, ts } if !ts.as_str().is_empty() => {
+                let channel = if channel.as_str().is_empty() {
+                    self.channel.clone()
+                } else {
+                    channel
+                };
+                self.open_revision_history(channel, ts, window, cx);
+            }
             LinkTarget::Url(url) => {
                 if self.handle_deep_link(url.as_ref(), window, cx) {
                     return;
@@ -65,7 +73,8 @@ impl App {
                 }
             }
             // An in-app target this workspace does not know: nothing to open.
-            LinkTarget::Channel(_) | LinkTarget::Thread { .. } => {}
+            LinkTarget::Channel(_) | LinkTarget::Thread { .. } | LinkTarget::EditHistory { .. } => {
+            }
         }
     }
 

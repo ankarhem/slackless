@@ -134,6 +134,8 @@ pub enum LinkTarget {
     Channel(ChannelId),
     /// A thread reference (the "replied to a thread" line of a broadcast).
     Thread { channel: ChannelId, thread_ts: Ts },
+    /// A message's `(edited)` marker: opens its local edit-history diff viewer.
+    EditHistory { channel: ChannelId, ts: Ts },
 }
 
 /// Routes one link activation out of a message body.

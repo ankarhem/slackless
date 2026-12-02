@@ -38,10 +38,18 @@ pub(super) fn transcript_row(
     // Every link in this row's text routes out as one event; the root resolves it.
     let links: LinkHandler = {
         let this = this.clone();
+        let row_channel = store.channel.clone();
         Rc::new(move |target, _window, cx| {
-            this.update(cx, |_, cx| {
-                cx.emit(MessageListEvent::OpenLink(target.clone()))
-            });
+            let target = match target {
+                LinkTarget::EditHistory { channel, ts } if channel.as_str().is_empty() => {
+                    LinkTarget::EditHistory {
+                        channel: row_channel.clone(),
+                        ts,
+                    }
+                }
+                other => other,
+            };
+            this.update(cx, |_, cx| cx.emit(MessageListEvent::OpenLink(target)));
         })
     };
 

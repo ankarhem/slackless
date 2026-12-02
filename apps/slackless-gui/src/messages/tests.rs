@@ -1372,24 +1372,30 @@ fn mrkdwn_lines_model_references_links_styles_and_emoji() {
         ":rocket:"
     );
 
-    // The edit marker rides the paragraph's end, muted.
+    // The edit marker rides the paragraph's end, muted, with `(edited)` as a clickable edit-history
+    // link (excluding the leading space so hover underline spans only `(edited)`).
     let edited = line_segments(&parse_mrkdwn_spans("done"), &fixtures, plain(), true);
     let [Segment::Text { pieces, .. }] = edited.as_slice() else {
         panic!("one text segment")
     };
     assert_eq!(pieces[0].text, "done (edited)");
+    let muted = RunStyle {
+        tone: Tone::Muted,
+        ..RunStyle::plain()
+    };
     assert_eq!(
         pieces[0].runs,
-        [
-            (4, RunStyle::plain()),
-            (
-                9,
-                RunStyle {
-                    tone: Tone::Muted,
-                    ..RunStyle::plain()
-                }
-            )
-        ]
+        [(4, RunStyle::plain()), (1, muted), (8, muted)]
+    );
+    assert_eq!(
+        pieces[0].links,
+        [(
+            5..13,
+            LinkTarget::EditHistory {
+                channel: ChannelId::from(""),
+                ts: Ts::from(""),
+            }
+        )]
     );
 }
 

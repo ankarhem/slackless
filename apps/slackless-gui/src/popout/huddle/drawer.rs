@@ -267,6 +267,9 @@ impl PopoutWindow {
             LinkTarget::Thread { channel, thread_ts } => {
                 jump_for_links(channel.clone(), Some(thread_ts.clone()), true, cx)
             }
+            LinkTarget::EditHistory { channel, ts } => {
+                jump_for_links(channel.clone(), Some(ts.clone()), false, cx)
+            }
             LinkTarget::Profile(_) => {}
         });
 

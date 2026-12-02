@@ -34,6 +34,7 @@ pub(super) struct SelectableParagraph {
     pub(super) document_order: u64,
     pub(super) selection: Hsla,
     pub(super) link: Hsla,
+    pub(super) muted: Hsla,
     /// Inline code spans and their fill color, rendered as a single rounded bordered pill
     /// matching Slack's `.c-mrkdwn__code` (kept out of `washes` so fill and border share exact
     /// geometry with no top/bottom overflow or side gap).
@@ -114,6 +115,7 @@ impl SelectableParagraph {
             document_order,
             selection: theme.selection,
             link: theme.link,
+            muted: theme.muted,
         }
     }
 
@@ -274,9 +276,15 @@ impl SelectableParagraph {
         }
     }
 
-    /// Slack's hover affordance on URL links: the hovered link underlines (mentions keep
-    /// their highlight). Painted over the text, so it needs no re-layout.
-    fn paint_hover_underline(&self, layout: &TextLayout, range: Range<usize>, window: &mut Window) {
+    /// Slack's hover affordance on URL links and `(edited)` markers: the hovered range underlines
+    /// in `color` (mentions keep their highlight). Painted over the text, so it needs no re-layout.
+    fn paint_hover_underline(
+        &self,
+        layout: &TextLayout,
+        range: Range<usize>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
         let (Some(start), Some(end)) = (
             layout.position_for_index(range.start),
             layout.position_for_index(range.end),
@@ -291,7 +299,7 @@ impl SelectableParagraph {
             );
             window.paint_quad(PaintQuad {
                 bounds: underline,
-                background: self.link.into(),
+                background: color.into(),
                 corner_radii: Corners::default(),
                 border_widths: Edges::default(),
                 border_color: transparent_black(),
@@ -317,10 +325,16 @@ impl SelectableParagraph {
         if hovered_now.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
-        if let Some(ix) = hovered_now
-            && let Some((range, LinkTarget::Url(_))) = self.links.get(ix)
-        {
-            self.paint_hover_underline(layout, range.clone(), window);
+        if let Some(ix) = hovered_now {
+            match self.links.get(ix) {
+                Some((range, LinkTarget::Url(_))) => {
+                    self.paint_hover_underline(layout, range.clone(), self.link, window);
+                }
+                Some((range, LinkTarget::EditHistory { .. })) => {
+                    self.paint_hover_underline(layout, range.clone(), self.muted, window);
+                }
+                _ => {}
+            }
         }
         let (mouse_down, hovered_link, hover_key) = window.with_element_state::<ParagraphState, _>(
             global_id.expect("SelectableParagraph must have a stable element id"),

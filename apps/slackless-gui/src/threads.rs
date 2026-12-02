@@ -1166,10 +1166,20 @@ impl ThreadPanel {
         // The panel's text links route out as one event; the root resolves them.
         let links: LinkHandler = {
             let panel = this.clone();
+            let thread_channel = self.thread.as_ref().map(|(ch, _)| ch.clone());
             Rc::new(move |target, _window, cx| {
-                panel.update(cx, |_, cx| {
-                    cx.emit(ThreadPanelEvent::OpenLink(target.clone()))
-                });
+                let target = match target {
+                    LinkTarget::EditHistory { channel, ts } if channel.as_str().is_empty() => {
+                        LinkTarget::EditHistory {
+                            channel: thread_channel
+                                .clone()
+                                .unwrap_or_else(|| ChannelId::from("")),
+                            ts,
+                        }
+                    }
+                    other => other,
+                };
+                panel.update(cx, |_, cx| cx.emit(ThreadPanelEvent::OpenLink(target)));
             })
         };
         let saved = self.saved.contains(&ts);

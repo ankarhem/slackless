@@ -9,11 +9,14 @@ use std::sync::Arc;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Div, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
-use slackless_core::types::{Block, Message};
+use slackless_core::types::{Block, ChannelId, Message, Ts};
 
 use super::super::code_block::code_block;
+use super::super::{LinkHandler, LinkTarget, route_link};
 use super::body::{
     BodyCache, BodyModel, BodyPart, Container, MrkdwnBlock, containers, memoized_mrkdwn,
 };
@@ -142,14 +145,79 @@ pub(in crate::messages) fn render_mrkdwn(blocks: &[MrkdwnBlock], theme: &RunThem
                 )
             }
             MrkdwnBlock::Line(_) => column,
-            MrkdwnBlock::Edited => {
-                column.child(div().text_xs().text_color(theme.muted).child("(edited)"))
-            }
+            MrkdwnBlock::Edited => column.child(edited_badge(
+                format!("{}-edited", theme.key),
+                theme.muted,
+                theme.links.clone(),
+            )),
         };
     }
     column
 }
 
+/// Clickable `(edited)` badge for non-inline endings (code blocks, blockquotes, jumbomoji):
+/// underlines on hover and opens the message's edit-history diff viewer on click.
+fn edited_badge(
+    id: impl Into<SharedString>,
+    muted: Hsla,
+    links: Option<LinkHandler>,
+) -> AnyElement {
+    let badge = div()
+        .id(id.into())
+        .self_start()
+        .text_xs()
+        .text_color(muted)
+        .child("(edited)");
+    if let Some(links) = links {
+        badge
+            .cursor_pointer()
+            .hover(|el| el.underline())
+            .on_click(move |_, window, cx| {
+                route_link(
+                    Some(&links),
+                    LinkTarget::EditHistory {
+                        channel: ChannelId::from(""),
+                        ts: Ts::from(""),
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .into_any_element()
+    } else {
+        badge.into_any_element()
+    }
+}
+
+/// Wrap `links` so placeholder `LinkTarget::EditHistory` activations from cached `BodyModel`
+/// paragraphs or standalone `(edited)` badges are stamped with this message's `(channel, ts)`.
+fn message_links(kcx: &KitCx, message: &Message) -> Option<LinkHandler> {
+    let inner = kcx.links.as_ref()?.clone();
+    let ch = message
+        .channel
+        .clone()
+        .unwrap_or_else(|| ChannelId::from(""));
+    let ts = message.ts.clone();
+    Some(Rc::new(
+        move |target: LinkTarget, window: &mut Window, cx: &mut App| {
+            let target = match target {
+                LinkTarget::EditHistory {
+                    channel,
+                    ts: target_ts,
+                } if target_ts.as_str().is_empty() => LinkTarget::EditHistory {
+                    channel: if channel.as_str().is_empty() {
+                        ch.clone()
+                    } else {
+                        channel
+                    },
+                    ts: ts.clone(),
+                },
+                other => other,
+            };
+            inner(target, window, cx);
+        },
+    ))
+}
 /// The body of `message` in the transcript: its [`BodyModel`] from the list's `cache`, so a
 /// frame renders without parsing the message again.
 pub(in crate::messages) fn message_body_cached(
@@ -197,6 +265,7 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
         return column.child(card);
     }
     let attachments = blockkit::attachments(message, kcx, cx);
+    let body_links = message_links(kcx, message);
     // Jumbomoji: when enabled (and not in plain-text emoji mode) and the message is 1..=5 emoji only, render them large (32px).
     let display = display_prefs(cx);
     if display.jumbomoji
@@ -209,7 +278,11 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
         column = column.child(h_flex().items_center().gap_1p5().children(jumbos));
         if model.edited {
             let muted = cx.theme().muted_foreground;
-            column = column.child(div().text_xs().text_color(muted).child("(edited)"));
+            column = column.child(edited_badge(
+                format!("msg-{}-edited-jumbo", message.ts),
+                muted,
+                body_links,
+            ));
         }
         return column;
     }
@@ -224,7 +297,7 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
                 let (key, order) = kcx.text_theme();
                 render_containers(
                     containers,
-                    &RunTheme::body(cx, key.into(), order, kcx.links.clone()),
+                    &RunTheme::body(cx, key.into(), order, body_links.clone()),
                 )
             }
             BodyPart::Kit => match block {
@@ -239,12 +312,16 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
     }
     if rendered == 0 && !message.text.is_empty() {
         let (key, order) = kcx.text_theme();
-        let theme = RunTheme::body(cx, key.into(), order, kcx.links.clone());
+        let theme = RunTheme::body(cx, key.into(), order, body_links.clone());
         column = column.child(render_mrkdwn(&model.fallback(kcx.fixtures, opts), &theme));
     }
     if model.edited && !model.edited_inline {
         let muted = cx.theme().muted_foreground;
-        column = column.child(div().text_xs().text_color(muted).child("(edited)"));
+        column = column.child(edited_badge(
+            format!("msg-{}-edited", message.ts),
+            muted,
+            body_links,
+        ));
     }
     column.children(attachments)
 }

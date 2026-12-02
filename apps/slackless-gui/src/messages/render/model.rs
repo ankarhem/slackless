@@ -128,16 +128,23 @@ impl ParagraphBuilder {
         self.links.push((start..self.text.len(), target));
     }
 
-    /// Slack's edit marker: a muted run at the paragraph's end that flows and wraps with the
-    /// text. (A per-run font size is not expressible: one `StyledText` carries a single text
-    /// size from its element, so the marker is muted at body size.)
+    /// Slack's edit marker: a muted, clickable `(edited)` run at the paragraph's end that flows
+    /// and wraps with the text, underlines on hover, and opens the edit-history diff viewer.
+    /// (A per-run font size is not expressible: one `StyledText` carries a single text size from
+    /// its element, so the marker is muted at body size.)
     pub(super) fn push_edited(&mut self) {
-        self.push_text(
-            " (edited)",
-            RunStyle {
-                tone: Tone::Muted,
-                ..RunStyle::plain()
+        let style = RunStyle {
+            tone: Tone::Muted,
+            ..RunStyle::plain()
+        };
+        self.push_text(" ", style);
+        self.push_link(
+            "(edited)",
+            LinkTarget::EditHistory {
+                channel: slackless_core::types::ChannelId::from(""),
+                ts: slackless_core::types::Ts::from(""),
             },
+            style,
         );
     }
 
