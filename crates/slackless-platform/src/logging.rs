@@ -3,8 +3,9 @@
 //! Writes structured UTC-timestamped lines to:
 //! - `$SLACKLESS_LOG_FILE` when explicitly set
 //! - macOS: `~/Library/Logs/Slackless/slackless.log`
-//! - Linux / other: `$XDG_STATE_HOME/slackless/slackless.log` or
+//! - Linux: `$XDG_STATE_HOME/slackless/slackless.log` or
 //!   `~/.local/state/slackless/slackless.log`
+//! - Windows: `%LOCALAPPDATA%\slackless\logs\slackless.log`
 //!
 //! Captures all `tracing` events (with structured `key=value` fields) from Slackless crates and
 //! bridges `log` warnings/errors from external crates (`webrtc`, `gpui`, `cpal`, etc.) into the
@@ -34,33 +35,8 @@ pub fn default_log_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("Slackless")
-                .join("slackless.log");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed)
-                    .join("slackless")
-                    .join("slackless.log");
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("slackless")
-                .join("slackless.log");
-        }
+    if let Some(dir) = crate::paths::logs_dir() {
+        return dir.join("slackless.log");
     }
     std::env::temp_dir().join("slackless.log")
 }

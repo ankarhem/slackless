@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::{
     AboutPanel, AttentionRequester, BadgeSetter, BrowserApp, CalendarProvider, FullScreenItem,
-    IconSetter, LaunchAtLogin, Misspelling, Notifier, ShellOpener, SoundPlayer, SpellChecker,
-    StatusBarAction, StatusBarItem, StatusBarState,
+    IconSetter, LaunchAtLogin, Misspelling, Notifier, ShellOpener, SoundPlayer, SpeechAnnouncer,
+    SpellChecker, StatusBarAction, StatusBarItem, StatusBarState,
 };
 
 /// No-op backend for platforms without a port yet (and for headless tests).
@@ -111,6 +111,10 @@ impl ShellOpener for FallbackPlatform {
         }
     }
 
+    fn supports_reveal_in_file_manager(&self) -> bool {
+        cfg!(all(unix, not(target_os = "macos")))
+    }
+
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -136,6 +140,10 @@ impl CalendarProvider for FallbackPlatform {
     fn is_calendar_busy(&self) -> Option<bool> {
         None
     }
+}
+
+impl SpeechAnnouncer for FallbackPlatform {
+    fn announce(&self, _text: &str) {}
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -197,6 +205,7 @@ mod tests {
         p.set_launch_at_login(false);
         assert!(!p.is_calendar_supported());
         assert_eq!(p.is_calendar_busy(), None);
+        p.announce("Hello from Slackless");
 
         install_mouse_nav_monitor(|_| {});
         install_screen_lock_monitor(|| {});

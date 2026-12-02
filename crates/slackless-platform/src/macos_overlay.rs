@@ -4,7 +4,6 @@
 //! (`NSWindowSharingNone` so screen-share capture never echoes the overlay). On non-macOS targets
 //! all functions are safe compiling no-ops.
 
-use std::ffi::c_void;
 use std::sync::Arc;
 
 /// Cubic Bezier stroke segment rendered on the click-through desktop drawing overlay
@@ -241,7 +240,6 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::{OverlayCursorState, OverlayDrawStroke, OverlayPenHandler, parse_share_source_id};
-    use std::ffi::c_void;
 
     pub(super) fn update(
         source_id: &str,
@@ -263,8 +261,6 @@ mod imp {
     }
 
     pub(super) fn hide() {}
-
-    pub(super) unsafe fn configure_floating_panel(_ns_view_ptr: *mut c_void) {}
 }
 
 /// Controller for the click-through transparent desktop drawing overlay positioned over a shared
@@ -302,18 +298,26 @@ impl DesktopDrawOverlay {
     }
 }
 
-/// Promote a desktop window (via its AppKit `NSView *` raw pointer on macOS) into an
-/// always-on-top, movable, `NSWindowSharingNone` floating control panel that stays visible across
-/// Cmd+Tab and sits above the transparent desktop drawing overlay.
+/// Promote a desktop window into an always-on-top, movable, screen-share-excluded floating
+/// control panel (on macOS, via AppKit `NSWindowSharingNone` floating level) so it stays visible
+/// across app switches and sits above the transparent desktop drawing overlay.
 ///
-/// No-op on non-macOS platforms.
-///
-/// # Safety
-/// On macOS, `ns_view_ptr` must be either null or a valid `NSView *` pointer (from
-/// `raw_window_handle::AppKitWindowHandle`).
-pub unsafe fn configure_floating_panel(ns_view_ptr: *mut c_void) {
-    // SAFETY: Caller satisfies the `NSView *` pointer contract.
-    unsafe { imp::configure_floating_panel(ns_view_ptr) };
+/// No-op on platforms without a native floating panel implementation.
+pub fn configure_floating_panel(window: &impl raw_window_handle::HasWindowHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(wh) = window.window_handle()
+            && let raw_window_handle::RawWindowHandle::AppKit(appkit) = wh.as_raw()
+        {
+            // SAFETY: `HasWindowHandle::window_handle` guarantees the returned `AppKitWindowHandle`
+            // holds a valid live `NSView *` for the duration of this call.
+            unsafe { imp::configure_floating_panel(appkit.ns_view.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+    }
 }
 
 #[cfg(test)]
@@ -341,8 +345,16 @@ mod tests {
         DesktopDrawOverlay::update("window:notanumber", &[], &[]);
         DesktopDrawOverlay::set_pen_mode(false, None, 180, None);
         DesktopDrawOverlay::hide();
-        // SAFETY: Passing null is explicitly documented as a safe no-op.
-        unsafe { configure_floating_panel(std::ptr::null_mut()) };
+        struct NoWindowHandle;
+        impl raw_window_handle::HasWindowHandle for NoWindowHandle {
+            fn window_handle(
+                &self,
+            ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+            {
+                Err(raw_window_handle::HandleError::Unavailable)
+            }
+        }
+        configure_floating_panel(&NoWindowHandle);
     }
 
     #[test]

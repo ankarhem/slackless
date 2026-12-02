@@ -539,8 +539,7 @@ fn wire_feature_view_subscriptions(
                     let dir = if !configured.is_empty() {
                         std::path::PathBuf::from(configured)
                     } else {
-                        std::env::var_os("HOME")
-                            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                        slackless_platform::paths::downloads_dir()
                             .unwrap_or_else(std::env::temp_dir)
                     };
                     let path = dir.join("slackless-net-log.json");

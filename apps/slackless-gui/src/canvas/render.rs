@@ -29,9 +29,7 @@ use crate::canvas::blocks::{
 };
 use crate::canvas::comments::{render_comments_drawer, sample_comment_threads};
 use crate::canvas::editor::{CanvasEditorCtx, render_canvas_editor};
-#[cfg(target_os = "macos")]
-use crate::canvas::export::download_canvas_pdf;
-use crate::canvas::export::{canvas_print_allowed, trigger_canvas_print};
+use crate::canvas::export::{canvas_print_allowed, download_canvas_pdf, trigger_canvas_print};
 use crate::canvas::format::{canvas_file_markdown, is_image_filename};
 use crate::canvas::keyboard::{
     CanvasActivation, CanvasFocusRegion, activate_focused_block, cycle_region, step_block,
@@ -732,8 +730,7 @@ fn render_overflow_menu_btn(doc_ctx: &CanvasDocCtx<'_>) -> impl IntoElement {
             } else {
                 " (disabled by workspace admin)"
             };
-            #[cfg(target_os = "macos")]
-            {
+            if slackless_platform::pdf::is_supported() {
                 let d_pdf = doc_print.clone();
                 menu = menu.item(
                     PopupMenuItem::new(format!("Download PDF{policy}"))

@@ -365,7 +365,7 @@ impl PopoutWindow {
         state: &crate::huddle_state::HuddleState,
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
-        use gpui_kit::gpui::{Corners, ObjectFit};
+        use gpui_kit::gpui::ObjectFit;
         use slackless_core::huddle::HuddleDrawMessage;
 
         let filter_id = item_id.clone();
@@ -396,10 +396,7 @@ impl PopoutWindow {
             .collect();
         let bounds_cell = Arc::clone(&self.huddle_stage_bounds);
         let (fw, fh) = frame.dimensions();
-        #[cfg(target_os = "macos")]
-        let is_surface = matches!(frame, crate::huddle_state::DisplayVideoFrame::Surface(_));
-        #[cfg(not(target_os = "macos"))]
-        let is_surface = false;
+        let is_surface = frame.is_gpu_surface();
         // Render the video frame directly inside a full-size `canvas` with `ObjectFit::Contain`
         // instead of GPUI's `img` element: `Img::request_layout` injects `style.aspect_ratio`,
         // which causes Taffy to expand height from `width: 100%` and clip the bottom of tall
@@ -441,32 +438,7 @@ impl PopoutWindow {
                 image_bounds
             },
             move |bounds, image_bounds, window, _| {
-                match &frame {
-                    #[cfg(target_os = "macos")]
-                    crate::huddle_state::DisplayVideoFrame::Surface(surface) => {
-                        let ptr = surface.retain_cv_pixel_buffer_ptr()
-                            as *mut objc2_core_video::CVPixelBuffer;
-                        if let Some(nn) = std::ptr::NonNull::new(ptr) {
-                            // SAFETY: `retain_cv_pixel_buffer_ptr` returned a +1 retained
-                            // `420f` IOSurface-backed `CVPixelBuffer`; `CFRetained::from_raw`
-                            // takes ownership and releases on Drop.
-                            let cv_buf = unsafe { objc2_core_foundation::CFRetained::from_raw(nn) };
-                            window.paint_surface(image_bounds, cv_buf);
-                        }
-                    }
-                    crate::huddle_state::DisplayVideoFrame::Image(img_frame) => {
-                        if img_frame.frame_count() > 0 {
-                            let _ = window.paint_image(
-                                bounds,
-                                image_bounds,
-                                Corners::all(px(15.)),
-                                Arc::clone(img_frame),
-                                0,
-                                false,
-                            );
-                        }
-                    }
-                }
+                frame.paint(bounds, image_bounds, px(15.), window);
                 let left: f32 = image_bounds.origin.x.into();
                 let top: f32 = image_bounds.origin.y.into();
                 let width: f32 = image_bounds.size.width.into();

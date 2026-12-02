@@ -1,15 +1,11 @@
 //! Canvas Print and PDF export helpers and print-availability policy guard (`F-COLLAB-182`,
 //! `F-COLLAB-184`).
 
-#[cfg(target_os = "macos")]
-mod webkit;
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-#[cfg(target_os = "macos")]
 use gpui_kit::gpui::{App, Window};
 use slackless_core::api::CanvasMeta;
 
@@ -387,11 +383,10 @@ fn print_page_html(doc: &CanvasDoc) -> String {
     )
 }
 
-/// The PDF's file name: the title as shown (emoji resolved), without the `/` and `:` a macOS file
-/// name cannot show or a leading dot that would hide the file.
-#[cfg(target_os = "macos")]
+/// The PDF's file name: the title as shown (emoji resolved), without path separators or a leading
+/// dot that would hide the file.
 fn canvas_pdf_name(title: &str) -> String {
-    let title = resolve_canvas_emoji(title).replace(['/', ':'], "-");
+    let title = resolve_canvas_emoji(title).replace(['/', '\\', ':'], "-");
     let title = title.trim().trim_start_matches('.').trim_start();
     // A file name holds 255 bytes; this leaves room for " (12).pdf".
     let title = title[..title.floor_char_boundary(200)].trim_end();
@@ -399,15 +394,14 @@ fn canvas_pdf_name(title: &str) -> String {
     format!("{title}.pdf")
 }
 
-/// Save `doc` as a PDF in the download folder (`F-COLLAB-182`): WebKit draws the export page off
-/// screen, and the file is named, numbered and announced like a download.
-#[cfg(target_os = "macos")]
+/// Save `doc` as a PDF in the download folder (`F-COLLAB-182`): renders the export page via
+/// [`slackless_platform::pdf`], and the file is named, numbered and announced like a download.
 pub(super) fn download_canvas_pdf(doc: &CanvasDoc, window: &mut Window, cx: &mut App) {
     let html = canvas_to_printable_html(doc);
     let name = canvas_pdf_name(&doc.title);
     window
         .spawn(cx, async move |cx| {
-            let pdf = webkit::render_pdf(&html).await;
+            let pdf = slackless_platform::pdf::render_html_to_pdf(&html).await;
             cx.update(|window, cx| match pdf {
                 Ok(pdf) => crate::media::save_download(name, pdf, window, cx),
                 Err(err) => crate::actions::notify("Download failed", err, window, cx),
@@ -480,11 +474,11 @@ mod tests {
         assert!(print_page_html(&doc).contains("window.print()"));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn canvas_pdfs_are_named_after_their_title() {
         for (title, name) in [
             ("Q4 Launch / Plan: Draft", "Q4 Launch - Plan- Draft.pdf"),
+            (r"Q4 \ Plan", "Q4 - Plan.pdf"),
             ("Möte om Q4 :rocket:", "Möte om Q4 🚀.pdf"),
             ("  .hidden notes ", "hidden notes.pdf"),
             ("", "Canvas.pdf"),

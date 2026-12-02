@@ -24,6 +24,8 @@ pub mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 mod macos_overlay;
+pub mod paths;
+pub mod pdf;
 
 pub use deep_link::{DeepLink, SlackLink, SlackLinkKind, WebClientLink, parse_deep_link};
 pub use logging::{default_log_path, init_file_logging};
@@ -360,6 +362,11 @@ pub trait ShellOpener {
     /// Open `path` with the OS default application (non-blocking).
     fn open_file(&self, path: &std::path::Path) -> std::result::Result<(), String>;
 
+    /// Whether [`Self::reveal_in_file_manager`] is supported on the current platform.
+    fn supports_reveal_in_file_manager(&self) -> bool {
+        false
+    }
+
     /// Reveal `path` in the OS file manager (Finder on macOS, parent dir via `xdg-open` on Unix).
     fn reveal_in_file_manager(&self, path: &std::path::Path) -> std::result::Result<(), String>;
 
@@ -389,6 +396,18 @@ pub trait CalendarProvider {
     fn is_calendar_busy(&self) -> Option<bool>;
 }
 
+/// Speak short accessibility / incoming-message announcements aloud using OS text-to-speech.
+///
+/// macOS: detached `/usr/bin/say`.
+pub trait SpeechAnnouncer {
+    /// Whether this platform supports native spoken announcements.
+    fn supports_announcements(&self) -> bool {
+        false
+    }
+
+    fn announce(&self, text: &str);
+}
+
 /// Cohesive desktop OS integration supertrait combining every platform capability.
 ///
 /// Front-ends can accept `impl DesktopPlatform` or `dyn DesktopPlatform` instead of listing
@@ -406,6 +425,7 @@ pub trait DesktopPlatform:
     + ShellOpener
     + LaunchAtLogin
     + CalendarProvider
+    + SpeechAnnouncer
     + Send
     + Sync
     + 'static
@@ -425,6 +445,7 @@ impl<T> DesktopPlatform for T where
         + ShellOpener
         + LaunchAtLogin
         + CalendarProvider
+        + SpeechAnnouncer
         + Send
         + Sync
         + 'static

@@ -603,8 +603,7 @@ pub(super) fn export_file(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let dir = std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+    let dir = slackless_platform::paths::downloads_dir()
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));

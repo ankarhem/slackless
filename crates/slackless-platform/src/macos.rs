@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError};
@@ -28,7 +28,7 @@ use objc2_foundation::{
 use crate::{
     AboutPanel, AttentionRequester, BadgeSetter, BrowserApp, CalendarProvider, FullScreenItem,
     IconSetter, LaunchAtLogin, Misspelling, MouseNavDirection, Notifier, ShellOpener, SoundPlayer,
-    SpellChecker, StatusBarAction, StatusBarItem, StatusBarState,
+    SpeechAnnouncer, SpellChecker, StatusBarAction, StatusBarItem, StatusBarState,
 };
 
 /// macOS integration. Cheap to construct; AppKit is only touched when a capability needs it,
@@ -640,6 +640,10 @@ impl ShellOpener for MacPlatform {
         spawn_detached(cmd)
     }
 
+    fn supports_reveal_in_file_manager(&self) -> bool {
+        true
+    }
+
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
         let mut cmd = Command::new("open");
         cmd.arg("-R").arg("--").arg(path);
@@ -655,10 +659,10 @@ impl ShellOpener for MacPlatform {
 
 impl LaunchAtLogin for MacPlatform {
     fn set_launch_at_login(&self, enabled: bool) {
-        let Some(home) = std::env::var_os("HOME") else {
+        let Some(home) = crate::paths::home_dir() else {
             return;
         };
-        let dir = PathBuf::from(home).join("Library/LaunchAgents");
+        let dir = home.join("Library/LaunchAgents");
         let plist = dir.join("dev.slackless.gui.plist");
         if !enabled {
             let _ = std::fs::remove_file(plist);
@@ -670,6 +674,26 @@ impl LaunchAtLogin for MacPlatform {
         let xml = launch_agent_plist_xml("dev.slackless.gui", &exe.to_string_lossy());
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(plist, xml);
+    }
+}
+
+fn truncate_announcement(text: &str, max_chars: usize) -> String {
+    text.trim().chars().take(max_chars).collect()
+}
+
+impl SpeechAnnouncer for MacPlatform {
+    fn supports_announcements(&self) -> bool {
+        true
+    }
+
+    fn announce(&self, text: &str) {
+        let spoken = truncate_announcement(text, 160);
+        if spoken.is_empty() {
+            return;
+        }
+        let mut cmd = Command::new("/usr/bin/say");
+        cmd.args(["-r", "210", "--", &spoken]);
+        let _ = spawn_detached(cmd);
     }
 }
 
@@ -799,5 +823,9 @@ mod tests {
 
         assert_eq!(macos_browser_app_name(BrowserApp::Safari), "Safari");
         assert_eq!(macos_browser_app_name(BrowserApp::Firefox), "Firefox");
+
+        assert_eq!(truncate_announcement("  hello  ", 160), "hello");
+        assert_eq!(truncate_announcement("abcdef", 3), "abc");
+        assert_eq!(truncate_announcement("🎉🚀✨", 2), "🎉🚀");
     }
 }

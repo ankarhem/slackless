@@ -3797,6 +3797,7 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
 
     struct RecordingPlatform {
         attention: Arc<Mutex<Vec<bool>>>,
+        announcements: Arc<Mutex<Vec<String>>>,
     }
 
     impl slackless_platform::Notifier for RecordingPlatform {
@@ -3869,6 +3870,11 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
             None
         }
     }
+    impl slackless_platform::SpeechAnnouncer for RecordingPlatform {
+        fn announce(&self, text: &str) {
+            self.announcements.lock().unwrap().push(text.to_owned());
+        }
+    }
 
     let mut fx = fixtures::load();
     let dm = fx.dms[0].id.clone();
@@ -3886,11 +3892,13 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
         .insert(eng.clone(), NotifyLevel::Everything);
 
     let attention = Arc::new(Mutex::new(Vec::new()));
+    let announcements = Arc::new(Mutex::new(Vec::new()));
     let (root, app, cx) = mount_test_app(fx, cx);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.os = Rc::new(RecordingPlatform {
                 attention: attention.clone(),
+                announcements: announcements.clone(),
             });
             app.window_active = false;
             // Park on #design so #engineering, #general, and DMs are off-screen.
@@ -3902,6 +3910,7 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
                 s.bounce_dock = true;
                 s.bounce_dock_once = false;
                 s.notify_huddle_invites = true;
+                s.announce_incoming = false;
                 s.follow_all_threads_channels = vec![general.as_str().to_owned()];
                 prefs.load_settings(s, window, cx);
             });
@@ -3913,9 +3922,36 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
                 ..Default::default()
             };
 
-            // 1. Default (continuous / indefinite): DM bounces with critical = true.
+            // 1. Default (continuous / indefinite): DM bounces with critical = true; no spoken
+            //    announcement while `announce_incoming` is false.
             app.message_posted(&dm, &mk_msg("1760000100.000001", "hey there"), window, cx);
             assert_eq!(*attention.lock().unwrap(), vec![true]);
+            assert!(announcements.lock().unwrap().is_empty());
+
+            // Enabling `announce_incoming` routes spoken notifications through `self.os`.
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.announce_incoming = true;
+                prefs.load_settings(s, window, cx);
+            });
+            app.message_posted(
+                &dm,
+                &mk_msg("1760000100.000009", "spoken alert"),
+                window,
+                cx,
+            );
+            assert_eq!(announcements.lock().unwrap().len(), 1);
+            assert!(
+                announcements.lock().unwrap()[0].contains("spoken alert"),
+                "announcement must include message body: {:?}",
+                announcements.lock().unwrap()
+            );
+            attention.lock().unwrap().pop();
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.announce_incoming = false;
+                prefs.load_settings(s, window, cx);
+            });
 
             // 2. Duplicate message tag within 60s does not double-bounce.
             app.message_posted(&dm, &mk_msg("1760000100.000001", "hey there"), window, cx);

@@ -119,7 +119,7 @@ pub fn effective_download_dir(cx: &App) -> Option<PathBuf> {
     {
         return Some(dir);
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
+    slackless_platform::paths::downloads_dir()
 }
 
 /// All downloads recorded in this session, newest first.
@@ -418,10 +418,7 @@ fn set_quarantine(path: &Path) -> std::io::Result<()> {
 fn reserve_download(dir: Option<PathBuf>, name: &str) -> Result<PathBuf, String> {
     let dir = match dir {
         Some(dir) => dir,
-        None => {
-            let home = std::env::var_os("HOME").ok_or("no home folder")?;
-            PathBuf::from(home).join("Downloads")
-        }
+        None => slackless_platform::paths::downloads_dir().ok_or("no downloads folder")?,
     };
     let _ = std::fs::create_dir_all(&dir);
     // A name from Slack never reaches outside the folder.

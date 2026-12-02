@@ -433,18 +433,7 @@ impl App {
             cx,
         );
         if shown && self.preferences.read(cx).settings().announce_incoming {
-            #[cfg(all(target_os = "macos", not(test)))]
-            {
-                let announcement: String = format!("{title}. {body}").chars().take(160).collect();
-                if let Ok(mut child) = std::process::Command::new("say")
-                    .args(["-r", "210", "--", &announcement])
-                    .spawn()
-                {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-            }
+            self.os.announce(&format!("{title}. {body}"));
         }
     }
 

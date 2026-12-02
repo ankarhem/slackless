@@ -159,6 +159,55 @@ impl DisplayVideoFrame {
             Self::Surface(_) => None,
         }
     }
+
+    /// Whether this frame is backed by a native zero-copy GPU surface (macOS `CVPixelBuffer`).
+    pub fn is_gpu_surface(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::Surface(_))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Paint this frame into `window`, using zero-copy GPU surface compositing when available and
+    /// falling back to GPUI's portable `RenderImage` path otherwise.
+    pub fn paint(
+        &self,
+        bounds: gpui_kit::gpui::Bounds<gpui_kit::gpui::Pixels>,
+        image_bounds: gpui_kit::gpui::Bounds<gpui_kit::gpui::Pixels>,
+        corner_radius: gpui_kit::gpui::Pixels,
+        window: &mut gpui_kit::gpui::Window,
+    ) {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Surface(surface) => {
+                let ptr =
+                    surface.retain_cv_pixel_buffer_ptr() as *mut objc2_core_video::CVPixelBuffer;
+                if let Some(nn) = std::ptr::NonNull::new(ptr) {
+                    // SAFETY: `retain_cv_pixel_buffer_ptr` returned a +1 retained `420f`
+                    // IOSurface-backed `CVPixelBuffer`; `CFRetained::from_raw` takes ownership and
+                    // releases on Drop.
+                    let cv_buf = unsafe { objc2_core_foundation::CFRetained::from_raw(nn) };
+                    window.paint_surface(image_bounds, cv_buf);
+                }
+            }
+            Self::Image(img_frame) => {
+                if img_frame.frame_count() > 0 {
+                    let _ = window.paint_image(
+                        bounds,
+                        image_bounds,
+                        gpui_kit::gpui::Corners::all(corner_radius),
+                        Arc::clone(img_frame),
+                        0,
+                        false,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// RAII guard tracking open Pop-out Huddle Windows so [`HuddleVideoStore`] skips frame
