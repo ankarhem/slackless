@@ -67,15 +67,7 @@ pub fn slack_lounge_music_filename(song_key: Option<&str>) -> &'static str {
 }
 
 fn slack_sound_cache_dir() -> PathBuf {
-    let app_dir = if cfg!(target_os = "macos") {
-        "Slackless"
-    } else {
-        "slackless"
-    };
-    if let Some(cache) = dirs::cache_dir() {
-        return cache.join(app_dir).join("sounds");
-    }
-    std::env::temp_dir().join("slackless-sounds")
+    slackless_paths::huddle_sound_cache_dir()
 }
 
 /// Ensure official Slack MP3 `filename` is cached on disk, downloading it once from Slack's

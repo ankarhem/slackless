@@ -128,27 +128,7 @@ pub struct ModelDownloadProgress {
 }
 
 pub(crate) fn data_root_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("SLACKLESS_DATA_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("slackless");
-        }
-    }
-    #[cfg(unix)]
-    if let Some(home) = dirs::home_dir() {
-        return home.join(".local").join("share").join("slackless");
-    }
-    #[cfg(not(unix))]
-    if let Some(data) = dirs::data_dir() {
-        return data.join("slackless");
-    }
-    std::env::temp_dir().join("slackless")
+    slackless_paths::huddle_data_dir()
 }
 
 /// Directory storing the opt-in Parakeet TDT 0.6B v3 INT8 ONNX files (~640 MB when downloaded).

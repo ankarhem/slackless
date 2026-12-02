@@ -909,7 +909,7 @@ pub fn resolve_target_app_bundle() -> Option<PathBuf> {
         return Some(bundle);
     }
     let sys_app = PathBuf::from("/Applications/Slackless.app");
-    let user_app = dirs::home_dir().map(|h| h.join("Applications/Slackless.app"));
+    let user_app = slackless_paths::home_dir().map(|h| h.join("Applications/Slackless.app"));
     if sys_app.is_dir() {
         return Some(sys_app);
     }
@@ -932,7 +932,7 @@ pub fn cli_candidate_dirs() -> Vec<PathBuf> {
     {
         candidates.push(PathBuf::from("/usr/local/bin"));
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = slackless_paths::home_dir() {
         candidates.push(home.join(".local/bin"));
     }
     candidates

@@ -33,6 +33,7 @@ strip = "symbols"
 
 [workspace.dependencies]
 slackless-types = { path = "crates/slackless-types" }
+slackless-paths = { path = "crates/slackless-paths" }
 slackless-api = { path = "crates/slackless-api" }
 slackless-rtm = { path = "crates/slackless-rtm" }
 slackless-store = { path = "crates/slackless-store" }

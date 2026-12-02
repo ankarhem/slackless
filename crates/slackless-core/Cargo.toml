@@ -6,12 +6,12 @@ license.workspace = true
 
 [dependencies]
 slackless-types.workspace = true
+slackless-paths.workspace = true
 slackless-api.workspace = true
 slackless-rtm.workspace = true
 slackless-store.workspace = true
 slackless-auth.workspace = true
 slackless-huddle.workspace = true
-dirs = "7"
 # Same html5ever/rcdom the GUI already links through gpui-kit: keep in lockstep or cargo adds a
 # second copy.
 html5ever = "0.27"

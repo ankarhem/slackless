@@ -203,26 +203,8 @@ pub struct FlightRecord {
 /// Default on-disk path for the most recent huddle's sanitized flight-recorder trace, stored
 /// alongside `slackless.log`.
 pub fn default_trace_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    if let Some(home) = dirs::home_dir() {
-        return home
-            .join("Library")
-            .join("Logs")
-            .join("Slackless")
-            .join("huddle-last.jsonl");
-    }
-    #[cfg(all(not(target_os = "macos"), unix))]
-    if let Some(state) =
-        dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
-    {
-        return state.join("slackless").join("huddle-last.jsonl");
-    }
-    #[cfg(windows)]
-    if let Some(local) = dirs::data_local_dir() {
-        return local
-            .join("slackless")
-            .join("logs")
-            .join("huddle-last.jsonl");
+    if let Some(dir) = slackless_paths::logs_dir() {
+        return dir.join("huddle-last.jsonl");
     }
     std::env::temp_dir().join("slackless-huddle-last.jsonl")
 }

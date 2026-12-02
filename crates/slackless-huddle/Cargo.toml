@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 slackless-types.workspace = true
+slackless-paths.workspace = true
 slackless-api.workspace = true
-dirs = "7"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

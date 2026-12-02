@@ -1,7 +1,6 @@
-//! Pure cross-platform application directory resolution (`slackless-core`).
+//! Application data, cache, and SQLite archive path resolution (`slackless-core`).
 //!
-//! Resolves standard OS data, cache, and configuration paths without depending on
-//! `slackless-platform` (or linking AppKit / GUI frameworks).
+//! Delegates base OS directory resolution to [`slackless_paths`].
 
 use std::path::PathBuf;
 
@@ -9,20 +8,14 @@ use std::path::PathBuf;
 /// `~/Library/Application Support/slackless` on macOS, `$XDG_DATA_HOME/slackless` or
 /// `~/.local/share/slackless` on Linux, `%APPDATA%\slackless` on Windows).
 pub fn app_data_dir() -> Option<PathBuf> {
-    if let Ok(override_dir) = std::env::var("SLACKLESS_DATA_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    dirs::data_dir().map(|dir| dir.join("slackless"))
+    slackless_paths::app_data_dir()
 }
 
 /// Application cache directory (`~/Library/Caches/slackless` on macOS,
 /// `$XDG_CACHE_HOME/slackless` or `~/.cache/slackless` on Linux,
 /// `%LOCALAPPDATA%\slackless` on Windows).
 pub fn app_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|dir| dir.join("slackless"))
+    slackless_paths::app_cache_dir()
 }
 
 /// Durable SQLite archive path for one workspace (`<app_data_dir>/<team_id>.sqlite`).

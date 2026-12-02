@@ -10011,7 +10011,6 @@ name = "slackless-auth"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
- "dirs 7.0.0",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -10019,6 +10018,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slackless-api",
+ "slackless-paths",
  "slackless-types",
  "tao",
  "tempfile",
@@ -10051,7 +10051,6 @@ name = "slackless-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "dirs 7.0.0",
  "futures",
  "futures-util",
  "hashlink",
@@ -10067,6 +10066,7 @@ dependencies = [
  "slackless-auth",
  "slackless-core",
  "slackless-huddle",
+ "slackless-paths",
  "slackless-rtm",
  "slackless-store",
  "slackless-types",
@@ -10114,7 +10114,6 @@ dependencies = [
  "bytes",
  "cc",
  "cpal",
- "dirs 7.0.0",
  "flate2",
  "futures-util",
  "hayro",
@@ -10138,6 +10137,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slackless-api",
+ "slackless-paths",
  "slackless-types",
  "sonora",
  "thiserror 2.0.21",
@@ -10152,12 +10152,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "slackless-paths"
+version = "0.1.0"
+dependencies = [
+ "dirs 7.0.0",
+]
+
+[[package]]
 name = "slackless-platform"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "cc",
- "dirs 7.0.0",
  "dispatch2",
  "futures",
  "libc",
@@ -10168,6 +10174,7 @@ dependencies = [
  "objc2-web-kit",
  "percent-encoding",
  "raw-window-handle",
+ "slackless-paths",
  "slackless-types",
  "thiserror 2.0.21",
  "tracing",

@@ -24,7 +24,7 @@ pub mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 mod macos_overlay;
-pub mod paths;
+pub use slackless_paths as paths;
 pub mod pdf;
 
 pub use deep_link::{DeepLink, SlackLink, SlackLinkKind, WebClientLink, parse_deep_link};

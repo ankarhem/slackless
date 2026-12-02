@@ -29,10 +29,10 @@ impl SessionStore {
     /// (`~/Library/Application Support/slackless/...` on macOS). Secrets are mirrored to the
     /// Keychain on macOS.
     pub fn new() -> Result<Self> {
-        let dir = dirs::config_dir().ok_or(AuthError::NoConfigDir)?;
+        let dir = slackless_paths::config_dir().ok_or(AuthError::NoConfigDir)?;
         let keychain = Arc::new(SecurityKeychain);
         Ok(Self {
-            path: dir.join("slackless").join("sessions.json"),
+            path: dir.join("sessions.json"),
             use_keychain: keychain.is_available(),
             keychain,
         })
