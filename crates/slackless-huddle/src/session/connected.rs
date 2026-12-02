@@ -571,6 +571,7 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
                         *active = state
                             .remote_speakers
                             .iter()
+                            .filter(|(u, _)| *u != state.self_user)
                             .max_by(|a, b| a.1.total_cmp(&b.1))
                             .map(|(u, _)| u.clone());
                     }

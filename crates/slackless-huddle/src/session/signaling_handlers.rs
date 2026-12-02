@@ -152,7 +152,18 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
                 tracing::info!("received PeerMessage kick_notification for self; leaving huddle");
                 return Some(LoopExit::LeftCleanly);
             }
+            let local_stt_active = state
+                .shared
+                .transcribe_tap
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
             for ev in parse_incoming_data_message(&msg, &state.creds.attendee_id) {
+                if local_stt_active && matches!(ev, HuddleDataEvent::Caption { .. }) {
+                    // Local STT (Parakeet / Whisper) owns live captions when active; suppress
+                    // Chime's server-side captions so they never double-emit alongside local STT.
+                    continue;
+                }
                 match &ev {
                     HuddleDataEvent::Topic { topic, .. } => {
                         snap.topic = (!topic.is_empty()).then(|| topic.clone());
@@ -217,6 +228,16 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
         state
             .remote_speakers
             .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Update `active_remote_speaker` immediately (without waiting for the 120 ms UI level
+        // tick) and exclude `self_user`: Chime's remote audio mix only carries remote peers, so
+        // allowing our own volume entry here would misattribute a peer's speech to us.
+        if let Ok(mut active) = state.shared.active_remote_speaker.lock() {
+            *active = state
+                .remote_speakers
+                .iter()
+                .find(|(u, _)| *u != state.self_user)
+                .map(|(u, _)| u.clone());
+        }
     }
     None
 }

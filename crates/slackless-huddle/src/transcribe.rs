@@ -10,7 +10,7 @@
 //!   fallback) running OpenAI Whisper Large v3 Turbo `q5_0` (~574 MB opt-in download; EN + SV
 //!   code-switching with `-l auto`; server stays hot during active huddles and exits on hangup).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -882,6 +882,260 @@ fn is_stt_artifact(text: &str) -> bool {
         || lower == "you"
         || lower == "thank you."
         || lower == "tack."
+        || lower == BILINGUAL_WHISPER_PROMPT.to_ascii_lowercase()
+}
+
+/// Normalize one word token for repetition / echo comparison (lowercase alphanumerics only).
+fn normalize_word(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// True if `word` ends with sentence or clause punctuation (`.`, `,`, `!`, `?`, `;`, `:`).
+fn ends_with_pause_punct(word: &str) -> bool {
+    word.chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+}
+
+/// Collapse ASR decoding stutters and hallucinated phrase loops inside a single utterance:
+///
+/// - Consecutive repeated n-grams of 2..=8 words (e.g. `"I think we should I think we should"`
+///   -> `"I think we should"`).
+/// - 3+ consecutive identical words (e.g. `"yes yes yes"` -> `"yes"`).
+/// - Adjacent bare duplicate words with no clause punctuation between them (e.g. `"the the"`,
+///   `"working working"`, `"jag jag tror"` -> `"the"`, `"working"`, `"jag tror"`), while keeping
+///   punctuation-separated short double replies like `"ja, ja"`.
+fn clean_stt_repetitions(text: &str) -> String {
+    let raw_words: Vec<&str> = text.split_whitespace().collect();
+    if raw_words.len() < 2 {
+        return text.trim().to_owned();
+    }
+
+    // 1. Collapse repeated consecutive n-grams (longest match first, 2..=8 words).
+    let mut words: Vec<&str> = raw_words;
+    let mut changed = true;
+    while changed && words.len() >= 4 {
+        changed = false;
+        let norms: Vec<String> = words.iter().map(|w| normalize_word(w)).collect();
+        let max_n = (words.len() / 2).min(8);
+        'outer: for n in (2..=max_n).rev() {
+            let mut i = 0;
+            while i + 2 * n <= words.len() {
+                if !norms[i].is_empty() && norms[i..i + n] == norms[i + n..i + 2 * n] {
+                    // Keep the second copy if it carries trailing punctuation the first lacked.
+                    let keep_second = !ends_with_pause_punct(words[i + n - 1])
+                        && ends_with_pause_punct(words[i + 2 * n - 1]);
+                    if keep_second {
+                        words.drain(i..i + n);
+                    } else {
+                        words.drain(i + n..i + 2 * n);
+                    }
+                    changed = true;
+                    break 'outer;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // 2. Collapse consecutive identical single words (3+ always; 2x when unpunctuated).
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut run_norm = String::new();
+    let mut run_count = 0usize;
+    for w in words {
+        let norm = normalize_word(w);
+        if !norm.is_empty() && norm == run_norm {
+            run_count += 1;
+            let prev_punct = out.last().is_some_and(|p| ends_with_pause_punct(p));
+            // Allow at most two short punctuation-separated replies like `"ja, ja"`, but collapse
+            // any bare stutter (`"the the"`, `"working working"`) or 3+ repeats (`"yes, yes, yes"`).
+            if run_count == 2 && prev_punct && norm.chars().count() <= 3 {
+                out.push(w);
+            } else if let Some(last) = out.last_mut()
+                && ((!ends_with_pause_punct(last) && ends_with_pause_punct(w))
+                    || (last.ends_with(',') && !w.ends_with(',')))
+            {
+                // Preserve final punctuation (or strip a dangling comma when dropping trailing repeats).
+                *last = w;
+            }
+        } else {
+            run_norm = norm;
+            run_count = 1;
+            out.push(w);
+        }
+    }
+    out.join(" ")
+}
+
+/// Recent finalized caption remembered by [`LiveCaptionFilter`] for boundary overlap trimming,
+/// same-speaker deduplication, and cross-stream acoustic echo suppression.
+struct RecentCaption {
+    is_local: bool,
+    speaker: UserId,
+    words: Vec<String>,
+    at_ms: u64,
+}
+
+/// Stateful live-caption post-processor running on the STT worker before emitting captions:
+///
+/// 1. Cleans within-utterance ASR word/phrase repetitions ([`clean_stt_repetitions`]).
+/// 2. Trims 1..=4 word boundary overlaps when consecutive utterances from the same speaker repeat
+///    the end of the prior utterance within 4 s.
+/// 3. Suppresses duplicate same-speaker captions within 3.5 s.
+/// 4. Suppresses cross-stream acoustic echoes (local mic picking up remote speakers, or a remote
+///    peer echoing our own voice back) within 3.5 s so echoed words neither repeat nor get
+///    misattributed to the wrong speaker.
+#[derive(Default)]
+struct LiveCaptionFilter {
+    recent: VecDeque<RecentCaption>,
+}
+
+const SAME_SPEAKER_OVERLAP_WINDOW_MS: u64 = 4_000;
+const DUPLICATE_SUPPRESS_WINDOW_MS: u64 = 3_500;
+const ECHO_SUPPRESS_WINDOW_MS: u64 = 3_500;
+const ECHO_SINGLE_WORD_WINDOW_MS: u64 = 2_000;
+
+impl LiveCaptionFilter {
+    fn filter(
+        &mut self,
+        is_local: bool,
+        speaker: &UserId,
+        raw_text: &str,
+        at_ms: u64,
+    ) -> Option<String> {
+        let mut cleaned = clean_stt_repetitions(raw_text);
+        if cleaned.is_empty() || is_stt_artifact(&cleaned) {
+            return None;
+        }
+
+        // Evict stale history entries outside the longest comparison window.
+        while let Some(front) = self.recent.front() {
+            if at_ms.saturating_sub(front.at_ms) > SAME_SPEAKER_OVERLAP_WINDOW_MS {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let mut cur_words: Vec<String> = cleaned
+            .split_whitespace()
+            .map(normalize_word)
+            .filter(|w| !w.is_empty())
+            .collect();
+        if cur_words.is_empty() {
+            return None;
+        }
+
+        // 1. Check against recent captions from the opposite stream (acoustic echo suppression)
+        //    and same speaker (duplicate suppression).
+        for prev in self.recent.iter().rev() {
+            let dt = at_ms.saturating_sub(prev.at_ms);
+            if prev.is_local != is_local {
+                if dt <= ECHO_SUPPRESS_WINDOW_MS && is_echo_match(&prev.words, &cur_words, dt) {
+                    return None;
+                }
+            } else if prev.speaker == *speaker
+                && dt <= DUPLICATE_SUPPRESS_WINDOW_MS
+                && is_same_speaker_duplicate(&prev.words, &cur_words)
+            {
+                return None;
+            }
+        }
+
+        // 2. Trim a 1..=4 word overlap prefix repeated from the end of the same speaker's
+        //    immediately preceding utterance (e.g. across a 15 s split or brief pause).
+        if let Some(prev) = self
+            .recent
+            .iter()
+            .rev()
+            .find(|r| r.is_local == is_local && r.speaker == *speaker)
+            && at_ms.saturating_sub(prev.at_ms) <= SAME_SPEAKER_OVERLAP_WINDOW_MS
+            && let Some(overlap) = suffix_prefix_overlap(&prev.words, &cur_words, 4)
+        {
+            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+            if overlap >= tokens.len() {
+                return None;
+            }
+            // Only strip a 1-word overlap when the previous utterance did NOT end a sentence
+            // (avoids stripping natural new-sentence starts like `"Yeah."` -> `"Yeah, let's go"`).
+            let strip = overlap >= 2 || prev.words.len() >= 4;
+            if strip {
+                cleaned = tokens[overlap..].join(" ");
+                cur_words = cleaned
+                    .split_whitespace()
+                    .map(normalize_word)
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if cur_words.is_empty() || is_stt_artifact(&cleaned) {
+                    return None;
+                }
+            }
+        }
+
+        self.recent.push_back(RecentCaption {
+            is_local,
+            speaker: speaker.clone(),
+            words: cur_words,
+            at_ms,
+        });
+        while self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
+        Some(cleaned)
+    }
+}
+
+fn is_same_speaker_duplicate(prev: &[String], cur: &[String]) -> bool {
+    if prev == cur {
+        return true;
+    }
+    if cur.len() >= 2 && contains_subslice(prev, cur) {
+        return true;
+    }
+    false
+}
+
+fn is_echo_match(prev: &[String], cur: &[String], dt_ms: u64) -> bool {
+    if cur.is_empty() || prev.is_empty() {
+        return false;
+    }
+    if cur.len() == 1 {
+        return dt_ms <= ECHO_SINGLE_WORD_WINDOW_MS && prev == cur;
+    }
+    if prev == cur || contains_subslice(prev, cur) || contains_subslice(cur, prev) {
+        return true;
+    }
+    // Check symmetric multiset/word overlap: echoes often drop or alter 1 word at the edge.
+    let mut matched = 0usize;
+    let mut used = vec![false; prev.len()];
+    for w in cur {
+        if let Some(pos) = prev
+            .iter()
+            .enumerate()
+            .position(|(i, pw)| !used[i] && pw == w)
+        {
+            used[pos] = true;
+            matched += 1;
+        }
+    }
+    let min_len = cur.len().min(prev.len());
+    min_len >= 2 && matched * 4 >= min_len * 3
+}
+
+fn contains_subslice(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn suffix_prefix_overlap(prev: &[String], cur: &[String], max_words: usize) -> Option<usize> {
+    let cap = max_words.min(prev.len()).min(cur.len());
+    (1..=cap)
+        .rev()
+        .find(|&n| prev[prev.len() - n..] == cur[..n])
 }
 
 /// Tagged 48 kHz mono audio chunk sent to [`LocalTranscriber`].
@@ -1053,6 +1307,7 @@ fn parakeet_segments_to_cues(
 
 /// Completed 16 kHz mono utterance queued from the VAD router to the STT worker thread.
 struct QueuedUtterance {
+    is_local: bool,
     speaker: UserId,
     samples_16k: Vec<f32>,
 }
@@ -1064,7 +1319,8 @@ struct PendingRemoteHandoff {
     speech_samples_at_start: usize,
 }
 
-/// Pure, synchronous local + remote VAD router with debounced remote speaker handoff.
+/// Pure, synchronous local + remote VAD router with debounced remote speaker handoff and
+/// majority-voted speaker attribution.
 ///
 /// Runs on a dedicated non-blocking VAD thread so audio frames are never dropped while the
 /// STT backend is busy running ONNX/HTTP inference.
@@ -1073,6 +1329,9 @@ struct VadRouter {
     remote_vad: VadSegmenter,
     last_local_speaker: UserId,
     last_remote_speaker: UserId,
+    /// Voiced 48 kHz samples attributed to each named remote speaker during the current remote
+    /// utterance; breaks stale-onset ties cleanly when Chime's `AUDIO_METADATA` lags RTP onset.
+    remote_speaker_samples: HashMap<UserId, usize>,
     pending_remote: Option<PendingRemoteHandoff>,
 }
 
@@ -1083,8 +1342,27 @@ impl VadRouter {
             remote_vad: VadSegmenter::new(),
             last_local_speaker: UserId::from("U0SELF"),
             last_remote_speaker: UserId::from("U0REMOTE"),
+            remote_speaker_samples: HashMap::new(),
             pending_remote: None,
         }
+    }
+
+    fn resolve_remote_speaker(&self) -> UserId {
+        self.remote_speaker_samples
+            .iter()
+            .max_by(|(ua, ca), (ub, cb)| {
+                ca.cmp(cb).then_with(|| {
+                    (**ua == self.last_remote_speaker).cmp(&(**ub == self.last_remote_speaker))
+                })
+            })
+            .map(|(u, _)| u.clone())
+            .unwrap_or_else(|| self.last_remote_speaker.clone())
+    }
+
+    fn reset_remote_attribution(&mut self) {
+        self.last_remote_speaker = UserId::from("U0REMOTE");
+        self.remote_speaker_samples.clear();
+        self.pending_remote = None;
     }
 
     fn push(&mut self, chunk: TranscribeChunk, mut emit: impl FnMut(QueuedUtterance)) {
@@ -1094,6 +1372,7 @@ impl VadRouter {
                 && let Some(samples_16k) = self.local_vad.flush()
             {
                 emit(QueuedUtterance {
+                    is_local: true,
                     speaker: self.last_local_speaker.clone(),
                     samples_16k,
                 });
@@ -1104,6 +1383,7 @@ impl VadRouter {
             self.last_local_speaker = chunk.speaker;
             if let Some(samples_16k) = self.local_vad.push_48k(&chunk.pcm_48k) {
                 emit(QueuedUtterance {
+                    is_local: true,
                     speaker: self.last_local_speaker.clone(),
                     samples_16k,
                 });
@@ -1111,18 +1391,22 @@ impl VadRouter {
             return;
         }
 
-        // Never overwrite the active remote speaker with the `"U0REMOTE"` fallback during trailing
-        // silence (when `active_remote_speaker` clears before VAD's silence tail completes).
-        // On a speaker change mid-utterance, require `SPEAKER_HANDOFF_DEBOUNCE_SAMPLES` (~300 ms)
-        // of sustained frames from the new named speaker before splitting, so brief backchannels
-        // or active-speaker flicker don't chop the current speaker mid-word.
         let is_named_speaker = chunk.speaker.as_str() != "U0REMOTE";
+        let frame_voiced = compute_rms_mono(&chunk.pcm_48k) >= SPEECH_HOLD_RMS;
+
         if !self.remote_vad.is_in_speech() {
+            // Clear attribution during idle silence so a previous turn's speaker never bleeds onto
+            // a brand-new utterance whose RTP audio arrives slightly ahead of `AUDIO_METADATA`.
             self.pending_remote = None;
-            if is_named_speaker {
-                self.last_remote_speaker = chunk.speaker;
-            }
+            self.remote_speaker_samples.clear();
+            self.last_remote_speaker = chunk.speaker.clone();
         } else if is_named_speaker {
+            if frame_voiced {
+                *self
+                    .remote_speaker_samples
+                    .entry(chunk.speaker.clone())
+                    .or_insert(0) += chunk.pcm_48k.len();
+            }
             if self.last_remote_speaker.as_str() == "U0REMOTE" {
                 self.last_remote_speaker = chunk.speaker;
                 self.pending_remote = None;
@@ -1147,48 +1431,73 @@ impl VadRouter {
                     }
                 };
                 if confirmed && let Some(pending) = self.pending_remote.take() {
-                    if let Some(samples_16k) = self
-                        .remote_vad
-                        .split_handoff(pending.split_idx_16k, pending.speech_samples_at_start)
-                    {
-                        emit(QueuedUtterance {
-                            speaker: self.last_remote_speaker.clone(),
-                            samples_16k,
-                        });
+                    if pending.speech_samples_at_start >= MIN_SPEECH_SAMPLES {
+                        // True mid-utterance handoff: emit the previous speaker's audio up to the
+                        // handoff boundary and continue buffering the new speaker's tail.
+                        if let Some(samples_16k) = self
+                            .remote_vad
+                            .split_handoff(pending.split_idx_16k, pending.speech_samples_at_start)
+                        {
+                            emit(QueuedUtterance {
+                                is_local: false,
+                                speaker: self.last_remote_speaker.clone(),
+                                samples_16k,
+                            });
+                        }
+                        self.last_remote_speaker = pending.speaker.clone();
+                        self.remote_speaker_samples.clear();
+                        self.remote_speaker_samples
+                            .insert(pending.speaker, pending.samples_48k);
+                    } else {
+                        // Previous speaker had <400 ms (stale onset metadata before the real
+                        // speaker's `AUDIO_METADATA` arrived): keep the full onset intact and
+                        // reassign the utterance to the new speaker without splitting.
+                        self.last_remote_speaker = pending.speaker;
                     }
-                    self.last_remote_speaker = pending.speaker;
                 }
             }
-        } else {
-            // `"U0REMOTE"` during trailing silence cancels any unconfirmed flicker.
-            self.pending_remote = None;
         }
+        // Note: when `!is_named_speaker` (`"U0REMOTE"`) arrives during a brief volume dip or
+        // trailing silence while `in_speech`, keep `last_remote_speaker`, `remote_speaker_samples`,
+        // and any `pending_remote` intact so short turns aren't attributed back to a stale speaker.
 
-        if let Some(samples_16k) = self.remote_vad.push_48k(&chunk.pcm_48k) {
+        let was_in_speech = self.remote_vad.is_in_speech();
+        let emitted = self.remote_vad.push_48k(&chunk.pcm_48k);
+        if !was_in_speech && self.remote_vad.is_in_speech() && is_named_speaker && frame_voiced {
+            // Record the onset frame's speaker vote when this frame triggered speech onset.
+            *self
+                .remote_speaker_samples
+                .entry(self.last_remote_speaker.clone())
+                .or_insert(0) += chunk.pcm_48k.len();
+        }
+        if let Some(samples_16k) = emitted {
+            let speaker = self.resolve_remote_speaker();
             emit(QueuedUtterance {
-                speaker: self.last_remote_speaker.clone(),
+                is_local: false,
+                speaker,
                 samples_16k,
             });
-            if let Some(pending) = self.pending_remote.take() {
-                self.last_remote_speaker = pending.speaker;
-            }
+            self.reset_remote_attribution();
         }
     }
 
     fn flush_all(&mut self, mut emit: impl FnMut(QueuedUtterance)) {
         if let Some(samples_16k) = self.local_vad.flush() {
             emit(QueuedUtterance {
+                is_local: true,
                 speaker: self.last_local_speaker.clone(),
                 samples_16k,
             });
         }
         if let Some(samples_16k) = self.remote_vad.flush() {
+            let speaker = self.resolve_remote_speaker();
             emit(QueuedUtterance {
-                speaker: self.last_remote_speaker.clone(),
+                is_local: false,
+                speaker,
                 samples_16k,
             });
         }
-        self.pending_remote = None;
+        self.reset_remote_attribution();
     }
 }
 
@@ -1260,12 +1569,21 @@ impl LocalTranscriber {
                 );
 
                 let mut seq: u64 = 0;
+                let mut filter = LiveCaptionFilter::default();
                 while let Ok(utt) = utt_rx.recv() {
                     if worker_stop_draining.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
                     seq = seq.wrapping_add(1);
-                    emit_transcribed(&mut backend, seq, utt.speaker, &utt.samples_16k, &updates);
+                    emit_transcribed(
+                        &mut backend,
+                        &mut filter,
+                        seq,
+                        utt.is_local,
+                        utt.speaker,
+                        &utt.samples_16k,
+                        &updates,
+                    );
                 }
                 tracing::info!(?provider, "local multilingual STT backend unloaded");
             })
@@ -1495,17 +1813,22 @@ fn spawn_whisper_server(
 
 fn emit_transcribed(
     backend: &mut ActiveSttBackend,
+    filter: &mut LiveCaptionFilter,
     seq: u64,
+    is_local: bool,
     speaker: UserId,
     samples_16k: &[f32],
     updates: &tokio_mpsc::UnboundedSender<HuddleUpdate>,
 ) {
-    let Some((lang, text)) = backend.transcribe(seq, samples_16k) else {
+    let Some((lang, raw_text)) = backend.transcribe(seq, samples_16k) else {
         return;
     };
     let at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
+    let Some(text) = filter.filter(is_local, &speaker, &raw_text, at_ms) else {
+        return;
+    };
     let _ = updates.send(HuddleUpdate::DataEvent(HuddleDataEvent::Caption {
         user: speaker,
         text,
@@ -2201,6 +2524,163 @@ mod tests {
         assert_eq!(emitted[1].speaker, bob);
         // Bob spoke 25 frames (500ms = 8000 samples @ 16k) + trailing pad: nothing clipped at onset.
         assert!(emitted[1].samples_16k.len() >= 8_000);
+    }
+
+    #[test]
+    fn vad_router_does_not_bleed_stale_speaker_across_silence_or_late_metadata() {
+        let mut router = VadRouter::new();
+        let mut emitted: Vec<QueuedUtterance> = Vec::new();
+        let voiced = vec![0.15f32; 960];
+        let silent = vec![0.0f32; 960];
+        let alice = UserId::from("U_ALICE");
+        let bob = UserId::from("U_BOB");
+        let fallback = UserId::from("U0REMOTE");
+
+        // 1. Bob speaks and finishes cleanly.
+        for _ in 0..30 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: bob.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..60 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: fallback.clone(),
+                    pcm_48k: silent.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].speaker, bob);
+
+        // 2. After silence, Alice starts speaking 160 ms BEFORE Chime's AUDIO_METADATA updates
+        //    active_remote_speaker (so her first 8 frames arrive tagged U0REMOTE), then speaks
+        //    only 240 ms (12 frames < 300 ms handoff debounce) before trailing silence drops
+        //    active_remote_speaker back to U0REMOTE. Must be attributed to Alice, NEVER Bob!
+        for _ in 0..8 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: fallback.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..12 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: alice.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..60 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: fallback.clone(),
+                    pcm_48k: silent.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            emitted[1].speaker, alice,
+            "late AUDIO_METADATA on a short turn must attribute to Alice, not stale Bob"
+        );
+
+        // 3. Even if stale Bob metadata lingered for 100 ms (5 frames < MIN_SPEECH_SAMPLES) right
+        //    at onset before Alice's metadata took over for 400 ms (20 frames), Alice must own
+        //    the entire utterance without emitting a bogus Bob fragment or dropping her onset.
+        for _ in 0..5 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: bob.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..20 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: alice.clone(),
+                    pcm_48k: voiced.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        for _ in 0..60 {
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: fallback.clone(),
+                    pcm_48k: silent.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        assert_eq!(emitted.len(), 3, "stale <400ms onset must not split");
+        assert_eq!(emitted[2].speaker, alice);
+    }
+
+    #[test]
+    fn stt_repetition_cleanup_and_live_caption_echo_filter() {
+        assert_eq!(
+            clean_stt_repetitions("I think we should I think we should ship it."),
+            "I think we should ship it."
+        );
+        assert_eq!(
+            clean_stt_repetitions("the the meeting is working working great"),
+            "the meeting is working great"
+        );
+        assert_eq!(clean_stt_repetitions("yes yes yes yes"), "yes");
+        assert_eq!(clean_stt_repetitions("ja, ja"), "ja, ja");
+        assert_eq!(clean_stt_repetitions("ja, ja, ja"), "ja, ja");
+
+        let mut filter = LiveCaptionFilter::default();
+        let me = UserId::from("U_ME");
+        let bob = UserId::from("U_BOB");
+
+        // 1. Local speaker says a sentence -> accepted.
+        assert_eq!(
+            filter.filter(true, &me, "Let's deploy the fix today.", 10_000),
+            Some("Let's deploy the fix today.".into())
+        );
+        // 2. 400 ms later, Bob's leaky mic echoes the same words back on the remote stream ->
+        //    suppressed instead of repeating and showing up under Bob!
+        assert_eq!(
+            filter.filter(false, &bob, "Let's deploy the fix today.", 10_400),
+            None
+        );
+        // 3. Same speaker boundary overlap within 4 s strips the repeated trailing words.
+        assert_eq!(
+            filter.filter(
+                true,
+                &me,
+                "the fix today and check metrics afterwards.",
+                12_000
+            ),
+            Some("and check metrics afterwards.".into())
+        );
+        // 4. Genuine remote reply from Bob passes through cleanly.
+        assert_eq!(
+            filter.filter(false, &bob, "Sounds good to me.", 13_000),
+            Some("Sounds good to me.".into())
+        );
     }
 
     #[test]

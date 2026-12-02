@@ -1361,6 +1361,51 @@ mod state_machine {
         assert_eq!(rt.remote_speakers.len(), 2);
         assert_eq!(rt.remote_speakers[0].0, UserId::from("U0BOB"));
         assert_eq!(rt.remote_speakers[1].0, UserId::from("U0ALICE"));
+        assert_eq!(
+            rt.shared.active_remote_speaker.lock().unwrap().clone(),
+            Some(UserId::from("U0BOB")),
+            "active_remote_speaker must update immediately on AUDIO_METADATA"
+        );
+
+        // Even when self_user appears louder in AUDIO_METADATA, active_remote_speaker must
+        // exclude self_user so remote peer audio is never attributed to ourselves.
+        rt.stream_users.insert(99, rt.self_user.clone());
+        let self_loud_frame = SdkSignalFrame {
+            audio_metadata: Some(SdkAudioMetadataFrame {
+                attendee_states: vec![
+                    SdkAudioAttendeeState {
+                        audio_stream_id: Some(99),
+                        volume: Some(100),
+                        muted: Some(false),
+                        ..Default::default()
+                    },
+                    SdkAudioAttendeeState {
+                        audio_stream_id: Some(1),
+                        volume: Some(40),
+                        muted: Some(false),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        assert!(
+            handle_signal_frame(
+                self_loud_frame,
+                &mut config,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(
+            rt.shared.active_remote_speaker.lock().unwrap().clone(),
+            Some(UserId::from("U0ALICE")),
+            "active_remote_speaker must never pick self_user over a remote peer"
+        );
 
         // Remote MutedByPeer + Jukebox data messages force local mute & start jukebox.
         let mute_req = build_mute_request_message("att-alice", "att-self");
