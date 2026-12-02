@@ -10090,7 +10090,6 @@ dependencies = [
  "gpui-pre",
  "image",
  "jiff",
- "libc",
  "linkify",
  "objc2-core-foundation",
  "objc2-core-video",

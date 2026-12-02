@@ -1007,15 +1007,7 @@ pub fn render_video_surface(
                 )
             },
             move |_, image_bounds, window, _| {
-                let ptr =
-                    surface.retain_cv_pixel_buffer_ptr() as *mut objc2_core_video::CVPixelBuffer;
-                if let Some(nn) = std::ptr::NonNull::new(ptr) {
-                    // SAFETY: `retain_cv_pixel_buffer_ptr` returned a +1 retained `420f`
-                    // IOSurface-backed `CVPixelBuffer`; `CFRetained::from_raw` takes ownership
-                    // and releases on Drop.
-                    let cv_buf = unsafe { objc2_core_foundation::CFRetained::from_raw(nn) };
-                    window.paint_surface(image_bounds, cv_buf);
-                }
+                crate::huddle_video::paint_mac_video_surface(&surface, image_bounds, window);
             },
         )
         .size_full();

@@ -201,6 +201,12 @@ mod tests {
         }
         assert!(!p.open_url_in_browser("https://example.com", BrowserApp::Safari));
         assert!(!p.open_url_in_browser("https://example.com", BrowserApp::Firefox));
+        p.quarantine_download(Path::new("/tmp/test.zip"));
+        assert!(!p.supports_badge());
+        assert!(!p.supports_status_bar());
+        assert!(!p.supports_attention());
+        assert!(!p.supports_launch_at_login());
+        assert!(!p.supports_announcements());
         p.set_launch_at_login(true);
         p.set_launch_at_login(false);
         assert!(!p.is_calendar_supported());

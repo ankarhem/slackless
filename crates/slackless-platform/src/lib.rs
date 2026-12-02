@@ -246,6 +246,11 @@ pub trait Notifier {
 /// `NSApplication.sharedApplication().dockTile().setBadgeLabel()`.
 /// Calls from non-main threads are dispatched onto the main queue.
 pub trait BadgeSetter {
+    /// Whether this platform supports setting a dock/taskbar badge.
+    fn supports_badge(&self) -> bool {
+        false
+    }
+
     fn set_badge(&self, label: Option<&str>);
 }
 
@@ -312,6 +317,11 @@ pub struct StatusBarState {
 ///
 /// macOS: `NSStatusBar::systemStatusBar()` status item + `NSMenu`, updated on the main thread.
 pub trait StatusBarItem {
+    /// Whether this platform provides a menu-bar / system-tray status item.
+    fn supports_status_bar(&self) -> bool {
+        false
+    }
+
     /// Create, update, or hide the menu-bar status item according to `state`.
     fn update_status_bar(&self, icon_png: Option<&[u8]>, state: &StatusBarState);
 
@@ -324,6 +334,11 @@ pub trait StatusBarItem {
 /// macOS: `NSApplication.requestUserAttention` (informational bounce once, or critical bounce
 /// until activated).
 pub trait AttentionRequester {
+    /// Whether this platform supports dock/taskbar attention requests.
+    fn supports_attention(&self) -> bool {
+        false
+    }
+
     fn request_attention(&self, critical: bool);
 }
 
@@ -373,12 +388,21 @@ pub trait ShellOpener {
     /// Open `url` in a specific browser application. Returns `true` if the launch was accepted,
     /// or `false` if unsupported / failed so the caller can fall back to the default handler.
     fn open_url_in_browser(&self, url: &str, browser: BrowserApp) -> bool;
+
+    /// Stamp a newly downloaded file with OS internet-download provenance metadata
+    /// (macOS `com.apple.quarantine` xattr so Gatekeeper inspects downloaded installers).
+    fn quarantine_download(&self, _path: &std::path::Path) {}
 }
 
 /// Register or unregister the app to start automatically on OS login (`F-SHELL-154`).
 ///
 /// macOS: writes/removes `~/Library/LaunchAgents/dev.slackless.gui.plist`.
 pub trait LaunchAtLogin {
+    /// Whether this platform supports registering launch-at-login automatically.
+    fn supports_launch_at_login(&self) -> bool {
+        false
+    }
+
     fn set_launch_at_login(&self, enabled: bool);
 }
 
@@ -486,6 +510,23 @@ mod tests {
         let noop_platform: Box<dyn DesktopPlatform> = Box::new(noop());
         assert_eq!(noop_platform.take_status_bar_action(), None);
         assert!(noop_platform.check_spelling("helo", None).is_empty());
+        assert!(!noop_platform.supports_badge());
+        assert!(!noop_platform.supports_status_bar());
+        assert!(!noop_platform.supports_attention());
+        assert!(!noop_platform.supports_launch_at_login());
+        assert!(!noop_platform.is_calendar_supported());
+        assert!(!noop_platform.supports_announcements());
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(platform.supports_badge());
+            assert!(platform.supports_status_bar());
+            assert!(platform.supports_attention());
+            assert!(platform.supports_launch_at_login());
+            assert!(platform.is_calendar_supported());
+            assert!(platform.supports_announcements());
+            assert!(platform.supports_reveal_in_file_manager());
+        }
     }
 
     #[test]

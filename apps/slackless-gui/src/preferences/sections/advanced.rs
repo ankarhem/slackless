@@ -16,6 +16,14 @@ impl Preferences {
             |s| &mut s.warn_external,
             cx,
         );
+        let (supports_launch_at_login, supports_status_bar) = {
+            use slackless_platform::{LaunchAtLogin as _, StatusBarItem as _};
+            let platform = slackless_platform::current();
+            (
+                platform.supports_launch_at_login(),
+                platform.supports_status_bar(),
+            )
+        };
         let login = self.checkbox(
             "adv-login",
             "Launch slackless at login",
@@ -350,9 +358,10 @@ impl Preferences {
                 None,
                 v_flex()
                     .gap_2()
-                    .child(login)
-                    .child(menu_bar)
-                    .child(close_tray)
+                    .when(supports_launch_at_login, |col| col.child(login))
+                    .when(supports_status_bar, |col| {
+                        col.child(menu_bar).child(close_tray)
+                    })
                     .child(debug),
                 cx,
             ))

@@ -137,11 +137,13 @@ impl App {
             }
         }
         crate::preferences::set_display_prefs(&settings, cx);
-        window.set_background_appearance(if settings.window_transparency {
-            gpui::WindowBackgroundAppearance::Blurred
-        } else {
-            gpui::WindowBackgroundAppearance::Opaque
-        });
+        window.set_background_appearance(
+            if cx.platform_info().is_mac() && settings.window_transparency {
+                gpui::WindowBackgroundAppearance::Blurred
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
+            },
+        );
         crate::preferences::sync_net_log_enabled(&settings, cx);
         crate::messages::set_timezone_override(settings.timezone());
         crate::media::set_download_dir(

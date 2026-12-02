@@ -18,12 +18,10 @@ pub use audio_player::{
 };
 pub use clipboard::image_context_menu;
 pub(crate) use downloads::active_fetcher;
-#[cfg(target_os = "macos")]
-pub use downloads::save_download;
 pub use downloads::{
     DownloadStatus, clear_finished_downloads, disable_downloads, download, download_as, downloads,
-    enable_downloads, fetch, open_local_file, reveal_in_finder, set_ask_download_location,
-    set_download_dir,
+    enable_downloads, fetch, open_local_file, reveal_in_finder, save_download,
+    set_ask_download_location, set_download_dir,
 };
 pub use http::{CoreHttp, OfflineHttp, install_image_retry_watcher, retry_failed_images};
 pub use pdf::{

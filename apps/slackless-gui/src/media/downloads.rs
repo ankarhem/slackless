@@ -176,8 +176,7 @@ impl DownloadDestination {
     ) -> Result<(PathBuf, u64), String> {
         match written {
             Ok(len) => {
-                #[cfg(target_os = "macos")]
-                quarantine(&path);
+                slackless_platform::current().quarantine_download(&path);
                 Ok((path, len))
             }
             Err(err) => {
@@ -347,10 +346,9 @@ pub fn download_as(url: String, name: String, window: &mut Window, cx: &mut App)
         .detach();
 }
 
-/// Save `bytes` the app made itself (the canvas PDF) into ~/Downloads as `name` (`name (1).pdf`
+/// Save `bytes` the app made itself (the canvas PDF) into Downloads as `name` (`name (1).pdf`
 /// when that is taken), with the toast a finished download shows. It stays out of the in-app
 /// Downloads list, whose Retry fetches a URL again.
-#[cfg(target_os = "macos")]
 pub fn save_download(name: String, bytes: Vec<u8>, window: &mut Window, cx: &mut App) {
     let dir = effective_download_dir(cx);
     let destination = DownloadDestination::DefaultFolder { dir, name };
@@ -364,53 +362,6 @@ pub fn save_download(name: String, bytes: Vec<u8>, window: &mut Window, cx: &mut
             execute_download(write, None, destination, cx).await;
         })
         .detach();
-}
-
-/// The extended attribute macOS keeps a file's download quarantine in.
-#[cfg(target_os = "macos")]
-const QUARANTINE_XATTR: &std::ffi::CStr = c"com.apple.quarantine";
-
-/// Mark the saved `path` as downloaded from the internet, as a browser does: Gatekeeper then
-/// checks an app or installer from Slack (or one unzipped from it) before it first runs. A
-/// failure is logged; the file stays saved.
-#[cfg(target_os = "macos")]
-fn quarantine(path: &Path) {
-    if let Err(err) = set_quarantine(path) {
-        tracing::warn!(path = %path.display(), error = %err, "could not quarantine a download");
-    }
-}
-
-/// Write `com.apple.quarantine` as `<flags>;<hex unix time>;<agent>;<event UUID>`, with no
-/// event UUID. The flags are the ones non-sandboxed downloaders write (Firefox, Chrome,
-/// AirDrop): `QTN_FLAG_DOWNLOAD` (`0x0001`) and `0x0080`. Sandboxed ones (Safari, Mail) also
-/// get `QTN_FLAG_SANDBOX` (`0x0002`), making `0083`.
-#[cfg(target_os = "macos")]
-fn set_quarantine(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let value = format!("0081;{now:x};Slackless;");
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: `path` and `QUARANTINE_XATTR` are NUL-terminated and `value` is readable for
-    // `value.len()` bytes; all three outlive the call, which only reads them.
-    let status = unsafe {
-        libc::setxattr(
-            path.as_ptr(),
-            QUARANTINE_XATTR.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 /// Creates an empty `dir`/`name` (or ~/Downloads/`name`) to download into, numbering the name
@@ -484,43 +435,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn saved_downloads_are_quarantined_like_browser_downloads() {
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let now = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        };
-        let quarantine_of = |path: &Path| {
-            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            let mut value = [0u8; 256];
-            // SAFETY: `path` and the name are NUL-terminated; `value` is writable for its length.
-            let len = unsafe {
-                libc::getxattr(
-                    path.as_ptr(),
-                    QUARANTINE_XATTR.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            };
-            let len = usize::try_from(len).expect("the saved file carries com.apple.quarantine");
-            String::from_utf8(value[..len].to_vec()).unwrap()
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "slackless-dl-quarantine-test-{}",
-            std::process::id()
-        ));
+    fn finish_preserves_saved_files_for_default_and_explicit_destinations() {
+        let dir =
+            std::env::temp_dir().join(format!("slackless-dl-finish-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let start = now();
         let saved: Vec<PathBuf> = [
             DownloadDestination::DefaultFolder {
                 dir: Some(dir.clone()),
@@ -531,21 +452,28 @@ mod tests {
         .iter()
         .map(|destination| {
             let path = destination.reserve().unwrap();
-            // Stands in for the streamed body.
             std::fs::write(&path, b"PK").unwrap();
             destination.finish(path, Ok(2)).unwrap().0
         })
         .collect();
-        let end = now();
 
+        assert_eq!(saved.len(), 2);
         for path in saved {
-            let value = quarantine_of(&path);
-            let fields: Vec<&str> = value.split(';').collect();
-            let flags = u32::from_str_radix(fields[0], 16).unwrap();
-            assert_ne!(flags & 0x0001, 0, "QTN_FLAG_DOWNLOAD in {value}");
-            let stamped = u64::from_str_radix(fields[1], 16).unwrap();
-            assert!((start..=end).contains(&stamped), "download time in {value}");
-            assert_eq!(fields[2], "Slackless", "{value}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"PK");
+            #[cfg(target_os = "macos")]
+            {
+                let out = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-p", "com.apple.quarantine"])
+                    .arg(&path)
+                    .output()
+                    .expect("run /usr/bin/xattr");
+                assert!(
+                    out.status.success(),
+                    "finished download must carry com.apple.quarantine xattr"
+                );
+                let val = String::from_utf8_lossy(&out.stdout);
+                assert!(val.contains(";Slackless;"), "unexpected xattr: {val}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

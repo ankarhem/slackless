@@ -107,6 +107,10 @@ impl Notifier for MacPlatform {
 }
 
 impl BadgeSetter for MacPlatform {
+    fn supports_badge(&self) -> bool {
+        true
+    }
+
     fn set_badge(&self, label: Option<&str>) {
         let label = label.map(str::to_string);
         run_on_main(move |mtm| {
@@ -296,6 +300,10 @@ thread_local! {
 }
 
 impl StatusBarItem for MacPlatform {
+    fn supports_status_bar(&self) -> bool {
+        true
+    }
+
     fn update_status_bar(&self, icon_png: Option<&[u8]>, state: &StatusBarState) {
         let icon = icon_png.map(|b| b.to_vec());
         let state = state.clone();
@@ -394,6 +402,10 @@ fn apply_status_bar(mtm: MainThreadMarker, icon_png: Option<&[u8]>, state: &Stat
 }
 
 impl AttentionRequester for MacPlatform {
+    fn supports_attention(&self) -> bool {
+        true
+    }
+
     fn request_attention(&self, critical: bool) {
         run_on_main(move |mtm| {
             let app = NSApplication::sharedApplication(mtm);
@@ -633,6 +645,40 @@ fn parse_calendar_probe_output(stdout: &str) -> Option<bool> {
     }
 }
 
+/// Extended attribute macOS keeps a file's internet-download quarantine record in.
+const QUARANTINE_XATTR: &std::ffi::CStr = c"com.apple.quarantine";
+
+/// Write `com.apple.quarantine` as `<flags>;<hex unix time>;<agent>;<event UUID>` so Gatekeeper
+/// checks downloaded apps/installers before their first run (`0x0081`: `QTN_FLAG_DOWNLOAD` +
+/// non-sandboxed downloader flag).
+fn set_quarantine_xattr(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let value = format!("0081;{now:x};Slackless;");
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `path` and `QUARANTINE_XATTR` are NUL-terminated and `value` is readable for
+    // `value.len()` bytes; all three outlive the call, which only reads them.
+    let status = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            QUARANTINE_XATTR.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 impl ShellOpener for MacPlatform {
     fn open_file(&self, path: &Path) -> Result<(), String> {
         let mut cmd = Command::new("open");
@@ -655,9 +701,19 @@ impl ShellOpener for MacPlatform {
         cmd.args(["-a", macos_browser_app_name(browser), "--", url]);
         spawn_detached(cmd).is_ok()
     }
+
+    fn quarantine_download(&self, path: &Path) {
+        if let Err(err) = set_quarantine_xattr(path) {
+            tracing::warn!(path = %path.display(), error = %err, "could not quarantine a download");
+        }
+    }
 }
 
 impl LaunchAtLogin for MacPlatform {
+    fn supports_launch_at_login(&self) -> bool {
+        true
+    }
+
     fn set_launch_at_login(&self, enabled: bool) {
         let Some(home) = crate::paths::home_dir() else {
             return;
@@ -827,5 +883,50 @@ mod tests {
         assert_eq!(truncate_announcement("  hello  ", 160), "hello");
         assert_eq!(truncate_announcement("abcdef", 3), "abc");
         assert_eq!(truncate_announcement("🎉🚀✨", 2), "🎉🚀");
+    }
+
+    #[test]
+    fn quarantine_download_stamps_com_apple_quarantine_xattr() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "slackless-platform-quarantine-{}.zip",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"PK").unwrap();
+
+        let start = now();
+        MacPlatform::new().quarantine_download(&path);
+        let end = now();
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut buf = [0u8; 256];
+        // SAFETY: `c_path` and `QUARANTINE_XATTR` are NUL-terminated; `buf` is writable.
+        let len = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                QUARANTINE_XATTR.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        let _ = std::fs::remove_file(&path);
+        let len = usize::try_from(len).expect("file must carry com.apple.quarantine xattr");
+        let value = String::from_utf8(buf[..len].to_vec()).unwrap();
+        let fields: Vec<&str> = value.split(';').collect();
+        let flags = u32::from_str_radix(fields[0], 16).unwrap();
+        assert_ne!(flags & 0x0001, 0, "QTN_FLAG_DOWNLOAD in {value}");
+        let stamped = u64::from_str_radix(fields[1], 16).unwrap();
+        assert!((start..=end).contains(&stamped), "download time in {value}");
+        assert_eq!(fields[2], "Slackless", "{value}");
     }
 }

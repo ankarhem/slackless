@@ -412,7 +412,7 @@ impl Preferences {
                         .child(animate)
                         .child(underline)
                         .child(motion)
-                        .child(transparency),
+                        .when(cx.platform_info().is_mac(), |col| col.child(transparency)),
                     cx,
                 ),
             )

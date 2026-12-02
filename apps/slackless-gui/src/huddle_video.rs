@@ -127,6 +127,24 @@ impl PendingFrame {
     }
 }
 
+/// Paint a macOS zero-copy `IOSurface`-backed `CVPixelBuffer` directly onto `window` via GPUI's
+/// Metal YCbCr shader (`window.paint_surface`). Shared by huddle stage rendering and inline chat
+/// video playback so `objc2-core-video` stays isolated in this single module.
+#[cfg(target_os = "macos")]
+pub(crate) fn paint_mac_video_surface(
+    surface: &slackless_core::huddle::MacVideoSurface,
+    image_bounds: gpui_kit::gpui::Bounds<gpui_kit::gpui::Pixels>,
+    window: &mut gpui_kit::gpui::Window,
+) {
+    let ptr = surface.retain_cv_pixel_buffer_ptr() as *mut objc2_core_video::CVPixelBuffer;
+    if let Some(nn) = std::ptr::NonNull::new(ptr) {
+        // SAFETY: `retain_cv_pixel_buffer_ptr` returned a +1 retained `420f` IOSurface-backed
+        // `CVPixelBuffer`; `CFRetained::from_raw` takes ownership and releases on Drop.
+        let cv_buf = unsafe { objc2_core_foundation::CFRetained::from_raw(nn) };
+        window.paint_surface(image_bounds, cv_buf);
+    }
+}
+
 /// Display-ready video frame stored in [`HuddleVideoStore`].
 ///
 /// - `Surface` (macOS): zero-copy `IOSurface`-backed `420f` `CVPixelBuffer` painted directly by
@@ -184,15 +202,7 @@ impl DisplayVideoFrame {
         match self {
             #[cfg(target_os = "macos")]
             Self::Surface(surface) => {
-                let ptr =
-                    surface.retain_cv_pixel_buffer_ptr() as *mut objc2_core_video::CVPixelBuffer;
-                if let Some(nn) = std::ptr::NonNull::new(ptr) {
-                    // SAFETY: `retain_cv_pixel_buffer_ptr` returned a +1 retained `420f`
-                    // IOSurface-backed `CVPixelBuffer`; `CFRetained::from_raw` takes ownership and
-                    // releases on Drop.
-                    let cv_buf = unsafe { objc2_core_foundation::CFRetained::from_raw(nn) };
-                    window.paint_surface(image_bounds, cv_buf);
-                }
+                paint_mac_video_surface(surface, image_bounds, window);
             }
             Self::Image(img_frame) => {
                 if img_frame.frame_count() > 0 {

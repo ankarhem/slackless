@@ -144,6 +144,17 @@ impl Preferences {
             |s| &mut s.mute_sounds,
             cx,
         );
+        let (supports_badge, supports_attention, supports_calendar) = {
+            use slackless_platform::{
+                AttentionRequester as _, BadgeSetter as _, CalendarProvider as _,
+            };
+            let platform = slackless_platform::current();
+            (
+                platform.supports_badge(),
+                platform.supports_attention(),
+                platform.is_calendar_supported(),
+            )
+        };
         let dock_badge = self.checkbox(
             "notify-dock-badge",
             "Show a badge on Slack's icon to indicate new activity",
@@ -224,7 +235,7 @@ impl Preferences {
                     .child(self.labeled("Notification sound (VIPs)", vip_sound_sel))
                     .child(urgent_override)
                     .child(focus_status)
-                    .child(calendar_sync),
+                    .when(supports_calendar, |col| col.child(calendar_sync)),
                 cx,
             ))
             .child(self.group(
@@ -253,10 +264,12 @@ impl Preferences {
                     .child(self.labeled("Notification sound (DMs & mentions)", dm_sound))
                     .child(preview)
                     .child(mute)
-                    .child(dock_badge)
-                    .child(badge_unreads)
-                    .child(bounce_dock)
-                    .children(bounce_dock_once),
+                    .when(supports_badge, |col| {
+                        col.child(dock_badge).child(badge_unreads)
+                    })
+                    .when(supports_attention, |col| {
+                        col.child(bounce_dock).children(bounce_dock_once)
+                    }),
                 cx,
             ))
     }
