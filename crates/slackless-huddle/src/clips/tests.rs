@@ -1,6 +1,6 @@
-use super::audio::{
-    downsample_waveform, encode_wav_pcm16, parse_adts_frames, transcode_wav_to_aac_adts,
-};
+#[cfg(target_os = "macos")]
+use super::audio::transcode_wav_to_aac_adts;
+use super::audio::{downsample_waveform, encode_wav_pcm16, parse_adts_frames};
 use super::video::{CapturedRgbFrame, ClipFrameSource, video_frame_to_clip_pair};
 use super::*;
 use crate::HuddleError;

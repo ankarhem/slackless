@@ -319,6 +319,8 @@ mod tests {
         assert!(dt > 0.0);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(rss > 0, "process RSS should be positive");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(rss, 0);
         #[cfg(unix)]
         assert!(
             current_process_cpu_us() > 0,
