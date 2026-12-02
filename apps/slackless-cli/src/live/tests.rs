@@ -632,8 +632,6 @@ fn default_download_never_replaces_existing_files_or_creates_dotfiles() {
     let dir = TempDir::new("download-dest");
     let path = |name: &str| dir.path().join(name);
     std::fs::write(path("Makefile"), b"mine").expect("seed Makefile");
-    std::fs::write(path("target.txt"), b"secret").expect("seed symlink target");
-    std::os::unix::fs::symlink(path("target.txt"), path("notes.txt")).expect("seed symlink");
 
     // A taken name gets the next free browser-style number; the original is left alone.
     let first = create_numbered_file(dir.path(), "Makefile").expect("reserve once");
@@ -643,10 +641,15 @@ fn default_download_never_replaces_existing_files_or_creates_dotfiles() {
     assert_eq!(std::fs::read(path("Makefile")).expect("read"), b"mine");
 
     // A symlink under the uploader's name is never written through.
-    let saved = create_numbered_file(dir.path(), "notes.txt").expect("reserve notes");
-    assert_eq!(saved, path("notes (1).txt"));
-    assert!(std::fs::read(&saved).expect("read reserved").is_empty());
-    assert_eq!(std::fs::read(path("target.txt")).expect("read"), b"secret");
+    #[cfg(unix)]
+    {
+        std::fs::write(path("target.txt"), b"secret").expect("seed symlink target");
+        std::os::unix::fs::symlink(path("target.txt"), path("notes.txt")).expect("seed symlink");
+        let saved = create_numbered_file(dir.path(), "notes.txt").expect("reserve notes");
+        assert_eq!(saved, path("notes (1).txt"));
+        assert!(std::fs::read(&saved).expect("read reserved").is_empty());
+        assert_eq!(std::fs::read(path("target.txt")).expect("read"), b"secret");
+    }
 
     // Uploader-chosen names never become dot-files.
     assert_eq!(sanitize_download_name("F1", Some(".envrc"), None), "envrc");
