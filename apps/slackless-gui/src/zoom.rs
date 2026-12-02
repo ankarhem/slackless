@@ -483,6 +483,14 @@ impl Platform for ZoomPlatform {
     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
         self.inner.read_from_clipboard_async()
     }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary(&self) -> Option<ClipboardItem> {
+        self.inner.read_from_primary()
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_to_primary(&self, a0: ClipboardItem) {
+        self.inner.write_to_primary(a0)
+    }
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
         self.inner.read_from_find_pasteboard()
@@ -788,6 +796,10 @@ impl PlatformWindow for ZoomWindow {
     fn set_exclusive_zone(&self, a0: Pixels) {
         self.inner.set_exclusive_zone(a0)
     }
+    #[cfg(target_os = "linux")]
+    fn set_exclusive_edge(&self, a0: gpui::layer_shell::Anchor) {
+        self.inner.set_exclusive_edge(a0)
+    }
     fn set_input_region(&self, a0: Option<&[Bounds<Pixels>]>) {
         self.inner.set_input_region(a0)
     }
@@ -878,8 +890,13 @@ impl PlatformWindow for ZoomWindow {
     fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
         self.inner.on_key_down_before_native_view(callback)
     }
+    #[cfg(target_os = "macos")]
     fn set_native_titlebar_visibility(&self, visible: bool) {
         self.inner.set_native_titlebar_visibility(visible)
+    }
+    #[cfg(target_os = "windows")]
+    fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
+        self.inner.get_raw_handle()
     }
 }
 

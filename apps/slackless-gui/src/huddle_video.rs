@@ -178,6 +178,14 @@ impl DisplayVideoFrame {
         }
     }
 
+    pub fn into_render_image(self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Image(img) => Some(img),
+            #[cfg(target_os = "macos")]
+            Self::Surface(_) => None,
+        }
+    }
+
     /// Whether this frame is backed by a native zero-copy GPU surface (macOS `CVPixelBuffer`).
     pub fn is_gpu_surface(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -416,7 +424,7 @@ impl HuddleVideoStore {
         *entry = entry.wrapping_add(1);
         self.pending.remove(tile);
         if let Some(old) = self.frames.remove(tile) {
-            if let DisplayVideoFrame::Image(img) = old {
+            if let Some(img) = old.into_render_image() {
                 self.stale_images.push(img);
             }
             cx.notify();
@@ -429,7 +437,7 @@ impl HuddleVideoStore {
         self.pending.clear();
         self.converting.clear();
         for (_, old) in self.frames.drain() {
-            if let DisplayVideoFrame::Image(img) = old {
+            if let Some(img) = old.into_render_image() {
                 cx.drop_image(img, None);
             }
         }
