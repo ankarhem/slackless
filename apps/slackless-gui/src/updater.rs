@@ -5,13 +5,7 @@
 //! CLI symlink installation to [`slackless_core::domain::updater`], while handling the relaunch
 //! of the running GUI app once it has quit.
 
-#[cfg(target_os = "macos")]
-use std::ffi::OsStr;
-#[cfg(target_os = "macos")]
-use std::path::Path;
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
-use std::process::Command;
 
 pub use slackless_core::domain::updater::{
     RELEASES_REPO, ReleaseInfo, UpdateChannel, current_app_bundle, dir_in_path, is_newer_version,
@@ -20,15 +14,6 @@ use slackless_core::domain::updater::{
     cli_candidate_dirs, fetch_latest_release_for_channel_blocking, install_cli_symlink_at,
     is_dev_version, resolve_cli_link_path,
 };
-#[cfg(target_os = "macos")]
-use slackless_core::domain::updater::{
-    download_and_verify_release_blocking, extract_tar_gz, resolve_target_app_bundle,
-    swap_app_bundle, update_signature_reference, verify_update_signature,
-};
-
-/// LaunchServices registration tool, run after a swap so Spotlight / `open` see the new bundle.
-#[cfg(target_os = "macos")]
-const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 #[cfg(test)]
 pub use slackless_core::domain::updater::{
     find_sha256_entry, is_safe_asset_name, parse_release_highlights, parse_version,
@@ -139,8 +124,7 @@ pub fn is_dev_build() -> bool {
 }
 
 /// Return the installed app's version string (prefers `SLACKLESS_VERSION` compiled into the binary;
-/// falls back to reading `CFBundleShortVersionString` from `Info.plist` once per process when
-/// running bundled, cached so render frames never spawn `PlistBuddy`).
+/// falls back to the platform bundle metadata once per process when running bundled).
 pub fn installed_version() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
@@ -148,29 +132,15 @@ pub fn installed_version() -> String {
             if CURRENT_VERSION != "0.1.0" {
                 return CURRENT_VERSION.to_owned();
             }
-            #[cfg(target_os = "macos")]
-            if let Some(app) = current_app_bundle() {
-                let plist = app.join("Contents/Info.plist");
-                if let Ok(out) = Command::new("/usr/libexec/PlistBuddy")
-                    .args(["-c", "Print :CFBundleShortVersionString"])
-                    .arg(&plist)
-                    .output()
-                    && out.status.success()
-                {
-                    let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    if !v.is_empty() {
-                        return v;
-                    }
-                }
-            }
-            CURRENT_VERSION.to_owned()
+            platform_install::installed_bundle_version()
+                .unwrap_or_else(|| CURRENT_VERSION.to_owned())
         })
         .clone()
 }
 
-/// Query GitHub Releases for the latest macOS arm64 release on `channel` (`Stable` or `Beta`,
-/// `F-SHELL-164`) via pure-Rust `reqwest`. Returns `Ok(Some(info))` if a newer version is
-/// available, `Ok(None)` if already up to date.
+/// Query GitHub Releases for the latest release on `channel` (`Stable` or `Beta`, `F-SHELL-164`)
+/// via pure-Rust `reqwest`. Returns `Ok(Some(info))` if a newer version is available, `Ok(None)`
+/// if already up to date.
 pub fn check_for_update_on(channel: UpdateChannel) -> Result<Option<ReleaseInfo>, String> {
     let ua = format!("Slackless/{CURRENT_VERSION}");
     let Some(info) = fetch_latest_release_for_channel_blocking(RELEASES_REPO, channel, &ua)? else {
@@ -183,94 +153,118 @@ pub fn check_for_update_on(channel: UpdateChannel) -> Result<Option<ReleaseInfo>
     Ok(Some(info))
 }
 
-/// Download `release` via pure-Rust `reqwest`, verify its SHA-256 checksum in pure Rust (`sha2`),
-/// extract `Slackless.app`, verify its code signature against the running app, swap it into place
-/// in-process (rolling back on failure), refresh the CLI symlink, register it with LaunchServices
-/// and spawn a detached helper that relaunches the new bundle once this process has exited.
+/// Download, verify, install, and schedule relaunch for `release` via the active OS installer.
 ///
 /// Caller should quit the app (`cx.quit()`) upon `Ok(())`. On `Err` the swap was rolled back (or
 /// never attempted), so the app keeps running and can show the error.
-#[cfg(target_os = "macos")]
 pub fn install_update(release: &ReleaseInfo) -> Result<(), String> {
-    let target_app = resolve_target_app_bundle()
-        .ok_or_else(|| "cannot determine Applications directory".to_owned())?;
-    let parent = target_app
-        .parent()
-        .ok_or_else(|| "cannot determine Applications directory".to_owned())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot write to {}: {e}", parent.display()))?;
+    platform_install::install_update(release)
+}
 
-    // Stage next to the target so the swap is a same-volume rename.
-    let stage_dir = parent.join(format!(".slackless-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir).map_err(|e| {
-        format!(
-            "cannot create staging directory in {}: {e}",
-            parent.display()
-        )
-    })?;
+#[cfg(target_os = "macos")]
+mod platform_install {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::process::Command;
 
-    let swapped = stage_and_swap(release, &stage_dir, &target_app);
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    swapped?;
+    use slackless_core::domain::updater::{
+        current_app_bundle, download_and_verify_release_blocking, extract_tar_gz,
+        resolve_target_app_bundle, swap_app_bundle, update_signature_reference,
+        verify_update_signature,
+    };
 
-    // From here on the new bundle is installed whatever happens below.
-    if let Some(link) = slackless_core::domain::updater::install_cli_symlink(&target_app) {
-        tracing::debug!(link = %link.display(), "CLI symlink refreshed after update");
+    use super::{CURRENT_VERSION, ReleaseInfo};
+
+    /// LaunchServices registration tool, run after a swap so Spotlight / `open` see the new bundle.
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+    pub(super) fn installed_bundle_version() -> Option<String> {
+        let app = current_app_bundle()?;
+        let plist = app.join("Contents/Info.plist");
+        let out = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(&plist)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!v.is_empty()).then_some(v)
     }
-    let _ = Command::new(LSREGISTER)
-        .args(["-f"])
-        .arg(&target_app)
-        .status();
-    schedule_relaunch(&target_app).map_err(|e| {
-        format!(
-            "Slackless was updated but will not relaunch automatically ({e}); quit and reopen Slackless"
-        )
-    })
-}
 
-/// Download, verify, extract, verify the signature and swap the new bundle into `target_app`.
-#[cfg(target_os = "macos")]
-fn stage_and_swap(
-    release: &ReleaseInfo,
-    stage_dir: &Path,
-    target_app: &Path,
-) -> Result<(), String> {
-    let ua = format!("Slackless/{CURRENT_VERSION}");
-    let archive = download_and_verify_release_blocking(release, stage_dir, &ua)?;
-    extract_tar_gz(&archive, stage_dir)?;
+    pub(super) fn install_update(release: &ReleaseInfo) -> Result<(), String> {
+        let target_app = resolve_target_app_bundle()
+            .ok_or_else(|| "cannot determine Applications directory".to_owned())?;
+        let parent = target_app
+            .parent()
+            .ok_or_else(|| "cannot determine Applications directory".to_owned())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot write to {}: {e}", parent.display()))?;
 
-    let new_app = stage_dir.join("Slackless.app");
-    if !new_app.join("Contents/MacOS/slackless-gui").is_file() {
-        return Err("update archive did not contain Slackless.app".to_owned());
+        // Stage next to the target so the swap is a same-volume rename.
+        let stage_dir = parent.join(format!(".slackless-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        std::fs::create_dir_all(&stage_dir).map_err(|e| {
+            format!(
+                "cannot create staging directory in {}: {e}",
+                parent.display()
+            )
+        })?;
+
+        let swapped = stage_and_swap(release, &stage_dir, &target_app);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        swapped?;
+
+        // From here on the new bundle is installed whatever happens below.
+        if let Some(link) = slackless_core::domain::updater::install_cli_symlink(&target_app) {
+            tracing::debug!(link = %link.display(), "CLI symlink refreshed after update");
+        }
+        let _ = Command::new(LSREGISTER)
+            .args(["-f"])
+            .arg(&target_app)
+            .status();
+        schedule_relaunch(&target_app).map_err(|e| {
+            format!(
+                "Slackless was updated but will not relaunch automatically ({e}); quit and reopen Slackless"
+            )
+        })
     }
-    verify_update_signature(&new_app, update_signature_reference(target_app).as_deref())?;
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(&new_app)
-        .status();
 
-    // Renaming the running app's bundle is fine on macOS; a failed move rolls back, leaving the
-    // running app in place.
-    swap_app_bundle(&new_app, target_app)
-}
+    fn stage_and_swap(
+        release: &ReleaseInfo,
+        stage_dir: &Path,
+        target_app: &Path,
+    ) -> Result<(), String> {
+        let ua = format!("Slackless/{CURRENT_VERSION}");
+        let archive = download_and_verify_release_blocking(release, stage_dir, &ua)?;
+        extract_tar_gz(&archive, stage_dir)?;
 
-/// Relaunch `app` with `open` once this process has exited (the relaunch has to happen after the
-/// quit, so it runs in a detached helper rather than in-process).
-#[cfg(target_os = "macos")]
-fn schedule_relaunch(app: &Path) -> Result<(), String> {
-    spawn_after_exit(
-        std::process::id(),
-        &[OsStr::new("/usr/bin/open"), app.as_os_str()],
-    )
-}
+        let new_app = stage_dir.join("Slackless.app");
+        if !new_app.join("Contents/MacOS/slackless-gui").is_file() {
+            return Err("update archive did not contain Slackless.app".to_owned());
+        }
+        verify_update_signature(&new_app, update_signature_reference(target_app).as_deref())?;
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&new_app)
+            .status();
 
-/// Spawn a detached `/bin/sh` helper that waits for `pid` to exit and then runs `command`
-/// (an argument list, never interpolated into the script). Gives up without running anything if
-/// `pid` is still alive after five minutes.
-#[cfg(target_os = "macos")]
-fn spawn_after_exit(pid: u32, command: &[&OsStr]) -> Result<(), String> {
-    const SCRIPT: &str = r#"
+        swap_app_bundle(&new_app, target_app)
+    }
+
+    fn schedule_relaunch(app: &Path) -> Result<(), String> {
+        spawn_after_exit(
+            std::process::id(),
+            &[OsStr::new("/usr/bin/open"), app.as_os_str()],
+        )
+    }
+
+    /// Spawn a detached `/bin/sh` helper that waits for `pid` to exit and then runs `command`
+    /// (an argument list, never interpolated into the script). Gives up without running anything if
+    /// `pid` is still alive after five minutes.
+    pub(super) fn spawn_after_exit(pid: u32, command: &[&OsStr]) -> Result<(), String> {
+        const SCRIPT: &str = r#"
 PID="$1"
 shift
 i=0
@@ -282,23 +276,32 @@ done
 kill -0 "$PID" 2>/dev/null && exit 0
 exec "$@"
 "#;
-    Command::new("/bin/sh")
-        .arg("-c")
-        .arg(SCRIPT)
-        .arg("slackless-relaunch")
-        .arg(pid.to_string())
-        .args(command)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch relaunch helper: {e}"))
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg("slackless-relaunch")
+            .arg(pid.to_string())
+            .args(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch relaunch helper: {e}"))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install_update(_release: &ReleaseInfo) -> Result<(), String> {
-    Err("in-app updates are currently supported on macOS only".to_owned())
+mod platform_install {
+    use super::ReleaseInfo;
+
+    pub(super) fn installed_bundle_version() -> Option<String> {
+        None
+    }
+
+    pub(super) fn install_update(_release: &ReleaseInfo) -> Result<(), String> {
+        Err("in-app updates are currently supported on macOS only".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -346,8 +349,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn relaunch_helper_runs_its_command_only_after_the_pid_exits() {
+        use std::ffi::OsStr;
         use std::io::{BufRead, BufReader};
-        use std::process::Stdio;
+        use std::process::{Command, Stdio};
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -390,7 +394,7 @@ mod tests {
         let pid = child.id();
         let script =
             "if kill -0 \"$2\" 2>/dev/null; then echo alive > \"$1\"; else echo gone > \"$1\"; fi";
-        spawn_after_exit(
+        platform_install::spawn_after_exit(
             pid,
             &[
                 OsStr::new("/bin/sh"),

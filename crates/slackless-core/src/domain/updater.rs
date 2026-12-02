@@ -869,8 +869,7 @@ pub fn resolve_target_app_bundle() -> Option<PathBuf> {
         return Some(bundle);
     }
     let sys_app = PathBuf::from("/Applications/Slackless.app");
-    let user_app =
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications/Slackless.app"));
+    let user_app = dirs::home_dir().map(|h| h.join("Applications/Slackless.app"));
     if sys_app.is_dir() {
         return Some(sys_app);
     }
@@ -888,15 +887,15 @@ pub fn resolve_target_app_bundle() -> Option<PathBuf> {
 
 /// Candidate directories for the `slackless` CLI symlink (`/usr/local/bin`, then `~/.local/bin`).
 pub fn cli_candidate_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+    let mut candidates = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        dirs.push(PathBuf::from("/usr/local/bin"));
+        candidates.push(PathBuf::from("/usr/local/bin"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/bin"));
     }
-    dirs
+    candidates
 }
 
 /// Best writable symlink path for the `slackless` CLI (`/usr/local/bin/slackless` when writable,
