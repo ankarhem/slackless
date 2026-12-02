@@ -38,6 +38,7 @@ impl Default for VideoPlayerState {
 }
 
 /// Clamp volume into the supported `0.0..=1.0` range (defaulting non-finite values to `1.0`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn clamp_volume(volume: f32) -> f32 {
     if !volume.is_finite() {
         1.0
@@ -47,6 +48,7 @@ pub(crate) fn clamp_volume(volume: f32) -> f32 {
 }
 
 /// Clamp playback speed into the supported `0.5x..=2.0x` range (defaulting non-finite values to `1.0x`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn clamp_playback_rate(rate: f32) -> f32 {
     if !rate.is_finite() {
         1.0
@@ -56,6 +58,7 @@ pub(crate) fn clamp_playback_rate(rate: f32) -> f32 {
 }
 
 /// Advance the playback speed preset cycle: `1.0 -> 1.5 -> 2.0 -> 1.0`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn next_playback_rate(current: f32) -> f32 {
     let cur = clamp_playback_rate(current);
     if cur < 1.25 {

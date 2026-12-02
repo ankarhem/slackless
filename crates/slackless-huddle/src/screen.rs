@@ -130,6 +130,9 @@ pub fn capture_screen_thumbnails(
 }
 
 /// Portable `xcap` + parallel CPU box-downscale thumbnail capture fallback (Linux/Windows/macOS<14).
+///
+/// Captures raw `RgbaImage` frames on the calling thread so platform handles (`HMONITOR`/`HWND` on
+/// Windows are `!Send`) never cross thread boundaries, then downscales captured frames in parallel.
 pub(crate) fn capture_screen_thumbnails_xcap(
     monitors_only: bool,
     max_w: u32,
@@ -138,69 +141,63 @@ pub(crate) fn capture_screen_thumbnails_xcap(
     if !crate::has_screen_capture_permission() {
         return Vec::new();
     }
-    if monitors_only {
+    let raw_frames: Vec<(String, xcap::image::RgbaImage)> = if monitors_only {
         let Ok(monitors) = xcap::Monitor::all() else {
             return Vec::new();
         };
-        let mut results: Vec<Option<(String, VideoFrame)>> = vec![None; monitors.len()];
-        std::thread::scope(|s| {
-            for (m, slot) in monitors.into_iter().zip(results.iter_mut()) {
-                s.spawn(move || {
-                    let Ok(id) = m.id() else { return };
-                    let img = with_autorelease_pool(|| m.capture_image().ok());
-                    if let Some(rgba) = img
-                        && let Some(frame) = downscale_rgba_thumbnail(&rgba, max_w, max_h)
-                    {
-                        *slot = Some((format!("monitor:{id}"), frame));
-                    }
-                });
-            }
-        });
-        return results.into_iter().flatten().collect();
-    }
-
-    let Ok(windows) = xcap::Window::all() else {
-        return Vec::new();
+        monitors
+            .into_iter()
+            .filter_map(|m| {
+                let id = m.id().ok()?;
+                let rgba = with_autorelease_pool(|| m.capture_image().ok())?;
+                Some((format!("monitor:{id}"), rgba))
+            })
+            .collect()
+    } else {
+        let Ok(windows) = xcap::Window::all() else {
+            return Vec::new();
+        };
+        windows
+            .into_iter()
+            .filter_map(|w| {
+                if w.is_minimized().unwrap_or(false) {
+                    return None;
+                }
+                let id = w.id().ok()?;
+                let width = w.width().unwrap_or(0);
+                let height = w.height().unwrap_or(0);
+                if width < 120 || height < 120 {
+                    return None;
+                }
+                let title = w.title().unwrap_or_default();
+                let app = w.app_name().unwrap_or_default();
+                if (title.trim().is_empty() && app.trim().is_empty())
+                    || is_system_chrome_window(&app, &title)
+                {
+                    return None;
+                }
+                Some((id, w))
+            })
+            .take(18)
+            .filter_map(|(id, w)| {
+                let rgba = with_autorelease_pool(|| w.capture_image().ok())?;
+                Some((format!("window:{id}"), rgba))
+            })
+            .collect()
     };
-    let candidates: Vec<(u32, xcap::Window)> = windows
-        .into_iter()
-        .filter_map(|w| {
-            if w.is_minimized().unwrap_or(false) {
-                return None;
-            }
-            let id = w.id().ok()?;
-            let width = w.width().unwrap_or(0);
-            let height = w.height().unwrap_or(0);
-            if width < 120 || height < 120 {
-                return None;
-            }
-            let title = w.title().unwrap_or_default();
-            let app = w.app_name().unwrap_or_default();
-            if (title.trim().is_empty() && app.trim().is_empty())
-                || is_system_chrome_window(&app, &title)
-            {
-                return None;
-            }
-            Some((id, w))
-        })
-        .take(18)
-        .collect();
 
-    if candidates.is_empty() {
+    if raw_frames.is_empty() {
         return Vec::new();
     }
-    let workers = candidates.len().min(4);
-    let chunk_size = candidates.len().div_ceil(workers);
+    let workers = raw_frames.len().min(4);
+    let chunk_size = raw_frames.len().div_ceil(workers);
     let mut buckets: Vec<Vec<(String, VideoFrame)>> = vec![Vec::new(); workers];
     std::thread::scope(|s| {
-        for (chunk, bucket) in candidates.chunks(chunk_size).zip(buckets.iter_mut()) {
+        for (chunk, bucket) in raw_frames.chunks(chunk_size).zip(buckets.iter_mut()) {
             s.spawn(move || {
-                for (id, w) in chunk {
-                    let img = with_autorelease_pool(|| w.capture_image().ok());
-                    if let Some(rgba) = img
-                        && let Some(frame) = downscale_rgba_thumbnail(&rgba, max_w, max_h)
-                    {
-                        bucket.push((format!("window:{id}"), frame));
+                for (source_id, rgba) in chunk {
+                    if let Some(frame) = downscale_rgba_thumbnail(rgba, max_w, max_h) {
+                        bucket.push((source_id.clone(), frame));
                     }
                 }
             });

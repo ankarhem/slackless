@@ -147,6 +147,7 @@ impl VideoFrame {
     /// Obtain BGRA8888 bytes fit within `(max_w, max_h)` (pass `0, 0` for native size).
     /// On macOS GPU surfaces, uses NEON `vImage` YCbCr->BGRA + high-quality downscaling.
     pub fn to_bgra_fit(&self, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let _ = (max_w, max_h);
         match &self.data {
             VideoFrameData::Bgra(arc) => Some((self.width, self.height, (**arc).clone())),
             #[cfg(target_os = "macos")]
