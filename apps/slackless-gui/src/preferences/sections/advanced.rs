@@ -359,8 +359,9 @@ impl Preferences {
                 v_flex()
                     .gap_2()
                     .when(supports_launch_at_login, |col| col.child(login))
-                    .when(supports_status_bar, |col| {
-                        col.child(menu_bar).child(close_tray)
+                    .when(supports_status_bar, |col| col.child(menu_bar))
+                    .when(supports_status_bar && !cfg!(target_os = "macos"), |col| {
+                        col.child(close_tray)
                     })
                     .child(debug),
                 cx,

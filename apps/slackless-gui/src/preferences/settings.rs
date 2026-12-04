@@ -673,7 +673,7 @@ impl Default for Settings {
             protocol_allowlist: crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST.to_owned(),
             launch_at_login: false,
             show_menu_bar_icon: true,
-            close_to_tray: false,
+            close_to_tray: cfg!(target_os = "macos"),
             debug_logging: false,
             open_links: 0,
             remote_search_auto: false,

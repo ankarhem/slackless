@@ -4,6 +4,20 @@ use super::*;
 
 type ThemeKey = (SlackTheme, Palette, bool, bool, bool);
 
+/// Whether closing the main window should hide the app instead of quitting it.
+///
+/// On macOS this always returns `true` (matching official Slack: clicking the red close button or
+/// pressing `Cmd+W` hides the app until reopened via the Dock, Spotlight, or menu bar, while
+/// `Cmd+Q` quits). On other platforms it hides only when the OS has a tray/status bar and
+/// `close_to_tray` is enabled.
+pub(crate) fn should_hide_main_window_on_close(
+    is_mac: bool,
+    supports_status_bar: bool,
+    close_to_tray: bool,
+) -> bool {
+    is_mac || (supports_status_bar && close_to_tray)
+}
+
 /// Shared feature views created once per window (shared across workspace switches).
 struct FeatureViews {
     search: Entity<TextareaState>,
@@ -1451,17 +1465,21 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
             });
         });
     });
-    // Close-to-tray (`F-SHELL-141`): when enabled AND the OS supports a menu-bar/tray status item,
-    // closing the main window hides the app instead of terminating. Never intercept close when the
-    // platform has no status bar (on Linux/Windows `cx.hide()` is a no-op, which would trap the
-    // window open with no way to close it).
+    // Match official Slack: on macOS closing the main window hides the app (so Dock / Spotlight /
+    // menu bar reopen it without dropping the WebSocket or active huddle, while Cmd+Q quits). On
+    // Linux/Windows, hide only when a system tray is supported and `close_to_tray` is enabled;
+    // otherwise leave any active huddle and quit cleanly so no 0-window process is left behind.
     let close_app = app.downgrade();
     window.on_window_should_close(cx, move |_window, cx| {
-        let keep_in_tray = close_app.upgrade().is_some_and(|a| {
+        let hide_on_close = close_app.upgrade().is_some_and(|a| {
             let app = a.read(cx);
-            app.os.supports_status_bar() && app.preferences.read(cx).settings().close_to_tray
+            should_hide_main_window_on_close(
+                cx.platform_info().is_mac(),
+                app.os.supports_status_bar(),
+                app.preferences.read(cx).settings().close_to_tray,
+            )
         });
-        if keep_in_tray {
+        if hide_on_close {
             cx.hide();
             false
         } else {
@@ -1472,6 +1490,7 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
                     }
                 });
             }
+            cx.quit();
             true
         }
     });
@@ -2176,5 +2195,22 @@ impl App {
         install_os_and_lifecycle_hooks(&app, window, cx);
         hydrate_initial_channel(&app, window, cx);
         app
+    }
+}
+
+#[cfg(test)]
+mod close_behavior_tests {
+    use super::should_hide_main_window_on_close;
+
+    #[test]
+    fn macos_always_hides_main_window_while_non_mac_respects_tray_capability_and_setting() {
+        assert!(should_hide_main_window_on_close(true, true, true));
+        assert!(should_hide_main_window_on_close(true, true, false));
+        assert!(should_hide_main_window_on_close(true, false, false));
+
+        assert!(should_hide_main_window_on_close(false, true, true));
+        assert!(!should_hide_main_window_on_close(false, true, false));
+        assert!(!should_hide_main_window_on_close(false, false, true));
+        assert!(!should_hide_main_window_on_close(false, false, false));
     }
 }

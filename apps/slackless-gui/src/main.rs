@@ -126,6 +126,17 @@ fn main() {
             let _ = url_tx_open.unbounded_send(urls);
         }
     });
+    // macOS Dock / Spotlight / `open -a Slackless` reopen: unhide and focus the main window
+    // (matching official Slack so clicking the red close button never leaves an unreachable app).
+    let reopen_app = main_app.clone();
+    app.on_reopen(move |cx| {
+        cx.activate(true);
+        if let Some((_, win_handle)) = reopen_app.borrow().as_ref() {
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
+    });
 
     app.run(move |cx| {
         cx.set_global(zoom);
@@ -268,6 +279,7 @@ fn main() {
                 let target = main_app.borrow().clone();
                 if let Some((weak, win_handle)) = target {
                     cx.update(|cx| {
+                        cx.activate(true);
                         let _ = win_handle.update(cx, |_, window, cx| {
                             window.activate_window();
                             let _ = weak.update(cx, |app, cx| {

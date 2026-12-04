@@ -1002,6 +1002,19 @@ impl App {
             }),
         )
         .on_action(
+            cx.listener(|this, _: &crate::menu_bar::CloseWindow, window, cx| {
+                if super::bootstrap::should_hide_main_window_on_close(
+                    cx.platform_info().is_mac(),
+                    this.os.supports_status_bar(),
+                    this.preferences.read(cx).settings().close_to_tray,
+                ) {
+                    cx.hide();
+                } else {
+                    window.remove_window();
+                }
+            }),
+        )
+        .on_action(
             cx.listener(|this, _: &ShowShortcuts, window, cx| this.open_shortcuts(window, cx)),
         )
         .on_action(cx.listener(|this, _: &OpenDms, _, cx| this.show_nav(NavItem::Dms, cx)))
