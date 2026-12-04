@@ -135,6 +135,10 @@ struct MacH264Decoder {
     vt: Option<VtH264Decoder>,
     sw: LazyOpenH264Decoder,
     hw_consecutive_failures: u32,
+    /// `true` once VideoToolbox has decoded at least one frame. Delta P-frames arriving mid-GOP
+    /// before the initial SPS+PPS+IDR keyframe cannot be decoded by *any* decoder and must not
+    /// trigger permanent software fallback while we wait for our PLI/FIR keyframe.
+    seen_keyframe: bool,
 }
 
 impl MacH264Decoder {
@@ -143,6 +147,7 @@ impl MacH264Decoder {
             vt: VtH264Decoder::new().ok(),
             sw: LazyOpenH264Decoder::new(),
             hw_consecutive_failures: 0,
+            seen_keyframe: false,
         }
     }
 }
@@ -159,12 +164,12 @@ impl VideoDecoderHandle for MacH264Decoder {
     fn decode_unit(&mut self, unit: &[u8]) -> Option<VideoFrame> {
         if let Some(vt) = self.vt.as_mut() {
             if let Some(frame) = vt.decode_annex_b(unit) {
+                self.seen_keyframe = true;
                 self.hw_consecutive_failures = 0;
                 return Some(frame);
             }
-            if h264_annex_b_has_sps_and_idr(unit)
-                && let Some(frame) = self.sw.decode_annex_b(unit)
-            {
+            let is_keyframe = h264_annex_b_has_sps_and_idr(unit);
+            if is_keyframe && let Some(frame) = self.sw.decode_annex_b(unit) {
                 if let Some(hdr) = crate::flight_recorder::extract_h264_sps_pps(unit) {
                     crate::flight_recorder::record_global(
                         crate::flight_recorder::FlightEvent::CodecHeaderRejected {
@@ -180,6 +185,9 @@ impl VideoDecoderHandle for MacH264Decoder {
                 );
                 self.vt = None;
                 return Some(frame);
+            }
+            if !self.seen_keyframe && !is_keyframe {
+                return None;
             }
             self.hw_consecutive_failures = self.hw_consecutive_failures.saturating_add(1);
             if self.hw_consecutive_failures < HW_H264_FAILURE_FALLBACK_THRESHOLD {
@@ -1047,5 +1055,23 @@ mod tests {
         .err()
         .expect("native error must propagate");
         assert!(native_err.to_string().contains("camera permission denied"));
+    }
+
+    #[test]
+    fn mac_h264_decoder_ignores_pre_keyframe_delta_frames_and_keeps_hw_active() {
+        let mut dec = MacH264Decoder::new();
+        if dec.vt.is_none() {
+            return;
+        }
+        // Feed 20 non-IDR P-frame Annex-B units before any SPS+PPS+IDR arrives.
+        let p_frame = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x01];
+        for _ in 0..20 {
+            assert!(dec.decode_unit(&p_frame).is_none());
+        }
+        assert_eq!(
+            dec.backend_name(),
+            "H.264 (VideoToolbox HW)",
+            "pre-keyframe delta frames must not permanently disable VideoToolbox HW decode"
+        );
     }
 }

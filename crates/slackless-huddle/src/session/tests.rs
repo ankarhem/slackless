@@ -8,7 +8,9 @@ use std::time::Duration;
 use slackless_types::UserId;
 use tokio::sync::mpsc;
 
-use super::signaling_handlers::{content_share_source_type, parse_incoming_data_message};
+use super::signaling_handlers::{
+    assign_stable_mids, content_share_source_type, parse_incoming_data_message,
+};
 use super::supervisor::{
     LoopExit, ReconnectRunner, SessionDoneGuard, classify_handshake_err, classify_signal_close,
     run_reconnect_supervisor,
@@ -33,7 +35,7 @@ fn content_share_source_type_matches_official_slack_desktop_values() {
 }
 
 #[test]
-fn same_remote_video_sources_ignores_bitrate_fluctuations() {
+fn same_remote_video_sources_ignores_bitrate_and_order_fluctuations() {
     let a = RemoteVideoSource {
         stream_id: 21,
         group_id: 2,
@@ -41,6 +43,14 @@ fn same_remote_video_sources_ignores_bitrate_fluctuations() {
         user_id: UserId::from("U1"),
         is_content: false,
         max_bitrate_kbps: 1400,
+    };
+    let c = RemoteVideoSource {
+        stream_id: 61,
+        group_id: 3,
+        attendee_id: "att-2".to_owned(),
+        user_id: UserId::from("U2"),
+        is_content: false,
+        max_bitrate_kbps: 700,
     };
     let b_same_diff_bps = RemoteVideoSource {
         max_bitrate_kbps: 888,
@@ -50,7 +60,16 @@ fn same_remote_video_sources_ignores_bitrate_fluctuations() {
         stream_id: 22,
         ..a.clone()
     };
-    assert!(same_remote_video_sources(&[&a], &[b_same_diff_bps]));
+    assert!(same_remote_video_sources(
+        &[&a],
+        std::slice::from_ref(&b_same_diff_bps)
+    ));
+    // Chime INDEX frames frequently permute the exact same stream set; order alone must never
+    // trigger a WebRTC renegotiation.
+    assert!(same_remote_video_sources(
+        &[&a, &c],
+        &[c.clone(), b_same_diff_bps]
+    ));
     assert!(!same_remote_video_sources(&[&a], &[b_diff_stream]));
     assert!(!same_remote_video_sources(&[&a], &[]));
     let b_diff_content = RemoteVideoSource {
@@ -61,7 +80,79 @@ fn same_remote_video_sources_ignores_bitrate_fluctuations() {
 }
 
 #[test]
-fn resolve_remote_video_tile_matches_mid_ssrc_and_fallback() {
+fn assign_stable_mids_preserves_existing_slots_and_aligns_with_available_mids() {
+    let cam_a = RemoteVideoSource {
+        stream_id: 1,
+        group_id: 1,
+        attendee_id: "att-a".into(),
+        user_id: UserId::from("U1"),
+        is_content: false,
+        max_bitrate_kbps: 700,
+    };
+    let cam_b = RemoteVideoSource {
+        stream_id: 61,
+        group_id: 3,
+        attendee_id: "att-b".into(),
+        user_id: UserId::from("U2"),
+        is_content: false,
+        max_bitrate_kbps: 700,
+    };
+    let screen_a = RemoteVideoSource {
+        stream_id: 1441,
+        group_id: 6,
+        attendee_id: "att-a#content".into(),
+        user_id: UserId::from("U1"),
+        is_content: true,
+        max_bitrate_kbps: 1500,
+    };
+
+    // Initial pair on mid 2 and 3.
+    let prev = vec![
+        ("2".to_owned(), cam_b.clone()),
+        ("3".to_owned(), cam_a.clone()),
+    ];
+    // Adding screen share keeps cam_b on mid 2 and cam_a on mid 3 even if `next` arrives in a
+    // different order; screen_a takes the newly added mid 4.
+    let expanded = assign_stable_mids(
+        &prev,
+        vec![screen_a.clone(), cam_a.clone(), cam_b.clone()],
+        &["2".to_owned(), "3".to_owned(), "4".to_owned()],
+    );
+    assert_eq!(
+        expanded
+            .iter()
+            .map(|(m, s)| (m.as_str(), s.stream_id))
+            .collect::<Vec<_>>(),
+        vec![("2", 61), ("3", 1), ("4", 1441)]
+    );
+
+    // Removing screen_a keeps cam_b on mid 2 and cam_a on mid 3.
+    let shrunk = assign_stable_mids(
+        &expanded,
+        vec![cam_a.clone(), cam_b.clone()],
+        &["2".to_owned(), "3".to_owned()],
+    );
+    assert_eq!(
+        shrunk
+            .iter()
+            .map(|(m, s)| (m.as_str(), s.stream_id))
+            .collect::<Vec<_>>(),
+        vec![("2", 61), ("3", 1)]
+    );
+
+    // Removing mid 2's stream compacts the remaining mid 3 stream into mid 2.
+    let single = assign_stable_mids(&shrunk, vec![cam_a], &["2".to_owned()]);
+    assert_eq!(
+        single
+            .iter()
+            .map(|(m, s)| (m.as_str(), s.stream_id))
+            .collect::<Vec<_>>(),
+        vec![("2", 1)]
+    );
+}
+
+#[test]
+fn resolve_remote_video_tile_prefers_ssrc_over_stale_mid_and_falls_back_to_mid() {
     let cam = RemoteVideoSource {
         stream_id: 10,
         group_id: 1,
@@ -83,16 +174,26 @@ fn resolve_remote_video_tile_matches_mid_ssrc_and_fallback() {
     ssrc_map.insert(555, 20);
     ssrc_map.insert(444, 10);
 
-    // Exact mid match takes precedence over ssrc.
+    // Known SSRC -> stream_id mapping takes precedence over a stale track mid so a screen share
+    // SSRC can never be misrouted into a camera tile (or vice versa) during renegotiation.
     assert_eq!(
         resolve_remote_video_tile(555, "2", &ssrc_map, &sources),
-        Some(VideoTileKey::RemoteCamera(UserId::from("U1")))
+        Some(VideoTileKey::RemoteScreen(UserId::from("U2")))
     );
     assert_eq!(
         resolve_remote_video_tile(444, "3", &ssrc_map, &sources),
+        Some(VideoTileKey::RemoteCamera(UserId::from("U1")))
+    );
+    // Unmapped SSRC (e.g. packet arriving before SUBSCRIBE_ACK populates ssrc_map) falls back to mid.
+    assert_eq!(
+        resolve_remote_video_tile(777, "2", &ssrc_map, &sources),
+        Some(VideoTileKey::RemoteCamera(UserId::from("U1")))
+    );
+    assert_eq!(
+        resolve_remote_video_tile(777, "3", &ssrc_map, &sources),
         Some(VideoTileKey::RemoteScreen(UserId::from("U2")))
     );
-    // Empty or unmatched mid falls back to SSRC -> stream_id map.
+    // Empty or unmatched mid resolves cleanly via SSRC -> stream_id map.
     assert_eq!(
         resolve_remote_video_tile(555, "", &ssrc_map, &sources),
         Some(VideoTileKey::RemoteScreen(UserId::from("U2")))

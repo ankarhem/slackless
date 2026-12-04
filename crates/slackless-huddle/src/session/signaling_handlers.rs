@@ -375,8 +375,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                 .collect();
             match peer.prepare_video_receive_offer(next_raw.len()).await {
                 Ok((offer, mids)) => {
-                    let paired: Vec<(String, RemoteVideoSource)> =
-                        mids.into_iter().zip(next_raw).collect();
+                    let paired = assign_stable_mids(&state.remote_sources, next_raw, &mids);
                     let next_mid_set: HashSet<&str> =
                         paired.iter().map(|(m, _)| m.as_str()).collect();
                     let removed_mids: Vec<String> = prev_mids
@@ -459,6 +458,60 @@ pub(super) fn parse_incoming_data_message(
     }
 
     Vec::new()
+}
+
+/// Assign SDP `mid`s to `next` remote video sources while preserving each already-subscribed
+/// `(attendee_id, group_id)`'s existing `mid` whenever that slot is still in `available_mids`.
+///
+/// Output is ordered to match `available_mids` so `receive_stream_ids` aligns positionally with
+/// the SDP offer's `m=video` sections (required by Chime's `fixUpSubscriptionOrder`).
+pub(super) fn assign_stable_mids(
+    prev: &[(String, RemoteVideoSource)],
+    next: Vec<RemoteVideoSource>,
+    available_mids: &[String],
+) -> Vec<(String, RemoteVideoSource)> {
+    let available_pos: HashMap<&str, usize> = available_mids
+        .iter()
+        .enumerate()
+        .map(|(ix, mid)| (mid.as_str(), ix))
+        .collect();
+    let prev_mid_by_key: HashMap<(&str, u32), &str> = prev
+        .iter()
+        .map(|(mid, src)| ((src.attendee_id.as_str(), src.group_id), mid.as_str()))
+        .collect();
+
+    let mut assigned: Vec<(String, RemoteVideoSource)> = Vec::with_capacity(next.len());
+    let mut used_mids: HashSet<String> = HashSet::with_capacity(next.len());
+    let mut unassigned: Vec<RemoteVideoSource> = Vec::new();
+
+    for src in next {
+        if let Some(&old_mid) = prev_mid_by_key.get(&(src.attendee_id.as_str(), src.group_id))
+            && available_pos.contains_key(old_mid)
+            && used_mids.insert(old_mid.to_owned())
+        {
+            assigned.push((old_mid.to_owned(), src));
+        } else {
+            unassigned.push(src);
+        }
+    }
+
+    let mut free_mids = available_mids
+        .iter()
+        .filter(|mid| !used_mids.contains(mid.as_str()));
+    for src in unassigned {
+        let Some(mid) = free_mids.next() else {
+            break;
+        };
+        assigned.push((mid.clone(), src));
+    }
+
+    assigned.sort_by_key(|(mid, _)| {
+        available_pos
+            .get(mid.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    assigned
 }
 
 /// Official Slack `ContentShareDetails.source_type` string expected by Slack desktop/web clients

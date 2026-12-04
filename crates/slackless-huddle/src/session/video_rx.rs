@@ -434,8 +434,11 @@ pub(super) fn resolve_remote_video_tile(
     ssrc_to_stream: &HashMap<u32, u32>,
     sources: &[(String, RemoteVideoSource)],
 ) -> Option<VideoTileKey> {
-    if !mid.is_empty()
-        && let Some((_, src)) = sources.iter().find(|(m, _)| m == mid)
+    // Prefer `ssrc -> stream_id` from `SUBSCRIBE_ACK.tracks` over `track.mid()`: an RTP packet's
+    // SSRC is uniquely bound to a specific stream (camera vs `#content` screen share), whereas a
+    // `TrackRemote`'s cached `mid` can lag behind a renegotiation if a transceiver slot is reused.
+    if let Some(&sid) = ssrc_to_stream.get(&ssrc)
+        && let Some((_, src)) = sources.iter().find(|(_, s)| s.stream_id == sid)
     {
         return Some(if src.is_content {
             VideoTileKey::RemoteScreen(src.user_id.clone())
@@ -443,8 +446,8 @@ pub(super) fn resolve_remote_video_tile(
             VideoTileKey::RemoteCamera(src.user_id.clone())
         });
     }
-    if let Some(&sid) = ssrc_to_stream.get(&ssrc)
-        && let Some((_, src)) = sources.iter().find(|(_, s)| s.stream_id == sid)
+    if !mid.is_empty()
+        && let Some((_, src)) = sources.iter().find(|(m, _)| m == mid)
     {
         return Some(if src.is_content {
             VideoTileKey::RemoteScreen(src.user_id.clone())
@@ -455,19 +458,25 @@ pub(super) fn resolve_remote_video_tile(
     None
 }
 
-/// Compare two remote video source lists by stream identity, ignoring transient
-/// `max_bitrate_kbps` updates from Chime's `INDEX` frames so bitrate fluctuations never trigger
-/// disruptive WebRTC SDP renegotiations.
+/// Compare two remote video source lists by stream identity (order-independent), ignoring transient
+/// `max_bitrate_kbps` and server map-order permutations in Chime's `INDEX` frames so neither
+/// bitrate updates nor shuffled source lists trigger disruptive WebRTC SDP renegotiations.
 pub(super) fn same_remote_video_sources(
     cur: &[&RemoteVideoSource],
     next: &[RemoteVideoSource],
 ) -> bool {
-    cur.len() == next.len()
-        && cur.iter().zip(next).all(|(a, b)| {
-            a.stream_id == b.stream_id
-                && a.group_id == b.group_id
-                && a.attendee_id == b.attendee_id
-                && a.user_id == b.user_id
-                && a.is_content == b.is_content
-        })
+    fn identity(s: &RemoteVideoSource) -> (u32, u32, &str, &str, bool) {
+        (
+            s.stream_id,
+            s.group_id,
+            s.attendee_id.as_str(),
+            s.user_id.as_str(),
+            s.is_content,
+        )
+    }
+    if cur.len() != next.len() {
+        return false;
+    }
+    let cur_set: HashSet<_> = cur.iter().map(|s| identity(s)).collect();
+    next.iter().all(|s| cur_set.contains(&identity(s)))
 }

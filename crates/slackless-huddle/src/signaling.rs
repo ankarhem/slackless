@@ -376,10 +376,20 @@ pub fn parse_index_sources_with_lookup(
             }
         }
     }
-    order
+    let mut out: Vec<RemoteVideoSource> = order
         .into_iter()
         .filter_map(|k| best_by_group.remove(&k))
-        .collect()
+        .collect();
+    // Canonicalize order so Chime's non-deterministic server map iteration order in `SdkIndexFrame`
+    // never shuffles subscriptions or triggers spurious WebRTC SDP renegotiations.
+    out.sort_by(|a, b| {
+        a.group_id
+            .cmp(&b.group_id)
+            .then_with(|| a.attendee_id.cmp(&b.attendee_id))
+            .then_with(|| a.is_content.cmp(&b.is_content))
+            .then_with(|| a.stream_id.cmp(&b.stream_id))
+    });
+    out
 }
 
 /// Build a Chime `SUBSCRIBE` frame for audio-only (`send_video = false`) or full `DUPLEX`
@@ -1206,16 +1216,22 @@ mod tests {
         };
         let parsed = parse_index_sources(&index, "att-self");
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].stream_id, 15);
-        assert_eq!(parsed[0].user_id, UserId::from("U0TIE"));
-        assert_eq!(parsed[1].stream_id, 20);
-        assert!(parsed[1].is_content);
-        assert_eq!(parsed[1].max_bitrate_kbps, 1500);
-        assert_eq!(parsed[1].user_id, UserId::from("att-anon"));
-        assert_eq!(parsed[1].group_id, 1);
+        // Sorted canonically by `(group_id, attendee_id, is_content, stream_id)` so server
+        // descriptor shuffling never triggers WebRTC renegotiations.
+        assert_eq!(parsed[0].stream_id, 20);
+        assert!(parsed[0].is_content);
+        assert_eq!(parsed[0].max_bitrate_kbps, 1500);
+        assert_eq!(parsed[0].user_id, UserId::from("att-anon"));
+        assert_eq!(parsed[0].group_id, 1);
+        assert_eq!(parsed[1].stream_id, 15);
+        assert_eq!(parsed[1].user_id, UserId::from("U0TIE"));
         assert_eq!(parsed[2].stream_id, 21);
         assert!(!parsed[2].is_content);
         assert_eq!(parsed[2].max_bitrate_kbps, 350);
+
+        let mut reversed_index = index.clone();
+        reversed_index.sources.reverse();
+        assert_eq!(parse_index_sources(&reversed_index, "att-self"), parsed);
 
         // build_subscribe_frame with send_video = true + compressed SDP.
         let creds = HuddleCredentials {
