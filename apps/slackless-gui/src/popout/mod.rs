@@ -217,6 +217,7 @@ pub(super) enum PopoutPickerTarget {
 pub(super) enum HuddleDrawer {
     Thread,
     Notes,
+    Captions,
     Diagnostics,
 }
 

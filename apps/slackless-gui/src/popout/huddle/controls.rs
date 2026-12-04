@@ -21,6 +21,8 @@ impl PopoutWindow {
             snap.hand_raised,
         );
         let thread_open = self.huddle_drawer == Some(HuddleDrawer::Thread);
+        let captions_open = self.huddle_drawer == Some(HuddleDrawer::Captions);
+        let captions_enabled = snap.captions_enabled;
         let diag_open = self.huddle_drawer == Some(HuddleDrawer::Diagnostics);
         let ctrl_bg = pal.ctrl_bg;
         let ctrl_hover = pal.ctrl_hover;
@@ -441,6 +443,48 @@ impl PopoutWindow {
                 cx.notify();
             }));
 
+        let send_captions = self.send.clone();
+        let captions_btn = div()
+            .id("popout-huddle-captions")
+            .relative()
+            .size(px(36.))
+            .rounded_lg()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if captions_open { active_bg } else { ctrl_bg })
+            .hover(move |el| el.bg(if captions_open { active_bg } else { ctrl_hover }))
+            .child(
+                Icon::new(IconName::Captions)
+                    .size(px(16.))
+                    .text_color(if captions_open { active_fg } else { ctrl_fg }),
+            )
+            .when(captions_enabled && !captions_open, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(5.))
+                        .top(px(5.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(pal.success),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let opening = this.huddle_drawer != Some(HuddleDrawer::Captions);
+                this.huddle_drawer = opening.then_some(HuddleDrawer::Captions);
+                if opening && !captions_enabled {
+                    (send_captions)(HuddleCommand::SetCaptions(true).into());
+                    if this.fixtures.sample
+                        && let Some(dock) = this.huddle_state_entity()
+                    {
+                        dock.update(cx, |d, cx| d.set_captions_local(true, cx));
+                    }
+                }
+                cx.notify();
+            }));
+
         let more_btn = div()
             .id("popout-huddle-more-btn")
             .size(px(36.))
@@ -512,6 +556,7 @@ impl PopoutWindow {
                     .child(react_btn)
                     .child(theme_btn)
                     .child(thread_btn)
+                    .child(captions_btn)
                     .child(more_btn),
             )
             .child(leave_btn)

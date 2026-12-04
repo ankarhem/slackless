@@ -135,6 +135,11 @@ impl PopoutWindow {
                     {
                         dock.update(cx, |d, cx| d.set_captions_local(next, cx));
                     }
+                    if next {
+                        this.huddle_drawer = Some(HuddleDrawer::Captions);
+                    } else if this.huddle_drawer == Some(HuddleDrawer::Captions) {
+                        this.huddle_drawer = None;
+                    }
                     this.close_huddle_popovers();
                     cx.notify();
                 })),

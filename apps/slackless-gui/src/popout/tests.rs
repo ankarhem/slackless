@@ -959,6 +959,18 @@ fn popout_huddle_renders_all_drawers_popovers_themes_and_floating_panel(cx: &mut
         ),
         (
             SlackTheme::Light,
+            Some("meadow"),
+            Some(HuddleDrawer::Captions),
+            None,
+        ),
+        (
+            SlackTheme::Dark,
+            Some("midnight"),
+            Some(HuddleDrawer::Captions),
+            None,
+        ),
+        (
+            SlackTheme::Light,
             Some("sky"),
             Some(HuddleDrawer::Diagnostics),
             Some(HuddlePopover::More),

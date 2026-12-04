@@ -19,6 +19,9 @@ impl PopoutWindow {
             HuddleDrawer::Notes => self
                 .render_huddle_notes_drawer(state.session(), pal, on_open_canvas, cx)
                 .into_any_element(),
+            HuddleDrawer::Captions => self
+                .render_huddle_captions_drawer(state, pal, cx)
+                .into_any_element(),
             HuddleDrawer::Diagnostics => self
                 .render_huddle_diagnostics_drawer(state, pal, cx)
                 .into_any_element(),
@@ -1173,5 +1176,274 @@ impl PopoutWindow {
                             )
                     }),
             )
+    }
+
+    fn render_huddle_captions_drawer(
+        &self,
+        state: &crate::huddle_state::HuddleState,
+        pal: &HuddlePalette,
+        cx: &Context<Self>,
+    ) -> gpui_kit::gpui::Div {
+        use gpui_kit::component::Icon;
+
+        let captions_enabled = state.session().captions_enabled;
+        let hover = pal.drawer_hover;
+        let send_toggle = self.send.clone();
+        let send_enable = self.send.clone();
+        let latest_lang = state
+            .captions()
+            .iter()
+            .rev()
+            .find_map(|line| line.lang.as_deref())
+            .map(|l| l.to_ascii_uppercase());
+
+        let body: gpui_kit::gpui::AnyElement = if state.captions().is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .gap_3()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Captions)
+                        .size(px(28.))
+                        .text_color(pal.drawer_muted),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.drawer_fg)
+                        .child(if captions_enabled {
+                            "Listening for speech…"
+                        } else {
+                            "Live captions are off"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.drawer_muted)
+                        .text_center()
+                        .child(if captions_enabled {
+                            "Transcripts will appear here as teammates speak."
+                        } else {
+                            "Turn on live captions to follow the conversation in this panel without covering video tiles."
+                        }),
+                )
+                .when(!captions_enabled, |col| {
+                    let primary_hover = pal.primary_hover;
+                    col.child(
+                        div()
+                            .id("huddle-drawer-captions-enable")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .bg(pal.primary)
+                            .hover(move |el| el.bg(primary_hover))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.primary_fg)
+                            .child("Turn on live captions")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                (send_enable)(HuddleCommand::SetCaptions(true).into());
+                                if this.fixtures.sample
+                                    && let Some(dock) = this.huddle_state_entity()
+                                {
+                                    dock.update(cx, |d, cx| d.set_captions_local(true, cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            struct CaptionTurn<'a> {
+                uid: &'a slackless_core::types::UserId,
+                lines: Vec<(usize, &'a str, bool)>,
+            }
+            let total = state.captions().len();
+            let mut groups: Vec<CaptionTurn<'_>> = Vec::new();
+            for (
+                idx,
+                CaptionLine {
+                    user: uid,
+                    text,
+                    partial: is_partial,
+                    ..
+                },
+            ) in state.captions().iter().enumerate()
+            {
+                if let Some(prev) = groups.last_mut()
+                    && prev.uid == uid
+                {
+                    prev.lines.push((idx, text.as_str(), *is_partial));
+                } else {
+                    groups.push(CaptionTurn {
+                        uid,
+                        lines: vec![(idx, text.as_str(), *is_partial)],
+                    });
+                }
+            }
+
+            let mut turns = v_flex().w_full().min_w_0().p_3p5().gap_3();
+            for CaptionTurn { uid, lines } in groups {
+                let who = self.fixtures.user_name(uid).to_owned();
+                let mut turn_body = v_flex().flex_1().min_w_0().gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.drawer_muted)
+                        .child(who),
+                );
+                for (idx, text, is_partial) in lines {
+                    let is_latest = idx + 1 == total;
+                    let text_color = if is_partial {
+                        pal.drawer_muted
+                    } else if is_latest {
+                        pal.drawer_fg
+                    } else {
+                        pal.drawer_fg.opacity(0.82)
+                    };
+                    turn_body = turn_body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(px(20.))
+                            .text_color(text_color)
+                            .when(is_partial, |el| el.italic())
+                            .child(text.to_owned()),
+                    );
+                }
+                turns = turns.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.))
+                                .child(crate::avatars::user_chip(&self.fixtures, uid, 24.)),
+                        )
+                        .child(turn_body),
+                );
+            }
+            div()
+                .id("huddle-drawer-captions-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(turns)
+                .into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(px(46.))
+                    .px_3p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(pal.drawer_border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(if captions_enabled {
+                                pal.success
+                            } else {
+                                pal.drawer_muted
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.drawer_fg)
+                                    .child("Live captions"),
+                            )
+                            .when_some(latest_lang, |row, code| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(pal.drawer_surface)
+                                        .border_1()
+                                        .border_color(pal.drawer_border)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.drawer_muted)
+                                        .child(code),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("huddle-drawer-captions-toggle")
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(pal.drawer_surface)
+                                    .border_1()
+                                    .border_color(pal.drawer_border)
+                                    .hover(move |el| el.bg(hover))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if captions_enabled {
+                                        pal.drawer_fg
+                                    } else {
+                                        pal.link
+                                    })
+                                    .child(if captions_enabled { "Pause" } else { "Start" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = !captions_enabled;
+                                        (send_toggle)(HuddleCommand::SetCaptions(next).into());
+                                        if this.fixtures.sample
+                                            && let Some(dock) = this.huddle_state_entity()
+                                        {
+                                            dock.update(cx, |d, cx| d.set_captions_local(next, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("huddle-drawer-captions-close")
+                                    .size(px(26.))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |el| el.bg(hover))
+                                    .child(
+                                        Icon::new(IconName::X)
+                                            .size(px(14.))
+                                            .text_color(pal.drawer_muted),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.huddle_drawer = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(body)
     }
 }

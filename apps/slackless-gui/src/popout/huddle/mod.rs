@@ -394,6 +394,22 @@ impl PopoutWindow {
         if !people.contains(&self.fixtures.self_user) {
             people.push(self.fixtures.self_user.clone());
         }
+        // Keep participant tiles in a deterministic order (remote peers sorted by name/id, self
+        // last) so tiles never jump positions in the grid or filmstrip during a call.
+        let self_uid = &self.fixtures.self_user;
+        people.sort_by(|a, b| {
+            let a_self = a == self_uid;
+            let b_self = b == self_uid;
+            a_self
+                .cmp(&b_self)
+                .then_with(|| {
+                    self.fixtures
+                        .user_name(a)
+                        .to_ascii_lowercase()
+                        .cmp(&self.fixtures.user_name(b).to_ascii_lowercase())
+                })
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
         let (status_color, status_text) = match session.phase {
             HuddlePhase::Joining | HuddlePhase::Connecting => {
                 (pal.warning, "Connecting…".to_owned())
@@ -553,9 +569,7 @@ impl PopoutWindow {
             }
             stage = stage.child(self.render_huddle_filmstrip(state, &people, &pal, cx));
         } else {
-            let has_bottom_overlay = session.captions_enabled
-                || !state.captions().is_empty()
-                || !state.reactions().is_empty();
+            let has_bottom_overlay = !state.reactions().is_empty();
             stage = stage.child(
                 v_flex()
                     .flex_1()
@@ -608,11 +622,6 @@ impl PopoutWindow {
         // Floating stacking reactions (bottom-left above dock)
         if let Some(reactions_el) = self.render_huddle_floating_reactions(state, &pal) {
             stage = stage.child(reactions_el);
-        }
-
-        // Floating live captions subtitle overlay (bottom-center above dock)
-        if let Some(captions_el) = self.render_huddle_floating_captions(state, &pal) {
-            stage = stage.child(captions_el);
         }
 
         let active_popover =
