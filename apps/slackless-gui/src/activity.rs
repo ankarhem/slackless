@@ -330,13 +330,24 @@ impl ActivityFeed {
         }
     }
 
-    /// Snapshot refresh: the fixture workspace rebuilds its rows; a live snapshot never
-    /// clobbers Slack's feed (labels re-resolve on the next remote page).
+    /// Snapshot refresh: the fixture workspace rebuilds its rows; a live snapshot keeps
+    /// Slack's feed and refreshes channel labels (e.g. once a newly-arrived group DM hydrates).
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
         if self.fixtures.sample {
             self.items = fixture_items(&self.fixtures);
             self.clamp_selection();
+        } else {
+            for item in &mut self.items {
+                match &mut item.context {
+                    RowContext::Mention { label, .. }
+                    | RowContext::Thread { label }
+                    | RowContext::Channel { label } => {
+                        *label = channel_label(&self.fixtures, &item.channel);
+                    }
+                    RowContext::Reaction | RowContext::Dm | RowContext::App => {}
+                }
+            }
         }
         cx.notify();
     }

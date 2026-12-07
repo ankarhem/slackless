@@ -434,13 +434,26 @@ impl App {
         };
         let (raw_title, body) = match kind {
             ConversationKind::Im => (format!("{ws_name} — {sender}"), text),
-            ConversationKind::Mpim => (
-                format!(
-                    "{ws_name} — {}",
-                    (conv.and_then(|conv| conv.name.as_deref())).unwrap_or("Group DM")
-                ),
-                format!("{sender}: {text}"),
-            ),
+            ConversationKind::Mpim => {
+                let mpim_title = self
+                    .slots
+                    .get(ws_index)
+                    .and_then(|slot| slot.parked.as_ref())
+                    .and_then(|parked| {
+                        conv.map(|c| parked.fixtures.conversation_label(c))
+                            .or_else(|| {
+                                parked
+                                    .fixtures
+                                    .conversation(channel)
+                                    .map(|c| parked.fixtures.conversation_label(c))
+                            })
+                    })
+                    .unwrap_or_else(|| "Group DM".to_owned());
+                (
+                    format!("{ws_name} — {mpim_title}"),
+                    format!("{sender}: {text}"),
+                )
+            }
             ConversationKind::PublicChannel | ConversationKind::PrivateChannel => {
                 // A channel the store does not hold yet has no name to show.
                 let Some(conv) = conv else {

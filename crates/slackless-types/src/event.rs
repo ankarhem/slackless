@@ -47,12 +47,21 @@ tagged_enum! {
         // Conversation lifecycle.
         "channel_created" => ChannelCreated(ChannelObjectEvent),
         "channel_joined" => ChannelJoined(ChannelObjectEvent),
+        "group_joined" => GroupJoined(ChannelObjectEvent),
         "channel_rename" => ChannelRename(ChannelObjectEvent),
         "group_rename" => GroupRename(ChannelObjectEvent),
         "channel_archive" => ChannelArchive(ChannelRefEvent),
         "channel_unarchive" => ChannelUnarchive(ChannelRefEvent),
         "channel_left" => ChannelLeft(ChannelRefEvent),
         "channel_deleted" => ChannelDeleted(ChannelRefEvent),
+        "im_created" => ImCreated(ChannelMaybeObjectEvent),
+        "im_open" => ImOpen(ChannelMaybeObjectEvent),
+        "im_close" => ImClose(ChannelRefEvent),
+        "mpim_joined" => MpimJoined(ChannelMaybeObjectEvent),
+        "mpim_open" => MpimOpen(ChannelMaybeObjectEvent),
+        "mpim_close" => MpimClose(ChannelRefEvent),
+        "group_open" => GroupOpen(ChannelMaybeObjectEvent),
+        "group_close" => GroupClose(ChannelRefEvent),
         "member_joined_channel" => MemberJoinedChannel(MemberChannelEvent),
         "member_left_channel" => MemberLeftChannel(MemberChannelEvent),
         // Users, emoji, prefs.
@@ -356,6 +365,35 @@ pub struct ChannelObjectEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelRefEvent {
     pub channel: ChannelId,
+    #[serde(default)]
+    pub user: Option<UserId>,
+    #[serde(default)]
+    pub event_ts: Option<Ts>,
+}
+
+/// A `channel` field Slack sends as either a bare id or a conversation object
+/// (`im_created`, `im_open`, `mpim_open`, `group_open`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChannelOrId {
+    Id(ChannelId),
+    Object(Box<Conversation>),
+}
+
+impl ChannelOrId {
+    /// The conversation id, whichever wire shape arrived.
+    pub fn id(&self) -> &ChannelId {
+        match self {
+            Self::Id(id) => id,
+            Self::Object(conv) => &conv.id,
+        }
+    }
+}
+
+/// Events whose `channel` field may arrive as either a conversation id or a full object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelMaybeObjectEvent {
+    pub channel: ChannelOrId,
     #[serde(default)]
     pub user: Option<UserId>,
     #[serde(default)]
@@ -762,6 +800,39 @@ mod tests {
             (
                 r#"{"type":"pref_change","name":"muted_channels","value":"C1,C2"}"#,
                 "pref_change",
+            ),
+            (
+                r#"{"type":"group_joined","channel":{"id":"G9","name":"mpdm-a--b-1","is_mpim":true,"is_group":true}}"#,
+                "group_joined",
+            ),
+            (
+                r#"{"type":"mpim_joined","channel":{"id":"G9","name":"mpdm-a--b-1","is_mpim":true}}"#,
+                "mpim_joined",
+            ),
+            (r#"{"type":"mpim_joined","channel":"G9"}"#, "mpim_joined"),
+            (
+                r#"{"type":"mpim_open","channel":"G9","user":"U1"}"#,
+                "mpim_open",
+            ),
+            (
+                r#"{"type":"mpim_open","channel":{"id":"G9","name":"mpdm-a--b-1","is_mpim":true}}"#,
+                "mpim_open",
+            ),
+            (
+                r#"{"type":"mpim_close","channel":"G9","user":"U1"}"#,
+                "mpim_close",
+            ),
+            (
+                r#"{"type":"im_created","user":"U2","channel":{"id":"D9","is_im":true,"user":"U2"}}"#,
+                "im_created",
+            ),
+            (
+                r#"{"type":"im_open","channel":"D9","user":"U2"}"#,
+                "im_open",
+            ),
+            (
+                r#"{"type":"im_close","channel":"D9","user":"U2"}"#,
+                "im_close",
             ),
         ];
         for (json, ty) in cases {

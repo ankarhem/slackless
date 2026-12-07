@@ -375,8 +375,13 @@ impl SlackApi {
             .data
             .ims
             .into_iter()
-            .chain(resp.data.mpims)
-            .map(DmWire::into_conversation)
+            .map(|dm| dm.into_conversation(false))
+            .chain(
+                resp.data
+                    .mpims
+                    .into_iter()
+                    .map(|dm| dm.into_conversation(true)),
+            )
             .collect();
         Ok(Page { items, next_cursor })
     }

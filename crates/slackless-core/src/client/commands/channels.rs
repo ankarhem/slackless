@@ -213,6 +213,11 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn open_dm(&self, users: Vec<UserId>) {
         let ctx = self.ctx();
+        let self_user = self
+            .self_user_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         self.spawn("conversations.open", async move {
             let mut dm = ctx.backend.open_dm(users.clone()).await?;
             // `conversations.open` opens (or reopens) the DM even if Slack omits `is_open` in
@@ -222,6 +227,17 @@ impl<B: Backend> Core<B> {
             if users.len() == 1 && dm.user.is_none() && !dm.is_mpim {
                 dm.is_im = true;
                 dm.user = users.into_iter().next();
+            } else if users.len() > 1 {
+                dm.is_mpim = true;
+                if dm.members.is_empty() {
+                    let mut members = users;
+                    if let Some(me) = self_user
+                        && !members.contains(&me)
+                    {
+                        members.push(me);
+                    }
+                    dm.members = members;
+                }
             }
             let channel = dm.id.clone();
             let ws = ctx.workspace.clone();

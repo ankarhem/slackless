@@ -317,6 +317,7 @@ pub fn live(
             palette: crate::theme::palette_from_prefs(&prefs),
             status_presets,
             user_index: OnceLock::new(),
+            user_handle_index: OnceLock::new(),
             conv_index: OnceLock::new(),
             team_index: OnceLock::new(),
         },
@@ -511,5 +512,53 @@ mod tests {
             fixtures.external_bot_team(bot_msg).map(|t| t.name.as_str()),
             Some("Klarna")
         );
+    }
+
+    #[test]
+    fn mpim_label_falls_back_to_slug_handles_or_group_dm_when_members_empty() {
+        use super::model::mpim_slug_handles;
+        assert_eq!(
+            mpim_slug_handles("mpdm-me--alice--bob-1"),
+            vec!["me", "alice", "bob"]
+        );
+        assert_eq!(mpim_slug_handles("mpdm-a--b"), vec!["a", "b"]);
+        assert_eq!(
+            mpim_slug_handles("mpdm-john-doe--jane-smith-2"),
+            vec!["john-doe", "jane-smith"]
+        );
+        assert!(mpim_slug_handles("general").is_empty());
+
+        let fixtures = load();
+        // Sample workspace's self_user has handle `"jakob"` (or whichever self user is loaded);
+        // verify members-empty MPIM resolves known users by handle and excludes self.
+        let self_handle = fixtures
+            .user(&fixtures.self_user)
+            .map(|u| u.name.clone())
+            .unwrap_or_default();
+        let slug = format!("mpdm-{self_handle}--alice--bob-1");
+        let mpim_with_slug = Conversation {
+            id: ChannelId::from("G_FALLBACK"),
+            name: Some(slug),
+            is_mpim: true,
+            ..Default::default()
+        };
+        let label = fixtures.conversation_label(&mpim_with_slug);
+        assert!(!label.is_empty());
+        assert!(!label.starts_with("mpdm-"), "raw slug leaked: {label}");
+        assert!(
+            label.contains(fixtures.user_name(&UserId::from("U0ALICE"))),
+            "expected alice display name in `{label}`"
+        );
+        assert!(
+            label.contains(fixtures.user_name(&UserId::from("U0BOB"))),
+            "expected bob display name in `{label}`"
+        );
+
+        let nameless_mpim = Conversation {
+            id: ChannelId::from("G_NAMELESS"),
+            is_mpim: true,
+            ..Default::default()
+        };
+        assert_eq!(fixtures.conversation_label(&nameless_mpim), "Group DM");
     }
 }

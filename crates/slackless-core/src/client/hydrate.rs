@@ -15,6 +15,7 @@ impl<B: Backend> Core<B> {
             self.ctx(),
             Arc::clone(&self.self_user_id),
             Arc::clone(&self.teams_asked),
+            Arc::clone(&self.conversations_asked),
             self.tasks.clone(),
         )
         .await;
@@ -26,9 +27,10 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let self_user_id = Arc::clone(&self.self_user_id);
         let teams_asked = Arc::clone(&self.teams_asked);
+        let conversations_asked = Arc::clone(&self.conversations_asked);
         let tasks = self.tasks.clone();
         self.tasks.spawn(async move {
-            run_hydrate(ctx, self_user_id, teams_asked, tasks).await;
+            run_hydrate(ctx, self_user_id, teams_asked, conversations_asked, tasks).await;
         });
     }
 
@@ -56,6 +58,7 @@ async fn run_hydrate<B: Backend>(
     ctx: TaskCtx<B>,
     self_user_id: Arc<Mutex<Option<UserId>>>,
     teams_asked: Arc<Mutex<HashSet<TeamId>>>,
+    conversations_asked: Arc<Mutex<HashSet<ChannelId>>>,
     tasks: TaskTracker,
 ) {
     let ws = ctx.workspace.clone();
@@ -219,8 +222,16 @@ async fn run_hydrate<B: Backend>(
         Err(e) => ctx.events.report("users.list", e.into()),
     }
     let mut prefetched_channels: HashSet<ChannelId> = HashSet::new();
+    let mut counts_dm_ids: Vec<ChannelId> = Vec::new();
     match counts_res {
         Ok(counts) => {
+            counts_dm_ids.extend(
+                counts
+                    .mpims
+                    .iter()
+                    .chain(&counts.ims)
+                    .map(|entry| entry.id.clone()),
+            );
             let targets = select_prefetch_targets(&counts);
             prefetched_channels.extend(targets.iter().map(|(id, _)| id.clone()));
             if !targets.is_empty() {
@@ -285,6 +296,7 @@ async fn run_hydrate<B: Backend>(
             resolve_teams(ctx_teams, teams_asked, boot_external_teams).await;
         });
     }
+    spawn_hydrate_missing_dms(&tasks, ctx.clone(), conversations_asked, counts_dm_ids);
     spawn_fetch_dm_previews(&tasks, ctx.clone(), prefetched_channels);
     // The Activity badges need the feed's unread state; last, so the boot's own events
     // keep their order. The boot fetch skips the `messages.list` hydration (the view
@@ -346,6 +358,191 @@ fn spawn_fetch_activity<B: Backend>(
             }
         }
     });
+}
+
+/// Fetches `conversations.info` for `channel` and, when the result is a group DM without
+/// `members`, also fetches `conversations.members`. Returns `(conversation, members_incomplete)`
+/// where `members_incomplete` is true only if an MPIM's member lookup came back empty or failed
+/// non-transiently (so callers can avoid retrying it on every message/reconnect).
+pub(super) async fn fetch_hydrated_conversation<B: Backend>(
+    backend: &B,
+    channel: &ChannelId,
+    mark_open_if_dm: bool,
+) -> Result<(crate::types::Conversation, bool), ApiError> {
+    let mut conv = wait_out_rate_limits(|| backend.conversation_info(channel.clone())).await?;
+    if mark_open_if_dm && matches!(conv.kind(), ConversationKind::Im | ConversationKind::Mpim) {
+        conv.is_open = true;
+    }
+    let mut members_permanently_incomplete = false;
+    if conv.kind() == ConversationKind::Mpim && conv.members.is_empty() {
+        match wait_out_rate_limits(|| backend.conversation_members(channel.clone())).await {
+            Ok(listed) if !listed.is_empty() => conv.members = listed,
+            Ok(_) => members_permanently_incomplete = true,
+            Err(e) if e.is_auth_expired() => return Err(e),
+            Err(e) if crate::outbox::is_transient_send_error(&e) => {
+                // Persist `conv` now (its `mpdm-…` fallback label renders immediately) and
+                // release `conversations_asked` so a later event/open retries `members`.
+                tracing::debug!(%channel, %e, "hydrated mpim members transiently failed; will retry");
+            }
+            Err(e) => {
+                tracing::debug!(%channel, %e, "hydrated mpim members fetch failed");
+                members_permanently_incomplete = true;
+            }
+        }
+    }
+    Ok((conv, members_permanently_incomplete))
+}
+
+fn spawn_hydrate_missing_dms<B: Backend>(
+    tasks: &TaskTracker,
+    ctx: TaskCtx<B>,
+    conversations_asked: Arc<Mutex<HashSet<ChannelId>>>,
+    counts_dm_ids: Vec<ChannelId>,
+) {
+    let events = ctx.events.clone();
+    spawn_tracked(tasks, &events, "hydrate dms", async move {
+        hydrate_missing_dm_metadata(ctx, conversations_asked, counts_dm_ids).await
+    });
+}
+
+/// Hydrates any DM/MPIM listed in `counts_dm_ids` that is missing from the local store, and
+/// populates `members` for stored non-archived MPIMs whose `members` list is empty (e.g. rows
+/// delivered by `client.dms` or `conversations.info`, which omit MPIM member arrays).
+///
+/// Shares `conversations_asked` with live hydration so boot/reconnect scans never overlap and
+/// permanently failing or empty-member MPIMs are not re-requested on every reconnect. Emits at
+/// most one [`Event::Conversations`] per batch to avoid N full snapshot rebuilds on startup.
+pub(super) async fn hydrate_missing_dm_metadata<B: Backend>(
+    ctx: TaskCtx<B>,
+    conversations_asked: Arc<Mutex<HashSet<ChannelId>>>,
+    counts_dm_ids: Vec<ChannelId>,
+) -> Result<(), CoreError> {
+    let ws = ctx.workspace.clone();
+    let (missing, memberless_mpims) = with_store(&ctx.store, move |s| {
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for id in counts_dm_ids {
+            if seen.insert(id.clone()) && s.conversation(&ws, &id)?.is_none() {
+                missing.push(id);
+            }
+        }
+        let missing_set: HashSet<ChannelId> = missing.iter().cloned().collect();
+        let memberless_mpims: Vec<ChannelId> = s
+            .conversations(&ws)?
+            .into_iter()
+            .filter(|c| {
+                c.kind() == ConversationKind::Mpim
+                    && !c.is_archived
+                    && c.members.is_empty()
+                    && !missing_set.contains(&c.id)
+            })
+            .map(|c| c.id)
+            .collect();
+        Ok((missing, memberless_mpims))
+    })
+    .await?;
+
+    let mut first = true;
+    let mut hydrated_missing = Vec::new();
+    for id in missing {
+        if !conversations_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone())
+        {
+            continue;
+        }
+        if !std::mem::take(&mut first) {
+            tokio::time::sleep(PAGE_DELAY).await;
+        }
+        let (conv, members_incomplete) =
+            match fetch_hydrated_conversation(&ctx.backend, &id, true).await {
+                Ok(res) => res,
+                Err(e) if e.is_auth_expired() => {
+                    conversations_asked
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    if crate::outbox::is_transient_send_error(&e) {
+                        conversations_asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&id);
+                    }
+                    tracing::debug!(channel = %id, %e, "hydrate missing dm info skipped");
+                    continue;
+                }
+            };
+        let ws2 = ctx.workspace.clone();
+        with_store(&ctx.store, move |s| s.merge_conversation(&ws2, &conv)).await?;
+        if !members_incomplete {
+            conversations_asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+        }
+        hydrated_missing.push(id);
+    }
+    if !hydrated_missing.is_empty() {
+        ctx.events.emit(Event::Conversations(hydrated_missing));
+    }
+
+    let mut hydrated_members = Vec::new();
+    for id in memberless_mpims {
+        if !conversations_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone())
+        {
+            continue;
+        }
+        if !std::mem::take(&mut first) {
+            tokio::time::sleep(PAGE_DELAY).await;
+        }
+        let listed =
+            match wait_out_rate_limits(|| ctx.backend.conversation_members(id.clone())).await {
+                Ok(listed) => listed,
+                Err(e) if e.is_auth_expired() => {
+                    conversations_asked
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    if crate::outbox::is_transient_send_error(&e) {
+                        conversations_asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&id);
+                    }
+                    tracing::debug!(channel = %id, %e, "hydrate mpim members skipped");
+                    continue;
+                }
+            };
+        if listed.is_empty() {
+            continue;
+        }
+        let patch = crate::types::Conversation {
+            id: id.clone(),
+            members: listed,
+            ..Default::default()
+        };
+        let ws2 = ctx.workspace.clone();
+        with_store(&ctx.store, move |s| s.merge_conversation(&ws2, &patch)).await?;
+        conversations_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        hydrated_members.push(id);
+    }
+    if !hydrated_members.is_empty() {
+        ctx.events.emit(Event::Conversations(hydrated_members));
+    }
+    Ok(())
 }
 
 fn spawn_fetch_dm_previews<B: Backend>(

@@ -143,10 +143,11 @@ pub(in crate::methods) struct DmWire {
 
 impl DmWire {
     /// The row's conversation: the nested object when Slack sent one, else the bare minimum
-    /// (`id` + `latest`) the row carries on its own.
-    pub(in crate::methods) fn into_conversation(self) -> Conversation {
+    /// (`id` + `latest`) the row carries on its own. `is_mpim` reflects which array (`ims` vs
+    /// `mpims`) the row arrived in so bare or partial rows keep their conversation kind.
+    pub(in crate::methods) fn into_conversation(self, is_mpim: bool) -> Conversation {
         let latest = self.latest.map(Latest::Ts);
-        match self.channel {
+        let mut conversation = match self.channel {
             Some(mut conversation) => {
                 if conversation.id.as_str().is_empty() {
                     conversation.id = self.id;
@@ -161,7 +162,13 @@ impl DmWire {
                 latest,
                 ..Default::default()
             },
+        };
+        if is_mpim {
+            conversation.is_mpim = true;
+        } else if !conversation.is_mpim {
+            conversation.is_im = true;
         }
+        conversation
     }
 }
 

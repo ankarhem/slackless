@@ -138,6 +138,9 @@ pub struct WorkspaceData {
     pub status_presets: Vec<(String, String, usize)>,
     /// Lazy O(1) lookup index into `users`.
     pub(super) user_index: OnceLock<HashMap<UserId, usize>>,
+    /// Lazy O(1) lookup index into `users` by handle (`User::name`), populated only if a
+    /// memberless group DM falls back to resolving its `mpdm-…` slug.
+    pub(super) user_handle_index: OnceLock<HashMap<String, usize>>,
     /// Lazy O(1) lookup index into `channels` / `dms` / `directory` / `archived`.
     pub(super) conv_index: OnceLock<HashMap<ChannelId, (ConvBucket, usize)>>,
     /// Lazy O(1) lookup index into `teams`.
@@ -187,6 +190,7 @@ impl DerefMut for Fixtures {
     fn deref_mut(&mut self) -> &mut Self::Target {
         let data = Arc::make_mut(&mut self.data);
         data.user_index = OnceLock::new();
+        data.user_handle_index = OnceLock::new();
         data.conv_index = OnceLock::new();
         data.team_index = OnceLock::new();
         data
@@ -291,6 +295,7 @@ impl Fixtures {
             }
         }
         data.user_index = OnceLock::from(index);
+        data.user_handle_index = OnceLock::new();
         next.data = Arc::new(data);
         next.fresh_people = Arc::default();
         next
@@ -661,7 +666,9 @@ impl Fixtures {
                 || conversation.id.to_string(),
                 |u| self.user_name(u).to_owned(),
             ),
-            // Slack names a group DM by its other people, alphabetically.
+            // Slack names a group DM by its other people, alphabetically. When `members` is
+            // not populated yet (e.g. a row from `client.dms` before `conversations.members`
+            // finishes), fall back to Slack's `mpdm-<h1--h2>-<n>` slug or `"Group DM"`.
             ConversationKind::Mpim => {
                 let mut names: Vec<&str> = conversation
                     .members
@@ -670,7 +677,11 @@ impl Fixtures {
                     .map(|u| self.user_name(u))
                     .collect();
                 names.sort_by_cached_key(|name| name.to_lowercase());
-                names.join(", ")
+                if !names.is_empty() {
+                    names.join(", ")
+                } else {
+                    self.mpim_fallback_label(conversation)
+                }
             }
             ConversationKind::PublicChannel | ConversationKind::PrivateChannel => format!(
                 "# {}",
@@ -680,6 +691,43 @@ impl Fixtures {
                     .unwrap_or(conversation.id.as_str())
             ),
         }
+    }
+
+    /// Fallback label for a group DM whose `members` list has not been populated yet: resolves
+    /// participant handles from Slack's `mpdm-alice--bob--carol-1` slug against known users
+    /// (excluding the signed-in user), or falls back to `"Group DM"`.
+    fn mpim_fallback_label(&self, conversation: &Conversation) -> String {
+        if let Some(slug) = conversation.name.as_deref() {
+            let handles = mpim_slug_handles(slug);
+            if !handles.is_empty() {
+                let self_handle = self.user(&self.self_user).map(|u| u.name.as_str());
+                let handle_map = self.data.user_handle_index.get_or_init(|| {
+                    let mut map = HashMap::with_capacity(self.data.users.len());
+                    for (ix, u) in self.data.users.iter().enumerate() {
+                        if !u.name.is_empty() {
+                            map.entry(u.name.clone()).or_insert(ix);
+                        }
+                    }
+                    map
+                });
+                let mut names: Vec<&str> = handles
+                    .into_iter()
+                    .filter(|handle| Some(*handle) != self_handle)
+                    .map(|handle| {
+                        handle_map
+                            .get(handle)
+                            .and_then(|&ix| self.data.users.get(ix))
+                            .map(|u| self.user_name(&u.id))
+                            .unwrap_or(handle)
+                    })
+                    .collect();
+                names.sort_by_cached_key(|name| name.to_lowercase());
+                if !names.is_empty() {
+                    return names.join(", ");
+                }
+            }
+        }
+        "Group DM".to_owned()
     }
 
     /// A message authored now by the signed-in user (optimistic local echo).
@@ -701,4 +749,22 @@ impl Fixtures {
             ..Default::default()
         }
     }
+}
+
+/// Extracts member handles from Slack's group-DM slug (`mpdm-alice--bob--carol-1`).
+pub fn mpim_slug_handles(name: &str) -> Vec<&str> {
+    let Some(rest) = name.strip_prefix("mpdm-") else {
+        return Vec::new();
+    };
+    let body = match rest.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => rest,
+    };
+    body.split("--").filter(|h| !h.is_empty()).collect()
 }

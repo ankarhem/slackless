@@ -32,10 +32,28 @@ impl<B: Backend> Core<B> {
                         self.subscribe_dm_presence();
                         if reconnected {
                             let ctx = self.ctx();
+                            let tasks = self.tasks.clone();
+                            let conversations_asked = Arc::clone(&self.conversations_asked);
                             self.spawn("reconnect counts", async move {
                                 let counts = ctx.backend.counts().await?;
+                                let counts_dm_ids: Vec<ChannelId> = counts
+                                    .mpims
+                                    .iter()
+                                    .chain(&counts.ims)
+                                    .map(|entry| entry.id.clone())
+                                    .collect();
                                 let targets = select_prefetch_targets(&counts);
                                 ctx.events.emit(Event::Counts(Box::new(counts)));
+                                let dm_ctx = ctx.clone();
+                                let dm_events = ctx.events.clone();
+                                spawn_tracked(&tasks, &dm_events, "reconnect dms", async move {
+                                    hydrate_missing_dm_metadata(
+                                        dm_ctx,
+                                        conversations_asked,
+                                        counts_dm_ids,
+                                    )
+                                    .await
+                                });
                                 prefetch_targets(ctx, targets, true).await
                             });
                         }
@@ -231,18 +249,51 @@ impl<B: Backend> Core<B> {
                 if let Some(channel) = refresh_target(&event) {
                     self.refresh_conversation(channel);
                 }
+                let lifecycle_hydrate = lifecycle_hydrate_target(&event);
                 let deferred_bot = self.attach_cached_bot_profile(&mut event);
                 self.unfurls.resolve(event_messages(&event));
                 let posted = posted_message(&event);
+                let posted_channel = posted.as_ref().map(|(ch, _)| ch.clone());
                 let ws = self.workspace.clone();
-                let changed = with_store_opt(&self.store, move |s| apply_event(s, &ws, event))
-                    .await
-                    .flatten();
+                let store_res = with_store_opt(&self.store, move |s| {
+                    let changed = apply_event(s, &ws, event);
+                    let mut hydrate = None;
+                    if let Some((ch, mark_open)) = lifecycle_hydrate {
+                        let needs = match s.conversation(&ws, &ch) {
+                            Ok(None) => true,
+                            Ok(Some(c)) => {
+                                c.kind() == ConversationKind::Mpim && c.members.is_empty()
+                            }
+                            Err(_) => false,
+                        };
+                        if needs {
+                            hydrate = Some((ch, mark_open));
+                        }
+                    } else if let Some(ch) = posted_channel {
+                        let needs = match s.conversation(&ws, &ch) {
+                            Ok(None) => true,
+                            Ok(Some(c)) => {
+                                (c.kind() == ConversationKind::Mpim && c.members.is_empty())
+                                    || (c.kind() == ConversationKind::Im && !c.is_open)
+                            }
+                            Err(_) => false,
+                        };
+                        if needs {
+                            hydrate = Some((ch, true));
+                        }
+                    }
+                    (changed, hydrate)
+                })
+                .await;
+                let (changed, hydrate_target) = store_res.unwrap_or((None, None));
                 if let Some(changed) = changed {
                     self.events.emit(changed);
                 }
                 if let Some((channel, message)) = posted {
                     self.events.emit(Event::MessagePosted { channel, message });
+                }
+                if let Some((channel, mark_open)) = hydrate_target {
+                    self.hydrate_conversation(channel, mark_open);
                 }
                 // Resolve unknown bot profiles asynchronously AFTER storing the message so live
                 // HTTP `bots.info` never blocks the RTM `select!` loop.
@@ -314,6 +365,52 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    /// Hydrates a conversation discovered live (via an incoming message or `mpim_joined` /
+    /// `mpim_open` / `im_open` / `group_joined`), including `conversations.members` for MPIMs so
+    /// group DM titles, avatars, and sidebar entries land immediately. Deduplicated per channel
+    /// while in flight; transient failures release the id so later activity can retry.
+    pub(super) fn hydrate_conversation(&self, channel: ChannelId, mark_open_if_dm: bool) {
+        {
+            let mut asked = self
+                .conversations_asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !asked.insert(channel.clone()) {
+                return;
+            }
+        }
+        let ctx = self.ctx();
+        let conversations_asked = Arc::clone(&self.conversations_asked);
+        self.spawn("conversations.info", async move {
+            let (conversation, members_incomplete) =
+                match fetch_hydrated_conversation(&ctx.backend, &channel, mark_open_if_dm).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if crate::outbox::is_transient_send_error(&e) || e.is_auth_expired() {
+                            conversations_asked
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&channel);
+                        }
+                        return Err(e.into());
+                    }
+                };
+            let ws = ctx.workspace.clone();
+            with_store(&ctx.store, move |s| {
+                s.merge_conversation(&ws, &conversation)
+            })
+            .await?;
+            if !members_incomplete {
+                conversations_asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&channel);
+            }
+            ctx.events.emit(Event::Conversations(vec![channel]));
+            Ok(())
+        });
+    }
+
     /// Open-time `conversations.info` + `conversations.members` refresh.
     pub(super) fn merge_channel_info(&self, channel: ChannelId) {
         let ctx = self.ctx();
@@ -366,6 +463,9 @@ impl<B: Backend> Core<B> {
                             external_teams.push(team);
                         }
                     }
+                    if fresh.kind() == ConversationKind::Mpim && !listed.is_empty() {
+                        fresh.members = listed.clone();
+                    }
                     members = listed;
                 }
                 Err(e) if e.is_auth_expired() => return Err(e.into()),
@@ -395,20 +495,28 @@ impl<B: Backend> Core<B> {
             let num_members = fresh.num_members;
             let resolved_any_conn_team = !resolved_conn_teams.is_empty();
             let ws2 = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
+            let snapshot_changed = with_store(&ctx.store, move |s| {
+                let before = s.conversation(&ws2, &fresh.id)?;
                 s.merge_conversation(&ws2, &fresh)?;
+                let after = s.conversation(&ws2, &fresh.id)?;
                 for team in &resolved_conn_teams {
                     s.upsert_team(&ws2, team)?;
                 }
-                Ok(())
+                Ok(conversation_snapshot_changed(
+                    before.as_ref(),
+                    after.as_ref(),
+                ))
             })
             .await?;
             ctx.events.emit(Event::ConversationInfo {
-                channel,
+                channel: channel.clone(),
                 num_members,
                 num_apps,
                 members,
             });
+            if snapshot_changed {
+                ctx.events.emit(Event::Conversations(vec![channel]));
+            }
             if !external_teams.is_empty() {
                 resolve_teams(ctx, teams_asked, external_teams).await;
             } else if resolved_any_conn_team {
@@ -634,6 +742,42 @@ pub(super) fn refresh_target(event: &SlackEvent) -> Option<ChannelId> {
         SlackEvent::ChannelArchive(e) | SlackEvent::ChannelUnarchive(e) => Some(e.channel.clone()),
         _ => None,
     }
+}
+
+/// DM/group lifecycle events that may open a conversation not yet in the store (or an MPIM
+/// missing its `members` list). Returns `(channel_id, mark_open_if_dm)`.
+fn lifecycle_hydrate_target(event: &SlackEvent) -> Option<(ChannelId, bool)> {
+    match event {
+        SlackEvent::GroupJoined(e) => Some((e.channel.id.clone(), true)),
+        SlackEvent::ImCreated(e)
+        | SlackEvent::ImOpen(e)
+        | SlackEvent::MpimJoined(e)
+        | SlackEvent::MpimOpen(e)
+        | SlackEvent::GroupOpen(e) => Some((e.channel.id().clone(), true)),
+        _ => None,
+    }
+}
+
+/// True when `merge_channel_info` inserted a previously unknown conversation or changed
+/// identity/sidebar-relevant fields (kind, name, visibility, membership, or DM participants).
+fn conversation_snapshot_changed(
+    before: Option<&crate::types::Conversation>,
+    after: Option<&crate::types::Conversation>,
+) -> bool {
+    let Some(after) = after else {
+        return false;
+    };
+    let Some(before) = before else {
+        return true;
+    };
+    before.kind() != after.kind()
+        || before.name != after.name
+        || before.is_open != after.is_open
+        || before.is_archived != after.is_archived
+        || before.is_member != after.is_member
+        || before.is_private != after.is_private
+        || before.user != after.user
+        || before.members != after.members
 }
 
 /// Merge top-level Slack `view_opened`/`view_updated` envelope fields (`title`, `submit`, `close`,

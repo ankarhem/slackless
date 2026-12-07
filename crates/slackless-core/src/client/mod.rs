@@ -518,6 +518,9 @@ pub(crate) struct Core<B: Backend> {
     /// Team ids already sent to `team.info` this session (found or not): each is asked
     /// once. Shared with spawned tasks, which compute the ids off the `&self` borrow.
     teams_asked: Arc<Mutex<HashSet<TeamId>>>,
+    /// Conversation ids already requested for live auto-hydration (`conversations.info` +
+    /// `conversations.members` for MPIMs) this session; transient failures release their id.
+    conversations_asked: Arc<Mutex<HashSet<ChannelId>>>,
     /// Bot profiles read through `bots.info` or SQLite cache this session (shared between
     /// `attach_bot_profile` and `Command::ResolveBots`).
     bots: Arc<Mutex<HashMap<BotId, BotProfile>>>,
@@ -647,6 +650,7 @@ impl<B: Backend> Core<B> {
             presence_peers: Arc::new(Mutex::new(Vec::new())),
             users_asked: Arc::new(Mutex::new(HashSet::new())),
             teams_asked: Arc::new(Mutex::new(HashSet::new())),
+            conversations_asked: Arc::new(Mutex::new(HashSet::new())),
             bots: Arc::new(Mutex::new(cached_bots)),
             bots_asked: Arc::new(Mutex::new(HashSet::new())),
             self_user_id: Arc::new(Mutex::new(None)),

@@ -826,6 +826,7 @@ pub fn load() -> Fixtures {
             palette: None,
             status_presets: Vec::new(),
             user_index: OnceLock::new(),
+            user_handle_index: OnceLock::new(),
             conv_index: OnceLock::new(),
             team_index: OnceLock::new(),
         },

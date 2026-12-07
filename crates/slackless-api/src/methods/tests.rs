@@ -1119,7 +1119,7 @@ fn dm_wire_into_conversation_fills_missing_id_and_latest() {
             ..Default::default()
         }),
     };
-    let conv = wire.into_conversation();
+    let conv = wire.into_conversation(false);
     assert_eq!(conv.id.as_str(), "D1");
     assert!(conv.is_im);
     assert_eq!(conv.latest, Some(Latest::Ts(Ts::from("1700000001.000100"))));
@@ -1134,17 +1134,31 @@ fn dm_wire_into_conversation_fills_missing_id_and_latest() {
             ..Default::default()
         }),
     };
-    let conv = wire.into_conversation();
+    let conv = wire.into_conversation(false);
     assert_eq!(conv.id.as_str(), "D_INNER");
+    assert!(conv.is_im);
     assert_eq!(conv.latest, Some(Latest::Ts(Ts::from("2.0"))));
 
-    // 3. No nested channel builds minimal Conversation
+    // 3. No nested channel builds minimal Conversation preserving im vs mpim kind
     let wire = DmWire {
         id: ChannelId::from("D_MIN"),
         latest: Some(Ts::from("3.0")),
         channel: None,
     };
-    let conv = wire.into_conversation();
+    let conv = wire.into_conversation(false);
     assert_eq!(conv.id.as_str(), "D_MIN");
+    assert!(conv.is_im);
+    assert!(!conv.is_mpim);
     assert_eq!(conv.latest, Some(Latest::Ts(Ts::from("3.0"))));
+
+    let wire = DmWire {
+        id: ChannelId::from("G_MIN"),
+        latest: Some(Ts::from("4.0")),
+        channel: None,
+    };
+    let conv = wire.into_conversation(true);
+    assert_eq!(conv.id.as_str(), "G_MIN");
+    assert!(conv.is_mpim);
+    assert!(!conv.is_im);
+    assert_eq!(conv.latest, Some(Latest::Ts(Ts::from("4.0"))));
 }

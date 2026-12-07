@@ -1440,10 +1440,13 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
                     if ws_ix != app.workspace {
                         app.switch_workspace(ws_ix, window, cx);
                     }
-                } else if app.fixtures.conversation(&channel).is_none() {
+                } else if app.fixtures.conversation(&channel).is_none()
+                    && !app.ws.counts.contains_key(&channel)
+                {
                     // Foreground notification tags omit workspace index; if the user switched
                     // workspaces before clicking, locate the workspace that actually owns `channel`
-                    // rather than opening a foreign channel ID in the active workspace.
+                    // rather than opening a foreign channel ID in the active workspace. A newly
+                    // arrived DM/group DM may be in `counts` before its snapshot reload lands.
                     let owner = app.slots.iter().enumerate().find_map(|(ix, slot)| {
                         if ix == app.workspace {
                             return None;
@@ -1452,11 +1455,16 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
                             .parked
                             .as_ref()
                             .is_some_and(|p| p.fixtures.conversation(&channel).is_some());
-                        if in_parked { Some(ix) } else { None }
+                        let in_counts = slot.state.counts.contains_key(&channel);
+                        if in_parked || in_counts {
+                            Some(ix)
+                        } else {
+                            None
+                        }
                     });
                     if let Some(ws_ix) = owner {
                         app.switch_workspace(ws_ix, window, cx);
-                    } else {
+                    } else if app.slots.len() > 1 {
                         return;
                     }
                 }

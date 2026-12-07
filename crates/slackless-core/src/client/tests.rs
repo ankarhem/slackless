@@ -2687,6 +2687,19 @@ async fn open_thread_reports_api_failures() {
 #[tokio::test]
 async fn loop_applies_socket_events_in_order_and_stops_on_shutdown() {
     let (store, events, mut rx) = fake_core_parts();
+    store
+        .lock()
+        .unwrap()
+        .upsert_conversation(
+            &TeamId::from("T1"),
+            &Conversation {
+                id: c1(),
+                name: Some("general".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let core = Core::new(
         FakeBackend::default(),
         Arc::clone(&store),
@@ -2998,7 +3011,7 @@ async fn open_conversation_of_connect_channel_resolves_the_connected_teams() {
         match next(&mut rx).await {
             Event::SidebarChanged => break,
             Event::ConversationInfo { members, .. } => announced = members,
-            Event::StoreChanged { .. } => {}
+            Event::StoreChanged { .. } | Event::Conversations(_) => {}
             other => panic!("unexpected event after open: {other:?}"),
         }
     }
@@ -3176,7 +3189,9 @@ async fn hydrate_backfills_previews_only_for_dms_without_stored_messages() {
                     break;
                 }
             }
-            Event::StoreChanged { .. } | Event::ConversationInfo { .. } => {}
+            Event::StoreChanged { .. }
+            | Event::ConversationInfo { .. }
+            | Event::Conversations(_) => {}
             other => panic!("unexpected event after open: {other:?}"),
         }
     }
@@ -4750,6 +4765,19 @@ async fn bot_profile_caching_shares_cache_dedups_and_persists_across_paths() {
         state.fail_bots.insert(BotId::from("BFAIL"));
     }
     let (store, events, mut rx) = fake_core_parts();
+    store
+        .lock()
+        .unwrap()
+        .upsert_conversation(
+            &TeamId::from("T1"),
+            &Conversation {
+                id: c1(),
+                name: Some("general".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let mut core = Core::new(
         fake.clone(),
         Arc::clone(&store),
@@ -6979,6 +7007,19 @@ async fn rtm_bot_info_resolution_does_not_block_event_loop() {
         );
     }
     let (store, events, mut rx) = fake_core_parts();
+    store
+        .lock()
+        .unwrap()
+        .upsert_conversation(
+            &TeamId::from("T1"),
+            &Conversation {
+                id: c1(),
+                name: Some("general".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let mut core = Core::new(
         fake.clone(),
         Arc::clone(&store),
@@ -10143,5 +10184,231 @@ async fn transcribe_media_file_uses_sqlite_cache_and_watch_peer_presence_retries
         }
     }
     assert_eq!(fake.state.lock().unwrap().presence_calls.len(), 2);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_unknown_group_dm_persists_members_and_emits_conversations() {
+    let mpim_id = ChannelId::from("C0MPIM_NEW");
+    let fake = FakeBackend::default();
+    fake.set_info(Conversation {
+        id: mpim_id.clone(),
+        name: Some("mpdm-me--alice--bob-1".into()),
+        is_mpim: true,
+        is_group: true,
+        is_private: true,
+        // Slack's `conversations.info` omits `members` on MPIMs.
+        members: Vec::new(),
+        ..Default::default()
+    });
+    fake.set_members(vec![
+        UserId::from("U_ME"),
+        UserId::from("U_ALICE"),
+        UserId::from("U_BOB"),
+    ]);
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake,
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.handle(Command::Channel(ChannelCommand::OpenConversation(
+        mpim_id.clone(),
+    )))
+    .await;
+
+    let mut saw_info = false;
+    let mut saw_conversations = false;
+    while !(saw_info && saw_conversations) {
+        match next(&mut rx).await {
+            Event::ConversationInfo {
+                channel, members, ..
+            } if channel == mpim_id => {
+                assert_eq!(members.len(), 3);
+                saw_info = true;
+            }
+            Event::Conversations(ids) if ids == vec![mpim_id.clone()] => {
+                saw_conversations = true;
+            }
+            Event::StoreChanged { .. } => {}
+            other => panic!("unexpected event after opening unknown MPIM: {other:?}"),
+        }
+    }
+    let stored = store
+        .lock()
+        .unwrap()
+        .conversation(&ws, &mpim_id)
+        .unwrap()
+        .expect("opened MPIM must be stored");
+    assert!(stored.is_mpim);
+    assert_eq!(
+        stored.members,
+        vec![
+            UserId::from("U_ME"),
+            UserId::from("U_ALICE"),
+            UserId::from("U_BOB"),
+        ]
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn rtm_message_in_unknown_group_dm_auto_hydrates_info_and_members() {
+    let mpim_id = ChannelId::from("C0MPIM_LIVE");
+    let fake = FakeBackend::default();
+    fake.set_info(Conversation {
+        id: mpim_id.clone(),
+        name: Some("mpdm-me--alice--bob-1".into()),
+        is_mpim: true,
+        is_group: true,
+        is_private: true,
+        members: Vec::new(),
+        ..Default::default()
+    });
+    fake.set_members(vec![
+        UserId::from("U_ME"),
+        UserId::from("U_ALICE"),
+        UserId::from("U_BOB"),
+    ]);
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake,
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Even without `channel_type`, an unknown `C…` group DM auto-hydrates on first live message.
+    let ev: SlackEvent = serde_json::from_str(
+        r#"{"type":"message","channel":"C0MPIM_LIVE","user":"U_ALICE","text":"hey everyone","ts":"1700000001.000100"}"#,
+    )
+    .unwrap();
+    core.on_rtm(RtmEvent::Event(ev)).await;
+
+    assert_eq!(
+        next(&mut rx).await,
+        Event::StoreChanged {
+            channel: mpim_id.clone()
+        }
+    );
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::MessagePosted { channel, .. } if channel == mpim_id
+    ));
+    assert_eq!(
+        next(&mut rx).await,
+        Event::Conversations(vec![mpim_id.clone()])
+    );
+
+    let stored = store
+        .lock()
+        .unwrap()
+        .conversation(&ws, &mpim_id)
+        .unwrap()
+        .expect("live group DM must land in store");
+    assert!(stored.is_mpim);
+    assert!(stored.is_open);
+    assert_eq!(
+        stored.members,
+        vec![
+            UserId::from("U_ME"),
+            UserId::from("U_ALICE"),
+            UserId::from("U_BOB"),
+        ]
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hydrate_fetches_missing_counts_mpims_and_empty_mpim_members() {
+    let counts_only = ChannelId::from("C0COUNTS_MPIM");
+    let dms_memberless = ChannelId::from("G0DMS_MPIM");
+    let fake = FakeBackend::default();
+    fake.set_counts(ClientCounts {
+        mpims: vec![crate::api::ConversationCounts {
+            id: counts_only.clone(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    fake.set_dms(vec![Conversation {
+        id: dms_memberless.clone(),
+        name: Some("mpdm-me--alice--bob-1".into()),
+        is_mpim: true,
+        is_open: true,
+        members: Vec::new(),
+        ..Default::default()
+    }]);
+    fake.set_info(Conversation {
+        id: counts_only.clone(),
+        name: Some("mpdm-me--carol--dave-1".into()),
+        is_mpim: true,
+        members: Vec::new(),
+        ..Default::default()
+    });
+    fake.set_members(vec![UserId::from("U_ME"), UserId::from("U_ALICE")]);
+
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake,
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    core.hydrate().await;
+
+    let mut hydrated = HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(hydrated.contains(&counts_only) && hydrated.contains(&dms_memberless)) {
+        let ev = tokio::time::timeout_at(deadline, next(&mut rx))
+            .await
+            .expect("timed out waiting for MPIM hydration");
+        if let Event::Conversations(ids) = ev {
+            for id in ids {
+                let has_members = store
+                    .lock()
+                    .unwrap()
+                    .conversation(&ws, &id)
+                    .unwrap()
+                    .is_some_and(|c| !c.members.is_empty());
+                if has_members {
+                    hydrated.insert(id);
+                }
+            }
+        }
+    }
+    let stored_counts = store
+        .lock()
+        .unwrap()
+        .conversation(&ws, &counts_only)
+        .unwrap()
+        .expect("counts-only MPIM must be hydrated");
+    assert!(stored_counts.is_mpim);
+    assert!(stored_counts.is_open);
+    assert_eq!(
+        stored_counts.members,
+        vec![UserId::from("U_ME"), UserId::from("U_ALICE")]
+    );
+    let stored_dms = store
+        .lock()
+        .unwrap()
+        .conversation(&ws, &dms_memberless)
+        .unwrap()
+        .expect("client.dms MPIM must stay stored");
+    assert_eq!(
+        stored_dms.members,
+        vec![UserId::from("U_ME"), UserId::from("U_ALICE")]
+    );
     core.shutdown().await;
 }

@@ -297,7 +297,12 @@ impl App {
             }
         }
         self.sync_connect_orgs(cx);
-        self.resolve_users(self.fixtures.dms.iter().filter_map(|dm| dm.user.clone()));
+        self.resolve_users(
+            self.fixtures
+                .dms
+                .iter()
+                .flat_map(|dm| dm.user.iter().chain(&dm.members).cloned()),
+        );
         self.keep_or_pick_conversation(cx);
         self.sync_composer_placeholder(cx);
         self.sync_badge(cx);

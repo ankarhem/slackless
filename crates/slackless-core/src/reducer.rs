@@ -2,7 +2,7 @@
 
 use crate::Event;
 use crate::store::{self, Store};
-use crate::types::event::{MessageEvent, PinEvent, ReactionEvent};
+use crate::types::event::{ChannelOrId, MessageEvent, PinEvent, ReactionEvent};
 use crate::types::{ChannelId, Message, Reaction, SlackEvent, TeamId, Ts, UserId};
 
 /// Update a stored conversation's `last_read` (and optionally `unread_count_display`) without
@@ -60,10 +60,27 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
         SlackEvent::PinRemoved(p) => apply_pin(store, ws, &p, false)?,
         SlackEvent::ChannelCreated(e)
         | SlackEvent::ChannelJoined(e)
+        | SlackEvent::GroupJoined(e)
         | SlackEvent::ChannelRename(e)
         | SlackEvent::GroupRename(e) => {
             store.merge_conversation(ws, &e.channel)?;
             Some(Event::Conversations(vec![e.channel.id.clone()]))
+        }
+        SlackEvent::ImCreated(e) | SlackEvent::ImOpen(e) => {
+            apply_dm_open(store, ws, e.channel, e.user, false, true)?
+        }
+        SlackEvent::MpimJoined(e) | SlackEvent::MpimOpen(e) => {
+            apply_dm_open(store, ws, e.channel, e.user, true, false)?
+        }
+        SlackEvent::GroupOpen(e) => apply_dm_open(store, ws, e.channel, e.user, false, false)?,
+        SlackEvent::ImClose(e) | SlackEvent::MpimClose(e) | SlackEvent::GroupClose(e) => {
+            if let Some(mut conv) = store.conversation(ws, &e.channel)? {
+                conv.is_open = false;
+                store.upsert_conversation(ws, &conv)?;
+                Some(Event::Conversations(vec![e.channel]))
+            } else {
+                None
+            }
         }
         SlackEvent::ChannelLeft(e) => {
             if let Some(mut conv) = store.conversation(ws, &e.channel)? {
@@ -119,6 +136,39 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
         }),
         _ => None,
     })
+}
+
+fn apply_dm_open(
+    store: &mut Store,
+    ws: &TeamId,
+    channel: ChannelOrId,
+    user: Option<UserId>,
+    force_mpim: bool,
+    force_im: bool,
+) -> store::Result<Option<Event>> {
+    let (mut conv, is_object) = match channel {
+        ChannelOrId::Object(conv) => (*conv, true),
+        ChannelOrId::Id(id) => match store.conversation(ws, &id)? {
+            Some(conv) => (conv, false),
+            None => return Ok(None),
+        },
+    };
+    conv.is_open = true;
+    if force_mpim {
+        conv.is_mpim = true;
+    } else if force_im && !conv.is_mpim {
+        conv.is_im = true;
+        if conv.user.is_none() {
+            conv.user = user;
+        }
+    }
+    let id = conv.id.clone();
+    if is_object {
+        store.merge_conversation(ws, &conv)?;
+    } else {
+        store.upsert_conversation(ws, &conv)?;
+    }
+    Ok(Some(Event::Conversations(vec![id])))
 }
 
 fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Result<Option<Event>> {
@@ -983,5 +1033,92 @@ mod tests {
         let conv = store.conversation(&ws(), &c1()).unwrap().unwrap();
         assert_eq!(conv.last_read, Some(Ts::from("1700000005.000000")));
         assert_eq!(conv.unread_count_display, Some(3));
+    }
+
+    #[test]
+    fn dm_and_mpim_lifecycle_events_update_store() {
+        let mut store = Store::open_in_memory().unwrap();
+        let g = ChannelId::from("G_MPIM");
+        let d = ChannelId::from("D_IM");
+
+        // `mpim_open` with a full object merges as open MPIM.
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(
+                    r#"{"type":"mpim_open","channel":{"id":"G_MPIM","name":"mpdm-a--b-1","is_mpim":true}}"#
+                )
+            ),
+            Some(Event::Conversations(vec![g.clone()]))
+        );
+        let stored_g = store.conversation(&ws(), &g).unwrap().unwrap();
+        assert!(stored_g.is_mpim);
+        assert!(stored_g.is_open);
+
+        // `mpim_close` flips `is_open` off.
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(r#"{"type":"mpim_close","channel":"G_MPIM"}"#)
+            ),
+            Some(Event::Conversations(vec![g.clone()]))
+        );
+        assert!(!store.conversation(&ws(), &g).unwrap().unwrap().is_open);
+
+        // `mpim_open` with a bare id reopens the stored row.
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(r#"{"type":"mpim_open","channel":"G_MPIM"}"#)
+            ),
+            Some(Event::Conversations(vec![g.clone()]))
+        );
+        assert!(store.conversation(&ws(), &g).unwrap().unwrap().is_open);
+
+        // `im_created` with object stores open IM and carries fallback `user`.
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(r#"{"type":"im_created","user":"U2","channel":{"id":"D_IM","is_im":true}}"#)
+            ),
+            Some(Event::Conversations(vec![d.clone()]))
+        );
+        let stored_d = store.conversation(&ws(), &d).unwrap().unwrap();
+        assert!(stored_d.is_im);
+        assert!(stored_d.is_open);
+        assert_eq!(stored_d.user, Some(UserId::from("U2")));
+
+        // `mpim_joined` and `group_joined` merge group DM objects.
+        let g2 = ChannelId::from("G_JOINED");
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(
+                    r#"{"type":"group_joined","channel":{"id":"G_JOINED","name":"mpdm-a--c-1","is_mpim":true}}"#
+                )
+            ),
+            Some(Event::Conversations(vec![g2.clone()]))
+        );
+        assert!(store.conversation(&ws(), &g2).unwrap().unwrap().is_mpim);
+
+        let g3 = ChannelId::from("C_MPIM_JOINED");
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(
+                    r#"{"type":"mpim_joined","channel":{"id":"C_MPIM_JOINED","name":"mpdm-a--d-1"}}"#
+                )
+            ),
+            Some(Event::Conversations(vec![g3.clone()]))
+        );
+        let stored_g3 = store.conversation(&ws(), &g3).unwrap().unwrap();
+        assert!(stored_g3.is_mpim);
+        assert!(stored_g3.is_open);
     }
 }
