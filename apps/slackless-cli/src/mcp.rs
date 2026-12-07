@@ -510,7 +510,7 @@ impl McpServer {
                 row.label()
             };
             if let Some(q) = needle {
-                let matches_field = |s: &str| s.to_ascii_lowercase().contains(q);
+                let matches_field = |s: &str| s.to_lowercase().contains(q);
                 let hit = matches_field(row.id.as_str())
                     || matches_field(&label)
                     || row.name.as_deref().is_some_and(matches_field)
@@ -1119,7 +1119,7 @@ impl McpServer {
             include_archived,
             limit,
         } = args.get()?;
-        let filter = filter.map(|f| f.trim().trim_start_matches(['#', '@']).to_ascii_lowercase());
+        let filter = filter.map(|f| f.trim().trim_start_matches(['#', '@']).to_lowercase());
         let limit = limit
             .unwrap_or(DEFAULT_CHANNEL_LIST_LIMIT)
             .clamp(1, MAX_CHANNEL_LIST_LIMIT);
@@ -4054,5 +4054,39 @@ mod tests {
             cli.command,
             crate::cli::Commands::Mcp { read_only: true }
         ));
+    }
+
+    #[test]
+    fn list_channels_filter_matches_unicode_case_insensitively() {
+        let dir = TempDir::new("unicode-channels");
+        let ws = TeamId::from("T1");
+        let db_path = dir.path().join("T1.sqlite");
+        {
+            let mut store = Store::open(&db_path).expect("open store");
+            store
+                .upsert_conversation(
+                    &ws,
+                    &slackless_core::types::Conversation {
+                        id: ChannelId::from("C1"),
+                        name: Some("Möte-Åsa".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert conv");
+        }
+        let server = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T1".into()),
+            true,
+        );
+        let payload = server
+            .list_channels_payload(&ws, ChannelKind::All, Some("möte-åsa"), true, 10)
+            .expect("list_channels_payload");
+        let channels = payload["channels"].as_array().expect("channels array");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0]["id"].as_str(), Some("C1"));
     }
 }

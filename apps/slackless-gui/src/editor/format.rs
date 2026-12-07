@@ -329,8 +329,11 @@ impl Editor {
         // Clamp to a single line's non-empty content.
         let start = range.start.max(line.content.start);
         let end = range.end.min(line.content.end);
+        if start >= end {
+            return;
+        }
         if let Some(label) = explicit_label {
-            if start < end && self.now.doc.text()[start..end] == *label {
+            if self.now.doc.text()[start..end] == *label {
                 // Label unchanged from the selected slice: wrap via two edge insertions so any
                 // @mention or :emoji: atoms inside `range` stay intact.
                 let suffix = format!("]({url})");
@@ -372,5 +375,39 @@ impl Editor {
         self.replace(close_r, "");
         self.replace(open_r, "");
         self.now.selection = start..start + label_len;
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::editor::{Doc, LineKind};
+
+    #[test]
+    fn set_link_inside_block_prefix_clamped_user_edit_and_adjacent_code_blocks() {
+        // 1. Selecting wholly inside a block prefix (e.g. `0..1` of `"- hello"`) and calling
+        //    `set_link_with_text` with an explicit label must not panic on an inverted range.
+        let mut ed = Editor::default();
+        let mut doc = Doc::default();
+        doc.append("- hello");
+        ed.load(doc);
+        ed.select(0..1);
+        ed.set_link_with_text("https://example.com", Some("label"));
+        assert_eq!(ed.doc().text(), "- hello");
+
+        // 2. Empty `user_edit` clamps out-of-bounds selection to document length.
+        ed.user_edit(0..0, "", 999..1000);
+        assert_eq!(ed.selection(), 7..7);
+
+        // 3. `toggle_code_block` across two adjacent fenced code blocks unwraps both instead of
+        //    wrapping them in nested triple backticks.
+        let mut ed2 = Editor::default();
+        let text = "```\na\n```\n```\nb\n```";
+        let mut doc2 = Doc::default();
+        doc2.append(text);
+        ed2.load(doc2);
+        ed2.select(0..text.len());
+        ed2.toggle_block(LineKind::Code);
+        assert_eq!(ed2.doc().text(), "a\nb");
     }
 }

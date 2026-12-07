@@ -54,7 +54,8 @@ impl Editor {
     pub fn user_edit(&mut self, range: Range<usize>, text: &str, selection: Range<usize>) -> bool {
         let (range, text) = narrowed(self.now.doc.text(), range, text);
         if range.is_empty() && text.is_empty() {
-            self.now.selection = selection;
+            let len = self.now.doc.text().len();
+            self.now.selection = selection.start.min(len)..selection.end.min(len);
             return false;
         }
         self.history.record(&self.now, self.change(&range, text));

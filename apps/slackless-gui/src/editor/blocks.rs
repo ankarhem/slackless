@@ -84,45 +84,47 @@ impl Editor {
             .all(|line| matches!(line.kind, Some(LineKind::Code | LineKind::Fence)));
         if in_code {
             // Pair opening and closing fences by parity from line 0 so toggling on a closing
-            // fence always finds its matching opening fence and never merges two blocks.
+            // fence always finds its matching opening fence and never wraps code blocks in
+            // nested triple backticks.
             let mut open_fence: Option<usize> = None;
-            let mut pair: Option<(usize, Option<usize>)> = None;
+            let mut pairs: Vec<(usize, Option<usize>)> = Vec::new();
             for (ix, line) in parsed.lines.iter().enumerate() {
                 if line.kind == Some(LineKind::Fence) {
                     if let Some(open) = open_fence.take() {
-                        if first_ix >= open && last_ix <= ix {
-                            pair = Some((open, Some(ix)));
-                            break;
+                        if open <= last_ix && ix >= first_ix {
+                            pairs.push((open, Some(ix)));
                         }
                     } else {
                         open_fence = Some(ix);
                     }
                 }
             }
-            if pair.is_none()
-                && let Some(open) = open_fence
-                && first_ix >= open
+            if let Some(open) = open_fence
+                && open <= last_ix
             {
-                pair = Some((open, None));
+                pairs.push((open, None));
             }
-            if let Some((open_ix, close_ix)) = pair {
+            if !pairs.is_empty() {
                 self.history.checkpoint(&self.now);
-                if let Some(ix) = close_ix {
-                    let line = &parsed.lines[ix];
-                    let cut = if line.start > 0 {
-                        line.start - 1..line.end
+                // Remove fences from bottom to top so earlier line offsets stay valid.
+                for (open_ix, close_ix) in pairs.into_iter().rev() {
+                    if let Some(ix) = close_ix {
+                        let line = &parsed.lines[ix];
+                        let cut = if line.start > 0 {
+                            line.start - 1..line.end
+                        } else {
+                            line.start..line.end
+                        };
+                        self.replace(cut, "");
+                    }
+                    let line = &parsed.lines[open_ix];
+                    let cut = if line.end < self.now.doc.text().len() {
+                        line.start..line.end + 1
                     } else {
                         line.start..line.end
                     };
                     self.replace(cut, "");
                 }
-                let line = &parsed.lines[open_ix];
-                let cut = if line.end < self.now.doc.text().len() {
-                    line.start..line.end + 1
-                } else {
-                    line.start..line.end
-                };
-                self.replace(cut, "");
                 return;
             }
         }

@@ -216,11 +216,23 @@ pub(crate) fn apply_inline_format(
     let selected = &text[sel.clone()];
     // Case 1: markers are inside the selection (`**word**` selected).
     if selected.len() >= mlen * 2 && selected.starts_with(marker) && selected.ends_with(marker) {
-        // Avoid stripping `**` when toggling single `*` italic on bold text.
-        let is_bold_not_italic =
-            fmt == InlineFormat::Italic && selected.starts_with("**") && selected.ends_with("**");
-        if !is_bold_not_italic {
-            let inner = &selected[mlen..selected.len() - mlen];
+        // Avoid stripping `**` when toggling single `*` italic on bold-only text (`**word**`),
+        // while allowing italic unwrap on bold+italic (`***word***` -> `**word**`).
+        let is_bold_not_italic = fmt == InlineFormat::Italic
+            && selected.starts_with("**")
+            && selected.ends_with("**")
+            && !(selected.starts_with("***") && selected.ends_with("***"));
+        let inner = &selected[mlen..selected.len() - mlen];
+        // Don't strip outer markers across multiple disjoint formatted spans like `**a** and **b**`.
+        let inner_check = if fmt == InlineFormat::Italic {
+            inner
+                .strip_prefix("**")
+                .and_then(|s| s.strip_suffix("**"))
+                .unwrap_or(inner)
+        } else {
+            inner
+        };
+        if !is_bold_not_italic && !inner_check.contains(marker) {
             let mut out = String::with_capacity(text.len() - mlen * 2);
             out.push_str(&text[..sel.start]);
             out.push_str(inner);
@@ -266,10 +278,12 @@ fn apply_link_format(text: &str, sel: Range<usize>) -> (String, Range<usize>) {
         return (out, url_start..url_end);
     }
     let selected = &text[sel.clone()];
-    // If already `[label](url)`, unwrap to `label`.
+    // If the entire selection is a single `[label](url)`, unwrap to `label`.
     if let Some(rest) = selected.strip_prefix('[')
         && let Some(mid) = rest.find("](")
-        && selected.ends_with(')')
+        && let Some(url_part) = rest[mid + 2..].strip_suffix(')')
+        && !rest[..mid].contains(']')
+        && !url_part.contains(')')
     {
         let label = &rest[..mid];
         let mut out = String::with_capacity(text.len());
@@ -646,13 +660,11 @@ pub(crate) fn apply_slash_command(
 
 /// Whether `filename` has an image file extension that should render as `![name](url)`.
 pub(crate) fn is_image_filename(filename: &str) -> bool {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
     matches!(
-        ext.as_str(),
+        ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
     )
 }
@@ -695,5 +707,40 @@ mod utf8_tests {
 
         let (out3, _) = apply_inline_format("é*word*é", 3..7, InlineFormat::Italic);
         assert_eq!(out3, "éwordé");
+    }
+
+    #[test]
+    fn apply_link_and_inline_format_handle_multi_span_bold_italic_and_extensionless_images() {
+        // Multi-link and trailing-paren selections must not be falsely unwrapped with data loss.
+        let multi = "[first](https://a.com) and [second](https://b.com)";
+        let (out_multi, _) = apply_link_format(multi, 0..multi.len());
+        assert!(out_multi.contains("second"));
+
+        let paren = "[docs](https://a.com) (see note)";
+        let (out_paren, _) = apply_link_format(paren, 0..paren.len());
+        assert!(out_paren.contains("(see note)"));
+
+        // Single valid link still unwraps cleanly.
+        let single = "[docs](https://a.com)";
+        let (out_single, sel_single) = apply_link_format(single, 0..single.len());
+        assert_eq!(out_single, "docs");
+        assert_eq!(sel_single, 0..4);
+
+        // Two disjoint bold spans selected together must not strip outer markers and corrupt both.
+        let two_bold = "**foo** and **bar**";
+        let (out_two, _) = apply_inline_format(two_bold, 0..two_bold.len(), InlineFormat::Bold);
+        assert_ne!(out_two, "foo** and **bar");
+
+        // Bold+italic `***hello***` toggled with Italic unwraps to `**hello**` (not `****hello****`).
+        let bi = "***hello***";
+        let (out_bi, _) = apply_inline_format(bi, 0..bi.len(), InlineFormat::Italic);
+        assert_eq!(out_bi, "**hello**");
+
+        // Extensionless filenames matching an image extension must not be classified as images.
+        assert!(!is_image_filename("png"));
+        assert!(!is_image_filename("jpg"));
+        assert!(!is_image_filename("svg"));
+        assert!(is_image_filename("photo.PNG"));
+        assert!(is_image_filename("diagram.svg"));
     }
 }

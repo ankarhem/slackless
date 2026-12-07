@@ -189,14 +189,7 @@ fn inline_code_spans_from_parsed(
     focused: bool,
 ) -> Vec<Range<usize>> {
     let touches = |range: &Range<usize>| {
-        if !focused {
-            return false;
-        }
-        if selection.is_empty() {
-            selection.start >= range.start && selection.start <= range.end
-        } else {
-            selection.start < range.end && selection.end > range.start
-        }
+        focused && selection.end >= range.start && selection.start <= range.end
     };
     let splits_selection = |range: &Range<usize>| {
         (selection.start > range.start && selection.start < range.end)
@@ -1073,5 +1066,20 @@ mod tests {
         assert!(doc.to_draft().contains("<u>under</u>"));
         let draft_rt = from_mrkdwn(&doc.to_draft(), &fixtures);
         assert!(draft_rt.to_draft().contains("<u>under</u>"));
+    }
+
+    #[test]
+    fn inline_code_spans_match_project_touch_boundary_on_abutting_selections() {
+        let mut doc = Doc::default();
+        doc.append("see `foo` ok");
+        // `foo` outer = 4..9, inner = 5..8.
+        // Non-empty selection ending at opening backtick (0..4) touches outer -> revealed (4..9).
+        assert_eq!(inline_code_spans(&doc, &(0..4), true), vec![4..9]);
+        // Non-empty selection starting at closing backtick (9..12) touches outer -> revealed (4..9).
+        assert_eq!(inline_code_spans(&doc, &(9..12), true), vec![4..9]);
+        // Non-empty selection strictly outside (0..3) -> collapsed (5..8).
+        assert_eq!(inline_code_spans(&doc, &(0..3), true), vec![5..8]);
+        // Unfocused -> always collapsed (5..8).
+        assert_eq!(inline_code_spans(&doc, &(0..4), false), vec![5..8]);
     }
 }
