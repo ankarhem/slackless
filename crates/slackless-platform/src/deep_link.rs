@@ -353,7 +353,7 @@ fn parse_web_client(url: &Url, raw: &str) -> Result<DeepLink> {
             path.get(3).map(String::as_str),
             path.get(4).map(String::as_str),
         ) {
-            (Some("thread"), Some(thread_seg)) => thread_seg
+            (Some(seg), Some(thread_seg)) if seg.eq_ignore_ascii_case("thread") => thread_seg
                 .split_once('-')
                 .map(|(_, ts)| ts)
                 .unwrap_or(thread_seg)
@@ -422,7 +422,7 @@ impl StrTsExt for &str {
 
 /// Convert a Slack permalink `p1700000000123456` segment into `1700000000.123456`.
 fn parse_archive_p_ts(seg: &str) -> Option<String> {
-    let digits = seg.strip_prefix('p')?;
+    let digits = seg.strip_prefix(['p', 'P'])?;
     if digits.len() > 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
         let split = digits.len() - 6;
         Some(format!("{}.{}", &digits[..split], &digits[split..]))
@@ -913,5 +913,44 @@ mod tests {
             }
             other => panic!("expected WebClient link, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn uppercase_archive_p_ts_and_thread_segment_parse_consistently() {
+        let archive = parse_deep_link("https://acme.slack.com/archives/C01ENG/P1700000001234567")
+            .expect("uppercase P permalink");
+        match archive {
+            DeepLink::WebClient(web) => {
+                assert_eq!(web.channel_id.as_deref(), Some("C01ENG"));
+                assert_eq!(web.message_ts.as_deref(), Some("1700000001.234567"));
+            }
+            other => panic!("expected WebClient, got {other:?}"),
+        }
+
+        let thread =
+            parse_deep_link("https://app.slack.com/client/T01/C01/THREAD/C01-1700000001.234567")
+                .expect("uppercase THREAD segment");
+        match thread {
+            DeepLink::WebClient(web) => {
+                assert_eq!(web.team_id.as_deref(), Some("T01"));
+                assert_eq!(web.channel_id.as_deref(), Some("C01"));
+                assert_eq!(web.thread_ts.as_deref(), Some("1700000001.234567"));
+            }
+            other => panic!("expected WebClient, got {other:?}"),
+        }
+
+        // Huddle channel alias & missing-id errors.
+        let huddle =
+            parse_deep_link("slack://huddle?team=T01&channel=C01").expect("huddle channel alias");
+        assert!(matches!(
+            huddle,
+            DeepLink::Huddle {
+                team_id: Some(ref t),
+                ref channel_id,
+                ..
+            } if t == "T01" && channel_id == "C01"
+        ));
+        assert!(parse_deep_link("slack://huddle?team=T01").is_err());
+        assert!(parse_deep_link("slack://app?team=T01").is_err());
     }
 }

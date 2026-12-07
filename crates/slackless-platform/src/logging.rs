@@ -133,7 +133,7 @@ struct RollingWriter {
 
 impl RollingWriter {
     fn open(path: PathBuf) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         if let Ok(meta) = fs::metadata(&path)
@@ -589,5 +589,31 @@ mod tests {
         writer.write_line("after-poison\n");
         writer.flush();
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "after-poison\n");
+    }
+
+    #[test]
+    fn rolling_writer_open_allows_bare_relative_filename() {
+        // `Path::new("foo.log").parent()` is `Some("")`; ensure opening a bare relative path
+        // does not fail with ENOENT from `create_dir_all("")`.
+        let unique = format!(
+            "slackless-test-relative-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let _ = fs::remove_file(backup_path(&self.0));
+            }
+        }
+        let path = PathBuf::from(&unique);
+        let _cleanup = Cleanup(path.clone());
+        let writer = RollingWriter::open(path.clone()).expect("open bare relative filename");
+        writer.write_line("hello-relative\n");
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).expect("read"), "hello-relative\n");
     }
 }

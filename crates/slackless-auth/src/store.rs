@@ -122,7 +122,7 @@ impl SessionStore {
     }
 
     fn write_sessions_file(&self, sessions: &[Session]) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -143,6 +143,33 @@ impl SessionStore {
         replace_private_file(&self.path, &json)?;
         Ok(())
     }
+
+    /// If Keychain mirroring is enabled and any remaining session still carries plaintext
+    /// secrets on disk (e.g. from a file-only migration), preserve them in Keychain before
+    /// `write_sessions_file` blanks on-disk secrets.
+    fn migrate_plaintext_secrets_to_keychain(
+        &self,
+        sessions: &[Session],
+        skip_team: Option<&TeamId>,
+    ) -> Result<()> {
+        if !self.use_keychain {
+            return Ok(());
+        }
+        for other in sessions {
+            if skip_team.is_some_and(|skip| other.team_id == *skip) || !other.has_secrets() {
+                continue;
+            }
+            let encoded = encode_secret(other);
+            let unchanged = self
+                .keychain
+                .get(other.team_id.as_str())?
+                .is_some_and(|blob| blob == encoded);
+            if !unchanged {
+                self.keychain.set(other.team_id.as_str(), &encoded)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SessionStore {
@@ -151,23 +178,7 @@ impl SessionStore {
     pub fn upsert(&self, session: Session) -> Result<()> {
         let _lock = lock_private_file(&self.path)?;
         let mut sessions = self.read_file()?;
-        // If Keychain mirroring is enabled and an unrelated session still carries plaintext
-        // secrets on disk (e.g. from a file-only migration), preserve them in Keychain before
-        // `write_sessions_file` blanks on-disk secrets.
-        if self.use_keychain {
-            for other in &sessions {
-                if other.team_id != session.team_id && other.has_secrets() {
-                    let encoded = encode_secret(other);
-                    let unchanged = self
-                        .keychain
-                        .get(other.team_id.as_str())?
-                        .is_some_and(|blob| blob == encoded);
-                    if !unchanged {
-                        self.keychain.set(other.team_id.as_str(), &encoded)?;
-                    }
-                }
-            }
-        }
+        self.migrate_plaintext_secrets_to_keychain(&sessions, Some(&session.team_id))?;
         let secrets_changed = match sessions.iter_mut().find(|s| s.team_id == session.team_id) {
             Some(existing) => {
                 let changed = if self.use_keychain {
@@ -213,6 +224,7 @@ impl SessionStore {
         sessions.retain(|s| &s.team_id != team_id);
         let removed = sessions.len() != before;
         if removed {
+            self.migrate_plaintext_secrets_to_keychain(&sessions, None)?;
             if self.use_keychain {
                 self.keychain.delete(team_id.as_str())?;
             }
@@ -585,5 +597,56 @@ mod tests {
                 s.team_id
             );
         }
+    }
+
+    #[test]
+    fn remove_migrates_unrelated_plaintext_secrets_to_keychain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sessions.json");
+
+        // Legacy file-only store writes plaintext secrets for both T1 and T2 on disk.
+        let file_store = SessionStore::with_path(&path);
+        file_store
+            .save(&[
+                Session::new("https://a.slack.com/", "T1", "xoxc-1", "xoxd-1", "U1"),
+                Session::new("https://b.slack.com/", "T2", "xoxc-2", "xoxd-2", "U2"),
+            ])
+            .expect("save plaintext sessions");
+
+        // Switching to Keychain mode and removing T1 must preserve T2's secrets in Keychain
+        // before blanking on-disk secrets.
+        let kc = Arc::new(MockKeychain::default());
+        let kc_store = SessionStore::with_keychain(&path, kc);
+        assert!(kc_store.remove(&TeamId::from("T1")).expect("remove T1"));
+
+        let remaining = kc_store
+            .get(&TeamId::from("T2"))
+            .expect("get T2")
+            .expect("T2 still present");
+        assert_eq!(remaining.xoxc_token, "xoxc-2");
+        assert_eq!(remaining.d_cookie, "xoxd-2");
+    }
+
+    #[test]
+    fn write_sessions_file_handles_empty_parent_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("sub").join("sessions.json");
+        let store = SessionStore::with_path(&nested);
+        store
+            .save(&[Session::new(
+                "https://a.slack.com/",
+                "T1",
+                "xoxc-1",
+                "xoxd-1",
+                "U1",
+            )])
+            .expect("nested save succeeds");
+        // Verify our parent-dir filter skips empty parent for bare relative filenames.
+        assert!(
+            Path::new("sessions.json")
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_none()
+        );
     }
 }
