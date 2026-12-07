@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::conversation::Conversation;
-use crate::de::null_default;
+use crate::de::{lenient_i64, null_default};
 use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId};
 use crate::macros::{serialize_tagged, tagged_enum};
 use crate::message::{Message, MessageSubtype};
@@ -458,7 +458,7 @@ pub struct PrefChange {
 /// `sh_room_update`, `rooms.join`, and `huddle_thread` messages. Always snapshot-replace.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HuddleRoom {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -466,9 +466,9 @@ pub struct HuddleRoom {
     pub background_id: Option<String>,
     #[serde(default)]
     pub created_by: Option<UserId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
     pub date_start: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
     pub date_end: Option<i64>,
     #[serde(default, deserialize_with = "null_default")]
     pub participants: Vec<UserId>,
@@ -1028,5 +1028,60 @@ mod tests {
             drifted_deleted,
             SlackEvent::Unknown { r#type, .. } if r#type == "message"
         ));
+    }
+
+    #[test]
+    fn huddle_room_accepts_null_id_and_string_timestamps() {
+        let room: HuddleRoom = serde_json::from_str(
+            r#"{
+                "id": null,
+                "date_start": "1700000000",
+                "date_end": null,
+                "participants": null
+            }"#,
+        )
+        .expect("huddle room with null id and string date_start");
+        assert_eq!(room.id, "");
+        assert_eq!(room.date_start, Some(1_700_000_000));
+        assert_eq!(room.date_end, None);
+        assert!(room.participants.is_empty());
+    }
+
+    #[test]
+    fn event_serialization_emits_no_duplicate_type_or_subtype_keys() {
+        // When `extra` already holds `"type"` or `"subtype"`, InsertTagSerializer must not
+        // emit duplicate top-level keys on the raw JSON wire (serde_json::to_value silently
+        // deduplicates).
+        let mut msg = Message {
+            ts: Ts::from("1.2"),
+            text: "hi".into(),
+            ..Message::default()
+        };
+        msg.extra.insert("type".into(), serde_json::json!("bogus"));
+        let plain = SlackEvent::Message(MessageEvent::Message(Box::new(msg)));
+        let plain_raw = serde_json::to_string(&plain).expect("serialize plain message");
+        assert_eq!(
+            plain_raw.matches(r#""type":"#).count(),
+            1,
+            "duplicate type key in {plain_raw}"
+        );
+        assert!(plain_raw.contains(r#""type":"message""#));
+        assert!(!plain_raw.contains("bogus"));
+
+        let ev = parse(
+            r#"{"type": "message", "subtype": "message_changed", "channel": "C1",
+                "message": {"ts": "1.1", "text": "edited"}}"#,
+        );
+        let raw = serde_json::to_string(&ev).expect("serialize message_changed");
+        assert_eq!(
+            raw.matches(r#""type":"#).count(),
+            1,
+            "duplicate type key in {raw}"
+        );
+        assert_eq!(
+            raw.matches(r#""subtype":"message_changed""#).count(),
+            1,
+            "duplicate subtype key in {raw}"
+        );
     }
 }

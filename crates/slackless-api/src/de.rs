@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 pub(crate) use slackless_types::de::{
-    lenient_bool, lenient_u32, lenient_u64, lenient_vec, null_default, or_default,
+    lenient_bool, lenient_i64, lenient_u32, lenient_u64, lenient_vec, null_default, or_default,
 };
 
 /// Parses a `serde_json::Value` as a non-negative `u64` (integer, finite non-negative float,

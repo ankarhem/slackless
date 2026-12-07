@@ -2022,6 +2022,48 @@ async fn messages_list_chunks_into_batches_of_eight_channels() {
 }
 
 #[tokio::test]
+async fn messages_list_merges_same_channel_across_batches() {
+    let (server, api) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/api/messages.list"))
+        .respond_with(|req: &Request| {
+            let pairs = form(req);
+            let raw = field(&pairs, "message_ids").expect("message_ids");
+            let list: Vec<serde_json::Value> = serde_json::from_str(raw).expect("json");
+            let mut data = serde_json::Map::new();
+            for entry in list {
+                let ch = entry["channel"].as_str().expect("ch").to_owned();
+                let ts = entry["timestamps"][0].as_str().expect("ts").to_owned();
+                data.insert(
+                    ch.clone(),
+                    json!({ "messages": [{ "ts": ts, "text": format!("msg-{ts}") }] }),
+                );
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "messages_data": data }))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    // 8 distinct channels in batch 1 (including C0), then C0 again in batch 2.
+    let mut ids: Vec<(ChannelId, Vec<Ts>)> = (0..8)
+        .map(|i| {
+            (
+                ChannelId::from(format!("C{i}")),
+                vec![Ts::from(format!("1.{i:06}"))],
+            )
+        })
+        .collect();
+    ids.push((ChannelId::from("C0"), vec![Ts::from("2.000000")]));
+
+    let result = api.messages_list(&ids).await.expect("messages_list");
+    let c0_msgs = &result[&ChannelId::from("C0")];
+    assert_eq!(c0_msgs.len(), 2, "both batches for C0 must be preserved");
+    assert_eq!(c0_msgs[0].ts.as_str(), "1.000000");
+    assert_eq!(c0_msgs[1].ts.as_str(), "2.000000");
+}
+
+#[tokio::test]
 async fn edge_channels_and_users_search_use_edge_base_and_mark_membership() {
     use slackless_api::types::TeamId;
 

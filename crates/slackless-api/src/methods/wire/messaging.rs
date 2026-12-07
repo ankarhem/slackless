@@ -112,13 +112,13 @@ pub struct ScheduledMessage {
     pub post_at: u64,
     #[serde(default, deserialize_with = "lenient_u64")]
     pub date_created: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub text: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub(in crate::methods) struct ScheduledMessagesList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) scheduled_messages: Vec<ScheduledMessage>,
 }
 
@@ -328,16 +328,37 @@ impl CloudDraft {
 }
 
 fn draft_extract_text(blocks: &Value) -> String {
-    let mut out = String::new();
-    for block in blocks.as_array().into_iter().flatten() {
-        for container in block["elements"].as_array().into_iter().flatten() {
-            for el in container["elements"].as_array().into_iter().flatten() {
-                if let Some(t) = el["text"].as_str() {
-                    out.push_str(t);
+    fn walk(value: &Value, out: &mut String) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
                 }
             }
+            Value::Object(map) => {
+                if let Some(t) = map.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                } else if let Some(u) = map.get("url").and_then(Value::as_str) {
+                    out.push_str(u);
+                }
+                if let Some(elems) = map.get("elements") {
+                    if map.get("type").and_then(Value::as_str) == Some("rich_text_list") {
+                        for (idx, child) in elems.as_array().into_iter().flatten().enumerate() {
+                            if idx > 0 && !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            walk(child, out);
+                        }
+                    } else {
+                        walk(elems, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    let mut out = String::new();
+    walk(blocks, &mut out);
     out
 }
 

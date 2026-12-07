@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::de::lenient_vec;
+use crate::de::{lenient_bool, lenient_vec, null_default};
 use crate::types::{BotId, ChannelId, TeamId, Ts};
 
 /// Request parameters for `blocks.suggestions` (`external_select` / `multi_external_select`).
@@ -108,11 +108,11 @@ pub struct AppCommand {
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct WireAppCommand {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) desc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) usage: String,
     #[serde(default)]
     pub(in crate::methods) app: Option<String>,
@@ -205,16 +205,17 @@ pub struct TeamProfileField {
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct TeamProfileFieldWire {
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) label: String,
     #[serde(default)]
     pub(in crate::methods) field_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub(in crate::methods) is_hidden: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub(in crate::methods) is_scim: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub(in crate::methods) is_locked: bool,
     #[serde(default)]
     pub(in crate::methods) options: Option<Value>,
@@ -397,8 +398,7 @@ pub struct WorkflowTriggerInfo {
 /// `https://slack.com/shortcuts/Ft0123456789/abcdef` or `https://acme.slack.com/shortcuts/Ft0123456789`.
 pub fn extract_workflow_trigger_id(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "slack.com" && !host.ends_with(".slack.com") {
+    if !crate::client::is_trusted_slack_https_url(&parsed) {
         return None;
     }
     let mut segments = parsed.path_segments()?;

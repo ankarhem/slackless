@@ -187,7 +187,7 @@ pub(crate) fn is_trusted_slack_https_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url
             .host_str()
-            .is_some_and(slackless_types::net::is_trusted_slack_host)
+            .is_some_and(|h| !h.starts_with('.') && slackless_types::net::is_trusted_slack_host(h))
 }
 
 /// Form fields of one API call, `token` excluded (added by the client).

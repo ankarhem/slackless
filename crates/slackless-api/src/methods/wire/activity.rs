@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::de::{lenient_bool, lenient_u32, lenient_vec, or_default};
+use crate::de::{lenient_bool, lenient_u32, lenient_u64, lenient_vec, null_default, or_default};
 use crate::types::{ChannelId, Message, Ts, UserId};
 
 /// `activity.feed`: the Activity view's items, newest first, with the read state Slack
@@ -443,23 +443,23 @@ pub struct SavedItem {
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct WireSavedItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) item_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) item_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) ts: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     pub(in crate::methods) date_created: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     pub(in crate::methods) date_due: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     pub(in crate::methods) date_completed: u64,
     #[serde(default, deserialize_with = "lenient_bool")]
     pub(in crate::methods) is_archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) todo_state: String,
 }
 

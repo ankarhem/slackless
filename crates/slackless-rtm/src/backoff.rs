@@ -79,4 +79,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn edge_case_bounds_never_panic_or_exceed_max() {
+        let mut rng = StdRng::seed_from_u64(99);
+        let inverted = Backoff {
+            initial: Duration::from_secs(10),
+            max: Duration::from_secs(2),
+        };
+        for attempt in 0..10 {
+            let d = inverted.delay(attempt, &mut rng);
+            assert!(d <= Duration::from_secs(2));
+        }
+
+        let zero = Backoff {
+            initial: Duration::ZERO,
+            max: Duration::from_secs(5),
+        };
+        assert_eq!(zero.delay(0, &mut rng), Duration::ZERO);
+        assert_eq!(zero.delay(5, &mut rng), Duration::ZERO);
+
+        let sub_ms = Backoff {
+            initial: Duration::from_micros(250),
+            max: Duration::from_millis(1),
+        };
+        for attempt in 0..6 {
+            let d = sub_ms.delay(attempt, &mut rng);
+            assert!(d <= Duration::from_millis(1));
+        }
+    }
 }

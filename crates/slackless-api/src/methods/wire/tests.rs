@@ -1136,3 +1136,182 @@ fn apps_home_commands_and_action_container_edge_cases() {
     assert_eq!(p.next_cursor.as_deref(), Some("next_123"));
     assert!(client_token().starts_with("web-"));
 }
+
+#[test]
+fn wire_structs_tolerate_explicit_nulls_and_string_timestamps() {
+    // WireSavedItem with explicit nulls and string timestamps must not be silently dropped.
+    let saved_wire: SavedListWire = serde_json::from_value(json!({
+        "saved_items": [{
+            "item_id": "C1",
+            "item_type": null,
+            "ts": "1700000000.000100",
+            "date_created": "1700000000",
+            "date_due": null,
+            "date_completed": null,
+            "is_archived": false,
+            "state": null,
+            "todo_state": null
+        }]
+    }))
+    .expect("saved list with nulls");
+    let saved = parse_saved_list(saved_wire, "in_progress");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].channel.as_str(), "C1");
+    assert_eq!(saved[0].date_created, Some(1_700_000_000));
+    assert_eq!(saved[0].date_due, None);
+
+    // WireAppCommand with null usage/desc.
+    let cmds_wire: AppCommandsWire = serde_json::from_value(json!({
+        "commands": [{ "name": "/deploy", "desc": null, "usage": null }]
+    }))
+    .expect("commands with nulls");
+    let cmds = parse_app_commands(cmds_wire);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].name, "deploy");
+
+    // TeamProfileFieldWire with null label / bools.
+    let profile_wire: TeamProfileWire = serde_json::from_value(json!({
+        "profile": {
+            "fields": [{
+                "id": "Xf1",
+                "label": null,
+                "is_hidden": null,
+                "is_scim": "1",
+                "is_locked": null
+            }]
+        }
+    }))
+    .expect("profile fields with nulls");
+    assert_eq!(profile_wire.profile.fields.len(), 1);
+    assert!(profile_wire.profile.fields[0].is_scim);
+
+    // FileCollectionWire & DeletedFileWire with explicit nulls.
+    let cols_wire: FileCollectionsListWire = serde_json::from_value(json!({
+        "collections": [{
+            "id": "FC1",
+            "name": "Specs",
+            "emoji": null,
+            "files": [{ "id": "F1" }, { "id": null }]
+        }]
+    }))
+    .expect("file collections with nulls");
+    assert_eq!(cols_wire.collections.len(), 1);
+    let col = FileCollection::from(cols_wire.collections.into_iter().next().expect("one"));
+    assert_eq!(col.file_ids, vec!["F1"]);
+
+    let deleted_wire: RecentlyDeletedWire = serde_json::from_value(json!({
+        "files": [{
+            "id": "F9",
+            "title": null,
+            "date_delete": null,
+            "file_type": null
+        }]
+    }))
+    .expect("deleted files with nulls");
+    assert_eq!(deleted_wire.files.len(), 1);
+    assert_eq!(deleted_wire.files[0].date_delete, None);
+
+    // ScheduledMessagesList with null text and null array.
+    let sched_list: ScheduledMessagesList = serde_json::from_value(json!({
+        "scheduled_messages": [{
+            "id": "Q1",
+            "channel_id": "C1",
+            "post_at": 1700000100,
+            "date_created": 1700000000,
+            "text": null
+        }]
+    }))
+    .expect("scheduled messages with null text");
+    assert_eq!(sched_list.scheduled_messages.len(), 1);
+    assert_eq!(sched_list.scheduled_messages[0].text, "");
+
+    let null_sched_list: ScheduledMessagesList =
+        serde_json::from_value(json!({ "scheduled_messages": null })).expect("null list");
+    assert!(null_sched_list.scheduled_messages.is_empty());
+}
+
+#[test]
+fn cloud_drafts_preserve_rich_text_list_and_link_only_blocks() {
+    let raw = json!({
+        "drafts": [
+            {
+                "id": "DrList",
+                "destinations": [{ "channel_id": "C1" }],
+                "blocks": [{
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_list",
+                        "style": "bullet",
+                        "elements": [
+                            { "type": "rich_text_section", "elements": [{ "type": "text", "text": "first" }] },
+                            { "type": "rich_text_section", "elements": [{ "type": "text", "text": "second" }] }
+                        ]
+                    }]
+                }]
+            },
+            {
+                "id": "DrLink",
+                "destinations": [{ "channel_id": "C2" }],
+                "blocks": [{
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{ "type": "link", "url": "https://example.com/runbook" }]
+                    }]
+                }]
+            }
+        ]
+    });
+    let drafts = parse_cloud_drafts(&raw);
+    assert_eq!(drafts.len(), 2);
+    assert_eq!(drafts[0].text, "first\nsecond");
+    assert_eq!(drafts[1].text, "https://example.com/runbook");
+}
+
+#[test]
+fn list_cell_input_only_emits_link_for_pure_url() {
+    let prose = ListCellInput {
+        column_id: "Col1".into(),
+        value: ListCellInputValue::Text("https://example.com is the runbook".into()),
+    }
+    .to_json(None);
+    assert_eq!(
+        prose["rich_text"][0]["elements"][0]["elements"][0]["type"],
+        "text"
+    );
+
+    let pure_url = ListCellInput {
+        column_id: "Col1".into(),
+        value: ListCellInputValue::Text("https://example.com/runbook".into()),
+    }
+    .to_json(None);
+    assert_eq!(
+        pure_url["rich_text"][0]["elements"][0]["elements"][0]["type"],
+        "link"
+    );
+}
+
+#[test]
+fn extract_workflow_trigger_id_requires_trusted_https_slack_host() {
+    assert_eq!(
+        extract_workflow_trigger_id("https://acme.slack.com/shortcuts/Ft0123ABC/xyz").as_deref(),
+        Some("Ft0123ABC")
+    );
+    assert_eq!(
+        extract_workflow_trigger_id("https://slack.com/shortcuts/Ft0123ABC").as_deref(),
+        Some("Ft0123ABC")
+    );
+    for bad in [
+        "http://slack.com/shortcuts/Ft0123ABC",
+        "ftp://slack.com/shortcuts/Ft0123ABC",
+        "https://a..slack.com/shortcuts/Ft0123ABC",
+        "https://.slack.com/shortcuts/Ft0123ABC",
+        "https://evilslack.com/shortcuts/Ft0123ABC",
+    ] {
+        assert_eq!(
+            extract_workflow_trigger_id(bad),
+            None,
+            "should reject untrusted workflow URL: {bad}"
+        );
+    }
+}

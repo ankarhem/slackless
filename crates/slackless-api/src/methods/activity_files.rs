@@ -425,7 +425,7 @@ impl SlackApi {
         &self,
         ids: &[(ChannelId, Vec<Ts>)],
     ) -> Result<HashMap<ChannelId, Vec<Message>>> {
-        let mut bodies = HashMap::new();
+        let mut bodies: HashMap<ChannelId, Vec<Message>> = HashMap::new();
         for batch in ids.chunks(MESSAGES_LIST_CHANNELS) {
             let message_ids: Vec<Value> = batch
                 .iter()
@@ -456,7 +456,10 @@ impl SlackApi {
                 .call::<MessagesListWire>(method::MESSAGES_LIST, params)
                 .await?;
             for (channel, entry) in resp.data.messages_data {
-                bodies.insert(ChannelId::from(channel.as_str()), entry.messages);
+                bodies
+                    .entry(ChannelId::from(channel.as_str()))
+                    .or_default()
+                    .extend(entry.messages);
             }
         }
         Ok(bodies)

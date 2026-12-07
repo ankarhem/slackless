@@ -573,7 +573,10 @@ impl ListCellInput {
         );
         match &self.value {
             ListCellInputValue::Text(text) => {
-                let elements = if text.starts_with("https://") || text.starts_with("http://") {
+                let is_single_url = (text.starts_with("https://") || text.starts_with("http://"))
+                    && !text.chars().any(char::is_whitespace)
+                    && url::Url::parse(text).is_ok();
+                let elements = if is_single_url {
                     serde_json::json!([{ "type": "link", "url": text }])
                 } else {
                     serde_json::json!([{ "type": "text", "text": text }])

@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use serde::Deserialize;
 
-use crate::de::{lenient_vec, or_default};
+use crate::de::{lenient_i64, lenient_vec, null_default, or_default};
 use crate::types::{ChannelId, File, UserId};
 
 /// One pending file to upload through Slack's external upload v2 flow.
@@ -82,17 +82,17 @@ pub(in crate::methods) struct FileFavoritesWire {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct FileCollectionFileWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: String,
 }
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct FileCollectionWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) emoji: String,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) files: Vec<FileCollectionFileWire>,
@@ -122,13 +122,13 @@ impl From<FileCollectionWire> for FileCollection {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct DeletedFileWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) title: String,
-    #[serde(default)]
-    pub(in crate::methods) date_delete: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub(in crate::methods) date_delete: Option<i64>,
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) file_type: String,
 }
 

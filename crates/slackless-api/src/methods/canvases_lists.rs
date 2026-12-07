@@ -288,7 +288,7 @@ impl SlackApi {
                 } else {
                     f.title
                 },
-                date_delete: f.date_delete,
+                date_delete: f.date_delete.unwrap_or(0),
                 file_type: f.file_type,
             })
             .collect())

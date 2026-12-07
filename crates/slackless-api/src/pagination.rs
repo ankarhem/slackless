@@ -54,8 +54,9 @@ where
 {
     // State: Some(cursor) while there is a page to fetch (None when done), every cursor followed
     // so far, and how many more pages may be fetched.
+    let initial = (max_pages > 0).then_some(None::<String>);
     stream::try_unfold(
-        (fetch, Some(None::<String>), HashSet::new(), max_pages),
+        (fetch, initial, HashSet::new(), max_pages),
         |(mut fetch, state, mut followed, pages_left)| async move {
             let Some(cursor) = state else {
                 return Ok::<_, ApiError>(None);
@@ -171,5 +172,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(items, [0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn paginate_at_most_zero_fetches_no_pages() {
+        let calls = AtomicUsize::new(0);
+        let items: Vec<u32> = paginate_at_most(0, |_cursor| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async {
+                Ok(Page {
+                    items: vec![1],
+                    next_cursor: None,
+                })
+            }
+        })
+        .try_collect()
+        .await
+        .expect("empty stream");
+        assert!(items.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
