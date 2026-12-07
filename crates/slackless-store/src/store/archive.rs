@@ -161,6 +161,9 @@ impl Store {
             .strip_prefix('#')
             .or_else(|| arg.strip_prefix('@'))
             .unwrap_or(arg);
+        if bare.is_empty() {
+            return Ok(None);
+        }
 
         if let Some(by_id) = self.conversation_summary(workspace, &ChannelId::from(bare))? {
             return Ok(Some(by_id));
@@ -194,6 +197,9 @@ impl Store {
 
     /// Look up a user id by `name`, `display_name`, or `real_name` (case-insensitive).
     pub fn resolve_user(&self, workspace: &TeamId, handle: &str) -> Result<Option<UserId>> {
+        if handle.is_empty() {
+            return Ok(None);
+        }
         let mut stmt = self.conn.prepare_cached(
             r#"SELECT id FROM "user"
                WHERE workspace_id = ?1
@@ -254,7 +260,7 @@ impl Store {
                ORDER BY COALESCE(NULLIF(display_name, ''), NULLIF(real_name, ''), name) COLLATE NOCASE ASC"#,
         )?;
         let needle = query
-            .map(|q| q.trim().trim_start_matches('@').to_ascii_lowercase())
+            .map(|q| q.trim().trim_start_matches('@').to_lowercase())
             .filter(|q| !q.is_empty());
         let rows = stmt.query_map(params![workspace.as_str()], |row| {
             Ok(UserSummary {
@@ -273,16 +279,16 @@ impl Store {
                 continue;
             }
             if let Some(q) = &needle {
-                let matches = user.id.as_str().to_ascii_lowercase().contains(q)
-                    || user.name.to_ascii_lowercase().contains(q)
+                let matches = user.id.as_str().to_lowercase().contains(q)
+                    || user.name.to_lowercase().contains(q)
                     || user
                         .display_name
                         .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+                        .is_some_and(|s| s.to_lowercase().contains(q))
                     || user
                         .real_name
                         .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(q));
+                        .is_some_and(|s| s.to_lowercase().contains(q));
                 if !matches {
                     continue;
                 }
@@ -341,7 +347,9 @@ impl Store {
         let mut rows = stmt.query(params![workspace.as_str()])?;
         while let Some(row) = rows.next()? {
             let channel = ChannelId::from(row.get::<_, String>(0)?);
-            let json = decode_json_value(row.get_ref(1)?)?;
+            let Ok(json) = decode_json_value(row.get_ref(1)?) else {
+                continue;
+            };
             let Ok(mut message) = serde_json::from_str::<Message>(&json) else {
                 continue;
             };

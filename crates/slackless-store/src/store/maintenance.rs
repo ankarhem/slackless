@@ -190,9 +190,14 @@ impl Store {
             let messages = count("SELECT count(*) FROM message_current WHERE workspace_id = ?1")?;
             let rev_rows = count("SELECT count(*) FROM message_revision WHERE workspace_id = ?1")?;
             let revised_msgs = count(
-                "SELECT count(*) FROM (
-                     SELECT DISTINCT channel_id, ts FROM message_revision WHERE workspace_id = ?1
-                 )",
+                "SELECT count(*) FROM message_current mc
+                 WHERE mc.workspace_id = ?1
+                   AND EXISTS (
+                       SELECT 1 FROM message_revision mr
+                       WHERE mr.workspace_id = mc.workspace_id
+                         AND mr.channel_id = mc.channel_id
+                         AND mr.ts = mc.ts
+                   )",
             )?;
             let revisions = (messages - revised_msgs).max(0) + rev_rows;
             let conversations = count("SELECT count(*) FROM conversation WHERE workspace_id = ?1")?;

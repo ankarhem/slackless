@@ -5029,3 +5029,324 @@ fn merge_conversations_batch_preserves_richer_fields_and_heals_corrupt_rows() {
         Some("brand-new")
     );
 }
+
+#[test]
+fn concurrent_store_open_migrates_fresh_and_outdated_databases_without_errors() {
+    let dir = MaintTempDir::new("concurrent-migrate");
+
+    // 1. Brand-new database opened concurrently by 8 threads.
+    let fresh_path = dir.0.join("fresh.sqlite");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let p = fresh_path.clone();
+            s.spawn(move || {
+                let store = Store::open(&p).expect("concurrent fresh Store::open");
+                assert_eq!(
+                    store.path().and_then(|s| s.file_name()),
+                    Some(std::ffi::OsStr::new("fresh.sqlite"))
+                );
+            });
+        }
+    });
+
+    // 2. Outdated V12 database upgraded concurrently by 8 threads.
+    let v12_path = dir.0.join("v12.sqlite");
+    {
+        let conn = Connection::open(&v12_path).expect("raw open");
+        crate::schema::apply_up_to_for_test(&conn, 12);
+    }
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let p = v12_path.clone();
+            s.spawn(move || {
+                let _store = Store::open(&p).expect("concurrent V12->latest Store::open");
+            });
+        }
+    });
+}
+
+#[test]
+fn empty_refs_nul_search_unicode_users_and_user_metadata_edge_cases() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    let ws = TeamId::from("T1");
+    let ch = ChannelId::from("C1");
+    let dm = ChannelId::from("D1");
+
+    // User with empty display_name and empty top-level real_name (falling back to profile.real_name)
+    // plus an external profile.team and Unicode name.
+    let u1 = User {
+        id: UserId::from("U1"),
+        team_id: Some(TeamId::from("")),
+        name: "asa".into(),
+        real_name: Some(String::new()),
+        profile: slackless_types::Profile {
+            display_name: Some(String::new()),
+            real_name: Some("Åsa Lindström".into()),
+            team: Some(TeamId::from("TEXTERNAL")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.upsert_users(&ws, &[u1]).expect("upsert_users");
+    store
+        .upsert_conversation(
+            &ws,
+            &Conversation {
+                id: dm.clone(),
+                is_im: true,
+                user: Some(UserId::from("U1")),
+                ..Default::default()
+            },
+        )
+        .expect("upsert DM");
+    store
+        .upsert_message(&ws, &ch, &msg("1700000001.000100", "U1", "hello world"))
+        .expect("upsert msg");
+
+    // Empty handle/channel must never match users with display_name = "".
+    assert_eq!(store.resolve_user(&ws, "").expect("resolve empty"), None);
+    assert_eq!(
+        store.resolve_channel(&ws, "").expect("resolve empty ch"),
+        None
+    );
+    assert_eq!(store.resolve_channel(&ws, "@").expect("resolve @"), None);
+    assert_eq!(store.resolve_channel(&ws, "#").expect("resolve #"), None);
+
+    // Empty `from:@` stays free text rather than matching empty display_name.
+    let hits = store
+        .search(&ws, &SearchQuery::parse("from:@"), 10)
+        .expect("from:@ search");
+    assert!(hits.is_empty());
+
+    // Embedded NUL in FTS5 search must not fail with `unterminated string`.
+    let nul_hits = store
+        .search(&ws, &SearchQuery::parse("hello\0world"), 10)
+        .expect("nul search");
+    assert!(nul_hits.is_empty());
+
+    // Unicode case-insensitive search in list_users + empty real_name fallback.
+    let found = store
+        .list_users(&ws, Some("åsa"), false)
+        .expect("unicode list_users");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].real_name.as_deref(), Some("Åsa Lindström"));
+    assert_eq!(
+        store
+            .user_display(&ws, &UserId::from("U1"))
+            .expect("display"),
+        Some("Åsa Lindström".to_owned())
+    );
+
+    // member_team_ids reads profile.team and ignores empty user.team_id.
+    let teams = store
+        .member_team_ids(&ws, &[UserId::from("U1")])
+        .expect("member_team_ids");
+    assert_eq!(teams, vec![TeamId::from("TEXTERNAL")]);
+
+    // search_workspace_ranked returns BM25 rank for Relevant sort.
+    let ranked = store
+        .search_workspace_ranked(&ws, &SearchQuery::parse("hello"), SearchSort::Relevant, 10)
+        .expect("search_workspace_ranked");
+    assert_eq!(ranked.len(), 1);
+    assert!(ranked[0].rank.is_some());
+}
+
+#[test]
+fn corrupt_rows_duplicate_keys_outbox_target_and_ephemeral_revision_stats() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    let ws = TeamId::from("T1");
+    let ch = ChannelId::from("C1");
+
+    // 1. Corrupt zlib BLOBs in message_current must be tolerated by upsert_history_page
+    //    reconciliation, for_each_message_for_indexing, and upsert_file_transcript.
+    let mut m_file = msg("1700000002.000100", "U1", "has file");
+    m_file.files = vec![slackless_types::File {
+        id: slackless_types::FileId::from("F1"),
+        name: Some("clip.mp4".into()),
+        ..Default::default()
+    }];
+    let m1 = msg("1700000001.000100", "U1", "first");
+    let m3 = msg("1700000003.000100", "U1", "third");
+    store
+        .upsert_messages(&ws, &ch, &[m1.clone(), m_file, m3.clone()])
+        .expect("upsert");
+    store
+        .conn
+        .execute(
+            "UPDATE message_current SET json = ?1 WHERE workspace_id = ?2 AND channel_id = ?3 AND ts = '1700000002.000100'",
+            params![vec![0xFFu8, 0x00, 0xAB, 0xCD], ws.as_str(), ch.as_str()],
+        )
+        .expect("corrupt zlib blob");
+
+    // History page covering 1..3 omitting 2 must not fail on corrupt row 2.
+    store
+        .upsert_history_page(&ws, &ch, &[m1, m3], 1_700_000_100)
+        .expect("upsert_history_page tolerates corrupt zlib blob");
+
+    // Indexing walk skips corrupt row without aborting.
+    let mut visited = Vec::new();
+    store
+        .for_each_message_for_indexing(&ws, |_, m, _, _| visited.push(m.ts.as_str().to_owned()))
+        .expect("for_each_message_for_indexing tolerates corrupt zlib");
+    assert_eq!(visited, vec!["1700000001.000100", "1700000003.000100"]);
+
+    // File transcript refresh skips corrupt linked message without failing.
+    store
+        .upsert_file_transcript(
+            &ws,
+            &slackless_types::FileId::from("F1"),
+            "hello clip",
+            "test-model",
+        )
+        .expect("upsert_file_transcript tolerates corrupt zlib");
+
+    // 2. set_channel_memberships tolerates corrupt conversation.json.
+    store
+        .upsert_conversation(
+            &ws,
+            &Conversation {
+                id: ChannelId::from("C_BAD"),
+                name: Some("bad".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        )
+        .expect("upsert C_BAD");
+    store
+        .conn
+        .execute(
+            "UPDATE conversation SET json = '{broken' WHERE workspace_id = ?1 AND id = 'C_BAD'",
+            params![ws.as_str()],
+        )
+        .expect("corrupt conv json");
+    let changed = store
+        .set_channel_memberships(&ws, &[])
+        .expect("set_channel_memberships tolerates corrupt json");
+    assert!(changed.contains(&ChannelId::from("C_BAD")));
+
+    // 3. replace_sections and replace_custom_emoji tolerate duplicate keys.
+    let sec = |id: &str, name: &str| ChannelSection {
+        id: id.into(),
+        name: name.into(),
+        kind: "custom".into(),
+        emoji: String::new(),
+        next_id: None,
+        channel_ids: Vec::new(),
+    };
+    store
+        .replace_sections(&ws, &[sec("L1", "First"), sec("L1", "Updated")])
+        .expect("duplicate section ids");
+    assert_eq!(store.sections(&ws).expect("sections")[0].name, "Updated");
+
+    store
+        .replace_custom_emoji(
+            &ws,
+            &[
+                ("parrot".into(), "https://a.example/1.gif".into()),
+                ("parrot".into(), "https://a.example/2.gif".into()),
+            ],
+        )
+        .expect("duplicate emoji names");
+    assert_eq!(
+        store.custom_emoji(&ws).expect("emoji"),
+        vec![("parrot".to_owned(), "https://a.example/2.gif".to_owned())]
+    );
+
+    // 4. stats().revisions remains accurate after drop_ephemeral removes a revised ephemeral row.
+    let mut eph_store = Store::open_in_memory().expect("eph store");
+    eph_store
+        .upsert_message(&ws, &ch, &msg("1700000010.000100", "U1", "untouched"))
+        .expect("untouched");
+    let mut eph = msg("1700000011.000100", "U1", "ephemeral v1");
+    eph.is_ephemeral = true;
+    eph_store.upsert_message(&ws, &ch, &eph).expect("eph v1");
+    eph.text = "ephemeral v2".into();
+    eph.edited = Some(slackless_types::Edited {
+        user: Some(UserId::from("U1")),
+        ts: Ts::from("1700000012.000100"),
+    });
+    eph_store.upsert_message(&ws, &ch, &eph).expect("eph v2");
+    assert_eq!(eph_store.drop_ephemeral(&ws).expect("drop_ephemeral"), 1);
+    // 1 untouched row in message_current + 2 rows in message_revision = 3 total revisions.
+    let stats = eph_store.stats(&ws).expect("stats");
+    assert_eq!(stats.messages, 1);
+    assert_eq!(stats.revisions, 3);
+
+    // 5. has_active_outbox_for_target filters by kind, status, channel, and thread_ts.
+    let item_msg = store
+        .enqueue_outbox(
+            &ws,
+            &NewOutboxItem {
+                channel_id: &ch,
+                thread_ts: None,
+                kind: OutboxKind::Message,
+                payload_json: "{}",
+                last_error: None,
+            },
+        )
+        .expect("enqueue msg");
+    let thread_ts = Ts::from("1700000001.000100");
+    let item_reply = store
+        .enqueue_outbox(
+            &ws,
+            &NewOutboxItem {
+                channel_id: &ch,
+                thread_ts: Some(&thread_ts),
+                kind: OutboxKind::Reply,
+                payload_json: "{}",
+                last_error: None,
+            },
+        )
+        .expect("enqueue reply");
+    let c2 = ChannelId::from("C2");
+    let _item_react = store
+        .enqueue_outbox(
+            &ws,
+            &NewOutboxItem {
+                channel_id: &c2,
+                thread_ts: None,
+                kind: OutboxKind::ReactionAdd,
+                payload_json: "{}",
+                last_error: None,
+            },
+        )
+        .expect("enqueue react");
+
+    assert!(
+        store
+            .has_active_outbox_for_target(&ws, &ch, None)
+            .expect("top-level active")
+    );
+    assert!(
+        store
+            .has_active_outbox_for_target(&ws, &ch, Some(&Ts::from("")))
+            .expect("empty thread_ts treated as top-level")
+    );
+    assert!(
+        store
+            .has_active_outbox_for_target(&ws, &ch, Some(&thread_ts))
+            .expect("thread active")
+    );
+    assert!(
+        !store
+            .has_active_outbox_for_target(&ws, &c2, None)
+            .expect("reaction must not block")
+    );
+    store
+        .mark_outbox_failed(item_msg.id, "err")
+        .expect("mark failed");
+    assert!(
+        !store
+            .has_active_outbox_for_target(&ws, &ch, None)
+            .expect("failed entry is not active")
+    );
+    store
+        .mark_outbox_sending(item_reply.id)
+        .expect("mark sending");
+    assert!(
+        store
+            .has_active_outbox_for_target(&ws, &ch, Some(&thread_ts))
+            .expect("sending entry is still active")
+    );
+}

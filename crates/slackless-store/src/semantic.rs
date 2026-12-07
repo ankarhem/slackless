@@ -202,7 +202,7 @@ where
     let mut order_seq = 0usize;
 
     for (weight, list) in ranked_lists {
-        if *weight <= 0.0 {
+        if !weight.is_finite() || *weight <= 0.0 {
             continue;
         }
         let mut seen_in_list: HashSet<&K> = HashSet::with_capacity(list.len());
@@ -526,6 +526,7 @@ impl SemanticIndex {
         }
         let now = now_epoch_secs();
         let tx = self.conn.transaction()?;
+        let mut written = 0usize;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO semantic_embedding
@@ -557,10 +558,11 @@ impl SemanticIndex {
                     blob,
                     now,
                 ])?;
+                written += 1;
             }
         }
         tx.commit()?;
-        Ok(docs.len())
+        Ok(written)
     }
 
     /// Delete any indexed entries in `workspace` whose `(doc_kind, doc_id)` is no longer present
@@ -947,5 +949,149 @@ mod tests {
         assert_eq!(idx.workspace_ids().unwrap(), vec![TeamId::from("T1")]);
         idx.vacuum().unwrap();
         assert_eq!(idx.stats().unwrap().total_docs, 1);
+    }
+
+    #[test]
+    fn fuse_rrf_ignores_non_finite_and_non_positive_weights_and_upsert_counts_written_only() {
+        let fused = fuse_rrf(
+            &[
+                (f64::NAN, vec!["poison"]),
+                (f64::INFINITY, vec!["inf_poison"]),
+                (f64::NEG_INFINITY, vec!["neg_inf"]),
+                (0.0, vec!["zero"]),
+                (-1.0, vec!["neg"]),
+                (1.0, vec!["real_a", "real_b"]),
+            ],
+            60.0,
+        );
+        let keys: Vec<&str> = fused.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec!["real_a", "real_b"]);
+        assert!(fused.iter().all(|(_, score)| score.is_finite()));
+
+        let mut idx = SemanticIndex::open_in_memory().expect("in-memory index");
+        idx.ensure_model("m", 2).expect("ensure_model");
+        let empty_doc = SemanticDocInput {
+            workspace: TeamId::from("T1"),
+            kind: SemanticDocKind::Message,
+            doc_id: "empty".into(),
+            channel_id: "C1".into(),
+            ts: "1.0".into(),
+            content_hash: "h0".into(),
+            embedding: vec![],
+        };
+        let valid_doc = SemanticDocInput {
+            workspace: TeamId::from("T1"),
+            kind: SemanticDocKind::Message,
+            doc_id: "valid".into(),
+            channel_id: "C1".into(),
+            ts: "2.0".into(),
+            content_hash: "h1".into(),
+            embedding: vec![1.0, 0.0],
+        };
+        let written = idx
+            .upsert_batch(&[empty_doc, valid_doc])
+            .expect("upsert_batch");
+        assert_eq!(written, 1, "empty embedding doc must not be counted");
+        assert_eq!(idx.stats().expect("stats").total_docs, 1);
+    }
+
+    #[test]
+    fn file_backed_open_read_only_clear_model_change_and_search_edge_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-semantic-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("nested").join("semantic.sqlite");
+
+        // Read-only open on missing path fails cleanly.
+        assert!(SemanticIndex::open_read_only(&path).is_err());
+
+        {
+            let mut idx = SemanticIndex::open(&path).expect("open file index");
+            assert!(
+                !idx.ensure_model("bge-small", 2).expect("init model"),
+                "first ensure_model on empty DB reports no stale vectors wiped"
+            );
+            assert!(
+                !idx.ensure_model("bge-small", 2).expect("same model no-op"),
+                "same model+dims should not reset"
+            );
+            idx.upsert_batch(&[SemanticDocInput {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Message,
+                doc_id: "d1".into(),
+                channel_id: "C1".into(),
+                ts: "1.0".into(),
+                content_hash: "h1".into(),
+                embedding: vec![1.0, 0.0],
+            }])
+            .expect("upsert");
+
+            // Search edge cases: limit == 0, empty/zero query, empty filters.
+            assert!(
+                idx.search(&[1.0, 0.0], None, None, 0, 0.0)
+                    .expect("limit 0")
+                    .is_empty()
+            );
+            assert!(
+                idx.search(&[0.0, 0.0], None, None, 10, 0.0)
+                    .expect("zero query")
+                    .is_empty()
+            );
+            assert!(
+                idx.search(&[1.0, 0.0], Some(&[]), None, 10, 0.0)
+                    .expect("empty workspaces")
+                    .is_empty()
+            );
+            assert!(
+                idx.search(&[1.0, 0.0], None, Some(&[]), 10, 0.0)
+                    .expect("empty kinds")
+                    .is_empty()
+            );
+        }
+
+        // Reopen read-only and verify persistence + read-only search.
+        let ro = SemanticIndex::open_read_only(&path).expect("open read-only");
+        let hits = ro
+            .search(&[1.0, 0.0], None, None, 10, 0.5)
+            .expect("ro search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "d1");
+        drop(ro);
+
+        // Changing dims with same model_id resets vectors; clear empties table.
+        let mut rw = SemanticIndex::open(&path).expect("reopen rw");
+        assert!(
+            rw.ensure_model("bge-small", 4)
+                .expect("dims change resets index")
+        );
+        assert_eq!(rw.stats().expect("stats after reset").total_docs, 0);
+        rw.upsert_batch(&[SemanticDocInput {
+            workspace: TeamId::from("T1"),
+            kind: SemanticDocKind::Message,
+            doc_id: "d2".into(),
+            channel_id: "C1".into(),
+            ts: "2.0".into(),
+            content_hash: "h2".into(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+        }])
+        .expect("upsert 4d");
+        rw.clear().expect("clear");
+        assert_eq!(rw.stats().expect("stats after clear").total_docs, 0);
+
+        // l2_normalize handles zero and non-finite vectors safely.
+        let mut nan_vec = [f32::NAN, 1.0];
+        l2_normalize(&mut nan_vec);
+        assert!(nan_vec.iter().all(|v| v.is_finite()));
     }
 }

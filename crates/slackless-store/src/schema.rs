@@ -433,18 +433,33 @@ pub(crate) fn apply_up_to_for_test(conn: &Connection, target_version: usize) {
     }
 }
 
-/// Applies every migration past the stored version. Idempotent.
+/// Applies every migration past the stored version. Idempotent and safe under concurrent
+/// `Store::open` calls across threads/processes.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let found = schema_version(conn)?;
-    if found > SCHEMA_VERSION {
+    let initial = schema_version(conn)?;
+    if initial > SCHEMA_VERSION {
         return Err(StoreError::FutureSchema {
-            found,
+            found: initial,
             supported: SCHEMA_VERSION,
         });
     }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-        let version = index as u32 + 1;
-        let tx = conn.transaction()?;
+    if initial == SCHEMA_VERSION {
+        return Ok(());
+    }
+    loop {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = schema_version(&tx)?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::FutureSchema {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if current >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let version = current + 1;
+        let sql = MIGRATIONS[current as usize];
         tx.execute_batch(sql)?;
         if version == 11 {
             backfill_v11_message_files_and_transcripts(&tx)?;
@@ -452,7 +467,6 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
-    Ok(())
 }
 
 /// Backfill `message_file` and Slack inline clip transcripts on `message_current.file_transcripts`
@@ -466,11 +480,13 @@ fn backfill_v11_message_files_and_transcripts(tx: &Transaction<'_>) -> Result<()
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                decode_json_value(r.get_ref(2)?)?,
+                decode_json_value(r.get_ref(2)?).ok(),
             ))
         })?;
         for row in rows {
-            let (id, workspace_id, json) = row?;
+            let (id, workspace_id, Some(json)) = row? else {
+                continue;
+            };
             let Ok(message) = serde_json::from_str::<Message>(&json) else {
                 continue;
             };

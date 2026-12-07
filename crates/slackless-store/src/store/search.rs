@@ -7,9 +7,9 @@ const CHANNEL_MATCH_CLAUSE: &str =
     "m.channel_id = ?1 OR m.channel_id IN (SELECT id FROM conversation
      WHERE workspace_id = m.workspace_id AND name = ?1 COLLATE NOCASE)";
 
-const USER_MATCH_CLAUSE: &str = r#"m.user_id = ?1 OR m.user_id IN (SELECT id FROM "user"
+const USER_MATCH_CLAUSE: &str = r#"m.user_id = ?1 OR (?1 != '' AND m.user_id IN (SELECT id FROM "user"
      WHERE workspace_id = m.workspace_id AND (name = ?1 COLLATE NOCASE
-       OR display_name = ?1 COLLATE NOCASE OR real_name = ?1 COLLATE NOCASE))"#;
+       OR display_name = ?1 COLLATE NOCASE OR real_name = ?1 COLLATE NOCASE)))"#;
 
 /// A search hit attributed to its workspace, carrying optional FTS5 BM25 rank for cross-store
 /// relevance merging.

@@ -171,7 +171,8 @@ fn flip_membership_direction(
     };
     let sql = format!(
         "UPDATE conversation
-         SET is_member = {new_flag}, json = json_set(json, '$.is_member', json('{json_bool}')),
+         SET is_member = {new_flag},
+             json = CASE WHEN json_valid(json) = 1 THEN json_set(json, '$.is_member', json('{json_bool}')) ELSE json END,
              updated_at = ?1
          WHERE workspace_id = ?2 AND kind IN {CHANNEL_KINDS} AND is_member = {old_flag}{id_filter}
          RETURNING id"

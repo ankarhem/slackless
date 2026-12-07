@@ -343,7 +343,8 @@ impl Store {
                     user.name,
                     user.real_name
                         .as_deref()
-                        .or(user.profile.real_name.as_deref()),
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| user.profile.real_name.as_deref().filter(|s| !s.is_empty())),
                     user.profile.display_name,
                     user.is_bot,
                     user.deleted,
@@ -561,11 +562,11 @@ impl Store {
                 let Ok(user) = serde_json::from_str::<User>(&raw) else {
                     return;
                 };
-                if let Some(team) = user.team_id
-                    && team != *workspace
-                    && !teams.contains(&team)
+                if let Some(team) = user.effective_team_id()
+                    && team != workspace
+                    && !teams.contains(team)
                 {
-                    teams.push(team);
+                    teams.push(team.clone());
                 }
             },
         )?;
@@ -588,7 +589,11 @@ impl Store {
             del.execute(params![workspace.as_str()])?;
             let mut ins = tx.prepare_cached(
                 "INSERT INTO channel_section (workspace_id, id, seq, json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(workspace_id, id) DO UPDATE SET
+                   seq = excluded.seq,
+                   json = excluded.json,
+                   updated_at = excluded.updated_at",
             )?;
             for (seq, section) in sections.iter().enumerate() {
                 ins.execute(params![
@@ -629,7 +634,8 @@ impl Store {
             let mut del = tx.prepare_cached("DELETE FROM custom_emoji WHERE workspace_id = ?1")?;
             del.execute(params![workspace.as_str()])?;
             let mut ins = tx.prepare_cached(
-                "INSERT INTO custom_emoji (workspace_id, name, url) VALUES (?1, ?2, ?3)",
+                "INSERT INTO custom_emoji (workspace_id, name, url) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(workspace_id, name) DO UPDATE SET url = excluded.url",
             )?;
             for (name, url) in emoji {
                 ins.execute(params![workspace.as_str(), name, url])?;

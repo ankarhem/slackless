@@ -178,9 +178,11 @@ impl SearchQuery {
     }
 }
 
-/// Escape double quotes for an FTS5 double-quoted string literal (`"` -> `""`).
+/// Escape double quotes for an FTS5 double-quoted string literal (`"` -> `""`) and strip
+/// embedded NUL bytes (SQLite FTS5 treats the `MATCH` expression as a C string, so a NUL inside
+/// quotes causes an `unterminated string` error).
 pub(crate) fn escape_fts_phrase(s: &str) -> String {
-    s.replace('"', "\"\"")
+    s.replace('\0', "").replace('"', "\"\"")
 }
 
 /// Format a single search term for FTS5 `MATCH`, supporting Slack's trailing `*` prefix wildcard
@@ -223,10 +225,34 @@ impl SearchFilters {
             return false;
         }
         match key.to_ascii_lowercase().as_str() {
-            "in" => self.in_channels.push(unwrap_ref(value, "<#", '#')),
-            "-in" => self.exclude_channels.push(unwrap_ref(value, "<#", '#')),
-            "from" => self.from_users.push(unwrap_ref(value, "<@", '@')),
-            "-from" => self.exclude_users.push(unwrap_ref(value, "<@", '@')),
+            "in" => {
+                let target = unwrap_ref(value, "<#", '#');
+                if target.is_empty() {
+                    return false;
+                }
+                self.in_channels.push(target);
+            }
+            "-in" => {
+                let target = unwrap_ref(value, "<#", '#');
+                if target.is_empty() {
+                    return false;
+                }
+                self.exclude_channels.push(target);
+            }
+            "from" => {
+                let target = unwrap_ref(value, "<@", '@');
+                if target.is_empty() {
+                    return false;
+                }
+                self.from_users.push(target);
+            }
+            "-from" => {
+                let target = unwrap_ref(value, "<@", '@');
+                if target.is_empty() {
+                    return false;
+                }
+                self.exclude_users.push(target);
+            }
             "before" => match Date::parse(value) {
                 Some(d) => self.before = Some(d),
                 None => return false,
@@ -518,5 +544,39 @@ mod tests {
             assert_eq!(q.filters.before, None, "unexpected before filter for {bad}");
             assert_eq!(q.filters.after, None, "unexpected after filter for {bad}");
         }
+    }
+
+    #[test]
+    fn empty_sigil_refs_stay_free_text_and_nul_bytes_are_stripped_from_fts() {
+        for raw in [
+            "from:@",
+            "-from:@",
+            "in:#",
+            "-in:#",
+            "from:<@>",
+            "in:<#>",
+            "in:<#|general>",
+        ] {
+            let q = SearchQuery::parse(raw);
+            assert!(
+                q.filters.from_users.is_empty()
+                    && q.filters.exclude_users.is_empty()
+                    && q.filters.in_channels.is_empty()
+                    && q.filters.exclude_channels.is_empty(),
+                "empty sigil ref {raw:?} must not produce an empty filter"
+            );
+            if let Some(stripped) = raw.strip_prefix('-') {
+                assert_eq!(q.excluded_terms, vec![stripped]);
+            } else {
+                assert_eq!(q.terms, vec![raw]);
+            }
+        }
+
+        assert_eq!(escape_fts_phrase("hello\0world"), "helloworld");
+        assert_eq!(fts_term("hello\0world"), "\"helloworld\"");
+        assert_eq!(
+            fts_prefix_match("hello\0world*"),
+            Some("\"helloworld\"*".to_owned())
+        );
     }
 }

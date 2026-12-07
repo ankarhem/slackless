@@ -552,7 +552,7 @@ fn stored_message_json(
     )?;
     Ok(stmt
         .query_row(params![workspace.as_str(), channel.as_str(), ts], |r| {
-            decode_json_value(r.get_ref(0)?)
+            Ok(decode_json_value(r.get_ref(0)?).unwrap_or_default())
         })
         .optional()?
         .unwrap_or_default())

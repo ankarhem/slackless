@@ -159,8 +159,11 @@ fn refresh_messages_for_file(
     for message_id in message_ids {
         let json: Option<String> = {
             let mut stmt = tx.prepare_cached("SELECT json FROM message_current WHERE id = ?1")?;
-            stmt.query_row(params![message_id], |r| decode_json_value(r.get_ref(0)?))
-                .optional()?
+            stmt.query_row(params![message_id], |r| {
+                Ok(decode_json_value(r.get_ref(0)?).ok())
+            })
+            .optional()?
+            .flatten()
         };
         let Some(json) = json else {
             continue;
