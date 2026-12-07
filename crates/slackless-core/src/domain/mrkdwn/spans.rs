@@ -279,6 +279,29 @@ fn parse_spans_range(line: &str, range: Range<usize>, active: Style, out: &mut V
     push_span_text(out, &line[literal..range.end], active);
 }
 
+/// Whether `target` is a valid Slack `<url>` reference target: starts with a valid URL scheme
+/// (`mailto:` or `<scheme>://`) and contains neither `<` nor whitespace.
+fn is_valid_slack_link_target(target: &str) -> bool {
+    if target.is_empty() || target.contains('<') || target.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = target.strip_prefix("mailto:") {
+        return !rest.is_empty();
+    }
+    if let Some((scheme, rest)) = target.split_once("://") {
+        let mut chars = scheme.chars();
+        let valid_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        return valid_scheme && !rest.is_empty();
+    }
+    false
+}
+
+/// Whether `id` is a valid mention identifier (non-empty, no whitespace, no nested `<`).
+fn is_valid_mention_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('<') && !id.chars().any(char::is_whitespace)
+}
+
 fn parse_span_reference(
     line: &str,
     range: Range<usize>,
@@ -291,19 +314,31 @@ fn parse_span_reference(
         Some((t, l)) => (t, (!l.is_empty()).then_some(l)),
         None => (body, None),
     };
+    if target.contains('<') {
+        return None;
+    }
     if let Some(id) = target.strip_prefix('@') {
+        if !is_valid_mention_id(id) {
+            return None;
+        }
         out.push(MrkdwnSpan::UserMention {
             id: UserId::from(id),
             label: label.map(|l| unescape_mrkdwn(l).into_owned()),
             style: active,
         });
     } else if let Some(id) = target.strip_prefix('#') {
+        if !is_valid_mention_id(id) {
+            return None;
+        }
         out.push(MrkdwnSpan::ChannelMention {
             id: ChannelId::from(id),
             name: label.map(|l| unescape_mrkdwn(l).into_owned()),
             style: active,
         });
     } else if let Some(id) = target.strip_prefix("!subteam^") {
+        if !is_valid_mention_id(id) {
+            return None;
+        }
         out.push(MrkdwnSpan::UsergroupMention {
             id: UsergroupId::from(id),
             handle: label.map(|l| unescape_mrkdwn(l).into_owned()),
@@ -330,7 +365,7 @@ fn parse_span_reference(
             range: br,
             style: active,
         });
-    } else if target.contains("://") || target.starts_with("mailto:") {
+    } else if is_valid_slack_link_target(target) {
         let (label, style) = styled_link_label(label, active);
         out.push(MrkdwnSpan::Link {
             url: unescape_mrkdwn(target).into_owned(),
@@ -849,15 +884,27 @@ impl Reader<'_> {
             Some((target, _)) => (target, Some(inner.start + target.len() + 1..inner.end)),
             None => (body, None),
         };
+        if target.contains('<') {
+            return None;
+        }
         if let Some(id) = target.strip_prefix('@') {
+            if !is_valid_mention_id(id) {
+                return None;
+            }
             let id = UserId::from(id);
             let name = self.names.mention(&id);
             self.doc.append_atom(Atom::User(id), &format!("@{name}"));
         } else if let Some(id) = target.strip_prefix('#') {
+            if !is_valid_mention_id(id) {
+                return None;
+            }
             let id = ChannelId::from(id);
             let name = self.names.channel_name(&id);
             self.doc.append_atom(Atom::Channel(id), &format!("#{name}"));
         } else if let Some(rest) = target.strip_prefix("!subteam^") {
+            if !is_valid_mention_id(rest) {
+                return None;
+            }
             let id = UsergroupId::from(rest);
             let shown = match label.filter(|r| !r.is_empty()) {
                 Some(label_range) => {
@@ -871,6 +918,15 @@ impl Reader<'_> {
                 None => format!("@{}", self.names.usergroup_handle(&id)),
             };
             self.doc.append_atom(Atom::Usergroup(id), &shown);
+        } else if let Some(rest) = target.strip_prefix("!date^") {
+            let mut parts = rest.split('^');
+            let _timestamp = parts.next()?.parse::<i64>().ok()?;
+            let format = parts.next().unwrap_or_default();
+            let fallback = match label.filter(|r| !r.is_empty()) {
+                Some(label_range) => unescape_mrkdwn(&line[label_range]).into_owned(),
+                None => format.to_owned(),
+            };
+            self.doc.append(&fallback);
         } else if let Some(name) = target.strip_prefix('!') {
             let range = match BroadcastRange::from(name) {
                 BroadcastRange::Other(_) => return None,
@@ -878,7 +934,7 @@ impl Reader<'_> {
             };
             self.doc
                 .append_atom(Atom::Broadcast(range), &format!("@{name}"));
-        } else if target.contains("://") || target.starts_with("mailto:") {
+        } else if is_valid_slack_link_target(target) {
             let url = unescape_mrkdwn(target);
             match label.filter(|r| !r.is_empty()) {
                 Some(label_range) => {

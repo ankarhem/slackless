@@ -5284,6 +5284,50 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_draft_back_to_back_clear_never_resurrects_superseded_draft() {
+    let fake = FakeBackend::default();
+    let (store, events, _rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Issue back-to-back non-empty SyncDraft followed immediately by empty SyncDraft ("sent")
+    // across many channels; the superseded non-empty task must never create a zombie draft.
+    for i in 0..20usize {
+        let ch = ChannelId::from(format!("C_RACE_{i}"));
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: ch.clone(),
+            text: format!("draft text {i}"),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: ch,
+            text: String::new(),
+        }))
+        .await;
+    }
+
+    // Wait for all spawned draft tasks to finish releasing their per-channel locks.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    for i in 0..20usize {
+        let ch = ChannelId::from(format!("C_RACE_{i}"));
+        assert!(
+            !core
+                .cloud_drafts
+                .lock()
+                .expect("cloud_drafts lock")
+                .contains_key(&ch),
+            "zombie cloud draft left behind for {ch}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn offline_queue_edge_cases_discard_mark_read_and_corrupt_row() {
     use crate::store::OutboxKind;

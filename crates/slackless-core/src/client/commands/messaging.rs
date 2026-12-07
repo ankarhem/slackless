@@ -487,7 +487,19 @@ impl<B: Backend> Core<B> {
         let cloud_drafts = Arc::clone(&self.cloud_drafts);
         let draft_sync_seq = Arc::clone(&self.draft_sync_seq);
         let draft_dirty_seq = Arc::clone(&self.draft_dirty_seq);
+        let draft_pending_seq = Arc::clone(&self.draft_pending_seq);
         let draft_locks = Arc::clone(&self.draft_locks);
+        // Record our sequence number synchronously before spawning so a later `sync_draft`
+        // for the same channel can never be overwritten or resurrected by an older task waking
+        // up later on a multi-threaded executor.
+        let my_seq = self.draft_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut pending = self
+                .draft_pending_seq
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.insert(channel.clone(), my_seq);
+        }
         let channel_lock = {
             let mut locks = self
                 .draft_locks
@@ -504,6 +516,16 @@ impl<B: Backend> Core<B> {
         };
         self.spawn("drafts.sync", async move {
             let _permit = channel_lock.lock().await;
+            let superseded = draft_pending_seq
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&channel)
+                .copied()
+                .is_some_and(|latest| latest > my_seq);
+            if superseded {
+                drop(_permit);
+                return Ok(());
+            }
             let drafts = || cloud_drafts.lock().unwrap_or_else(PoisonError::into_inner);
             let mark_dirty = |ch: &ChannelId| {
                 let seq = draft_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;

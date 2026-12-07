@@ -537,6 +537,10 @@ pub(crate) struct Core<B: Backend> {
     draft_sync_seq: Arc<AtomicU64>,
     /// Per-channel latest `draft_sync_seq` written by `sync_draft`.
     draft_dirty_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
+    /// Per-channel latest `draft_sync_seq` enqueued by `sync_draft` (recorded synchronously
+    /// before spawning so older tasks that wake after a newer write bail out instead of
+    /// clobbering or resurrecting deleted drafts).
+    draft_pending_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
     /// Per-channel async mutexes serializing `SyncDraft` so concurrent edits never double-create.
     draft_locks: Arc<Mutex<HashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>>,
     /// Whether the RTM websocket is currently disconnected or reconnecting.
@@ -657,6 +661,7 @@ impl<B: Backend> Core<B> {
             cloud_drafts: Arc::new(Mutex::new(HashMap::new())),
             draft_sync_seq: Arc::new(AtomicU64::new(0)),
             draft_dirty_seq: Arc::new(Mutex::new(HashMap::new())),
+            draft_pending_seq: Arc::new(Mutex::new(HashMap::new())),
             draft_locks: Arc::new(Mutex::new(HashMap::new())),
             is_offline: false,
             has_connected_once: false,

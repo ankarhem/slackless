@@ -636,6 +636,10 @@ impl BackfillControl {
 
         while self.is_paused() {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register in the waiter list *before* re-checking `is_paused()` so a concurrent
+            // `resume()` (`notify_waiters()`) between the check and `.await` cannot be lost.
+            notified.as_mut().enable();
             if !self.is_paused() {
                 break;
             }
@@ -2341,5 +2345,32 @@ mod tests {
         // Malformed JSON falls back to an empty map cleanly.
         assert!(decode_synced_spans(Some("{not valid json".to_owned())).is_empty());
         assert!(decode_synced_spans(None).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn backfill_pause_resume_stress_never_loses_wakeup() {
+        let control = Arc::new(BackfillControl::new(TeamId::from("T1")));
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let events = Emitter(tx);
+
+        for _ in 0..200 {
+            control.pause();
+            let c1 = Arc::clone(&control);
+            let e1 = events.clone();
+            let waiter = tokio::spawn(async move {
+                c1.wait_if_paused(&e1, None, false).await;
+            });
+            let c2 = Arc::clone(&control);
+            let resumer = tokio::spawn(async move {
+                c2.resume();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let (w, r) = tokio::join!(waiter, resumer);
+                w.expect("waiter task");
+                r.expect("resumer task");
+            })
+            .await
+            .expect("wait_if_paused must never deadlock on concurrent resume");
+        }
     }
 }

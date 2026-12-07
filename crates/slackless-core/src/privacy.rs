@@ -147,7 +147,10 @@ fn for_each_token_with_prefix(
         let start = search_from + rel;
         let end = token_span_from(bytes, start);
         if is_boundary_before(bytes, start) {
-            on_token(&text[start..end]);
+            let tok = text[start..end].trim_end_matches('.');
+            if !tok.is_empty() {
+                on_token(tok);
+            }
         }
         search_from = start + prefix.len();
     }
@@ -259,7 +262,7 @@ pub fn detect_secrets(text: &str) -> Vec<SecretMatch> {
             let end = rest
                 .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')'))
                 .unwrap_or(rest.len());
-            let candidate = &rest[..end];
+            let candidate = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
             if let Ok(parsed) = Url::parse(candidate)
                 && parsed.password().is_some_and(|p| !p.is_empty())
             {
@@ -342,5 +345,30 @@ mod tests {
                 detect_secrets(benign)
             );
         }
+    }
+
+    #[test]
+    fn detect_secrets_catches_credentials_followed_by_sentence_punctuation() {
+        let aws_sentence = format!("My key is AKIA{}.", "IOSFODNN7EXAMPLE");
+        assert_eq!(detect_secrets(&aws_sentence)[0].kind, "AWS access key ID");
+
+        let legacy_sk = format!("Use sk-{}.", "1234567890abcdef1234567890abcdef");
+        assert_eq!(
+            detect_secrets(&legacy_sk)[0].kind,
+            "API secret key (sk-...)"
+        );
+
+        let jwt_sentence = "Token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.";
+        assert_eq!(detect_secrets(jwt_sentence)[0].kind, "JSON Web Token (JWT)");
+
+        let db_comma = "Connect to postgres://admin:supersecret@localhost:5432, then migrate.";
+        assert_eq!(
+            detect_secrets(db_comma)[0].kind,
+            "Database URL with password"
+        );
+
+        // Short and multibyte secrets mask without panicking.
+        assert_eq!(mask_secret("short"), "shor…");
+        assert_eq!(mask_secret("åäöåäö1234567890"), "åäöåäö…7890");
     }
 }

@@ -142,11 +142,14 @@ impl RichTextReader<'_> {
     }
 
     fn elements(&mut self, elements: &[RichTextElement], continuation: &str) {
-        for element in elements {
+        for (idx, element) in elements.iter().enumerate() {
+            let next_char = elements
+                .get(idx + 1)
+                .and_then(|next| leading_char_of_element(next, self.names));
             match element {
                 RichTextElement::Text(t) => {
                     let style = from_text_style(t.style);
-                    self.append_styled_multiline(&t.text, style, None, continuation);
+                    self.append_styled_multiline(&t.text, style, None, continuation, next_char);
                 }
                 RichTextElement::Link(link) => {
                     let style = from_text_style(link.style);
@@ -158,10 +161,17 @@ impl RichTextReader<'_> {
                                 style,
                                 Some(link.url.as_str()),
                                 continuation,
+                                next_char,
                             );
                         }
                         None => {
-                            self.append_styled_multiline(&link.url, style, None, continuation);
+                            self.append_styled_multiline(
+                                &link.url,
+                                style,
+                                None,
+                                continuation,
+                                next_char,
+                            );
                         }
                     }
                 }
@@ -205,7 +215,7 @@ impl RichTextReader<'_> {
                 }
                 RichTextElement::Date(date) => {
                     let text = date.fallback.as_deref().unwrap_or(date.format.as_str());
-                    self.append_styled_multiline(text, Style::NONE, None, continuation);
+                    self.append_styled_multiline(text, Style::NONE, None, continuation, next_char);
                 }
                 RichTextElement::Color(color) => {
                     self.doc.append(&color.value);
@@ -218,7 +228,7 @@ impl RichTextReader<'_> {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(mention.url.as_str());
                     let url = (!mention.url.is_empty()).then_some(mention.url.as_str());
-                    self.append_styled_multiline(label, style, url, continuation);
+                    self.append_styled_multiline(label, style, url, continuation, next_char);
                 }
                 RichTextElement::MessageMention(mention) => {
                     let label = mention
@@ -227,7 +237,7 @@ impl RichTextReader<'_> {
                         .or(mention.text.as_deref())
                         .unwrap_or_default();
                     let url = mention.url.as_deref().filter(|u| *u != label);
-                    self.append_styled_multiline(label, Style::NONE, url, continuation);
+                    self.append_styled_multiline(label, Style::NONE, url, continuation, next_char);
                 }
                 RichTextElement::Usergroup(group) => {
                     let handle = self.names.usergroup_handle(&group.usergroup_id);
@@ -240,7 +250,13 @@ impl RichTextReader<'_> {
                 }
                 RichTextElement::Team(team) => {
                     let style = from_text_style(team.style);
-                    self.append_styled_multiline(team.team_id.as_str(), style, None, continuation);
+                    self.append_styled_multiline(
+                        team.team_id.as_str(),
+                        style,
+                        None,
+                        continuation,
+                        next_char,
+                    );
                 }
                 RichTextElement::Canvas(_) | RichTextElement::Unknown { .. } => {}
             }
@@ -260,18 +276,35 @@ impl RichTextReader<'_> {
         style: Style,
         link: Option<&str>,
         continuation: &str,
+        next_char: Option<char>,
     ) {
-        let mut chunks = text.split('\n');
+        let mut chunks = text.split('\n').peekable();
         if let Some(first) = chunks.next() {
-            self.append_styled_chunk(first, style, link);
+            let after = if chunks.peek().is_none() {
+                next_char
+            } else {
+                None
+            };
+            self.append_styled_chunk(first, style, link, after);
         }
-        for rest in chunks {
+        while let Some(rest) = chunks.next() {
             self.begin_line(continuation);
-            self.append_styled_chunk(rest, style, link);
+            let after = if chunks.peek().is_none() {
+                next_char
+            } else {
+                None
+            };
+            self.append_styled_chunk(rest, style, link, after);
         }
     }
 
-    fn append_styled_chunk(&mut self, chunk: &str, style: Style, link: Option<&str>) {
+    fn append_styled_chunk(
+        &mut self,
+        chunk: &str,
+        style: Style,
+        link: Option<&str>,
+        next_char: Option<char>,
+    ) {
         if chunk.is_empty() {
             return;
         }
@@ -293,7 +326,9 @@ impl RichTextReader<'_> {
         );
         self.doc.append(lead);
         let prev_char = self.doc.text().chars().next_back();
-        let abuts_word = prev_char.is_some_and(char::is_alphanumeric);
+        let effective_next = if trail.is_empty() { next_char } else { None };
+        let abuts_word = prev_char.is_some_and(char::is_alphanumeric)
+            || effective_next.is_some_and(char::is_alphanumeric);
         let has_code = style.contains(Style::CODE);
         let outer_style = if link.is_some() && has_code {
             Style::NONE
@@ -320,7 +355,7 @@ impl RichTextReader<'_> {
         } else {
             style
         };
-        let (open, close) = style_wrappers_for(outer_style, abuts_word, prev_char);
+        let (open, close) = style_wrappers_for(outer_style, abuts_word, prev_char, effective_next);
         self.doc.append(&open);
         match link {
             Some(url) => {
@@ -343,19 +378,72 @@ impl RichTextReader<'_> {
     }
 }
 
-fn style_wrappers(style: Style) -> (String, String) {
-    style_wrappers_for(style, false, None)
+fn leading_char_of_element(el: &RichTextElement, names: &dyn Directory) -> Option<char> {
+    match el {
+        RichTextElement::Text(t) => t.text.chars().next(),
+        RichTextElement::Link(l) => l
+            .text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(l.url.as_str())
+            .chars()
+            .next(),
+        RichTextElement::Date(d) => d
+            .fallback
+            .as_deref()
+            .unwrap_or(d.format.as_str())
+            .chars()
+            .next(),
+        RichTextElement::Color(c) => c.value.chars().next(),
+        RichTextElement::AttachmentMention(m) => m
+            .text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(m.url.as_str())
+            .chars()
+            .next(),
+        RichTextElement::MessageMention(m) => m
+            .url
+            .as_deref()
+            .or(m.text.as_deref())
+            .and_then(|s| s.chars().next()),
+        RichTextElement::Team(t) => t.team_id.as_str().chars().next(),
+        RichTextElement::Emoji(e) => {
+            let shortcode = match e.skin_tone {
+                Some(tone) => format!("{}::skin-tone-{tone}", e.name),
+                None => e.name.clone(),
+            };
+            names
+                .emoji_text(&shortcode)
+                .and_then(|s| s.chars().next())
+                .or(Some(':'))
+        }
+        RichTextElement::User(_)
+        | RichTextElement::Broadcast(_)
+        | RichTextElement::Usergroup(_) => Some('@'),
+        RichTextElement::Channel(_) => Some('#'),
+        RichTextElement::Canvas(_) | RichTextElement::Unknown { .. } => None,
+    }
 }
 
-fn style_wrappers_for(style: Style, abuts_word: bool, prev: Option<char>) -> (String, String) {
+fn style_wrappers(style: Style) -> (String, String) {
+    style_wrappers_for(style, false, None, None)
+}
+
+fn style_wrappers_for(
+    style: Style,
+    abuts_word: bool,
+    prev: Option<char>,
+    next: Option<char>,
+) -> (String, String) {
     let mut open = String::new();
     let mut close = String::new();
-    let bold_delim = if abuts_word || prev == Some('*') {
+    let bold_delim = if abuts_word || prev == Some('*') || next == Some('*') {
         "**"
     } else {
         "*"
     };
-    let strike_delim = if abuts_word || prev == Some('~') {
+    let strike_delim = if abuts_word || prev == Some('~') || next == Some('~') {
         "~~"
     } else {
         "~"

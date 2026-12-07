@@ -216,5 +216,19 @@ mod tests {
         };
         assert_eq!(rx.preview_text(), "Add reaction :rocket:");
         assert_eq!(OutboxPayload::decode(&rx.encode()), Some(rx));
+
+        let rx_rm = OutboxPayload::ReactionRemove {
+            ts: Ts::from("1700000001.000100"),
+            name: "rocket".into(),
+        };
+        assert_eq!(rx_rm.kind(), OutboxKind::ReactionRemove);
+        assert_eq!(rx_rm.preview_text(), "Remove reaction :rocket:");
+        assert_eq!(OutboxPayload::decode(&rx_rm.encode()), Some(rx_rm));
+
+        let blank_msg = OutboxPayload::Message {
+            content: MessageContent::plain("   ".to_owned()),
+            client_msg_id: None,
+        };
+        assert_eq!(blank_msg.preview_text(), "Message");
     }
 }

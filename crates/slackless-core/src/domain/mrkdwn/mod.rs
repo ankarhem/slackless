@@ -322,4 +322,102 @@ mod tests {
             "👋🏽 :wave::skin-tone-é:"
         );
     }
+
+    #[test]
+    fn unescaped_angle_brackets_empty_mentions_dates_and_intraword_rich_text() {
+        // 1. Unescaped `<` before a Slack link/mention must not swallow intervening text or
+        //    corrupt the URL.
+        let raw = "if a < b then see <https://example.com|docs>";
+        assert_eq!(mrkdwn_to_plain(raw), "if a < b then see docs");
+        let spans = parse_mrkdwn_spans(raw);
+        assert_eq!(
+            spans,
+            vec![
+                MrkdwnSpan::Text {
+                    text: "if a < b then see ".into(),
+                    style: Style::NONE,
+                },
+                MrkdwnSpan::Link {
+                    url: "https://example.com".into(),
+                    label: Some("docs".into()),
+                    style: Style::NONE,
+                },
+            ]
+        );
+        let doc = from_mrkdwn(raw, &TestDir);
+        assert_eq!(doc.text, "if a < b then see [docs](https://example.com)");
+
+        // 2. Empty or whitespace-containing mention IDs stay literal text.
+        for malformed in [
+            "<@>",
+            "<#>",
+            "<!subteam^>",
+            "<@foo bar>",
+            "<@U1 and <https://a.com>",
+        ] {
+            let parsed = parse_mrkdwn_spans(malformed);
+            assert!(
+                !parsed.iter().any(|s| matches!(
+                    s,
+                    MrkdwnSpan::UserMention { id, .. } if id.as_str().is_empty() || id.as_str().contains(' ')
+                ) || matches!(
+                    s,
+                    MrkdwnSpan::ChannelMention { id, .. } if id.as_str().is_empty()
+                ) || matches!(
+                    s,
+                    MrkdwnSpan::UsergroupMention { id, .. } if id.as_str().is_empty()
+                )),
+                "malformed mention {malformed:?} produced invalid mention span: {parsed:?}"
+            );
+        }
+
+        // 3. `from_mrkdwn` renders `<!date^...>` fallback text instead of leaking and double-escaping.
+        let date_doc = from_mrkdwn("Deadline: <!date^1700000000^{date}|Nov 14>", &TestDir);
+        assert_eq!(date_doc.text, "Deadline: Nov 14");
+        assert_eq!(date_doc.to_mrkdwn(), "Deadline: Nov 14");
+
+        // 4. `from_rich_text` uses double delimiters when styled text abuts a plain word run
+        //    so `Doc::parse()` cleanly recognizes the bold/strikethrough formatting.
+        use crate::types::Block;
+        use crate::types::rich_text::{
+            RichTextBlock, RichTextContainer, RichTextElement, RichTextSection, TextElement,
+            TextStyle,
+        };
+        let blocks = vec![Block::RichText(RichTextBlock {
+            block_id: None,
+            elements: vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![
+                    RichTextElement::Text(TextElement {
+                        text: "foo".into(),
+                        style: Some(TextStyle {
+                            bold: true,
+                            ..Default::default()
+                        }),
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: "bar ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: "old".into(),
+                        style: Some(TextStyle {
+                            strike: true,
+                            ..Default::default()
+                        }),
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: "new".into(),
+                        style: None,
+                    }),
+                ],
+            })],
+        })];
+        let rt_doc = from_rich_text(&blocks, &TestDir).expect("rich_text doc");
+        assert_eq!(rt_doc.text, "**foo**bar ~~old~~new");
+        let parsed = rt_doc.parse();
+        assert!(parsed.attrs_at(&rt_doc, 2).style.contains(Style::BOLD));
+        assert!(!parsed.attrs_at(&rt_doc, 8).style.contains(Style::BOLD));
+        assert!(parsed.attrs_at(&rt_doc, 14).style.contains(Style::STRIKE));
+        assert!(!parsed.attrs_at(&rt_doc, 19).style.contains(Style::STRIKE));
+    }
 }

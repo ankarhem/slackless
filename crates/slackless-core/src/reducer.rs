@@ -36,6 +36,13 @@ pub(crate) fn update_conversation_last_read_monotonic(
     if let Some(mut conv) = store.conversation(ws, channel)?
         && conv.last_read.as_ref().is_none_or(|cur| ts > *cur)
     {
+        if conv
+            .latest
+            .as_ref()
+            .is_some_and(|latest| &ts >= latest.ts())
+        {
+            conv.unread_count_display = Some(0);
+        }
         conv.last_read = Some(ts);
         store.upsert_conversation(ws, &conv)?;
     }
@@ -111,9 +118,7 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
         | SlackEvent::ImMarked(m)
         | SlackEvent::GroupMarked(m)
         | SlackEvent::MpimMarked(m) => {
-            let unread = m
-                .unread_count_display
-                .or_else(|| (m.dm_count == Some(0)).then_some(0));
+            let unread = m.unread_count_display.or(m.dm_count);
             update_conversation_last_read(store, ws, &m.channel, m.ts.clone(), unread)?;
             Some(Event::ReadMarker {
                 channel: m.channel,
@@ -200,8 +205,9 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
 }
 
 /// Slack's `message_changed` and `message_replied` RTM envelopes frequently omit `reactions`,
-/// `pinned_to`, and `bot_profile` even when the stored message already carries them. Preserve
-/// those fields when absent on the incoming partial payload.
+/// `pinned_to`, `bot_profile`, and thread root metadata (`reply_count`, `reply_users_count`,
+/// `reply_users`, `latest_reply`, `subscribed`, `last_read`) even when the stored message already
+/// carries them. Preserve those fields when absent on the incoming partial payload.
 fn preserve_stored_message_metadata(
     store: &Store,
     ws: &TeamId,
@@ -222,6 +228,27 @@ fn preserve_stored_message_metadata(
     }
     if incoming.bot_profile.is_none() {
         incoming.bot_profile = existing.message.bot_profile;
+    }
+    if incoming.reply_count.is_none() {
+        incoming.reply_count = existing.message.reply_count;
+    }
+    if incoming.reply_users_count.is_none() {
+        incoming.reply_users_count = existing.message.reply_users_count;
+    }
+    if incoming.reply_users.is_empty() && !existing.message.reply_users.is_empty() {
+        incoming.reply_users = existing.message.reply_users;
+    }
+    if incoming.latest_reply.is_none() {
+        incoming.latest_reply = existing.message.latest_reply;
+    }
+    if incoming.subscribed.is_none() {
+        incoming.subscribed = existing.message.subscribed;
+    }
+    if incoming.last_read.is_none() {
+        incoming.last_read = existing.message.last_read;
+    }
+    if incoming.edited.is_none() {
+        incoming.edited = existing.message.edited;
     }
     Ok(())
 }
@@ -1120,5 +1147,102 @@ mod tests {
         let stored_g3 = store.conversation(&ws(), &g3).unwrap().unwrap();
         assert!(stored_g3.is_mpim);
         assert!(stored_g3.is_open);
+    }
+
+    #[test]
+    fn message_changed_and_replied_preserve_thread_root_metadata_and_dm_count_updates() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = ChannelId::from("C1");
+        let root_ts = Ts::from("1700000001.000100");
+        let mut root = Message {
+            ts: root_ts.clone(),
+            text: "thread root".into(),
+            reply_count: Some(3),
+            reply_users_count: Some(2),
+            reply_users: vec![UserId::from("U1"), UserId::from("U2")],
+            latest_reply: Some(Ts::from("1700000005.000100")),
+            subscribed: Some(true),
+            last_read: Some(Ts::from("1700000005.000100")),
+            ..Default::default()
+        };
+        store.upsert_message(&ws(), &ch, &root).expect("seed root");
+
+        // Partial `message_changed` omitting thread fields must preserve them.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "message":{"ts":"1700000001.000100","text":"thread root edited",
+                               "edited":{"user":"U1","ts":"1700000006.000100"}}}"#,
+            ),
+        );
+        let after_edit = store
+            .message(&ws(), &ch, &root_ts)
+            .expect("read")
+            .expect("present")
+            .message;
+        assert_eq!(after_edit.text, "thread root edited");
+        assert_eq!(after_edit.reply_count, Some(3));
+        assert_eq!(after_edit.reply_users_count, Some(2));
+        assert_eq!(after_edit.reply_users.len(), 2);
+        assert_eq!(after_edit.latest_reply, Some(Ts::from("1700000005.000100")));
+        assert_eq!(after_edit.subscribed, Some(true));
+        assert_eq!(after_edit.last_read, Some(Ts::from("1700000005.000100")));
+
+        // Partial `message_replied` updating reply_count but omitting subscribed/last_read must preserve them.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                    "message":{"ts":"1700000001.000100","text":"thread root edited",
+                               "reply_count":4,"latest_reply":"1700000009.000100"}}"#,
+            ),
+        );
+        let after_reply = store
+            .message(&ws(), &ch, &root_ts)
+            .expect("read")
+            .expect("present")
+            .message;
+        assert_eq!(after_reply.reply_count, Some(4));
+        assert_eq!(after_reply.subscribed, Some(true));
+        assert_eq!(after_reply.last_read, Some(Ts::from("1700000005.000100")));
+
+        // Non-zero `dm_count` on `im_marked` updates `unread_count_display`.
+        let dm = ChannelId::from("D1");
+        root.ts = Ts::from("1700000010.000100");
+        let conv = crate::types::Conversation {
+            id: dm.clone(),
+            is_im: true,
+            unread_count_display: Some(0),
+            latest: Some(crate::types::conversation::Latest::Message(Box::new(root))),
+            ..Default::default()
+        };
+        store.upsert_conversation(&ws(), &conv).expect("seed dm");
+        apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"im_marked","channel":"D1","ts":"1700000005.000100","dm_count":2}"#),
+        );
+        let marked = store
+            .conversation(&ws(), &dm)
+            .expect("read dm")
+            .expect("dm");
+        assert_eq!(marked.unread_count_display, Some(2));
+
+        // Monotonic mark reaching `latest.ts` clears stale `unread_count_display` to 0.
+        update_conversation_last_read_monotonic(
+            &mut store,
+            &ws(),
+            &dm,
+            Ts::from("1700000010.000100"),
+        )
+        .expect("monotonic mark");
+        let caught_up = store
+            .conversation(&ws(), &dm)
+            .expect("read dm")
+            .expect("dm");
+        assert_eq!(caught_up.unread_count_display, Some(0));
     }
 }
