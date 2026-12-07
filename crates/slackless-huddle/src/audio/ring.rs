@@ -271,4 +271,18 @@ mod tests {
         writer.join().unwrap();
         assert!(ring.is_empty());
     }
+
+    #[test]
+    fn clear_consumer_discards_buffered_elements_cleanly() {
+        let ring = SpscRing::<i16>::new(16);
+        assert_eq!(ring.push_slice(&[1, 2, 3, 4, 5]), 5);
+        assert_eq!(ring.len(), 5);
+        ring.clear_consumer();
+        assert!(ring.is_empty());
+        let mut out = [0i16; 8];
+        assert_eq!(ring.pop_slice(&mut out), 0);
+        assert_eq!(ring.push_slice(&[9, 10]), 2);
+        assert_eq!(ring.pop_slice(&mut out), 2);
+        assert_eq!(&out[..2], &[9, 10]);
+    }
 }

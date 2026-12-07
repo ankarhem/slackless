@@ -1047,14 +1047,27 @@ impl LiveCaptionFilter {
             && let Some(overlap) = suffix_prefix_overlap(&prev.words, &cur_words, 4)
         {
             let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-            if overlap >= tokens.len() {
+            // `overlap` counts non-empty normalized words; map it onto raw `tokens` indices so
+            // leading punctuation-only tokens (e.g. `"-"` or `"..."`) don't misalign the cut.
+            let mut seen_words = 0usize;
+            let mut cut_idx = tokens.len();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if !normalize_word(tok).is_empty() {
+                    seen_words += 1;
+                    if seen_words == overlap {
+                        cut_idx = idx + 1;
+                        break;
+                    }
+                }
+            }
+            if cut_idx >= tokens.len() {
                 return None;
             }
             // Only strip a 1-word overlap when the previous utterance did NOT end a sentence
             // (avoids stripping natural new-sentence starts like `"Yeah."` -> `"Yeah, let's go"`).
             let strip = overlap >= 2 || prev.words.len() >= 4;
             if strip {
-                cleaned = tokens[overlap..].join(" ");
+                cleaned = tokens[cut_idx..].join(" ");
                 cur_words = cleaned
                     .split_whitespace()
                     .map(normalize_word)
@@ -2977,6 +2990,22 @@ mod tests {
             decoded.len() >= 15_800 && decoded.len() <= 16_200,
             "expected ~16000 samples after tail flush, got {}",
             decoded.len()
+        );
+    }
+
+    #[test]
+    fn live_caption_filter_trims_overlap_past_leading_punctuation_tokens() {
+        let mut filter = LiveCaptionFilter::default();
+        let speaker = UserId::from("U1");
+        assert_eq!(
+            filter.filter(false, &speaker, "I think we should", 1_000),
+            Some("I think we should".to_owned())
+        );
+        // Leading punctuation token `"-"` normalizes to empty; overlap is 2 words ("we", "should")
+        // so the filter must advance past `"-", "we", "should"` and emit only `"ship today"`.
+        assert_eq!(
+            filter.filter(false, &speaker, "- we should ship today", 2_000),
+            Some("ship today".to_owned())
         );
     }
 }

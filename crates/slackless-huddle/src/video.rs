@@ -466,13 +466,15 @@ impl H264VideoDecoder {
         /// or malformed RTP streams can never grow memory unboundedly.
         const MAX_ANNEX_B_BYTES: usize = 8 * 1024 * 1024;
 
-        let is_fua_continuation =
-            payload.len() >= 2 && (payload[0] & 0x1F) == 28 && (payload[1] & 0x80) == 0;
+        let is_fua = payload.len() >= 2 && (payload[0] & 0x1F) == 28;
+        let is_fua_continuation = is_fua && (payload[1] & 0x80) == 0;
+        let effective_nal_type = if is_fua {
+            payload.get(1).map(|b| b & 0x1F)
+        } else {
+            payload.first().map(|b| b & 0x1F)
+        };
         let starts_clean_keyframe = !is_fua_continuation
-            && payload
-                .first()
-                .map(|b| b & 0x1F)
-                .is_some_and(|nal_type| matches!(nal_type, 5 | 7 | 8 | 24));
+            && effective_nal_type.is_some_and(|nal_type| matches!(nal_type, 5 | 7 | 8 | 24));
 
         match self.seq_tracker.advance(seq) {
             RtpSeqStep::First => {
@@ -1735,5 +1737,53 @@ mod tests {
         let (out, rw, rh) = resize_rgb_even(&[0u8; 4], 16, 16, 64, 64);
         assert!(out.is_empty());
         assert_eq!((rw, rh), (0, 0));
+
+        // 4. Fragmented FU-A IDR keyframe recovers immediately when a sequence gap occurs
+        //    mid-frame (SPS/PPS already primed on decoder from an earlier frame).
+        let mut dec_fua = H264VideoDecoder::new().expect("decoder");
+        let mut seq = 1u16;
+        let mut idr_nal: Option<&[u8]> = None;
+        let mut primed = None;
+        for (i, nal) in nals.iter().enumerate() {
+            if (nal[0] & 0x1F) == 5 {
+                idr_nal = Some(nal);
+            }
+            let marker = i + 1 == nals.len();
+            let out = dec_fua.push_rtp_packet(seq, nal, marker);
+            if marker {
+                primed = out;
+            }
+            seq = seq.wrapping_add(1);
+        }
+        assert!(primed.is_some(), "initial keyframe must prime SPS/PPS");
+        let idr = idr_nal.expect("test keyframe contains IDR NAL");
+        assert!(idr.len() > 4);
+        // Start a non-IDR frame (`annex_b_buf` non-empty, `marker = false`), then drop packets
+        // so the next arrival hits `RtpSeqStep::Gap` with non-empty `annex_b_buf`.
+        assert!(
+            dec_fua
+                .push_rtp_packet(seq, &[0x41, 0x9A, 0x00, 0x00], false)
+                .is_none()
+        );
+        // Jump sequence number and deliver IDR fragmented into two RFC 6184 FU-A packets.
+        let gap_seq = seq.wrapping_add(10);
+        let fua_indicator = (idr[0] & 0xE0) | 28;
+        let idr_type = idr[0] & 0x1F;
+        let body = &idr[1..];
+        let split = body.len() / 2;
+        let mut pkt1 = Vec::with_capacity(2 + split);
+        pkt1.push(fua_indicator);
+        pkt1.push(0x80 | idr_type); // Start bit set, inner NAL = 5 (IDR)
+        pkt1.extend_from_slice(&body[..split]);
+        let mut pkt2 = Vec::with_capacity(2 + (body.len() - split));
+        pkt2.push(fua_indicator);
+        pkt2.push(0x40 | idr_type); // End bit set, inner NAL = 5 (IDR)
+        pkt2.extend_from_slice(&body[split..]);
+
+        assert!(dec_fua.push_rtp_packet(gap_seq, &pkt1, false).is_none());
+        let recovered = dec_fua
+            .push_rtp_packet(gap_seq.wrapping_add(1), &pkt2, true)
+            .expect("FU-A fragmented IDR must recover immediately from mid-frame loss");
+        assert_eq!((recovered.width, recovered.height), (w as u32, h as u32));
     }
 }

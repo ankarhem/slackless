@@ -660,4 +660,25 @@ fn letterbox_rgb_centers_smaller_frame_and_mp4_duration_matches_audio_without_dr
     // Video duration is 35 * round(270_000 / 35) = 35 * 7714 = 269_990 ticks (~2.9999s).
     // mvhd must take max(video, audio) so players never cut off trailing audio!
     assert_eq!(mvhd_duration, 270_720);
+
+    // 3. Audio track `tkhd.duration` must reflect the audio track's own duration (in movie
+    //    timescale), not the longer video/movie duration.
+    let short_audio = AacAudioTrack {
+        sample_rate: 48_000,
+        channels: 1,
+        audio_specific_config: [0x11, 0x88],
+        frames: vec![vec![0xAA, 0xBB]; 50], // 50 * 1024 / 48000 * 90000 = 96_000 ticks (~1.067s)
+    };
+    let mp4_short_audio =
+        super::mp4::mux_h264_aac_mp4_with_duration(320, 240, 3_000, &frames, Some(&short_audio))
+            .expect("mux with shorter audio");
+    let top2 = parse_mp4_boxes(&mp4_short_audio);
+    let moov2 = parse_mp4_boxes(top2[2].payload);
+    let traks: Vec<_> = moov2.iter().filter(|b| &b.fourcc == b"trak").collect();
+    assert_eq!(traks.len(), 2);
+    let audio_trak_kids = parse_mp4_boxes(traks[1].payload);
+    let audio_tkhd = find_box(&audio_trak_kids, b"tkhd").payload;
+    // tkhd v0: FullBox(4) + creation(4) + mod(4) + track_id(4) + reserved(4) + duration(4) -> offset 20
+    let audio_tkhd_duration = read_u32_be(audio_tkhd, 20);
+    assert_eq!(audio_tkhd_duration, 96_000);
 }

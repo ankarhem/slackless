@@ -315,7 +315,8 @@ fn mux_h264_aac_mp4_inner(
     moov_body.extend_from_slice(&mvhd);
     moov_body.extend_from_slice(&video_trak);
     if has_audio && let Some(a) = audio {
-        let audio_trak = build_aac_mp4_trak(a, &audio_sizes, audio_chunk_offset, movie_duration);
+        let audio_trak =
+            build_aac_mp4_trak(a, &audio_sizes, audio_chunk_offset, audio_duration_90k);
         moov_body.extend_from_slice(&audio_trak);
     }
     let moov = mp4_box(b"moov", &moov_body);
@@ -395,7 +396,7 @@ fn build_aac_mp4_trak(
 ) -> Vec<u8> {
     let audio_timescale = audio.sample_rate.max(8_000);
     let sample_delta = 1024u32;
-    let audio_duration = sample_sizes.len() as u32 * sample_delta;
+    let audio_duration = (sample_sizes.len() as u32).saturating_mul(sample_delta);
 
     let asc = audio.audio_specific_config;
     let dec_spec = vec![0x05, 0x02, asc[0], asc[1]];

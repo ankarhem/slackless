@@ -620,4 +620,42 @@ mod tests {
         assert!(out[1..].iter().all(|s| s.is_finite() && *s == 0.0));
         assert_eq!(ring.underruns(), 1);
     }
+
+    #[test]
+    fn fec_samples_parses_silk_celt_and_truncated_packets() {
+        // Empty packet -> 0.
+        assert_eq!(fec_samples(&[]), 0);
+        // CELT-only TOC (bit 7 = 1, e.g. config 16..31) -> never carries SILK LBRR.
+        assert_eq!(fec_samples(&[0x80, 0xFF, 0xFF]), 0);
+        // SILK 20 ms mono, code 0 (1 frame): config 1 -> TOC = (1 << 3) = 0x08.
+        // Byte 1 bits: [VAD (bit 7), LBRR (bit 6), ...].
+        // With LBRR=0 (0x80) -> 0 samples; with LBRR=1 (0x40) -> 960 samples (20ms @ 48kHz).
+        assert_eq!(fec_samples(&[0x08, 0x80, 0x00]), 0);
+        assert_eq!(fec_samples(&[0x08, 0x40, 0x00]), 960);
+        // SILK 20 ms stereo, code 0: TOC = 0x08 | 0x04 = 0x0C.
+        // Left: VAD(bit7), LBRR(bit6); Right: VAD(bit5), LBRR(bit4).
+        assert_eq!(fec_samples(&[0x0C, 0x00, 0x00]), 0);
+        assert_eq!(fec_samples(&[0x0C, 0x10, 0x00]), 960);
+    }
+
+    #[test]
+    fn remote_audio_mixer_evicts_oldest_idle_ssrc_past_cap() {
+        let epoch = Instant::now();
+        let clock = neteq::api::SimulatedClock::new(0);
+        let mut mixer = RemoteAudioMixer::new(epoch, Arc::new(clock));
+        let mut frame = [0.0f32; FRAME_10MS];
+        // Insert packets for 10 distinct SSRCs (cap MAX_STREAMS = 8).
+        for ssrc in 1..=10u32 {
+            mixer.insert(&InboundAudioPacket {
+                ssrc,
+                seq: 1,
+                timestamp: 960,
+                marker: false,
+                arrival: epoch,
+                payload: vec![0xF8, 0xFF, 0xFE].into(), // minimal valid Opus silence frame
+            });
+            mixer.pull(&mut frame);
+        }
+        assert!(mixer.streams.len() <= MAX_STREAMS);
+    }
 }
