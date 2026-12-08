@@ -999,4 +999,19 @@ mod tests {
         assert_eq!(normalize_emoji_shortcode(":+1:"), "+1");
         assert_eq!(normalize_emoji_shortcode("::"), "");
     }
+
+    #[test]
+    fn check_outgoing_text_blocks_empty_and_secrets_unless_overridden() {
+        let ctx = Ctx::new(true, None);
+        assert!(check_outgoing_text(&ctx, "   \n\t ", false).is_some());
+        assert!(check_outgoing_text(&ctx, "normal update", false).is_none());
+
+        let secret = format!(
+            "token: {}{}",
+            "ghp_", "abcdefghijklmnopqrstuvwxyz1234567890"
+        );
+        assert!(detect_secret_hits(&secret).is_some());
+        assert!(check_outgoing_text(&ctx, &secret, false).is_some());
+        assert!(check_outgoing_text(&ctx, &secret, true).is_none());
+    }
 }

@@ -121,7 +121,7 @@ impl SearchView {
         };
         self.clear_remote();
         self.run_local(cx);
-        if self.source == SearchSource::Remote && !self.query.is_empty() {
+        if self.source == SearchSource::Remote && self.has_active_query() {
             self.request_remote_messages(1, cx);
         }
         cx.notify();
@@ -129,7 +129,7 @@ impl SearchView {
 
     /// Re-run the active local FTS5 search (for example after a file transcript finishes indexing).
     pub fn refresh_local(&mut self, cx: &mut Context<Self>) {
-        if !self.query.is_empty() {
+        if self.has_active_query() {
             self.run_local(cx);
             cx.notify();
         }
@@ -522,7 +522,7 @@ impl SearchView {
                     Ok(note) => {
                         view.semantic_index_empty = false;
                         view.semantic_status_note = Some(note);
-                        if !view.query.is_empty() {
+                        if view.has_active_query() {
                             view.run_local(cx);
                         }
                     }

@@ -247,8 +247,10 @@ pub(crate) fn apply_inline_format(
     let before = &text[..sel.start];
     let after = &text[sel.end..];
     let surrounded = before.ends_with(marker) && after.starts_with(marker);
-    let bold_guard =
-        fmt == InlineFormat::Italic && before.ends_with("**") && after.starts_with("**");
+    let bold_guard = fmt == InlineFormat::Italic
+        && before.ends_with("**")
+        && after.starts_with("**")
+        && !(before.ends_with("***") && after.starts_with("***"));
     if surrounded && !bold_guard {
         let mut out = String::with_capacity(text.len() - mlen * 2);
         out.push_str(&text[..sel.start - mlen]);
@@ -731,10 +733,14 @@ mod utf8_tests {
         let (out_two, _) = apply_inline_format(two_bold, 0..two_bold.len(), InlineFormat::Bold);
         assert_ne!(out_two, "foo** and **bar");
 
-        // Bold+italic `***hello***` toggled with Italic unwraps to `**hello**` (not `****hello****`).
+        // Bold+italic `***hello***` toggled with Italic unwraps to `**hello**` (not `****hello****`),
+        // both when outer markers are selected and when only inner text is selected.
         let bi = "***hello***";
         let (out_bi, _) = apply_inline_format(bi, 0..bi.len(), InlineFormat::Italic);
         assert_eq!(out_bi, "**hello**");
+        let (out_bi_inner, sel_inner) = apply_inline_format(bi, 3..8, InlineFormat::Italic);
+        assert_eq!(out_bi_inner, "**hello**");
+        assert_eq!(sel_inner, 2..7);
 
         // Extensionless filenames matching an image extension must not be classified as images.
         assert!(!is_image_filename("png"));

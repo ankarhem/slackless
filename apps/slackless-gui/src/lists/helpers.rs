@@ -82,8 +82,11 @@ fn compare_cells(
             }
             _ => None,
         };
-        if let (Some(na), Some(nb)) = (parse_num(a), parse_num(b)) {
-            return na.total_cmp(&nb);
+        match (parse_num(a), parse_num(b)) {
+            (Some(na), Some(nb)) => return na.total_cmp(&nb),
+            (Some(_), None) => return std::cmp::Ordering::Less,
+            (None, Some(_)) => return std::cmp::Ordering::Greater,
+            (None, None) => {}
         }
     }
     let ka = cell_sort_key(a, col, fixtures);
@@ -628,4 +631,82 @@ pub(super) fn export_file(
             });
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::api::{SlackListColumn, SlackListRow};
+
+    #[test]
+    fn numeric_column_sort_implements_strict_weak_order_with_mixed_values() {
+        let fixtures = crate::fixtures::load();
+        let col = SlackListColumn {
+            id: "col_amt".into(),
+            key: "amount".into(),
+            name: "Amount".into(),
+            kind: "currency".into(),
+            is_primary: false,
+            choices: vec![],
+        };
+        let values = [
+            Some(SlackListCellValue::Number("2".into())),
+            Some(SlackListCellValue::Number("10".into())),
+            Some(SlackListCellValue::Number("-3.5".into())),
+            Some(SlackListCellValue::Text("15 USD".into())),
+            Some(SlackListCellValue::Text("15x".into())),
+            Some(SlackListCellValue::Text("NaN".into())),
+            Some(SlackListCellValue::Text("inf".into())),
+            Some(SlackListCellValue::Empty),
+            None,
+        ];
+
+        // Verify antisymmetry and transitivity across every triple.
+        for a in &values {
+            for b in &values {
+                let ab = compare_cells(a.as_ref(), b.as_ref(), &col, &fixtures);
+                let ba = compare_cells(b.as_ref(), a.as_ref(), &col, &fixtures);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a:?} vs {b:?}");
+                for c in &values {
+                    let bc = compare_cells(b.as_ref(), c.as_ref(), &col, &fixtures);
+                    let ac = compare_cells(a.as_ref(), c.as_ref(), &col, &fixtures);
+                    if ab == std::cmp::Ordering::Less && bc == std::cmp::Ordering::Less {
+                        assert_eq!(
+                            ac,
+                            std::cmp::Ordering::Less,
+                            "transitivity failed for {a:?} < {b:?} < {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // End-to-end `filter_and_sort_rows` sorts finite numbers before non-numeric text cleanly.
+        let rows: Vec<SlackListRow> = values
+            .iter()
+            .enumerate()
+            .map(|(ix, cell)| {
+                let mut cells = std::collections::HashMap::new();
+                if let Some(c) = cell.clone() {
+                    cells.insert(col.id.clone(), c);
+                }
+                SlackListRow {
+                    id: format!("R{ix}"),
+                    cells,
+                }
+            })
+            .collect();
+        let data = SlackListData {
+            file_id: "F1".into(),
+            title: "Budget".into(),
+            description: String::new(),
+            columns: vec![col],
+            rows,
+        };
+        let asc = filter_and_sort_rows(&data, &fixtures, "", Some((0, true)));
+        // First 3 sorted entries are -3.5 (ix 2), 2 (ix 0), 10 (ix 1).
+        assert_eq!(&asc[..3], &[2, 0, 1]);
+        let desc = filter_and_sort_rows(&data, &fixtures, "", Some((0, false)));
+        assert_eq!(&desc[desc.len() - 3..], &[1, 0, 2]);
+    }
 }

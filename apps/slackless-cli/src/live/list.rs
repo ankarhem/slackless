@@ -190,3 +190,54 @@ pub async fn run_list_add_message(
         Err(err) => Ok(api_fail(ctx, &err)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::api::SlackListColumn;
+
+    #[test]
+    fn effective_list_format_and_primary_column_selection() {
+        assert!(matches!(
+            effective_list_format(true, ListReadFormat::Csv),
+            ListReadFormat::Json
+        ));
+        assert!(matches!(
+            effective_list_format(false, ListReadFormat::Csv),
+            ListReadFormat::Csv
+        ));
+        assert!(matches!(
+            effective_list_format(false, ListReadFormat::Table),
+            ListReadFormat::Table
+        ));
+
+        let empty = SlackListData::default();
+        assert_eq!(select_list_primary_column(&empty), "name");
+
+        let no_primary = SlackListData {
+            columns: vec![SlackListColumn {
+                id: "C_FIRST".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(select_list_primary_column(&no_primary), "C_FIRST");
+
+        let with_primary = SlackListData {
+            columns: vec![
+                SlackListColumn {
+                    id: "C_FIRST".into(),
+                    is_primary: false,
+                    ..Default::default()
+                },
+                SlackListColumn {
+                    id: "C_PRIMARY".into(),
+                    is_primary: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(select_list_primary_column(&with_primary), "C_PRIMARY");
+    }
+}

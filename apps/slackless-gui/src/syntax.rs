@@ -260,8 +260,9 @@ impl Lang {
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
-            && first_code_line.len() >= 5
-            && first_code_line[..5].eq_ignore_ascii_case("FROM ")
+            && first_code_line
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("FROM "))
             && first_lines.lines().any(|l| {
                 let t = l.trim_start();
                 let word = t.split_whitespace().next().unwrap_or("");
@@ -1197,6 +1198,7 @@ fn highlight_markdown_inline(s: &str, out: &mut Vec<(usize, TokenKind)>) {
         }
         if bytes[i] == b'['
             && let Some(mid) = s[i + 1..].find("](")
+            && !s[i + 1..i + 1 + mid].contains(['[', ']'])
             && let Some(close) = s[i + 1 + mid + 2..].find(')')
         {
             let label_len = mid;
@@ -4435,5 +4437,102 @@ mod tests {
         assert!(nix.contains(&("let", TokenKind::Keyword)));
         assert!(nix.contains(&("''a ''' b''", TokenKind::String)));
         assert!(nix.contains(&("in", TokenKind::Keyword)));
+    }
+
+    #[test]
+    fn lang_detect_and_highlight_handle_multibyte_utf8_and_non_greedy_markdown_links() {
+        // Previously panicked slicing `first_code_line[..5]` mid-UTF-8 char.
+        for sample in [
+            "testå\nRUN echo hi",
+            "abcdé\nCOPY . /app",
+            "ab🚀c\nWORKDIR /app",
+            "日本語テスト",
+            "# comment\nüber",
+        ] {
+            let _ = Lang::detect(None, None, sample);
+            let _ = Lang::from_content(sample);
+        }
+        assert_eq!(
+            Lang::from_content("FROM rust:1.85\nRUN cargo build"),
+            Lang::Docker
+        );
+
+        // `[INFO]` before `[docs](https://example.com)` must not swallow intermediate text.
+        let sample_md = "[INFO] See [docs](https://example.com)!";
+        let mut at = 0;
+        let md: Vec<(&str, TokenKind)> = highlight(Lang::Markdown, sample_md)
+            .into_iter()
+            .map(|(len, kind)| {
+                let s = &sample_md[at..at + len];
+                at += len;
+                (s, kind)
+            })
+            .collect();
+        assert!(md.contains(&("docs", TokenKind::Attr)), "{md:?}");
+        assert!(
+            md.contains(&("https://example.com", TokenKind::String)),
+            "{md:?}"
+        );
+        assert!(
+            md.contains(&("[INFO] See [", TokenKind::Plain)),
+            "prefix should stay plain: {md:?}"
+        );
+
+        // Token-span sum & char-boundary invariant across every supported language on tricky UTF-8 inputs.
+        let tricky =
+            "héllo \"unterminated 🚀\n'single\n// 日本語\n# café\n/* unclosed\n[a] [b](c) `tick\n";
+        for lang in [
+            Lang::Xml,
+            Lang::Json,
+            Lang::Rust,
+            Lang::Js,
+            Lang::Python,
+            Lang::Shell,
+            Lang::Sql,
+            Lang::Diff,
+            Lang::CSharp,
+            Lang::Go,
+            Lang::Cpp,
+            Lang::Java,
+            Lang::Kotlin,
+            Lang::Swift,
+            Lang::Ruby,
+            Lang::Yaml,
+            Lang::Toml,
+            Lang::Css,
+            Lang::Markdown,
+            Lang::Docker,
+            Lang::Hcl,
+            Lang::Graphql,
+            Lang::Log,
+            Lang::Ini,
+            Lang::Proto,
+            Lang::Http,
+            Lang::Makefile,
+            Lang::Nix,
+            Lang::PowerShell,
+            Lang::Php,
+            Lang::Lua,
+            Lang::Elixir,
+            Lang::Scala,
+            Lang::Zig,
+            Lang::Nginx,
+            Lang::Plain,
+        ] {
+            let spans = highlight(lang, tricky);
+            let mut pos = 0usize;
+            for (len, _) in spans {
+                pos += len;
+                assert!(
+                    tricky.is_char_boundary(pos),
+                    "lang {lang:?} produced non-char-boundary offset {pos}"
+                );
+            }
+            assert_eq!(
+                pos,
+                tricky.len(),
+                "lang {lang:?} did not cover entire input"
+            );
+        }
     }
 }

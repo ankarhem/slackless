@@ -877,3 +877,23 @@ fn context_actions_feedback_buttons_have_distinct_ids_and_icon_button_uses_label
         let _ = window.draw(cx);
     });
 }
+
+#[test]
+fn standard_markdown_to_mrkdwn_does_not_swallow_preceding_brackets_into_links() {
+    assert_eq!(
+        standard_markdown_to_mrkdwn("[INFO] See [docs](https://example.com) and **bold**"),
+        "[INFO] See <https://example.com|docs> and *bold*"
+    );
+    assert_eq!(
+        standard_markdown_to_mrkdwn("[a](https://a.com) [b](https://b.com)"),
+        "<https://a.com|a> <https://b.com|b>"
+    );
+    assert_eq!(
+        standard_markdown_to_mrkdwn("`[code](https://no.com)` and ~~strike~~"),
+        "`[code](https://no.com)` and ~strike~"
+    );
+    assert_eq!(
+        standard_markdown_to_mrkdwn("## Heading\n[unclosed [ok](https://ok.com)"),
+        "*Heading*\n[unclosed <https://ok.com|ok>"
+    );
+}

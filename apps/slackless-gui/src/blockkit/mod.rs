@@ -730,9 +730,11 @@ fn convert_inline_markdown(line: &str) -> String {
             && let Some(close_bracket) = line[i + 1..].find("](")
         {
             let label_end = i + 1 + close_bracket;
+            let label = &line[i + 1..label_end];
             let url_start = label_end + 2;
-            if let Some(close_paren) = line[url_start..].find(')') {
-                let label = &line[i + 1..label_end];
+            if !label.contains(['[', ']'])
+                && let Some(close_paren) = line[url_start..].find(')')
+            {
                 let url = &line[url_start..url_start + close_paren];
                 if !url.is_empty() && !url.contains(char::is_whitespace) {
                     out.push('<');
