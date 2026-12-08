@@ -258,8 +258,32 @@ pub enum ChannelCommand {
         channel: ChannelId,
         level: NotifyLevel,
     },
+    /// Invite every member of `usergroup` into `channel` (`usergroups.users.list` ->
+    /// `conversations.invite`, `F-COLLAB-1167`).
+    InviteUsergroupToChannel {
+        channel: ChannelId,
+        usergroup: UsergroupId,
+    },
     /// Read a channel's managers (`admin.roles.entity.listAssignments`).
     FetchChannelManagers { channel: ChannelId },
+    /// Read a channel's permissions and feature flags (`conversations.listPrefs`).
+    FetchChannelPrefs { channel: ChannelId },
+    /// Send a Slack Connect channel invitation by email (`conversations.inviteShared`).
+    InviteSharedChannel {
+        channel: ChannelId,
+        email: String,
+        external_limited: bool,
+    },
+    /// Accept an incoming Slack Connect channel invitation (`conversations.acceptSharedInvite`).
+    AcceptSharedInvite {
+        invite_id: String,
+        channel_name: String,
+        is_private: bool,
+    },
+    /// List sent and received Slack Connect channel invitations (`conversations.listConnectInvites`).
+    ListConnectInvites,
+    /// Revoke an outgoing Slack Connect channel invitation (`conversations.revokeSharedInvite`).
+    RevokeSharedInvite { invite_id: String },
     /// Open (or find) the DM or group DM with `users` (`conversations.open`).
     OpenDm { users: Vec<UserId> },
     /// Create a sidebar channel section (`users.channelSections.create`).
@@ -497,6 +521,26 @@ pub enum CollabCommand {
         value: String,
         container: api::ActionContainer,
     },
+    /// Fetch dynamic option suggestions for a legacy attachment select (`chat.attachmentSuggestion`).
+    AttachmentSuggestions {
+        key: String,
+        service_id: BotId,
+        payload: api::AttachmentSuggestionPayload,
+    },
+    /// Submit a legacy interactive Slack dialog (`dialog.submit`).
+    SubmitLegacyDialog {
+        dialog_id: String,
+        submission: serde_json::Value,
+    },
+    /// Cancel a legacy interactive Slack dialog (`dialog.notifyCancel`, when `notify_on_cancel` is true).
+    CancelLegacyDialog { dialog_id: String },
+    /// Fetch dynamic option suggestions for an external select inside a legacy dialog (`dialog.selectSuggestion`).
+    LegacyDialogSuggestions {
+        key: String,
+        dialog_id: String,
+        name: String,
+        value: String,
+    },
     /// Submit an interactive Block Kit modal (`views.submit`).
     SubmitModal {
         view_id: String,
@@ -644,18 +688,22 @@ pub enum WorkspaceCommand {
     ResolveUsers(Vec<UserId>),
     /// Look up bot profiles (`bots.info`) for app/bot messages carrying only `bot_id`.
     ResolveBots(Vec<BotId>),
-    /// Create a workspace `@handle` user group (`usergroups.create`).
+    /// Create a workspace `@handle` user group (`usergroups.create`, optionally seeding default
+    /// `channels` and initial `users`, `F-COLLAB-1161..1165`).
     CreateUsergroup {
         name: String,
         handle: String,
         description: String,
+        channels: Vec<ChannelId>,
+        users: Vec<UserId>,
     },
-    /// Update an existing workspace `@handle` user group (`usergroups.update`).
+    /// Update an existing workspace `@handle` user group (`usergroups.update`, `F-COLLAB-1163`, `1169`).
     UpdateUsergroup {
         usergroup: String,
         name: String,
         handle: String,
         description: String,
+        channels: Option<Vec<ChannelId>>,
     },
     /// Disable an existing workspace `@handle` user group (`usergroups.disable`).
     DisableUsergroup(UsergroupId),
@@ -686,6 +734,8 @@ pub enum WorkspaceCommand {
     FetchUserProfile(UserId),
     /// Manually set presence active or away (`presence.set`).
     SetPresence { away: bool },
+    /// Send a websocket `tickle` keep-alive frame to maintain automatic active presence (`F-SHELL-026`).
+    Tickle { reason: crate::rtm::TickleReason },
     /// Enable or disable Stealth Mode (suppresses outbound typing, read-cursor sync, active presence).
     SetStealthMode(bool),
     /// Enable or disable local SQLite FTS5 archiving of finalized huddle captions (text-only).

@@ -91,6 +91,25 @@ pub enum Event {
         channel: ChannelId,
         users: Vec<UserId>,
     },
+    /// Per-channel permissions and feature flags (`ChannelCommand::FetchChannelPrefs`).
+    ChannelPrefs {
+        channel: ChannelId,
+        prefs: Box<slackless_types::ChannelPrefs>,
+    },
+    /// Slack Connect channel invitations (`ChannelCommand::ListConnectInvites`).
+    ConnectInvitesLoaded(Result<Vec<api::ConnectInvite>, String>),
+    /// Outgoing Slack Connect channel invitation sent (`conversations.inviteShared`).
+    SharedInviteSent {
+        channel: ChannelId,
+        invite_id: String,
+    },
+    /// Incoming Slack Connect channel invitation accepted (`conversations.acceptSharedInvite`).
+    SharedInviteAccepted {
+        invite_id: String,
+        channel_id: Option<ChannelId>,
+    },
+    /// Outgoing Slack Connect channel invitation revoked (`conversations.revokeSharedInvite`).
+    SharedInviteRevoked { invite_id: String },
     /// These users were added or updated in the store.
     UsersChanged(Vec<UserId>),
     /// Sidebar inputs (the team and its connected organizations, sections, custom emoji,
@@ -231,6 +250,16 @@ pub enum Event {
     ModalSubmitResult {
         view_id: String,
         outcome: Result<api::ViewSubmitResponse, String>,
+    },
+    /// An app opened a legacy interactive dialog (`dialog_opened` -> `dialog.get`).
+    LegacyDialogOpened {
+        dialog_id: String,
+        dialog: Box<slackless_types::LegacyDialog>,
+    },
+    /// Result of submitting a legacy interactive dialog (`dialog.submit`).
+    LegacyDialogSubmitResult {
+        dialog_id: String,
+        outcome: Result<api::DialogSubmitResponse, String>,
     },
     /// Cloud-synced drafts fetched via `drafts.list` (`F-CORE-089`).
     CloudDrafts(Vec<api::CloudDraft>),

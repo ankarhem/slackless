@@ -366,6 +366,16 @@ pub(super) struct WorkspaceState {
     /// so returning to a Slack Connect channel renders its amber banner on frame 0 without
     /// waiting on a refetch.
     pub(super) members_cache: ChannelCache<Vec<UserId>>,
+    /// Live mode: channel managers from `admin.roles.entity.listAssignments`, used for Channel
+    /// Details and broadcast-mention exemptions (`F-COLLAB-1249`).
+    pub(super) channel_managers: HashMap<ChannelId, Vec<UserId>>,
+    /// Channels already asked for `admin.roles.entity.listAssignments` this session (prevents
+    /// repeated failing round-trips for non-admin users on channel switch).
+    pub(super) channel_managers_requested: HashSet<ChannelId>,
+    /// Live mode: channel posting/threading/broadcast permissions from `conversations.listPrefs`.
+    pub(super) channel_prefs: HashMap<ChannelId, slackless_core::types::ChannelPrefs>,
+    /// Channels already asked for `conversations.listPrefs` this session.
+    pub(super) channel_prefs_requested: HashSet<ChannelId>,
     /// Live mode: channels whose stored history has no older page left; the transcript
     /// stops asking for them.
     pub(super) history_complete: HashSet<ChannelId>,
@@ -752,6 +762,8 @@ pub struct App {
     calendar_status_active: bool,
     /// Poll counter (10s ticks) so Calendar.app is probed at most once per minute.
     calendar_sync_ticks: u32,
+    /// Automatic active/idle presence keep-alive tracker (`F-SHELL-026`).
+    idle_presence: crate::status::IdlePresenceTracker,
     status_picker: Entity<StatusPicker>,
     user_menu: Entity<UserMenu>,
     user_menu_open: bool,

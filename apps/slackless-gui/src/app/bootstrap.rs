@@ -279,6 +279,7 @@ fn wire_window_and_input_subscriptions(
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if this.window_active {
+                this.note_presence_activity(slackless_core::rtm::TickleReason::Focus);
                 let (no_bg_mark_read, mark_read) = {
                     let settings = this.preferences.read(cx).settings();
                     (settings.no_bg_mark_read, settings.mark_read)
@@ -1238,7 +1239,7 @@ fn wire_feature_view_subscriptions(
         cx.subscribe_in(
             &views.directory,
             window,
-            |this: &mut App, _, event: &DirectoryEvent, window, cx| match event {
+            |this: &mut App, _, event: &DirectoryEvent, _window, cx| match event {
                 DirectoryEvent::OpenProfile(user) => this.open_profile(user.clone(), cx),
                 DirectoryEvent::Join(channel) => {
                     if let Some(joined) = this.fixtures.conversation(channel).cloned() {
@@ -1247,29 +1248,6 @@ fn wire_feature_view_subscriptions(
                     }
                 }
                 DirectoryEvent::Open(channel) => this.select(channel.clone(), cx),
-                DirectoryEvent::CreateUsergroup {
-                    name,
-                    handle,
-                    description,
-                } => {
-                    if !this.fixtures.sample {
-                        this.bridge.send(WorkspaceCommand::CreateUsergroup {
-                            name: name.clone(),
-                            handle: handle.clone(),
-                            description: description.clone(),
-                        });
-                    }
-                    notify(
-                        "User group created",
-                        if handle.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{name} (@{handle})")
-                        },
-                        window,
-                        cx,
-                    );
-                }
                 DirectoryEvent::Close => {
                     if this.page == MainPage::Directory {
                         this.page = MainPage::Channel;
@@ -1312,6 +1290,41 @@ fn wire_feature_view_subscriptions(
                         composer.focus_input(window, cx);
                     });
                     cx.notify();
+                }
+                crate::tools_page::ToolsPageEvent::RefreshConnectInvites => {
+                    if this.fixtures.sample {
+                        this.tools_page
+                            .update(cx, |tp, cx| tp.set_connect_invites(Ok(Vec::new()), cx));
+                    } else {
+                        this.bridge.send(ChannelCommand::ListConnectInvites);
+                    }
+                }
+                crate::tools_page::ToolsPageEvent::AcceptConnectInvite {
+                    invite_id,
+                    suggested_name,
+                    is_private,
+                } => {
+                    this.open_accept_connect_invite_dialog(
+                        invite_id.clone(),
+                        suggested_name.clone(),
+                        *is_private,
+                        window,
+                        cx,
+                    );
+                }
+                crate::tools_page::ToolsPageEvent::RevokeConnectInvite(invite_id) => {
+                    if this.fixtures.sample {
+                        notify(
+                            "Invitation revoked",
+                            "Revoked Slack Connect invitation (demo mode).",
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.bridge.send(ChannelCommand::RevokeSharedInvite {
+                            invite_id: invite_id.clone(),
+                        });
+                    }
                 }
                 crate::tools_page::ToolsPageEvent::Close => {
                     if this.page == MainPage::Tools {
@@ -1985,6 +1998,7 @@ impl App {
                             app.check_daily_catchup_reminder(window, cx);
                             app.expire_focus(window, cx);
                             app.poll_calendar_status(window, cx);
+                            app.poll_idle_presence();
                         })
                         .is_err()
                     {
@@ -2092,6 +2106,7 @@ impl App {
                 self_state: SelfState::default(),
                 calendar_status_active: false,
                 calendar_sync_ticks: 0,
+                idle_presence: crate::status::IdlePresenceTracker::default(),
                 status_picker,
                 user_menu,
                 user_menu_open: false,

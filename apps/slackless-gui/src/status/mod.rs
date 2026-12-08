@@ -467,6 +467,89 @@ impl SelfState {
 
 /// The user's chip with Slack's presence badge: a filled green dot when active, a hollow
 /// ring when away, and a `z` badge while notifications are paused.
+/// Automatic active/idle presence keep-alive state machine (`F-SHELL-026`,
+/// `docs/research/api-users.md`).
+///
+/// Mirrors official Slack desktop behavior:
+/// - Throttles outbound `tickle` frames to at most once every 19 seconds.
+/// - Sends `tickle(reason = "polling")` every 4 minutes while the OS HID idle clock is below
+///   Slack's 10-minute auto-away threshold.
+/// - Stops sending `tickle` once OS idle >= 10 minutes (letting Slack mark the session auto-away)
+///   or whenever the user manually sets themselves away.
+#[derive(Debug, Default)]
+pub struct IdlePresenceTracker {
+    last_tickle: Option<std::time::Instant>,
+    idle_paused: bool,
+}
+
+impl IdlePresenceTracker {
+    /// Minimum gap between any two websocket `tickle` frames (official desktop throttle).
+    pub const MIN_TICKLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(19);
+    /// Periodic keep-alive interval while the user is active at the OS level.
+    pub const POLL_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+    /// OS HID inactivity threshold after which `tickle` pauses so Slack transitions to auto-away.
+    pub const IDLE_AWAY_SECS: f64 = 10.0 * 60.0;
+
+    /// Record explicit UI activity (window focus, click, keystroke). Returns `Some(reason)` when
+    /// a `tickle` frame should be emitted now.
+    pub fn on_activity(
+        &mut self,
+        now: std::time::Instant,
+        manual_away: bool,
+        reason: slackless_core::rtm::TickleReason,
+    ) -> Option<slackless_core::rtm::TickleReason> {
+        if manual_away {
+            return None;
+        }
+        let returning = self.idle_paused;
+        self.idle_paused = false;
+        let due = self
+            .last_tickle
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::MIN_TICKLE_INTERVAL);
+        if due || returning {
+            self.last_tickle = Some(now);
+            Some(reason)
+        } else {
+            None
+        }
+    }
+
+    /// Periodic poll driven by the existing 10s app timer. Returns `Some(TickleReason::Polling)`
+    /// when a keep-alive tickle should be sent. When `os_idle_secs` is `None` (no OS idle probe
+    /// available), polling stays silent so presence follows explicit in-app activity only.
+    pub fn on_poll(
+        &mut self,
+        now: std::time::Instant,
+        manual_away: bool,
+        os_idle_secs: Option<f64>,
+    ) -> Option<slackless_core::rtm::TickleReason> {
+        if manual_away {
+            return None;
+        }
+        let idle = os_idle_secs?;
+        if idle >= Self::IDLE_AWAY_SECS {
+            self.idle_paused = true;
+            return None;
+        }
+        let returning = self.idle_paused;
+        self.idle_paused = false;
+        let interval = if returning {
+            Self::MIN_TICKLE_INTERVAL
+        } else {
+            Self::POLL_KEEPALIVE_INTERVAL
+        };
+        let due = self
+            .last_tickle
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= interval);
+        if due {
+            self.last_tickle = Some(now);
+            Some(slackless_core::rtm::TickleReason::Polling)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn self_avatar(fixtures: &Fixtures, state: &SelfState, size: f32, ring: Hsla, cx: &App) -> Div {
     let theme = cx.theme();
     let dot = (size * 0.45).clamp(9., 14.);

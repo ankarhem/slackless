@@ -554,7 +554,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
     for (ix, nested_block) in attachment.blocks.iter().enumerate() {
         body = body.children(messages::render_block(nested_block, ix, &nested, false, cx));
     }
-    if let Some(actions_row) = render_attachment_actions(attachment, n, kcx) {
+    if let Some(actions_row) = render_attachment_actions(attachment, n, kcx, cx) {
         body = body.child(actions_row);
     }
     if let Some(url) = attachment.image_url.as_deref() {
@@ -884,6 +884,7 @@ fn render_attachment_actions(
     attachment: &Attachment,
     att_index: usize,
     kcx: &KitCx,
+    cx: &App,
 ) -> Option<Div> {
     if attachment.actions.is_empty() {
         return None;
@@ -903,6 +904,7 @@ fn render_attachment_actions(
                     att_id.clone(),
                     callback_id.clone(),
                     kcx,
+                    cx,
                 )),
                 "button" | "" => Some(render_legacy_button(
                     action,
@@ -970,6 +972,7 @@ fn render_legacy_button(
         .debug_selector(move || debug_id.clone())
         .when_some(url.clone(), |btn, _| btn.icon(IconName::ExternalLink))
         .on_click(move |_, window, cx| {
+            cx.stop_propagation();
             let url = url.clone();
             let links = links.clone();
             let on_action = on_action.clone();
@@ -1008,28 +1011,36 @@ fn render_legacy_select(
     attachment_id: String,
     callback_id: String,
     kcx: &KitCx,
+    cx: &App,
 ) -> AnyElement {
     use gpui_kit::component::Disableable as _;
 
     let label = legacy_select_label(action, kcx.fixtures);
-    let is_external_empty = action.data_source.as_deref() == Some("external")
-        && action.options.is_empty()
-        && action.option_groups.is_empty();
+    let is_external = action.data_source.as_deref() == Some("external");
     let read_only_live = !kcx.fixtures.sample && kcx.on_action.is_none();
     let debug_id = format!("bk-att-sel-{key}");
 
-    if is_external_empty || read_only_live {
+    if read_only_live {
         return Button::new(SharedString::from(debug_id.clone()))
             .outline()
             .with_size(Size::Small)
             .label(label)
             .dropdown_caret(true)
             .disabled(true)
-            .when(is_external_empty, |b| {
-                b.tooltip("External search options are not yet supported")
-            })
             .debug_selector(move || debug_id.clone())
             .into_any_element();
+    }
+
+    if is_external {
+        return render_legacy_external_select(
+            action,
+            key,
+            attachment_id,
+            callback_id,
+            label,
+            kcx,
+            cx,
+        );
     }
 
     let selected_val = action.selected_options.first().map(|o| o.value.clone());
@@ -1097,4 +1108,201 @@ fn render_legacy_select(
             menu
         })
         .into_any_element()
+}
+
+fn render_legacy_external_select(
+    action: &slackless_core::types::AttachmentAction,
+    key: String,
+    attachment_id: String,
+    callback_id: String,
+    label: String,
+    kcx: &KitCx,
+    cx: &App,
+) -> AnyElement {
+    use gpui_kit::component::Disableable as _;
+
+    let debug_id = format!("bk-att-sel-{key}");
+    let cached_opts: Vec<(String, String)> = kcx
+        .kit
+        .and_then(|kit| kit.read(cx).suggestions.get(&key).cloned())
+        .unwrap_or_else(|| {
+            legacy_select_option_groups(action, kcx.fixtures)
+                .into_iter()
+                .flat_map(|(_, opts)| opts)
+                .collect()
+        });
+    let Some(on_suggest) = kcx.on_suggest.clone() else {
+        return Button::new(SharedString::from(debug_id.clone()))
+            .outline()
+            .with_size(Size::Small)
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(cached_opts.is_empty())
+            .debug_selector(move || debug_id.clone())
+            .into_any_element();
+    };
+
+    let selected_val = action.selected_options.first().map(|o| o.value.clone());
+    let confirm = legacy_confirm_json(action);
+    let action_owned = action.clone();
+    let on_action = kcx.on_action.clone();
+    let min_query_length = usize::try_from(action.min_query_length.unwrap_or(0)).unwrap_or(0);
+    let query_input = kcx
+        .kit
+        .and_then(|kit| kit.read(cx).suggestion_queries.get(&key).cloned());
+    let (is_loading, last_query) = kcx
+        .kit
+        .map(|kit| {
+            let st = kit.read(cx);
+            (
+                st.suggestions_loading.contains(&key),
+                st.suggestion_last_query.get(&key).cloned(),
+            )
+        })
+        .unwrap_or((false, None));
+    let current_query = query_input
+        .as_ref()
+        .map(|q| q.read(cx).value().trim().to_owned())
+        .unwrap_or_default();
+    let same_query_in_flight = is_loading
+        && last_query
+            .as_deref()
+            .is_none_or(|prev| prev == current_query);
+    let fetch_label = if same_query_in_flight {
+        "Loading\u{2026}"
+    } else if query_input.is_some() {
+        "Search"
+    } else {
+        "Load options"
+    };
+
+    let kit_for_fetch = kcx.kit.cloned();
+    let query_for_btn = query_input.clone();
+    let key_for_btn = key.clone();
+    let action_name = action.name.clone();
+    let att_id_for_suggest = attachment_id.clone();
+    let cb_id_for_suggest = callback_id.clone();
+    let fetch_btn = Button::new(SharedString::from(format!("bk-att-ext-load-{key}")))
+        .outline()
+        .with_size(Size::Small)
+        .icon(IconName::Search)
+        .label(fetch_label)
+        .disabled(same_query_in_flight)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let value = query_for_btn
+                .as_ref()
+                .map(|q| q.read(cx).value().trim().to_owned())
+                .unwrap_or_default();
+            if min_query_length > 0 && value.chars().count() < min_query_length {
+                actions::notify(
+                    "Query too short",
+                    format!("Type at least {min_query_length} characters to search options."),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            let request_key = if let Some(kit) = &kit_for_fetch {
+                let Some(seq_key) = kit.update(cx, |state, cx| {
+                    let req = state.begin_suggestion_request(&key_for_btn, &value);
+                    if req.is_some() {
+                        cx.notify();
+                    }
+                    req
+                }) else {
+                    return;
+                };
+                seq_key
+            } else {
+                key_for_btn.clone()
+            };
+            on_suggest(
+                SuggestRequest {
+                    key: request_key,
+                    action_id: action_name.clone(),
+                    block_id: String::new(),
+                    value,
+                    attachment: None,
+                    legacy_attachment: Some(LegacySuggestTarget {
+                        attachment_id: att_id_for_suggest.clone(),
+                        callback_id: cb_id_for_suggest.clone(),
+                    }),
+                },
+                cx,
+            );
+        });
+
+    let dropdown = Button::new(SharedString::from(debug_id.clone()))
+        .outline()
+        .with_size(Size::Small)
+        .label(label)
+        .dropdown_caret(true)
+        .disabled(cached_opts.is_empty())
+        .debug_selector(move || debug_id.clone())
+        .dropdown_menu(move |mut menu, _, _| {
+            for (text, value) in &cached_opts {
+                let is_selected = selected_val.as_deref() == Some(value.as_str());
+                let value = value.clone();
+                let on_action = on_action.clone();
+                let confirm = confirm.clone();
+                let action_owned = action_owned.clone();
+                let attachment_id = attachment_id.clone();
+                let callback_id = callback_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(text.clone())
+                        .checked(is_selected)
+                        .on_click(move |_, window, cx| {
+                            let value = value.clone();
+                            let on_action = on_action.clone();
+                            let action_owned = action_owned.clone();
+                            let attachment_id = attachment_id.clone();
+                            let callback_id = callback_id.clone();
+                            elements::maybe_confirm(
+                                confirm.as_ref(),
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let payload =
+                                        build_legacy_action_payload(&action_owned, Some(&value));
+                                    if let Some(on_action) = &on_action {
+                                        on_action(
+                                            actions::MessageAction::AttachmentAction(
+                                                actions::AttachmentActionClick {
+                                                    action: payload,
+                                                    attachment_id: attachment_id.clone(),
+                                                    callback_id: callback_id.clone(),
+                                                },
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        log_attachment_action(&payload, window, cx);
+                                    }
+                                },
+                            );
+                        }),
+                );
+            }
+            menu
+        });
+
+    if let Some(query) = query_input {
+        h_flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(crate::preferences::text_input_box(&query, false, cx).w(px(160.)))
+            .child(fetch_btn)
+            .child(dropdown)
+            .into_any_element()
+    } else {
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(fetch_btn)
+            .child(dropdown)
+            .into_any_element()
+    }
 }

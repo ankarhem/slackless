@@ -51,6 +51,7 @@ pub mod method {
     pub const CANVASES_EDIT: &str = "canvases.edit";
     pub const CANVASES_GET_CONTENT: &str = "canvases.getContent";
     pub const CHAT_ATTACHMENT_ACTION: &str = "chat.attachmentAction";
+    pub const CHAT_ATTACHMENT_SUGGESTION: &str = "chat.attachmentSuggestion";
     pub const CHAT_COMMAND: &str = "chat.command";
     pub const CHAT_DELETE: &str = "chat.delete";
     pub const CHAT_DELETE_SCHEDULED_MESSAGE: &str = "chat.deleteScheduledMessage";
@@ -62,6 +63,7 @@ pub mod method {
     pub const CLIENT_COUNTS: &str = "client.counts";
     pub const CLIENT_DMS: &str = "client.dms";
     pub const CLIENT_USER_BOOT: &str = "client.userBoot";
+    pub const CONVERSATIONS_ACCEPT_SHARED_INVITE: &str = "conversations.acceptSharedInvite";
     pub const CONVERSATIONS_ADD_TAB: &str = "conversations.addTab";
     pub const CONVERSATIONS_ARCHIVE: &str = "conversations.archive";
     pub const CONVERSATIONS_CANVASES_CREATE: &str = "conversations.canvases.create";
@@ -70,9 +72,12 @@ pub mod method {
     pub const CONVERSATIONS_HISTORY: &str = "conversations.history";
     pub const CONVERSATIONS_INFO: &str = "conversations.info";
     pub const CONVERSATIONS_INVITE: &str = "conversations.invite";
+    pub const CONVERSATIONS_INVITE_SHARED: &str = "conversations.inviteShared";
     pub const CONVERSATIONS_JOIN: &str = "conversations.join";
     pub const CONVERSATIONS_LEAVE: &str = "conversations.leave";
     pub const CONVERSATIONS_LIST: &str = "conversations.list";
+    pub const CONVERSATIONS_LIST_CONNECT_INVITES: &str = "conversations.listConnectInvites";
+    pub const CONVERSATIONS_LIST_PREFS: &str = "conversations.listPrefs";
     pub const CONVERSATIONS_MARK: &str = "conversations.mark";
     pub const CONVERSATIONS_MEMBERS: &str = "conversations.members";
     pub const CONVERSATIONS_MOVE_TAB: &str = "conversations.moveTab";
@@ -80,10 +85,15 @@ pub mod method {
     pub const CONVERSATIONS_REMOVE_TAB: &str = "conversations.removeTab";
     pub const CONVERSATIONS_RENAME: &str = "conversations.rename";
     pub const CONVERSATIONS_REPLIES: &str = "conversations.replies";
+    pub const CONVERSATIONS_REVOKE_SHARED_INVITE: &str = "conversations.revokeSharedInvite";
     pub const CONVERSATIONS_SET_PURPOSE: &str = "conversations.setPurpose";
     pub const CONVERSATIONS_SET_TOPIC: &str = "conversations.setTopic";
     pub const CONVERSATIONS_TEAM_CONNECTIONS: &str = "conversations.teamConnections";
     pub const CONVERSATIONS_UNARCHIVE: &str = "conversations.unarchive";
+    pub const DIALOG_GET: &str = "dialog.get";
+    pub const DIALOG_NOTIFY_CANCEL: &str = "dialog.notifyCancel";
+    pub const DIALOG_SELECT_SUGGESTION: &str = "dialog.selectSuggestion";
+    pub const DIALOG_SUBMIT: &str = "dialog.submit";
     pub const DND_END_SNOOZE: &str = "dnd.endSnooze";
     pub const DND_INFO: &str = "dnd.info";
     pub const DND_SET_SNOOZE: &str = "dnd.setSnooze";

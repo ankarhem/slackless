@@ -77,12 +77,19 @@ pub(super) const REASON_COMMAND: &str = "executeCommand";
 /// `_x_reason` for Block Kit interactions.
 pub(super) const REASON_BLOCK_ACTION: &str = "dispatch_action_to_developer";
 
-/// The web client's per-request `client_token`: `web-<unix ms>`.
-pub(super) fn client_token() -> String {
+/// The web client's per-request `client_token`: `web-<unix ms>` (with a monotonic suffix when
+/// two calls land in the same millisecond so `dialog_opened` / `view_opened` matching is unique).
+pub fn new_client_token() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    format!("web-{}", since_epoch.as_millis())
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("web-{}-{seq}", since_epoch.as_millis())
+}
+
+pub(super) fn client_token() -> String {
+    new_client_token()
 }
 
 /// A fresh `client_msg_id` for `chat.postMessage`: the UUID Slack dedupes posts of one message

@@ -1311,7 +1311,7 @@ async fn edge_url_encoding_huddle_links_and_usergroup_handle_trimming() {
         .mount(&server)
         .await;
     let ug = api
-        .usergroups_create("Infra", "@@@", "")
+        .usergroups_create("Infra", "@@@", "", &[])
         .await
         .expect("usergroup create");
     assert_eq!(ug.id.as_str(), "S1");
@@ -1367,4 +1367,302 @@ async fn edge_url_encoding_huddle_links_and_usergroup_handle_trimming() {
         .await
         .expect("move tab");
     api.auth_revoke().await.expect("revoke");
+}
+
+#[tokio::test]
+async fn everyday_gaps_endpoints_wire_contracts() {
+    use wiremock::matchers::{body_string_contains, method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api =
+        SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test").expect("api");
+    let ch = ChannelId::from("C1");
+
+    // 1. conversations.listPrefs
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.listPrefs"))
+        .and(body_string_contains("channel=C1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "prefs": {
+                "can_huddle": true,
+                "can_upload_files": false,
+                "enable_at_channel": false,
+                "who_can_post": { "type": ["admin"], "user": ["U1"] }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let prefs = api.conversations_list_prefs(&ch).await.expect("listPrefs");
+    assert_eq!(prefs.enable_at_channel, Some(false));
+    assert_eq!(prefs.can_upload_files, Some(false));
+    assert_eq!(
+        prefs.who_can_post.as_ref().map(|r| r.types.as_slice()),
+        Some(&["admin".to_owned()][..])
+    );
+
+    // 2. chat.attachmentSuggestion
+    Mock::given(http_method("POST"))
+        .and(path("/api/chat.attachmentSuggestion"))
+        .and(body_string_contains("service_id=B1"))
+        .and(body_string_contains("payload="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "options": [{ "text": "Alice", "value": "u_alice" }],
+            "option_groups": [{ "text": "Teams", "options": [{ "text": "SRE", "value": "t_sre" }] }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let att_opts = api
+        .chat_attachment_suggestion(
+            &slackless_types::BotId::from("B1"),
+            &crate::AttachmentSuggestionPayload {
+                channel: ch.clone(),
+                message_ts: slackless_types::Ts::new("1700.1"),
+                attachment_id: "1".into(),
+                callback_id: "alert_1".into(),
+                is_ephemeral: false,
+                name: "assignee".into(),
+                value: "ali".into(),
+            },
+        )
+        .await
+        .expect("attachmentSuggestion");
+    assert_eq!(
+        att_opts,
+        vec![
+            ("Alice".to_owned(), "u_alice".to_owned()),
+            ("SRE".to_owned(), "t_sre".to_owned()),
+        ]
+    );
+
+    // 3. dialog.get, dialog.submit (validation error + accepted), dialog.selectSuggestion, dialog.notifyCancel
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.get"))
+        .and(body_string_contains("dialog_id=D_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "dialog": {
+                "title": "Snooze alert",
+                "submit_label": "Snooze",
+                "notify_on_cancel": true,
+                "elements": [
+                    { "type": "text", "label": "Reason", "name": "reason", "min_length": 3 }
+                ]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dlg = api.dialog_get("D_1").await.expect("dialog.get");
+    assert_eq!(dlg.title, "Snooze alert");
+    assert!(dlg.notify_on_cancel);
+    assert_eq!(dlg.elements.len(), 1);
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.submit"))
+        .and(body_string_contains("dialog_id=D_ERR"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false,
+            "error": "validation_errors",
+            "errors": [{ "name": "reason", "error": "Too short" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err_outcome = api
+        .dialog_submit("D_ERR", &serde_json::json!({"reason": "no"}))
+        .await
+        .expect("dialog.submit validation");
+    assert!(matches!(
+        err_outcome,
+        crate::DialogSubmitResponse::ValidationErrors { ref errors, .. }
+            if errors.len() == 1 && errors[0].name == "reason" && errors[0].error == "Too short"
+    ));
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.submit"))
+        .and(body_string_contains("dialog_id=D_OK"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        api.dialog_submit("D_OK", &serde_json::json!({"reason": "maintenance"}))
+            .await
+            .expect("dialog.submit ok"),
+        crate::DialogSubmitResponse::Accepted
+    );
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.selectSuggestion"))
+        .and(body_string_contains("dialog_id=D_1"))
+        .and(body_string_contains("name=owner"))
+        .and(body_string_contains("value=bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "options": [{ "label": "Bob", "value": "U_BOB" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        api.dialog_select_suggestion("D_1", "owner", "bob")
+            .await
+            .expect("dialog.selectSuggestion"),
+        vec![("Bob".to_owned(), "U_BOB".to_owned())]
+    );
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.notifyCancel"))
+        .and(body_string_contains("dialog_id=D_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    api.dialog_notify_cancel("D_1")
+        .await
+        .expect("dialog.notifyCancel");
+
+    // 4. Slack Connect invitations (inviteShared, acceptSharedInvite, listConnectInvites, revokeSharedInvite)
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.inviteShared"))
+        .and(body_string_contains("channel=C1"))
+        .and(body_string_contains("external_limited=true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "invite_id": "I_99",
+            "is_legacy_shared_channel": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sent = api
+        .conversations_invite_shared(&ch, "partner@acme.test", true)
+        .await
+        .expect("inviteShared");
+    assert_eq!(sent.invite_id, "I_99");
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.acceptSharedInvite"))
+        .and(body_string_contains("invite_id=I_99"))
+        .and(body_string_contains("channel_name=ext-partner"))
+        .and(body_string_contains("is_private=true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "implicit_approval": true,
+            "channel_id": "C_EXT",
+            "invite_id": "I_99"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let accepted = api
+        .conversations_accept_shared_invite("I_99", "ext-partner", true)
+        .await
+        .expect("acceptSharedInvite");
+    assert_eq!(
+        accepted.channel_id.as_ref().map(ChannelId::as_str),
+        Some("C_EXT")
+    );
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.listConnectInvites"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "invites": [{
+                "direction": "incoming",
+                "status": "pending",
+                "invite": {
+                    "id": "I_IN",
+                    "recipient_email": "me@corp.test",
+                    "inviting_team": { "name": "PartnerCo" },
+                    "date_created": 1700000000
+                },
+                "channel": { "id": "C_P", "name": "joint-ops", "is_private": true }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let invites = api
+        .conversations_list_connect_invites(50)
+        .await
+        .expect("listConnectInvites");
+    assert_eq!(invites.len(), 1);
+    assert_eq!(invites[0].id, "I_IN");
+    assert_eq!(invites[0].inviting_team_name.as_deref(), Some("PartnerCo"));
+    assert_eq!(invites[0].channel_name.as_deref(), Some("joint-ops"));
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.revokeSharedInvite"))
+        .and(body_string_contains("invite_id=I_99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    api.conversations_revoke_shared_invite("I_99")
+        .await
+        .expect("revokeSharedInvite");
+
+    // 5. usergroups.create & usergroups.update send default `channels` CSV
+    Mock::given(http_method("POST"))
+        .and(path("/api/usergroups.create"))
+        .and(body_string_contains("channels=C1%2CC2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "usergroup": { "id": "S_CH", "name": "OnCall", "handle": "oncall" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let created_ug = api
+        .usergroups_create(
+            "OnCall",
+            "oncall",
+            "Pager rotation",
+            &[ChannelId::from("C1"), ChannelId::from("C2")],
+        )
+        .await
+        .expect("usergroups.create with channels");
+    assert_eq!(created_ug.id.as_str(), "S_CH");
+
+    // 6. usergroups.update omits `channels` when None, and conversations_invite_force sends force=true.
+    Mock::given(http_method("POST"))
+        .and(path("/api/usergroups.update"))
+        .and(body_string_contains("usergroup=S_CH"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "usergroup": { "id": "S_CH", "name": "OnCall v2", "handle": "oncall" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    api.usergroups_update("S_CH", "OnCall v2", "oncall", "", None)
+        .await
+        .expect("usergroups.update without channels");
+    let reqs = server.received_requests().await.expect("requests");
+    let update_req = reqs
+        .iter()
+        .find(|r| r.url.path() == "/api/usergroups.update")
+        .expect("update req");
+    assert!(!String::from_utf8_lossy(&update_req.body).contains("channels="));
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.invite"))
+        .and(body_string_contains("force=true"))
+        .and(body_string_contains("users=U1%2CU2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "channel": { "id": "C1", "name": "general" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    api.conversations_invite_force(&ch, &[UserId::from("U1"), UserId::from("U2")], true)
+        .await
+        .expect("invite force=true");
 }

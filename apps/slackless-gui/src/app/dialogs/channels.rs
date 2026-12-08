@@ -683,7 +683,294 @@ impl App {
                 window.close_dialog(cx);
                 self.start_channel_backfill(channel.clone(), window, cx);
             }
+            ChannelDetailsEvent::ShareExternally(channel) => {
+                window.close_dialog(cx);
+                self.open_share_channel_external_dialog(channel.clone(), window, cx);
+            }
         }
+    }
+
+    /// Open a Slack Connect external-channel invitation dialog (`conversations.inviteShared`).
+    pub(in crate::app) fn open_share_channel_external_dialog(
+        &mut self,
+        channel: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self
+            .fixtures
+            .conversation(&channel)
+            .map(|c| self.fixtures.conversation_label(c))
+            .unwrap_or_else(|| channel.to_string());
+        let email_in = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("External collaborator email (e.g. partner@company.com)")
+                .auto_grow(1, 1)
+        });
+        let limited = Rc::new(Cell::new(true));
+        email_in.read(cx).focus_handle(cx).focus(window, cx);
+        let app_weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let theme = cx.theme();
+            let (muted, bg, border) = (theme.muted_foreground, theme.background, theme.border);
+            let is_limited = limited.get();
+            let limited_toggle = Rc::clone(&limited);
+            let limited_submit = Rc::clone(&limited);
+            let email_submit = email_in.clone();
+            let ch_submit = channel.clone();
+            let app_submit = app_weak.clone();
+            dialog
+                .title(format!("Share {label} externally"))
+                .w(px(440.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .p_4()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Send a Slack Connect channel invitation to an external organization."),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child("Recipient email"),
+                                )
+                                .child(preferences::text_input_box(&email_in, false, cx).bg(bg)),
+                        )
+                        .child(
+                            h_flex()
+                                .id("connect-invite-limited")
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child("Limit external permissions (posting only; cannot invite others)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(if is_limited { "Limited" } else { "Full" }),
+                                )
+                                .on_click(move |_, window, _| {
+                                    limited_toggle.set(!limited_toggle.get());
+                                    window.refresh();
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    preferences::form_button(
+                                        Button::new("connect-invite-cancel")
+                                            .outline()
+                                            .label("Cancel"),
+                                        cx,
+                                    )
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    preferences::form_button(
+                                        Button::new("connect-invite-send")
+                                            .primary()
+                                            .label("Send invitation"),
+                                        cx,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let email = email_submit.read(cx).value().trim().to_owned();
+                                        if !email.contains('@') {
+                                            notify(
+                                                "Invalid email",
+                                                "Enter a valid email address to send a Slack Connect invitation.",
+                                                window,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let external_limited = limited_submit.get();
+                                        let ch = ch_submit.clone();
+                                        window.close_dialog(cx);
+                                        let _ = app_submit.update(cx, |app, cx| {
+                                            if app.fixtures.sample {
+                                                notify(
+                                                    "Slack Connect invitation sent",
+                                                    format!("Invited {email} (demo mode)."),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                app.bridge.send(ChannelCommand::InviteSharedChannel {
+                                                    channel: ch,
+                                                    email,
+                                                    external_limited,
+                                                });
+                                            }
+                                        });
+                                    }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// Open a dialog to accept an incoming Slack Connect channel invitation
+    /// (`conversations.acceptSharedInvite`).
+    pub(in crate::app) fn open_accept_connect_invite_dialog(
+        &mut self,
+        invite_id: String,
+        suggested_name: String,
+        default_private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_in = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .placeholder("channel-name")
+                .auto_grow(1, 1);
+            st.set_value(suggested_name, window, cx);
+            st
+        });
+        let private = Rc::new(Cell::new(default_private));
+        name_in.read(cx).focus_handle(cx).focus(window, cx);
+        let app_weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let theme = cx.theme();
+            let (muted, bg, border) = (theme.muted_foreground, theme.background, theme.border);
+            let is_priv = private.get();
+            let priv_toggle = Rc::clone(&private);
+            let priv_submit = Rc::clone(&private);
+            let name_submit = name_in.clone();
+            let id_submit = invite_id.clone();
+            let app_submit = app_weak.clone();
+            dialog
+                .title("Accept Slack Connect invitation")
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .p_4()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child("Channel name in your workspace"),
+                                )
+                                .child(preferences::text_input_box(&name_in, false, cx).bg(bg)),
+                        )
+                        .child(
+                            h_flex()
+                                .id("connect-accept-private")
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child("Make channel private in your workspace"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(if is_priv { "Private" } else { "Public" }),
+                                )
+                                .on_click(move |_, window, _| {
+                                    priv_toggle.set(!priv_toggle.get());
+                                    window.refresh();
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    preferences::form_button(
+                                        Button::new("connect-accept-cancel")
+                                            .outline()
+                                            .label("Cancel"),
+                                        cx,
+                                    )
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    preferences::form_button(
+                                        Button::new("connect-accept-go")
+                                            .primary()
+                                            .label("Accept invitation"),
+                                        cx,
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let channel_name = name_submit
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .trim_start_matches('#')
+                                                .to_owned();
+                                            if channel_name.is_empty() {
+                                                notify(
+                                                    "Channel name required",
+                                                    "Enter a channel name to accept this Slack Connect invitation.",
+                                                    window,
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            let is_private = priv_submit.get();
+                                            let invite_id = id_submit.clone();
+                                            window.close_dialog(cx);
+                                            let _ = app_submit.update(cx, |app, cx| {
+                                                if app.fixtures.sample {
+                                                    notify(
+                                                        "Invitation accepted",
+                                                        format!(
+                                                            "Joined #{channel_name} (demo mode)."
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    app.bridge.send(
+                                                        ChannelCommand::AcceptSharedInvite {
+                                                            invite_id,
+                                                            channel_name,
+                                                            is_private,
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+        });
     }
 
     /// "Clean up inactive channels" bulk-leave assistant (`F-CORE-023`, `F-SHELL-070`): lists

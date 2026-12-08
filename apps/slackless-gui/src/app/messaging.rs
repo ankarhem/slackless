@@ -785,11 +785,13 @@ pub(super) struct OutgoingMessage {
     pub origin: OutgoingOrigin,
 }
 
-/// The list a message-level action was triggered from: an unread group's row or a Threads card.
+/// The surface a message-level action was triggered from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageSurface {
     Unreads,
     Threads,
+    Pins,
+    Search,
 }
 
 /// The message a list-surface action names: its surface, conversation, and the card a Threads
@@ -882,9 +884,15 @@ pub(crate) struct BroadcastGuard {
     pub restriction_note: Option<String>,
 }
 
-/// Inspect channel properties for restricted `@channel`/`@here`/`@everyone` permissions
-/// (`F-COLLAB-1249`).
-pub(crate) fn is_broadcast_restricted(conversation: &Conversation) -> bool {
+/// Inspect channel properties (and optional `conversations.listPrefs`) for restricted
+/// `@channel`/`@here`/`@everyone` permissions (`F-COLLAB-1249`).
+pub(crate) fn is_broadcast_restricted_with_prefs(
+    conversation: &Conversation,
+    prefs: Option<&slackless_core::types::ChannelPrefs>,
+) -> bool {
+    if let Some(enabled) = prefs.and_then(|p| p.enable_at_channel) {
+        return !enabled;
+    }
     let prop = |key: &str| -> Option<&serde_json::Value> {
         conversation
             .properties
@@ -909,6 +917,12 @@ pub(crate) fn is_broadcast_restricted(conversation: &Conversation) -> bool {
         || broadcast_restricted_to
         || posting_restricted_to
         || conversation.is_org_mandatory
+}
+
+/// Inspect channel properties for restricted `@channel`/`@here`/`@everyone` permissions
+/// (`F-COLLAB-1249`).
+pub(crate) fn is_broadcast_restricted(conversation: &Conversation) -> bool {
+    is_broadcast_restricted_with_prefs(conversation, None)
 }
 
 /// Human-readable `@channel / @here` permission line for Channel Details -> About -> Permissions
@@ -954,19 +968,29 @@ pub(crate) fn broadcast_autocomplete_hint(
 
 /// The `@channel` confirmation `content` needs in `channel` (`F-CORE-083`), if any, for the main
 /// window and popped-out composers alike. `fresh_members`: a member count newer than the
-/// snapshot's (`conversations.info`).
+/// snapshot's (`conversations.info`); `is_channel_manager`: whether the signed-in user manages
+/// `channel` (`Event::ChannelManagers`); `prefs`: optional `conversations.listPrefs` response.
 pub(crate) fn broadcast_guard(
     content: &MessageContent,
     fixtures: &Fixtures,
     channel: &ChannelId,
     fresh_members: Option<u32>,
+    is_channel_manager: bool,
+    prefs: Option<&slackless_core::types::ChannelPrefs>,
 ) -> Option<BroadcastGuard> {
     let range = broadcast_kind(content)?;
     let conv = fixtures.conversation(channel)?;
     let members = (fresh_members.or(conv.num_members)).map_or(conv.members.len(), |n| {
         usize::try_from(n).unwrap_or(usize::MAX)
     });
-    evaluate_broadcast_guard(&range, conv, members, fixtures.user(&fixtures.self_user))
+    evaluate_broadcast_guard(
+        &range,
+        conv,
+        members,
+        fixtures.user(&fixtures.self_user),
+        is_channel_manager,
+        prefs,
+    )
 }
 
 /// Ask before `guard`'s broadcast goes out: "Send" runs `on_send`, "Cancel" `on_cancel`.
@@ -1120,6 +1144,8 @@ pub(crate) fn evaluate_broadcast_guard(
     conversation: &Conversation,
     member_count: usize,
     current_user: Option<&slackless_core::types::User>,
+    is_channel_manager: bool,
+    prefs: Option<&slackless_core::types::ChannelPrefs>,
 ) -> Option<BroadcastGuard> {
     let is_channel = matches!(
         conversation.kind(),
@@ -1128,10 +1154,11 @@ pub(crate) fn evaluate_broadcast_guard(
     if !is_channel {
         return None;
     }
-    let restricted_channel = is_broadcast_restricted(conversation);
+    let restricted_channel = is_broadcast_restricted_with_prefs(conversation, prefs);
     let is_large_enterprise = member_count >= ENTERPRISE_BROADCAST_LIMIT;
     let is_admin_or_owner = current_user.is_some_and(|u| u.is_admin || u.is_owner);
-    let restricted_for_user = (restricted_channel || is_large_enterprise) && !is_admin_or_owner;
+    let is_privileged = is_admin_or_owner || is_channel_manager;
+    let restricted_for_user = (restricted_channel || is_large_enterprise) && !is_privileged;
 
     if member_count < BROADCAST_WARN_THRESHOLD && !restricted_channel {
         return None;
@@ -1161,7 +1188,7 @@ pub(crate) fn evaluate_broadcast_guard(
         "By using @{range}, you\u{2019}re about to notify {count_phrase} in #{channel_name}. Are you sure you want to continue?"
     );
     let restriction_note = if is_large_enterprise {
-        Some(if is_admin_or_owner {
+        Some(if is_privileged {
             format!(
                 "Large Enterprise channel ({member_count} members): broadcast mentions reach the entire channel."
             )
@@ -1173,6 +1200,8 @@ pub(crate) fn evaluate_broadcast_guard(
     } else if restricted_channel {
         Some(if is_admin_or_owner {
             "Restricted mention permissions are active in this channel; you can notify as a Workspace Admin.".to_owned()
+        } else if is_channel_manager {
+            "Restricted mention permissions are active in this channel; you can notify as a Channel Manager.".to_owned()
         } else {
             format!(
                 "Restricted mentions: only Workspace Admins or Channel Managers can notify @{range} in #{channel_name}. Slack may block or suppress this notification."
@@ -1419,9 +1448,20 @@ impl App {
         cx: &mut Context<Self>,
     ) -> bool {
         let fresh_members = self.ws.member_counts.get(&msg.channel).copied();
-        let Some(guard) =
-            broadcast_guard(&msg.content, &self.fixtures, &msg.channel, fresh_members)
-        else {
+        let is_channel_manager = self
+            .ws
+            .channel_managers
+            .get(&msg.channel)
+            .is_some_and(|users| users.contains(&self.fixtures.self_user));
+        let prefs = self.ws.channel_prefs.get(&msg.channel);
+        let Some(guard) = broadcast_guard(
+            &msg.content,
+            &self.fixtures,
+            &msg.channel,
+            fresh_members,
+            is_channel_manager,
+            prefs,
+        ) else {
             self.dispatch(msg, cx);
             return true;
         };
@@ -1952,6 +1992,9 @@ impl App {
                         .threads
                         .update(cx, |t, cx| t.add_reaction(&channel, &ts, &name, cx))
                         .then_some(true),
+                    MessageSurface::Pins | MessageSurface::Search => {
+                        Some(self.toggle_aux_reaction(&channel, &ts, &message, &name, cx))
+                    }
                 };
                 if let Some(add) = add {
                     self.post_change(
@@ -1972,6 +2015,9 @@ impl App {
                     MessageSurface::Threads => self
                         .threads
                         .update(cx, |t, cx| t.toggle_reaction(&channel, &ts, &name, cx)),
+                    MessageSurface::Pins | MessageSurface::Search => {
+                        Some(self.toggle_aux_reaction(&channel, &ts, &message, &name, cx))
+                    }
                 };
                 if let Some(add) = add {
                     self.post_change(
@@ -1988,7 +2034,7 @@ impl App {
                 self.open_picker(PickerTarget::Message { channel, ts }, position, window, cx);
             }
             MessageAction::ReplyInThread => match surface {
-                MessageSurface::Unreads => {
+                MessageSurface::Unreads | MessageSurface::Pins | MessageSurface::Search => {
                     let thread_ts = message.thread_ts.clone().unwrap_or(ts);
                     self.open_thread(channel, thread_ts, cx);
                 }
@@ -2053,6 +2099,9 @@ impl App {
                     MessageSurface::Threads => self
                         .threads
                         .update(cx, |t, cx| t.toggle_pin(&channel, &ts, cx)),
+                    MessageSurface::Pins | MessageSurface::Search => {
+                        Some(!message.pinned_to.contains(&channel))
+                    }
                 };
                 if let Some(pinned) = pinned {
                     self.post_change(&channel, &MessageChange::Pin { ts, pinned });
@@ -2073,9 +2122,13 @@ impl App {
                     );
                     self.mark_thread_unread(channel, thread_ts.unwrap_or_default(), cursor, cx);
                 }
+                MessageSurface::Pins | MessageSurface::Search => {
+                    self.post_change(&channel, &MessageChange::MarkUnread { ts: ts.clone() });
+                    self.apply_local_mark_unread(&channel, ts, cx);
+                }
             },
             MessageAction::Edit => match surface {
-                MessageSurface::Unreads => {
+                MessageSurface::Unreads | MessageSurface::Pins | MessageSurface::Search => {
                     self.select(channel, cx);
                     self.messages.update(cx, |list, cx| list.reveal(&ts, cx));
                 }
@@ -2097,6 +2150,7 @@ impl App {
                                 app.threads
                                     .update(cx, |t, cx| t.remove_message(&channel, &ts, cx));
                             }
+                            MessageSurface::Pins | MessageSurface::Search => {}
                         }
                         app.post_change(&channel, &MessageChange::Delete { ts: ts.clone() });
                     });
@@ -2105,12 +2159,14 @@ impl App {
             MessageAction::OpenProfile(user) => self.open_profile(user, cx),
             MessageAction::OpenImage(origin) => {
                 let images_and_ix = match surface {
-                    MessageSurface::Unreads => crate::image_viewer::collect_viewer_images(
-                        &self.fixtures,
-                        std::iter::once(&message),
-                        &message.ts,
-                        &origin,
-                    ),
+                    MessageSurface::Unreads | MessageSurface::Pins | MessageSurface::Search => {
+                        crate::image_viewer::collect_viewer_images(
+                            &self.fixtures,
+                            std::iter::once(&message),
+                            &message.ts,
+                            &origin,
+                        )
+                    }
                     MessageSurface::Threads => self.threads.read(cx).card_images(
                         &channel,
                         &thread_ts.clone().unwrap_or_default(),
@@ -2184,8 +2240,67 @@ impl App {
                     self.threads
                         .update(cx, |t, cx| t.remove_message(&channel, &ts, cx));
                 }
+                MessageSurface::Pins | MessageSurface::Search => {}
             },
         }
+    }
+
+    /// Toggle `name` on `(channel, ts)` when triggered from Pins or Search, checking the freshest
+    /// local message state (so repeated clicks alternate cleanly instead of re-sending `add`) and
+    /// mutating the cached Pins row when present.
+    fn toggle_aux_reaction(
+        &mut self,
+        channel: &ChannelId,
+        ts: &Ts,
+        fallback: &Message,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let me = self.fixtures.self_user.clone();
+        let current_msg = self
+            .ws
+            .pins
+            .get(channel)
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|list| list.iter().find(|m| m.ts == *ts))
+            .or_else(|| {
+                self.fixtures
+                    .messages
+                    .get(channel)
+                    .and_then(|list| list.iter().find(|m| m.ts == *ts))
+            })
+            .unwrap_or(fallback);
+        let add = !current_msg
+            .reactions
+            .iter()
+            .any(|r| r.name == name && r.users.contains(&me));
+        if let Some(Ok(pins)) = self.ws.pins.get_mut(channel)
+            && let Some(pin_msg) = pins.iter_mut().find(|m| m.ts == *ts)
+        {
+            if add {
+                if let Some(r) = pin_msg.reactions.iter_mut().find(|r| r.name == name) {
+                    if !r.users.contains(&me) {
+                        r.users.push(me.clone());
+                        r.count = r.count.saturating_add(1);
+                    }
+                } else {
+                    pin_msg.reactions.push(slackless_core::types::Reaction {
+                        name: name.to_owned(),
+                        count: 1,
+                        users: vec![me],
+                    });
+                }
+            } else if let Some(pos) = pin_msg.reactions.iter().position(|r| r.name == name) {
+                let r = &mut pin_msg.reactions[pos];
+                r.users.retain(|u| u != &me);
+                r.count = r.count.saturating_sub(1);
+                if r.count == 0 {
+                    pin_msg.reactions.remove(pos);
+                }
+            }
+            cx.notify();
+        }
+        add
     }
 
     /// Open a dialog to add `(channel, ts)` as an item in a Slack List (`lists.addToList`, `F-COLLAB-231`).
@@ -2505,16 +2620,36 @@ mod tests {
             &'a Conversation,
             usize,
             Option<&'a User>,
+            bool,
+            Option<&'a slackless_core::types::ChannelPrefs>,
             Option<(bool, bool, bool)>,
         );
-        // (label, conv, count, user, expected: Option<(is_restricted, is_large_enterprise, has_note)>)
+        let prefs_disabled = slackless_core::types::ChannelPrefs {
+            enable_at_channel: Some(false),
+            ..Default::default()
+        };
+        let prefs_enabled = slackless_core::types::ChannelPrefs {
+            enable_at_channel: Some(true),
+            ..Default::default()
+        };
+        // (label, conv, count, user, is_manager, prefs, expected: Option<(is_restricted, is_large_enterprise, has_note)>)
         let cases: &[GuardCase<'_>] = &[
-            ("dm never guarded", &dm, 50, Some(&member), None),
+            (
+                "dm never guarded",
+                &dm,
+                50,
+                Some(&member),
+                false,
+                None,
+                None,
+            ),
             (
                 "below threshold unrestricted",
                 &plain,
                 BROADCAST_WARN_THRESHOLD - 1,
                 Some(&member),
+                false,
+                None,
                 None,
             ),
             (
@@ -2522,6 +2657,17 @@ mod tests {
                 &restricted,
                 1,
                 Some(&admin),
+                false,
+                None,
+                Some((false, false, true)),
+            ),
+            (
+                "channel manager in restricted channel is not restricted",
+                &restricted,
+                1,
+                Some(&member),
+                true,
+                None,
                 Some((false, false, true)),
             ),
             (
@@ -2529,6 +2675,8 @@ mod tests {
                 &restricted,
                 0,
                 Some(&member),
+                false,
+                None,
                 Some((true, false, true)),
             ),
             (
@@ -2536,18 +2684,54 @@ mod tests {
                 &plain,
                 ENTERPRISE_BROADCAST_LIMIT,
                 Some(&admin),
+                false,
+                None,
                 Some((false, true, true)),
             ),
+            (
+                "channel manager at enterprise limit is not restricted",
+                &plain,
+                ENTERPRISE_BROADCAST_LIMIT,
+                Some(&member),
+                true,
+                None,
+                Some((false, true, true)),
+            ),
+            (
+                "listPrefs enable_at_channel=false restricts plain channel for member",
+                &plain,
+                2,
+                Some(&member),
+                false,
+                Some(&prefs_disabled),
+                Some((true, false, true)),
+            ),
+            (
+                "listPrefs enable_at_channel=true clears fallback restriction on small channel",
+                &restricted,
+                2,
+                Some(&member),
+                false,
+                Some(&prefs_enabled),
+                None,
+            ),
         ];
-        for &(label, conv, count, user, expected) in cases {
-            let got =
-                evaluate_broadcast_guard(&BroadcastRange::Channel, conv, count, user).map(|g| {
-                    (
-                        g.is_restricted,
-                        g.is_large_enterprise,
-                        g.restriction_note.is_some(),
-                    )
-                });
+        for &(label, conv, count, user, is_mgr, prefs, expected) in cases {
+            let got = evaluate_broadcast_guard(
+                &BroadcastRange::Channel,
+                conv,
+                count,
+                user,
+                is_mgr,
+                prefs,
+            )
+            .map(|g| {
+                (
+                    g.is_restricted,
+                    g.is_large_enterprise,
+                    g.restriction_note.is_some(),
+                )
+            });
             assert_eq!(got, expected, "{label}");
         }
 
@@ -2558,8 +2742,8 @@ mod tests {
         small_cached.num_members = Some(2);
         fx.channels.push(small_cached);
         let content = crate::composer::content_of("<!channel> heads up", &fx);
-        assert!(broadcast_guard(&content, &fx, &plain.id, None).is_none());
-        let with_fresh = broadcast_guard(&content, &fx, &plain.id, Some(12))
+        assert!(broadcast_guard(&content, &fx, &plain.id, None, false, None).is_none());
+        let with_fresh = broadcast_guard(&content, &fx, &plain.id, Some(12), false, None)
             .expect("fresh_members should trigger guard");
         assert_eq!(with_fresh.member_count, 12);
     }

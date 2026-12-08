@@ -173,15 +173,13 @@ impl<B: Backend> Core<B> {
         /// timeout failure (`F-COLLAB-685`).
         const SLASH_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+        let token = self.mint_client_token();
         let ctx = self.ctx();
         self.spawn("chat.command", async move {
-            let fut = ctx.backend.run_command_for_app(
-                channel.clone(),
-                command.clone(),
-                args,
-                thread_ts.clone(),
-                ctx.workspace,
-                app_id,
+            let fut = ctx.backend.run_command_with_token(
+                (channel.clone(), thread_ts.clone(), ctx.workspace),
+                (command.clone(), args, app_id),
+                token,
             );
             let ran = match tokio::time::timeout(SLASH_COMMAND_TIMEOUT, fut).await {
                 Ok(res) => res,
@@ -248,20 +246,25 @@ impl<B: Backend> Core<B> {
         action: serde_json::Value,
         container: ActionContainer,
     ) {
+        let token = self.mint_client_token();
         let ctx = self.ctx();
         self.spawn("blocks.actions", async move {
             let team = team.unwrap_or(ctx.workspace);
             Ok(ctx
                 .backend
-                .block_action(bot, app_id, team, action, container)
+                .block_action_with_token(bot, app_id, team, action, container, token)
                 .await?)
         });
     }
 
     pub(super) fn attachment_action(&self, service_id: BotId, payload: AttachmentActionPayload) {
+        let token = self.mint_client_token();
         let ctx = self.ctx();
         self.spawn("chat.attachmentAction", async move {
-            Ok(ctx.backend.attachment_action(service_id, payload).await?)
+            Ok(ctx
+                .backend
+                .attachment_action_with_token(service_id, payload, token)
+                .await?)
         });
     }
 

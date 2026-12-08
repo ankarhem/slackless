@@ -161,6 +161,11 @@ pub(crate) fn install_status_bar_action_monitor(
 ) {
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn system_idle_seconds() -> Option<f64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

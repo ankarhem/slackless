@@ -79,6 +79,122 @@ impl AttachmentActionPayload {
     }
 }
 
+/// Request payload for `chat.attachmentSuggestion` (legacy external select menu,
+/// `docs/research/api-apps-blocks.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentSuggestionPayload {
+    pub channel: ChannelId,
+    pub message_ts: Ts,
+    pub attachment_id: String,
+    pub callback_id: String,
+    pub is_ephemeral: bool,
+    pub name: String,
+    pub value: String,
+}
+
+impl AttachmentSuggestionPayload {
+    pub(in crate::methods) fn json(&self) -> Value {
+        serde_json::json!({
+            "name": self.name,
+            "value": self.value,
+            "attachment_id": self.attachment_id,
+            "callback_id": self.callback_id,
+            "is_ephemeral": self.is_ephemeral,
+            "message_ts": self.message_ts.as_str(),
+            "channel_id": self.channel.as_str(),
+        })
+    }
+}
+
+/// Outcome of `dialog.submit` (legacy Slack interactive dialogs, `docs/research/api-apps-blocks.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogSubmitResponse {
+    /// Dialog submitted and accepted; close the dialog.
+    Accepted,
+    /// App rejected the submission with field-level or dialog-level validation errors.
+    ValidationErrors {
+        error_message: Option<String>,
+        errors: Vec<slackless_types::LegacyDialogFieldError>,
+    },
+}
+
+pub(in crate::methods) fn parse_dialog_submit_response(
+    raw: &Value,
+) -> crate::Result<DialogSubmitResponse> {
+    if raw["ok"].as_bool() == Some(true) {
+        return Ok(DialogSubmitResponse::Accepted);
+    }
+    let mut errors = Vec::new();
+    if let Some(arr) = raw["errors"].as_array() {
+        for item in arr {
+            if let Ok(err) =
+                serde_json::from_value::<slackless_types::LegacyDialogFieldError>(item.clone())
+                && !err.name.is_empty()
+            {
+                errors.push(err);
+            }
+        }
+    } else if let Some(obj) = raw["errors"].as_object() {
+        for (name, val) in obj {
+            if let Some(msg) = val.as_str() {
+                errors.push(slackless_types::LegacyDialogFieldError {
+                    name: name.clone(),
+                    error: msg.to_owned(),
+                });
+            }
+        }
+    } else if let Some(obj) = raw["messages"].as_object() {
+        for (name, val) in obj {
+            if let Some(msg) = val.as_str() {
+                errors.push(slackless_types::LegacyDialogFieldError {
+                    name: name.clone(),
+                    error: msg.to_owned(),
+                });
+            }
+        }
+    }
+    let error_message = raw["error_message"]
+        .as_str()
+        .or_else(|| raw["message"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !errors.is_empty() || error_message.is_some() {
+        return Ok(DialogSubmitResponse::ValidationErrors {
+            error_message,
+            errors,
+        });
+    }
+    let code = raw["error"].as_str().unwrap_or("dialog_submit_failed");
+    Err(crate::ApiError::Slack(code.to_owned()))
+}
+
+/// Extract `(label, value)` pairs from `blocks.suggestions`, `chat.attachmentSuggestion`, or
+/// `dialog.selectSuggestion` responses (handling both flat `options[]` and `option_groups[]`,
+/// and both `text` and `label` keys).
+pub(in crate::methods) fn parse_suggestion_options(raw: &Value) -> Vec<(String, String)> {
+    let groups = raw["option_groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["options"].as_array())
+        .flatten();
+    raw["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(groups)
+        .filter_map(|opt| {
+            let text = opt["text"]["text"]
+                .as_str()
+                .or_else(|| opt["text"].as_str())
+                .or_else(|| opt["label"].as_str())?
+                .to_owned();
+            let val = opt["value"].as_str()?.to_owned();
+            Some((text, val))
+        })
+        .collect()
+}
+
 /// App Home metadata and Block Kit view returned by `conversations.info` with
 /// `return_app_home=true` (`F-COLLAB-480`, `docs/research/api-apps-blocks.md`).
 #[derive(Debug, Clone, Default, PartialEq)]

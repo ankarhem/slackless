@@ -7,6 +7,7 @@
 //! pins from the fixtures: its messages with files or at least two reactions (oldest first,
 //! at most four, else its first message).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -18,6 +19,7 @@ use gpui_kit::gpui::{
 };
 use slackless_core::types::{ChannelId, Message};
 
+use crate::actions::{ActionHandler, MessageAction};
 use crate::fixtures::Fixtures;
 use crate::messages::message_row;
 use crate::tab_views::{Loaded, state_line};
@@ -53,6 +55,10 @@ pub fn pinned<'a>(fixtures: &'a Fixtures, channel: &ChannelId) -> Vec<&'a Messag
     }
 }
 
+/// Callback invoked when the user clicks an interactive button, select, reaction, or image on a
+/// pinned message row.
+pub type PinActionHandler = Rc<dyn Fn(Message, MessageAction, &mut Window, &mut App)>;
+
 /// The pinned-messages panel titled `label`: the pinned messages (oldest first) once
 /// loaded, else a loading or error line; `on_close` closes it.
 pub fn pins_panel(
@@ -60,12 +66,22 @@ pub fn pins_panel(
     pins: Option<&Loaded<Message>>,
     label: &str,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
+    on_action: Option<PinActionHandler>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
     let (border, muted, background) = (theme.border, theme.muted_foreground, theme.background);
     let count = pins.and_then(|pins| pins.as_ref().ok()).map(Vec::len);
     let row = |message: &Message| {
+        let handler: Option<ActionHandler> = on_action.as_ref().map(|cb| {
+            let cb = Rc::clone(cb);
+            let msg = message.clone();
+            Rc::new(
+                move |action: MessageAction, window: &mut Window, cx: &mut App| {
+                    cb(msg.clone(), action, window, cx);
+                },
+            ) as ActionHandler
+        });
         v_flex()
             .mx_3()
             .rounded_md()
@@ -82,7 +98,7 @@ pub fn pins_panel(
                     .child(Icon::new(IconName::Pin).text_color(muted).size(px(12.)))
                     .child("Pinned"),
             )
-            .child(message_row(fixtures, message, None, cx))
+            .child(message_row(fixtures, message, handler.as_ref(), cx))
     };
     let body = match pins {
         None => state_line("Loading pinned messages…", muted),
@@ -129,4 +145,77 @@ pub fn pins_panel(
                 ),
         )
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_dispatches_legacy_attachment_button_clicks(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render};
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        let msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000100.000100",
+              "user": "U0ALICE",
+              "bot_id": "B0OPS",
+              "text": "Alert",
+              "attachments": [{
+                "id": 1,
+                "callback_id": "alert_1",
+                "actions": [
+                  { "id": "1", "name": "ack", "text": "Acknowledge", "type": "button", "value": "1" }
+                ]
+              }]
+            }"#,
+        )
+        .expect("parse pinned alert");
+        let clicks: Rc<RefCell<Vec<MessageAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let clicks_in = Rc::clone(&clicks);
+        let on_action: PinActionHandler = Rc::new(move |_, act, _, _| {
+            clicks_in.borrow_mut().push(act);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            pins: Loaded<Message>,
+            on_action: PinActionHandler,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                pins_panel(
+                    &self.fixtures,
+                    Some(&self.pins),
+                    "#ops",
+                    |_, _| {},
+                    Some(Rc::clone(&self.on_action)),
+                    cx,
+                )
+            }
+        }
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures: fx_in,
+                pins: Ok(vec![msg]),
+                on_action,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+        let bounds = vcx
+            .debug_bounds("bk-att-btn-1700000100.000100-att-0-act-0")
+            .expect("pinned attachment button rendered");
+        vcx.simulate_click(bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(matches!(
+            clicks.borrow().as_slice(),
+            [MessageAction::AttachmentAction(c)]
+                if c.callback_id == "alert_1" && c.action["name"] == "ack"
+        ));
+    }
 }

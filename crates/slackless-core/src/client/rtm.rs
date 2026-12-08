@@ -246,6 +246,40 @@ impl<B: Backend> Core<B> {
                             .unwrap_or_default()
                             .to_owned();
                         self.events.emit(Event::ModalClosed(id));
+                    } else if r#type == "dialog_opened" {
+                        let client_token = raw
+                            .get("client_token")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        let dialog_id = raw
+                            .get("dialog_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        // Only fetch and open dialogs triggered by this client's own request
+                        // (`docs/research/api-apps-blocks.md:528`).
+                        if !dialog_id.is_empty() && self.matches_recent_client_token(client_token) {
+                            if let Some(inline) = raw.get("dialog").filter(|v| v.is_object())
+                                && let Ok(dialog) = serde_json::from_value::<
+                                    slackless_types::LegacyDialog,
+                                >(inline.clone())
+                            {
+                                self.events.emit(Event::LegacyDialogOpened {
+                                    dialog_id,
+                                    dialog: Box::new(dialog),
+                                });
+                            } else {
+                                let ctx = self.ctx();
+                                self.spawn("dialog.get", async move {
+                                    let dialog = ctx.backend.dialog_get(dialog_id.clone()).await?;
+                                    ctx.events.emit(Event::LegacyDialogOpened {
+                                        dialog_id,
+                                        dialog: Box::new(dialog),
+                                    });
+                                    Ok(())
+                                });
+                            }
+                        }
                     }
                 }
                 if let Some(channel) = refresh_target(&event) {

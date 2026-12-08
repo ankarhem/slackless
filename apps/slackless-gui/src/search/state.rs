@@ -94,6 +94,12 @@ pub enum SearchEvent {
         sort: ApiSearchSort,
         page: usize,
     },
+    /// User clicked an interactive button, select, reaction, or image inside a search hit row.
+    MessageAction {
+        channel: ChannelId,
+        message: Box<slackless_core::types::Message>,
+        action: crate::actions::MessageAction,
+    },
 }
 
 pub struct SearchView {

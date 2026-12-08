@@ -628,7 +628,14 @@ impl PopoutWindow {
     /// the main window does; canceling puts the text and staged files back in the composer.
     fn guard_broadcast(&mut self, outgoing: Outgoing, window: &mut Window, cx: &mut Context<Self>) {
         let guard = self.send_target(cx).and_then(|(channel, _)| {
-            crate::app::broadcast_guard(&outgoing.content, &self.fixtures, &channel, None)
+            crate::app::broadcast_guard(
+                &outgoing.content,
+                &self.fixtures,
+                &channel,
+                None,
+                false,
+                None,
+            )
         });
         let Some(guard) = guard else {
             self.deliver(outgoing, cx);

@@ -139,6 +139,7 @@ pub(in crate::blockkit) fn external_select(
                     block_id: block_for_btn.clone(),
                     value,
                     attachment,
+                    legacy_attachment: None,
                 },
                 cx,
             );

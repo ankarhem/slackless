@@ -2,6 +2,7 @@
 
 mod channels;
 mod diff;
+pub(super) mod legacy_dialog;
 pub(super) mod modal;
 pub(super) mod profile;
 pub(super) mod storage;

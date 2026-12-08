@@ -9,6 +9,7 @@ mod macros;
 
 pub mod conversation;
 pub mod de;
+pub mod dialog;
 pub mod endpoints;
 pub mod event;
 pub mod file;
@@ -23,8 +24,13 @@ pub mod time;
 pub mod user;
 
 pub use conversation::{
-    ChannelCanvas, Conversation, ConversationKind, ConversationProperties, ConversationTabKind,
-    ConversationTabSpec, Latest, TabData, TopicPurpose,
+    ChannelCanvas, ChannelPermissionRule, ChannelPrefs, Conversation, ConversationKind,
+    ConversationProperties, ConversationTabKind, ConversationTabSpec, Latest, TabData,
+    TopicPurpose,
+};
+pub use dialog::{
+    LegacyDialog, LegacyDialogElement, LegacyDialogFieldError, LegacyDialogOption,
+    LegacyDialogOptionGroup,
 };
 pub use event::{
     HuddleInviteCancelEvent, HuddleInviteEvent, HuddleRef, HuddleRoom, HuddleRoomEvent,

@@ -695,6 +695,26 @@ impl App {
             .send(ChannelCommand::CloseConversation(self.channel.clone()));
         self.bridge
             .send(ChannelCommand::OpenConversation(channel.clone()));
+        if !self.fixtures.sample
+            && let Some(conv) = self.fixtures.conversation(&channel)
+            && matches!(
+                conv.kind(),
+                ConversationKind::PublicChannel | ConversationKind::PrivateChannel
+            )
+        {
+            if self.ws.channel_prefs_requested.insert(channel.clone()) {
+                self.bridge.send(ChannelCommand::FetchChannelPrefs {
+                    channel: channel.clone(),
+                });
+            }
+            if crate::app::messaging::is_broadcast_restricted(conv)
+                && self.ws.channel_managers_requested.insert(channel.clone())
+            {
+                self.bridge.send(ChannelCommand::FetchChannelManagers {
+                    channel: channel.clone(),
+                });
+            }
+        }
         if self.prefetch_channel.as_ref() == Some(&channel) {
             self.prefetch_channel = None;
             self.prefetch_task = gpui::Task::ready(());

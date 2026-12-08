@@ -172,8 +172,28 @@ impl<B: Backend> Core<B> {
             ChannelCommand::SetNotifyLevel { channel, level } => {
                 self.set_notify_level(channel, level);
             }
+            ChannelCommand::InviteUsergroupToChannel { channel, usergroup } => {
+                self.invite_usergroup_to_channel(channel, usergroup);
+            }
             ChannelCommand::FetchChannelManagers { channel } => {
                 self.fetch_channel_managers(channel);
+            }
+            ChannelCommand::FetchChannelPrefs { channel } => {
+                self.fetch_channel_prefs(channel);
+            }
+            ChannelCommand::InviteSharedChannel {
+                channel,
+                email,
+                external_limited,
+            } => self.invite_shared_channel(channel, email, external_limited),
+            ChannelCommand::AcceptSharedInvite {
+                invite_id,
+                channel_name,
+                is_private,
+            } => self.accept_shared_invite(invite_id, channel_name, is_private),
+            ChannelCommand::ListConnectInvites => self.list_connect_invites(),
+            ChannelCommand::RevokeSharedInvite { invite_id } => {
+                self.revoke_shared_invite(invite_id);
             }
             ChannelCommand::OpenDm { users } => self.open_dm(users),
             ChannelCommand::CreateSection { name } => self.create_section(name),
@@ -377,6 +397,24 @@ impl<B: Backend> Core<B> {
                 value,
                 container,
             }),
+            CollabCommand::AttachmentSuggestions {
+                key,
+                service_id,
+                payload,
+            } => self.attachment_suggestions(key, service_id, payload),
+            CollabCommand::SubmitLegacyDialog {
+                dialog_id,
+                submission,
+            } => self.submit_legacy_dialog(dialog_id, submission),
+            CollabCommand::CancelLegacyDialog { dialog_id } => {
+                self.cancel_legacy_dialog(dialog_id);
+            }
+            CollabCommand::LegacyDialogSuggestions {
+                key,
+                dialog_id,
+                name,
+                value,
+            } => self.legacy_dialog_suggestions(key, dialog_id, name, value),
             CollabCommand::SubmitModal {
                 view_id,
                 hash,
@@ -425,13 +463,16 @@ impl<B: Backend> Core<B> {
                 name,
                 handle,
                 description,
-            } => self.create_usergroup(name, handle, description),
+                channels,
+                users,
+            } => self.create_usergroup(name, handle, description, channels, users),
             WorkspaceCommand::UpdateUsergroup {
                 usergroup,
                 name,
                 handle,
                 description,
-            } => self.update_usergroup(usergroup, name, handle, description),
+                channels,
+            } => self.update_usergroup(usergroup, name, handle, description, channels),
             WorkspaceCommand::DisableUsergroup(usergroup) => self.disable_usergroup(usergroup),
             WorkspaceCommand::EnableUsergroup(usergroup) => self.enable_usergroup(usergroup),
             WorkspaceCommand::LoadUsergroupUsers(usergroup) => self.load_usergroup_users(usergroup),
@@ -453,6 +494,7 @@ impl<B: Backend> Core<B> {
                     self.set_presence(away);
                 }
             }
+            WorkspaceCommand::Tickle { reason } => self.send_tickle(reason),
             WorkspaceCommand::SetStealthMode(enabled) => {
                 self.stealth_mode.store(enabled, Ordering::Relaxed);
             }

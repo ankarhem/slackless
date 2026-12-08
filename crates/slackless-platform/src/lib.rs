@@ -73,6 +73,20 @@ pub fn install_status_bar_action_monitor(
     fallback::install_status_bar_action_monitor(on_action);
 }
 
+/// Seconds since the last OS keyboard/mouse/HID input event (`F-SHELL-026`, automatic idle
+/// presence). Uses CoreGraphics on macOS (zero permissions required); returns `None` on platforms
+/// without an OS idle probe.
+pub fn system_idle_seconds() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_idle_seconds()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::system_idle_seconds()
+    }
+}
+
 /// Install a POSIX `SIGTERM`/`SIGINT` signal monitor that invokes `on_terminate` on a helper
 /// thread so the application can run graceful quit cleanup (e.g. leaving active huddles before
 /// exiting). A second signal falls back to the OS default action so termination can never hang.

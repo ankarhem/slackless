@@ -168,8 +168,17 @@ impl BlockKitState {
     }
 }
 
+/// Legacy attachment target carried when an `external` legacy select queries
+/// `chat.attachmentSuggestion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySuggestTarget {
+    pub attachment_id: String,
+    pub callback_id: String,
+}
+
 /// Request payload emitted when an `external_select` / `multi_external_select` queries
-/// `blocks.suggestions`.
+/// `blocks.suggestions`, or a legacy `data_source: "external"` attachment select queries
+/// `chat.attachmentSuggestion`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestRequest {
     pub key: String,
@@ -177,6 +186,7 @@ pub struct SuggestRequest {
     pub block_id: String,
     pub value: String,
     pub attachment: Option<i64>,
+    pub legacy_attachment: Option<LegacySuggestTarget>,
 }
 
 /// Callback invoked when an `external_select` needs live options from `blocks.suggestions`.
@@ -479,6 +489,34 @@ pub fn prepare_inputs(
             });
             state.inputs.insert(key, input);
         });
+    }
+
+    // Prepare inline search query inputs for legacy `attachments[].actions` external selects.
+    for (att_ix, attachment) in message.attachments.iter().enumerate() {
+        for (act_ix, action) in attachment.actions.iter().enumerate() {
+            if action.kind == "select" && action.data_source.as_deref() == Some("external") {
+                let key = format!("{}-att-{att_ix}-act-{act_ix}", message.ts.as_str());
+                if kit.read(cx).suggestion_queries.contains_key(&key) {
+                    continue;
+                }
+                let min_len = action.min_query_length.unwrap_or(0);
+                let placeholder = if min_len > 0 {
+                    format!("Type {min_len}+ chars to search\u{2026}")
+                } else if !action.text.is_empty() {
+                    format!("Search {}\u{2026}", action.text)
+                } else {
+                    "Search options\u{2026}".to_owned()
+                };
+                kit.update(cx, |state, cx| {
+                    let query = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .placeholder(placeholder)
+                            .auto_grow(1, 1)
+                    });
+                    state.suggestion_queries.insert(key, query);
+                });
+            }
+        }
     }
 }
 

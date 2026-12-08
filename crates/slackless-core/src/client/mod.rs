@@ -529,6 +529,10 @@ pub(crate) struct Core<B: Backend> {
     bots_asked: Arc<Mutex<HashSet<BotId>>>,
     /// Signed-in user id learned from `client.userBoot` (used to mirror self profile/presence).
     self_user_id: Arc<Mutex<Option<UserId>>>,
+    /// Recently issued `client_token` values for outbound interactive requests (`chat.command`,
+    /// `blocks.actions`, `chat.attachmentAction`), used to gate `dialog_opened` so dialogs
+    /// triggered by other Slack clients do not pop up here (`docs/research/api-apps-blocks.md`).
+    recent_client_tokens: Arc<Mutex<VecDeque<(String, std::time::Instant)>>>,
     /// Cloud-synced draft per channel with its conflict token (`drafts.list` / `drafts.create` /
     /// `drafts.update` / `drafts.delete`).
     cloud_drafts: Arc<Mutex<HashMap<ChannelId, crate::api::DraftHandle>>>,
@@ -661,6 +665,7 @@ impl<B: Backend> Core<B> {
             bots: Arc::new(Mutex::new(cached_bots)),
             bots_asked: Arc::new(Mutex::new(HashSet::new())),
             self_user_id: Arc::new(Mutex::new(None)),
+            recent_client_tokens: Arc::new(Mutex::new(VecDeque::new())),
             cloud_drafts: Arc::new(Mutex::new(HashMap::new())),
             draft_sync_seq: Arc::new(AtomicU64::new(0)),
             draft_dirty_seq: Arc::new(Mutex::new(HashMap::new())),
@@ -718,6 +723,55 @@ impl<B: Backend> Core<B> {
         self.tasks.abort_all();
         if let Some(rtm) = self.rtm.take() {
             rtm.close();
+        }
+    }
+
+    /// Mint a fresh `client_token` and remember it briefly so incoming `dialog_opened` frames
+    /// triggered by other Slack clients are ignored (`docs/research/api-apps-blocks.md`).
+    pub(super) fn mint_client_token(&self) -> String {
+        const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+        const MAX_TOKENS: usize = 64;
+        let token = crate::api::new_client_token();
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_client_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while guard
+            .front()
+            .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) > TOKEN_TTL)
+        {
+            guard.pop_front();
+        }
+        while guard.len() >= MAX_TOKENS {
+            guard.pop_front();
+        }
+        guard.push_back((token.clone(), now));
+        token
+    }
+
+    /// Returns `true` when `token` matches an interactive request issued by this core recently.
+    pub(super) fn matches_recent_client_token(&self, token: &str) -> bool {
+        const TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+        if token.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_client_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while guard
+            .front()
+            .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) > TOKEN_TTL)
+        {
+            guard.pop_front();
+        }
+        if let Some(pos) = guard.iter().position(|(t, _)| t == token) {
+            guard.remove(pos);
+            true
+        } else {
+            false
         }
     }
 }

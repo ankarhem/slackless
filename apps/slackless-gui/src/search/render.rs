@@ -562,7 +562,19 @@ impl SearchView {
             .unwrap_or_else(|| channel.to_string());
         let open_channel = channel.clone();
         let ts = message.ts.clone();
-        let row = message_row(&self.fixtures, message, None, cx);
+        let view_weak = cx.weak_entity();
+        let act_channel = channel.clone();
+        let act_msg = message.clone();
+        let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
+            let _ = view_weak.update(cx, |_, cx| {
+                cx.emit(SearchEvent::MessageAction {
+                    channel: act_channel.clone(),
+                    message: Box::new(act_msg.clone()),
+                    action,
+                });
+            });
+        });
+        let row = message_row(&self.fixtures, message, Some(&handler), cx);
         let transcript_match = message.files.iter().find_map(|file| {
             let transcript = self
                 .fixtures
@@ -771,7 +783,19 @@ impl SearchView {
         let ts = hit.message.ts.clone();
 
         let body_el: AnyElement = if !is_foreign {
-            message_row(&self.fixtures, &hit.message, None, cx).into_any_element()
+            let view_weak = cx.weak_entity();
+            let act_channel = hit.channel.clone();
+            let act_msg = hit.message.clone();
+            let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
+                let _ = view_weak.update(cx, |_, cx| {
+                    cx.emit(SearchEvent::MessageAction {
+                        channel: act_channel.clone(),
+                        message: Box::new(act_msg.clone()),
+                        action,
+                    });
+                });
+            });
+            message_row(&self.fixtures, &hit.message, Some(&handler), cx).into_any_element()
         } else {
             let author = hit
                 .user_name

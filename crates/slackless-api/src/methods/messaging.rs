@@ -86,6 +86,21 @@ impl SlackApi {
         team: &TeamId,
         app_id: Option<&str>,
     ) -> Result<CommandResponse> {
+        let token = client_token();
+        self.chat_command_with_token((channel, thread_ts, team), (command, args, app_id), &token)
+            .await
+    }
+
+    /// [`Self::chat_command_for_app`] with a caller-supplied `client_token` so incoming
+    /// `dialog_opened` / `view_opened` frames can be matched to this client.
+    pub async fn chat_command_with_token(
+        &self,
+        target: (&ChannelId, Option<&Ts>, &TeamId),
+        invocation: (&str, &str, Option<&str>),
+        token: &str,
+    ) -> Result<CommandResponse> {
+        let (channel, thread_ts, team) = target;
+        let (command, args, app_id) = invocation;
         let mut params = vec![
             ("command", command.to_owned()),
             ("disp", command.to_owned()),
@@ -98,7 +113,7 @@ impl SlackApi {
             params.push(("blocks", serde_json::to_string(&blocks)?));
         }
         params.push(("channel", channel.to_string()));
-        params.push(("client_token", client_token()));
+        params.push(("client_token", token.to_owned()));
         if let Some(thread_ts) = thread_ts {
             params.push(("thread_ts", thread_ts.to_string()));
         }
@@ -125,13 +140,29 @@ impl SlackApi {
         action: &Value,
         container: &ActionContainer,
     ) -> Result<()> {
+        let token = client_token();
+        self.blocks_actions_with_token(bot, app_id, team, action, container, &token)
+            .await
+    }
+
+    /// [`Self::blocks_actions`] using a caller-supplied `client_token` so incoming websocket
+    /// `dialog_opened` / `view_opened` frames can be matched to this client's action.
+    pub async fn blocks_actions_with_token(
+        &self,
+        bot: &BotId,
+        app_id: &str,
+        team: &TeamId,
+        action: &Value,
+        container: &ActionContainer,
+        token: &str,
+    ) -> Result<()> {
         let params = vec![
             ("service_id", bot.to_string()),
             ("app_id", app_id.to_owned()),
             ("service_team_id", team.to_string()),
             ("actions", serde_json::to_string(&[action])?),
             ("container", container.json().to_string()),
-            ("client_token", client_token()),
+            ("client_token", token.to_owned()),
             ("state", r#"{"values":{}}"#.to_owned()),
             ("_x_reason", REASON_BLOCK_ACTION.to_owned()),
             ("_x_mode", MODE_ONLINE.to_owned()),
@@ -146,13 +177,114 @@ impl SlackApi {
         service_id: &BotId,
         payload: &AttachmentActionPayload,
     ) -> Result<()> {
+        let token = client_token();
+        self.chat_attachment_action_with_token(service_id, payload, &token)
+            .await
+    }
+
+    /// [`Self::chat_attachment_action`] using a caller-supplied `client_token` so incoming
+    /// `dialog_opened` frames are matched to this client.
+    pub async fn chat_attachment_action_with_token(
+        &self,
+        service_id: &BotId,
+        payload: &AttachmentActionPayload,
+        token: &str,
+    ) -> Result<()> {
+        let params = vec![
+            ("service_id", service_id.to_string()),
+            ("payload", payload.json().to_string()),
+            ("client_token", token.to_owned()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        self.call_ok(method::CHAT_ATTACHMENT_ACTION, params).await
+    }
+
+    /// `chat.attachmentSuggestion`: fetch dynamic option suggestions for a legacy interactive
+    /// attachment select menu (`data_source: "external"`, `docs/research/api-apps-blocks.md`).
+    pub async fn chat_attachment_suggestion(
+        &self,
+        service_id: &BotId,
+        payload: &AttachmentSuggestionPayload,
+    ) -> Result<Vec<(String, String)>> {
         let params = vec![
             ("service_id", service_id.to_string()),
             ("payload", payload.json().to_string()),
             ("client_token", client_token()),
             ("_x_mode", MODE_ONLINE.to_owned()),
         ];
-        self.call_ok(method::CHAT_ATTACHMENT_ACTION, params).await
+        let raw: Value = self
+            .call(method::CHAT_ATTACHMENT_SUGGESTION, params)
+            .await?
+            .data;
+        Ok(parse_suggestion_options(&raw))
+    }
+
+    /// `dialog.get`: fetch a legacy interactive dialog after receiving `dialog_opened`.
+    pub async fn dialog_get(&self, dialog_id: &str) -> Result<slackless_types::LegacyDialog> {
+        #[derive(Deserialize)]
+        struct DialogGetResp {
+            #[serde(default)]
+            dialog: slackless_types::LegacyDialog,
+        }
+        let params = vec![
+            ("dialog_id", dialog_id.to_owned()),
+            ("client_token", client_token()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        Ok(self
+            .call::<DialogGetResp>(method::DIALOG_GET, params)
+            .await?
+            .data
+            .dialog)
+    }
+
+    /// `dialog.submit`: submit values for a legacy interactive dialog, returning validation errors
+    /// when the app rejects specific fields (`docs/research/api-apps-blocks.md`).
+    pub async fn dialog_submit(
+        &self,
+        dialog_id: &str,
+        submission: &Value,
+    ) -> Result<DialogSubmitResponse> {
+        let params = vec![
+            ("dialog_id", dialog_id.to_owned()),
+            ("submission", submission.to_string()),
+            ("client_token", client_token()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        let raw = self.call_raw_json(method::DIALOG_SUBMIT, params).await?;
+        parse_dialog_submit_response(&raw)
+    }
+
+    /// `dialog.selectSuggestion`: fetch external select options inside a legacy interactive dialog.
+    pub async fn dialog_select_suggestion(
+        &self,
+        dialog_id: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let params = vec![
+            ("dialog_id", dialog_id.to_owned()),
+            ("name", name.to_owned()),
+            ("value", value.to_owned()),
+            ("client_token", client_token()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        let raw: Value = self
+            .call(method::DIALOG_SELECT_SUGGESTION, params)
+            .await?
+            .data;
+        Ok(parse_suggestion_options(&raw))
+    }
+
+    /// `dialog.notifyCancel`: notify an app that the user cancelled a legacy interactive dialog
+    /// (`notify_on_cancel == true`).
+    pub async fn dialog_notify_cancel(&self, dialog_id: &str) -> Result<()> {
+        let params = vec![
+            ("dialog_id", dialog_id.to_owned()),
+            ("client_token", client_token()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        self.call_ok(method::DIALOG_NOTIFY_CANCEL, params).await
     }
 
     /// `blocks.suggestions`: fetch dynamic option suggestions for `external_select` /
@@ -173,27 +305,7 @@ impl SlackApi {
             ("_x_mode", MODE_ONLINE.to_owned()),
         ];
         let raw: Value = self.call(method::BLOCKS_SUGGESTIONS, params).await?.data;
-        let groups = raw["option_groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g["options"].as_array())
-            .flatten();
-        let options = raw["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(groups)
-            .filter_map(|opt| {
-                let text = opt["text"]["text"]
-                    .as_str()
-                    .or_else(|| opt["text"].as_str())?
-                    .to_owned();
-                let val = opt["value"].as_str()?.to_owned();
-                Some((text, val))
-            })
-            .collect();
-        Ok(options)
+        Ok(parse_suggestion_options(&raw))
     }
 
     /// `views.submit`: submit a Block Kit modal view's `state.values` back to the app
@@ -547,24 +659,35 @@ impl SlackApi {
             .usergroups)
     }
 
-    /// `usergroups.create`: create a workspace `@handle` user group (`F-COLLAB-1161`, `1162`).
+    /// `usergroups.create`: create a workspace `@handle` user group (`F-COLLAB-1161..1163`).
     pub async fn usergroups_create(
         &self,
         name: &str,
         handle: &str,
         description: &str,
+        channels: &[ChannelId],
     ) -> Result<Usergroup> {
-        self.usergroups_mutate(method::USERGROUPS_CREATE, None, name, handle, description)
-            .await
+        let ch_opt = (!channels.is_empty()).then_some(channels);
+        self.usergroups_mutate(
+            method::USERGROUPS_CREATE,
+            None,
+            name,
+            handle,
+            description,
+            ch_opt,
+        )
+        .await
     }
 
-    /// `usergroups.update`: update an existing `@handle` user group's name/handle/description.
+    /// `usergroups.update`: update an existing `@handle` user group's name/handle/description
+    /// and optional default channels (`F-COLLAB-1163`, `F-COLLAB-1169`).
     pub async fn usergroups_update(
         &self,
         usergroup: &str,
         name: &str,
         handle: &str,
         description: &str,
+        channels: Option<&[ChannelId]>,
     ) -> Result<Usergroup> {
         self.usergroups_mutate(
             method::USERGROUPS_UPDATE,
@@ -572,6 +695,7 @@ impl SlackApi {
             name,
             handle,
             description,
+            channels,
         )
         .await
     }
@@ -583,6 +707,7 @@ impl SlackApi {
         name: &str,
         handle: &str,
         description: &str,
+        channels: Option<&[ChannelId]>,
     ) -> Result<Usergroup> {
         #[derive(Deserialize)]
         struct Wire {
@@ -599,6 +724,15 @@ impl SlackApi {
         }
         if !description.trim().is_empty() {
             params.push(("description", description.trim().to_owned()));
+        }
+        if let Some(channels) = channels {
+            let csv = channels
+                .iter()
+                .map(ChannelId::as_str)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            params.push(("channels", csv));
         }
         Ok(self.call::<Wire>(endpoint, params).await?.data.usergroup)
     }

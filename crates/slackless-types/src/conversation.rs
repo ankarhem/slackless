@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::de::{lenient_i64, null_default, ok_or_none};
+use crate::de::{lenient_i64, null_default, ok_or_none, or_default};
 use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId};
 use crate::macros::string_enum;
 use crate::message::Message;
@@ -507,6 +507,41 @@ pub struct ConversationProperties {
     #[serde(default)]
     pub canvas: Option<ChannelCanvas>,
     /// Keys this crate does not model, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A posting/threading permission rule returned in `conversations.listPrefs`
+/// (`who_can_post`, `can_thread`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelPermissionRule {
+    /// Role codes allowed (e.g. `["ra"]`, `["admin"]`, `["owner"]`, `["creator"]`).
+    #[serde(rename = "type", default, deserialize_with = "or_default")]
+    pub types: Vec<String>,
+    /// Specific user IDs allowed.
+    #[serde(default, deserialize_with = "or_default")]
+    pub user: Vec<UserId>,
+}
+
+/// Per-channel permissions and feature flags returned by `conversations.listPrefs`
+/// (`docs/research/api-channels.md`). Uses lenient deserialization so drifted Slack field
+/// types never fail decoding.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChannelPrefs {
+    #[serde(default, deserialize_with = "or_default")]
+    pub can_huddle: Option<bool>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub can_upload_files: Option<bool>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub enable_at_channel: Option<bool>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub who_can_post: Option<ChannelPermissionRule>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub can_thread: Option<ChannelPermissionRule>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub canvas_share_status: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub list_share_status: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

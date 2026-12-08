@@ -48,22 +48,20 @@ pub enum DirectoryEvent {
     Open(ChannelId),
     /// An unjoined channel's Join (already marked joined here).
     Join(ChannelId),
-    /// Create a new `@handle` user group (`usergroups.create`, `F-COLLAB-1161`, `1162`).
-    CreateUsergroup {
-        name: String,
-        handle: String,
-        description: String,
-    },
     Close,
 }
 
 /// User-group management actions triggered from the Directory's User groups tab.
 #[derive(Clone, Debug)]
 pub enum UsergroupAction {
+    /// Open the create user group modal with default channels & initial members (`F-COLLAB-1161..1165`).
+    Create,
     /// Open the member viewer/editor modal (`usergroups.users.list` / `usergroups.users.update`).
     InspectMembers(Usergroup),
-    /// Open the edit details modal (`usergroups.update`).
+    /// Open the edit details modal (`usergroups.update`, including default channels).
     Edit(Usergroup),
+    /// Bulk-invite every member of this user group into a chosen channel (`F-COLLAB-1167`).
+    AddToChannel(Usergroup),
     /// Disable an active user group (`usergroups.disable`).
     Disable(Usergroup),
     /// Re-enable a disabled user group (`usergroups.enable`).
@@ -554,7 +552,6 @@ impl Render for DirectoryView {
                             .items_center()
                             .gap_2()
                             .when(tab == DirectoryTab::UserGroups, |row| {
-                                let this_ug = cx.weak_entity();
                                 row.child(
                                     Button::new("directory-new-usergroup")
                                         .primary()
@@ -562,7 +559,11 @@ impl Render for DirectoryView {
                                         .icon(IconName::Plus)
                                         .label("New user group")
                                         .on_click(move |_, window, cx| {
-                                            open_new_usergroup_dialog(this_ug.clone(), window, cx);
+                                            dispatch_usergroup_action(
+                                                UsergroupAction::Create,
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                 )
                             })
@@ -659,102 +660,6 @@ impl Render for DirectoryView {
                     }),
             )
     }
-}
-
-fn open_new_usergroup_dialog(
-    view: gpui_kit::gpui::WeakEntity<DirectoryView>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    use gpui_kit::component::WindowExt as _;
-    use gpui_kit::gpui::Focusable as _;
-    let name_in = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder("Group name (e.g. Checkout Engineers)")
-            .auto_grow(1, 1)
-    });
-    let handle_in = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder("Handle without @ (e.g. checkout-eng)")
-            .auto_grow(1, 1)
-    });
-    let desc_in = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder("Purpose / description (optional)")
-            .auto_grow(1, 2)
-    });
-    name_in.read(cx).focus_handle(cx).focus(window, cx);
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let (muted, bg) = (theme.muted_foreground, theme.background);
-        let (n_c, h_c, d_c, v_c) = (
-            name_in.clone(),
-            handle_in.clone(),
-            desc_in.clone(),
-            view.clone(),
-        );
-        let field = |label: &'static str, st: &Entity<TextareaState>, multi_line: bool| {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(crate::preferences::text_input_box(st, multi_line, cx).bg(bg))
-        };
-        dialog.title("Create user group").w(px(420.)).child(
-            v_flex()
-                .gap_3()
-                .p_4()
-                .child(field("Name", &name_in, false))
-                .child(field("Handle (@handle)", &handle_in, false))
-                .child(field("Description", &desc_in, true))
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("ug-create-cancel").outline().label("Cancel"),
-                                cx,
-                            )
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("ug-create-submit")
-                                    .primary()
-                                    .label("Create group"),
-                                cx,
-                            )
-                            .on_click(move |_, window, cx| {
-                                let name = n_c.read(cx).value().trim().to_owned();
-                                let handle = h_c
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .trim_start_matches('@')
-                                    .to_owned();
-                                let description = d_c.read(cx).value().trim().to_owned();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                window.close_dialog(cx);
-                                let _ = v_c.update(cx, |_, cx| {
-                                    cx.emit(DirectoryEvent::CreateUsergroup {
-                                        name,
-                                        handle,
-                                        description,
-                                    });
-                                });
-                            }),
-                        ),
-                ),
-        )
-    });
 }
 
 #[cfg(test)]

@@ -469,6 +469,7 @@ pub(super) fn usergroup_row(
 
     let group_for_members = group.clone();
     let group_for_edit = group.clone();
+    let group_for_channel = group.clone();
     let group_for_toggle = group.clone();
 
     let status_pill = div()
@@ -520,6 +521,23 @@ pub(super) fn usergroup_row(
                     );
                 }),
         )
+        .when(!disabled, |row| {
+            row.child(
+                Button::new(SharedString::from(format!("ug-add-ch-{}", group.id)))
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::Hash)
+                    .label("Add to channel")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        dispatch_usergroup_action(
+                            UsergroupAction::AddToChannel(group_for_channel.clone()),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+        })
         .child(if disabled {
             Button::new(SharedString::from(format!("ug-enable-{}", group.id)))
                 .outline()

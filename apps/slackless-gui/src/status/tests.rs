@@ -280,3 +280,67 @@ fn status_source_inference_and_automatic_huddle_hydration() {
     assert_eq!(activated.source, StatusSource::Scheduled);
     assert!(activated.source.is_automatic());
 }
+
+#[test]
+fn idle_presence_tracker_throttles_pauses_when_idle_and_respects_manual_away() {
+    use std::time::{Duration, Instant};
+
+    use slackless_core::rtm::TickleReason;
+
+    let mut tracker = super::IdlePresenceTracker::default();
+    let t0 = Instant::now();
+
+    // First focus activity emits immediately; repeat within 19s is throttled.
+    assert_eq!(
+        tracker.on_activity(t0, false, TickleReason::Focus),
+        Some(TickleReason::Focus)
+    );
+    assert_eq!(
+        tracker.on_activity(t0 + Duration::from_secs(10), false, TickleReason::Keydown),
+        None
+    );
+    assert_eq!(
+        tracker.on_activity(t0 + Duration::from_secs(19), false, TickleReason::Keydown),
+        Some(TickleReason::Keydown)
+    );
+
+    // Periodic poll waits for 4-minute keep-alive interval while active.
+    let t1 = t0 + Duration::from_secs(19);
+    assert_eq!(
+        tracker.on_poll(t1 + Duration::from_secs(60), false, Some(5.0)),
+        None
+    );
+    assert_eq!(
+        tracker.on_poll(t1 + Duration::from_secs(240), false, Some(15.0)),
+        Some(TickleReason::Polling)
+    );
+
+    // OS idle >= 10 minutes pauses keep-alive so Slack transitions to auto-away.
+    let t2 = t1 + Duration::from_secs(240);
+    assert_eq!(
+        tracker.on_poll(t2 + Duration::from_secs(600), false, Some(600.0)),
+        None
+    );
+    // Returning from idle resumes immediately on activity.
+    assert_eq!(
+        tracker.on_activity(t2 + Duration::from_secs(605), false, TickleReason::Focus),
+        Some(TickleReason::Focus)
+    );
+
+    // Manual away suppresses both activity and polling tickles.
+    let t3 = t2 + Duration::from_secs(605);
+    assert_eq!(
+        tracker.on_activity(t3 + Duration::from_secs(300), true, TickleReason::Focus),
+        None
+    );
+    assert_eq!(
+        tracker.on_poll(t3 + Duration::from_secs(300), true, Some(0.0)),
+        None
+    );
+
+    // Unknown OS idle (`None`) keeps polling silent so presence follows explicit activity only.
+    assert_eq!(
+        tracker.on_poll(t3 + Duration::from_secs(600), false, None),
+        None
+    );
+}

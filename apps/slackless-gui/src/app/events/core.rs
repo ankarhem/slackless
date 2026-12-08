@@ -173,9 +173,61 @@ impl App {
                 }
             }
             Event::ChannelManagers { channel, users } => {
+                self.ws
+                    .channel_managers
+                    .insert(channel.clone(), users.clone());
                 self.details.update(cx, |details, cx| {
                     details.set_managers(channel, users.clone(), cx)
                 });
+            }
+            Event::ChannelPrefs { channel, prefs } => {
+                let restricted = prefs.enable_at_channel == Some(false);
+                self.ws
+                    .channel_prefs
+                    .insert(channel.clone(), (**prefs).clone());
+                if restricted
+                    && !self.fixtures.sample
+                    && self.ws.channel_managers_requested.insert(channel.clone())
+                {
+                    self.bridge.send(ChannelCommand::FetchChannelManagers {
+                        channel: channel.clone(),
+                    });
+                }
+                cx.notify();
+            }
+            Event::ConnectInvitesLoaded(invites) => {
+                self.tools_page
+                    .update(cx, |tp, cx| tp.set_connect_invites(invites.clone(), cx));
+            }
+            Event::SharedInviteSent { .. } => {
+                notify(
+                    "Slack Connect invitation sent",
+                    "The external organization has been invited.",
+                    window,
+                    cx,
+                );
+                self.bridge.send(ChannelCommand::ListConnectInvites);
+            }
+            Event::SharedInviteAccepted { channel_id, .. } => {
+                notify(
+                    "Slack Connect invitation accepted",
+                    "You joined the shared channel.",
+                    window,
+                    cx,
+                );
+                self.bridge.send(ChannelCommand::ListConnectInvites);
+                if let Some(ch) = channel_id {
+                    self.select(ch.clone(), cx);
+                }
+            }
+            Event::SharedInviteRevoked { .. } => {
+                notify(
+                    "Slack Connect invitation revoked",
+                    "The outgoing invitation was cancelled.",
+                    window,
+                    cx,
+                );
+                self.bridge.send(ChannelCommand::ListConnectInvites);
             }
             Event::ConversationInfo {
                 channel,
@@ -387,9 +439,17 @@ impl App {
             Event::ModalSubmitResult { view_id, outcome } => {
                 self.handle_modal_submit_result(view_id, outcome.clone(), window, cx);
             }
+            Event::LegacyDialogOpened { dialog_id, dialog } => {
+                self.open_legacy_dialog(dialog_id.clone(), (**dialog).clone(), window, cx);
+            }
+            Event::LegacyDialogSubmitResult { dialog_id, outcome } => {
+                self.handle_legacy_dialog_submit_result(dialog_id, outcome.clone(), window, cx);
+            }
             Event::CloudDrafts(cloud_drafts) => self.on_cloud_drafts_event(cloud_drafts, cx),
             Event::BlockSuggestions { key, options } => {
-                if key.starts_with("modal-") {
+                if key.starts_with(super::dialogs::legacy_dialog::LEGACY_DIALOG_SUGGEST_PREFIX) {
+                    self.handle_legacy_dialog_suggestions(key, options.clone(), cx);
+                } else if key.starts_with("modal-") {
                     self.modal_stack.update(cx, |stack, cx| {
                         stack.set_suggestions(key, options.clone(), cx);
                     });
@@ -1236,6 +1296,18 @@ pub(crate) fn user_facing_error_title(error: &str) -> Option<&'static str> {
         ),
         ("admin.conversations.delete:", "Could not delete channel"),
         ("conversations.invite:", "Could not invite member"),
+        (
+            "conversations.inviteShared:",
+            "Could not send Slack Connect invitation",
+        ),
+        (
+            "conversations.acceptSharedInvite:",
+            "Could not accept Slack Connect invitation",
+        ),
+        (
+            "conversations.revokeSharedInvite:",
+            "Could not revoke Slack Connect invitation",
+        ),
         ("conversations.setTopic:", "Could not update topic"),
         ("conversations.setPurpose:", "Could not update description"),
         ("conversations.addTab:", "Could not add tab"),
@@ -1269,6 +1341,7 @@ pub(crate) fn user_facing_error_title(error: &str) -> Option<&'static str> {
         ("dnd.endSnooze:", "Could not resume notifications"),
         ("workflows.triggers.trip:", "Could not run workflow"),
         ("views.submit:", "Could not submit form"),
+        ("dialog.submit:", "Could not submit form"),
         ("blocks.actions:", "Action failed"),
         ("chat.attachmentAction:", "Action failed"),
         ("rooms.join:", "Could not join huddle"),
@@ -1363,11 +1436,16 @@ mod tests {
             "bots.info",
             "calls.info",
             "canvas.comments.list",
+            "chat.attachmentSuggestion",
             "chat.scheduledMessages.list",
             "conversations.history",
             "conversations.info(app_home)",
+            "conversations.listConnectInvites",
+            "conversations.listPrefs",
             "conversations.mark",
             "conversations.replies",
+            "dialog.notifyCancel",
+            "dialog.selectSuggestion",
             "drafts.list",
             "drafts.sync",
             "edgeapi.search",

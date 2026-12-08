@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::client::Params;
-use crate::de::{lenient_vec, or_default};
+use crate::de::{lenient_vec, null_default, or_default};
 use crate::types::{
     ChannelId, ChannelSection, Conversation, ConversationKind, File, Latest, Message, SectionKind,
     Ts, UserId,
@@ -283,4 +283,109 @@ pub struct TeamConnectionsResponse {
     pub pending_connections: Vec<crate::types::Team>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub previous_connections: Vec<crate::types::Team>,
+}
+
+/// Response of `conversations.listPrefs`: channel posting/threading/broadcast permissions.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChannelPrefsResponse {
+    #[serde(default)]
+    pub(crate) prefs: crate::types::ChannelPrefs,
+}
+
+/// Response of `conversations.inviteShared` (`docs/research/api-channels.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SharedInviteSent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub invite_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub is_legacy_shared_channel: bool,
+}
+
+/// Response of `conversations.acceptSharedInvite` (`docs/research/api-channels.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SharedInviteAccepted {
+    #[serde(default, deserialize_with = "null_default")]
+    pub implicit_approval: bool,
+    #[serde(default)]
+    pub channel_id: Option<ChannelId>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub invite_id: String,
+}
+
+/// One Slack Connect channel invitation returned by `conversations.listConnectInvites`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectInvite {
+    pub id: String,
+    /// `"incoming"` or `"outgoing"`.
+    pub direction: String,
+    /// e.g. `"accepted"`, `"pending"`, `"revoked"`, `"expired"`.
+    pub status: String,
+    pub channel_id: Option<ChannelId>,
+    pub channel_name: Option<String>,
+    pub is_private: bool,
+    pub recipient_email: Option<String>,
+    pub inviting_team_name: Option<String>,
+    pub date_created: i64,
+}
+
+pub(in crate::methods) fn parse_connect_invites(raw: &serde_json::Value) -> Vec<ConnectInvite> {
+    let arr = raw["invites"]
+        .as_array()
+        .or_else(|| raw["connect_invites"].as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let invite = item.get("invite").unwrap_or(item);
+            let id = invite["id"]
+                .as_str()
+                .or_else(|| item["id"].as_str())?
+                .to_owned();
+            if id.is_empty() {
+                return None;
+            }
+            let direction = item["direction"]
+                .as_str()
+                .or_else(|| invite["direction"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let status = item["status"]
+                .as_str()
+                .or_else(|| invite["status"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let channel = item.get("channel").unwrap_or(&serde_json::Value::Null);
+            let channel_id = channel["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ChannelId::from);
+            let channel_name = channel["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_private = channel["is_private"].as_bool().unwrap_or(false);
+            let recipient_email = invite["recipient_email"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let inviting_team_name = invite["inviting_team"]["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let date_created = invite["date_created"].as_i64().unwrap_or(0);
+            Some(ConnectInvite {
+                id,
+                direction,
+                status,
+                channel_id,
+                channel_name,
+                is_private,
+                recipient_email,
+                inviting_team_name,
+                date_created,
+            })
+        })
+        .collect()
 }

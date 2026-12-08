@@ -67,6 +67,8 @@ pub enum ChannelDetailsEvent {
     Export { channel: ChannelId, markdown: bool },
     /// Start background history + thread backfill for this channel.
     Backfill(ChannelId),
+    /// Open the "Share channel externally" Slack Connect invitation dialog (`conversations.inviteShared`).
+    ShareExternally(ChannelId),
 }
 
 /// Which of the dialog's tabs shows: the About cards or the member list.

@@ -724,6 +724,97 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    pub(super) fn attachment_suggestions(
+        &self,
+        key: String,
+        service_id: BotId,
+        payload: api::AttachmentSuggestionPayload,
+    ) {
+        let ctx = self.ctx();
+        self.spawn("chat.attachmentSuggestion", async move {
+            match ctx
+                .backend
+                .attachment_suggestions(service_id, payload)
+                .await
+            {
+                Ok(options) => {
+                    ctx.events.emit(Event::BlockSuggestions { key, options });
+                    Ok(())
+                }
+                Err(err) => {
+                    ctx.events.emit(Event::BlockSuggestions {
+                        key,
+                        options: Vec::new(),
+                    });
+                    Err(err.into())
+                }
+            }
+        });
+    }
+
+    pub(super) fn submit_legacy_dialog(&self, dialog_id: String, submission: serde_json::Value) {
+        let ctx = self.ctx();
+        self.spawn("dialog.submit", async move {
+            match ctx
+                .backend
+                .dialog_submit(dialog_id.clone(), submission)
+                .await
+            {
+                Ok(outcome) => {
+                    ctx.events.emit(Event::LegacyDialogSubmitResult {
+                        dialog_id,
+                        outcome: Ok(outcome),
+                    });
+                    Ok(())
+                }
+                Err(err) => {
+                    ctx.events.emit(Event::LegacyDialogSubmitResult {
+                        dialog_id,
+                        outcome: Err(err.to_string()),
+                    });
+                    Err(err.into())
+                }
+            }
+        });
+    }
+
+    pub(super) fn cancel_legacy_dialog(&self, dialog_id: String) {
+        let ctx = self.ctx();
+        self.spawn("dialog.notifyCancel", async move {
+            ctx.backend.dialog_notify_cancel(dialog_id).await?;
+            Ok(())
+        });
+    }
+
+    pub(super) fn legacy_dialog_suggestions(
+        &self,
+        key: String,
+        dialog_id: String,
+        name: String,
+        value: String,
+    ) {
+        let ctx = self.ctx();
+        self.spawn("dialog.selectSuggestion", async move {
+            match ctx
+                .backend
+                .dialog_select_suggestion(dialog_id, name, value)
+                .await
+            {
+                Ok(options) => {
+                    ctx.events.emit(Event::BlockSuggestions { key, options });
+                    Ok(())
+                }
+                Err(err) => {
+                    ctx.events.emit(Event::BlockSuggestions {
+                        key,
+                        options: Vec::new(),
+                    });
+                    Err(err.into())
+                }
+            }
+        });
+    }
+
     pub(super) fn transcribe_media_file(
         &self,
         file_id: crate::types::FileId,

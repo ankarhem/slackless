@@ -33,13 +33,22 @@ pub enum ToolsPageEvent {
     OpenAppDm(UserId),
     OpenChannel(ChannelId),
     InsertCommand(String),
+    RefreshConnectInvites,
+    AcceptConnectInvite {
+        invite_id: String,
+        suggested_name: String,
+        is_private: bool,
+    },
+    RevokeConnectInvite(String),
     Close,
 }
 
 pub struct ToolsPage {
     fixtures: Arc<Fixtures>,
+    team_id: slackless_core::types::TeamId,
     tab: ToolsTab,
     filter: Entity<TextareaState>,
+    connect_invites: Option<Result<Vec<slackless_core::api::ConnectInvite>, String>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,17 +67,44 @@ impl ToolsPage {
                     cx.notify()
                 }),
             ];
+            let team_id = fixtures
+                .own_team()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
             ToolsPage {
                 fixtures,
+                team_id,
                 tab: ToolsTab::Apps,
                 filter,
+                connect_invites: None,
                 _subscriptions: subscriptions,
             }
         })
     }
 
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        let next_team = fixtures
+            .own_team()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let workspace_changed = next_team != self.team_id;
         self.fixtures = fixtures;
+        if workspace_changed {
+            self.team_id = next_team;
+            self.connect_invites = None;
+            if self.tab == ToolsTab::Connect {
+                cx.emit(ToolsPageEvent::RefreshConnectInvites);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_connect_invites(
+        &mut self,
+        invites: Result<Vec<slackless_core::api::ConnectInvite>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_invites = Some(invites);
         cx.notify();
     }
 
@@ -300,6 +336,9 @@ impl Render for ToolsPage {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = t;
+                    if t == ToolsTab::Connect && this.connect_invites.is_none() {
+                        cx.emit(ToolsPageEvent::RefreshConnectInvites);
+                    }
                     cx.notify();
                 }))
         });
@@ -536,6 +575,154 @@ impl Render for ToolsPage {
                 let orgs = self.external_orgs(&needle);
                 let channels = self.connect_channels(&needle);
                 let mut col = v_flex().gap_3().p_4();
+                // Pending Slack Connect channel invitations (`conversations.listConnectInvites`).
+                col = col.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child("Slack Connect invitations"),
+                        )
+                        .child(
+                            Button::new("tools-connect-refresh-invites")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(IconName::RotateCcw)
+                                .label("Refresh")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(ToolsPageEvent::RefreshConnectInvites);
+                                })),
+                        ),
+                );
+                match &self.connect_invites {
+                    None => {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Click Refresh to load Slack Connect invitations."),
+                        );
+                    }
+                    Some(Err(err)) => {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("Could not load invitations: {err}")),
+                        );
+                    }
+                    Some(Ok(invites)) if invites.is_empty() => {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No pending Slack Connect channel invitations."),
+                        );
+                    }
+                    Some(Ok(invites)) => {
+                        for (ix, inv) in invites.iter().enumerate() {
+                            let inv_id = inv.id.clone();
+                            let ch_label = inv
+                                .channel_name
+                                .as_deref()
+                                .map(|n| format!("#{n}"))
+                                .unwrap_or_else(|| "Shared channel".to_owned());
+                            let status_label = if inv.status.is_empty() {
+                                "unknown"
+                            } else {
+                                inv.status.as_str()
+                            };
+                            let meta = if inv.direction == "incoming" {
+                                inv.inviting_team_name
+                                    .as_deref()
+                                    .map(|t| format!("Incoming from {t} · {status_label}"))
+                                    .unwrap_or_else(|| format!("Incoming · {status_label}"))
+                            } else if inv.direction == "outgoing" {
+                                inv.recipient_email
+                                    .as_deref()
+                                    .map(|e| format!("Sent to {e} · {status_label}"))
+                                    .unwrap_or_else(|| format!("Outgoing · {status_label}"))
+                            } else {
+                                format!("Invitation · {status_label}")
+                            };
+                            let is_incoming = inv.direction == "incoming";
+                            let is_outgoing = inv.direction == "outgoing";
+                            let is_pending = inv.status == "pending";
+                            let suggested = inv.channel_name.clone().unwrap_or_default();
+                            let is_private = inv.is_private;
+                            let inv_id_accept = inv_id.clone();
+                            let inv_id_revoke = inv_id.clone();
+                            col = col.child(
+                                h_flex()
+                                    .id(("tools-connect-invite", ix))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(ch_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(meta),
+                                            ),
+                                    )
+                                    .when(is_pending && is_incoming, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "tools-inv-accept-{ix}"
+                                            )))
+                                            .primary()
+                                            .with_size(Size::XSmall)
+                                            .label("Accept")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(ToolsPageEvent::AcceptConnectInvite {
+                                                    invite_id: inv_id_accept.clone(),
+                                                    suggested_name: suggested.clone(),
+                                                    is_private,
+                                                });
+                                            })),
+                                        )
+                                    })
+                                    .when(is_pending && is_outgoing, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "tools-inv-revoke-{ix}"
+                                            )))
+                                            .outline()
+                                            .with_size(Size::XSmall)
+                                            .label("Revoke")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(ToolsPageEvent::RevokeConnectInvite(
+                                                    inv_id_revoke.clone(),
+                                                ));
+                                            })),
+                                        )
+                                    }),
+                            );
+                        }
+                    }
+                }
                 if !orgs.is_empty() {
                     col = col
                         .child(

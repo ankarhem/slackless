@@ -2706,6 +2706,7 @@ fn modal_stack_lifecycle_inline_errors_suggestions_workflows_and_calling_apps(
                     block_id: "b_issue".to_owned(),
                     value: "ENG".to_owned(),
                     attachment: None,
+                    legacy_attachment: None,
                 },
                 cx,
             );
@@ -3058,11 +3059,15 @@ fn duplicate_slash_candidates_broadcast_guards_locked_profile_and_settings_defau
         is_channel: true,
         ..Default::default()
     };
-    assert!(evaluate_broadcast_guard(&BroadcastRange::Channel, &small_ch, 4, None).is_none());
+    assert!(
+        evaluate_broadcast_guard(&BroadcastRange::Channel, &small_ch, 4, None, false, None)
+            .is_none()
+    );
     assert_eq!(broadcast_autocomplete_hint(&small_ch, 4), None);
 
-    let big_guard = evaluate_broadcast_guard(&BroadcastRange::Channel, &small_ch, 42, None)
-        .expect("large channel triggers confirmation");
+    let big_guard =
+        evaluate_broadcast_guard(&BroadcastRange::Channel, &small_ch, 42, None, false, None)
+            .expect("large channel triggers confirmation");
     assert!(big_guard.body.contains("42 people"));
     assert_eq!(big_guard.member_count, 42);
     assert!(!big_guard.is_restricted);
@@ -3076,9 +3081,15 @@ fn duplicate_slash_candidates_broadcast_guards_locked_profile_and_settings_defau
         is_admin: false,
         ..Default::default()
     };
-    let ent_guard =
-        evaluate_broadcast_guard(&BroadcastRange::Here, &small_ch, 10_500, Some(&member))
-            .expect("enterprise channel triggers warning");
+    let ent_guard = evaluate_broadcast_guard(
+        &BroadcastRange::Here,
+        &small_ch,
+        10_500,
+        Some(&member),
+        false,
+        None,
+    )
+    .expect("enterprise channel triggers warning");
     assert!(ent_guard.is_restricted);
     assert!(ent_guard.restriction_note.is_some());
     assert!(mention_permission_summary(&small_ch, 10_500).contains("10500"));
@@ -3089,9 +3100,15 @@ fn duplicate_slash_candidates_broadcast_guards_locked_profile_and_settings_defau
         .extra
         .insert("at_channel_restricted".to_owned(), serde_json::json!(true));
     small_ch.properties = Some(props);
-    let restricted_guard =
-        evaluate_broadcast_guard(&BroadcastRange::Channel, &small_ch, 3, Some(&member))
-            .expect("restricted channel always warns");
+    let restricted_guard = evaluate_broadcast_guard(
+        &BroadcastRange::Channel,
+        &small_ch,
+        3,
+        Some(&member),
+        false,
+        None,
+    )
+    .expect("restricted channel always warns");
     assert!(restricted_guard.is_restricted);
     assert_eq!(
         broadcast_autocomplete_hint(&small_ch, 3).as_deref(),

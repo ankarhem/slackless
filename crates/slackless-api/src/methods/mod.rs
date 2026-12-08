@@ -583,12 +583,26 @@ impl SlackApi {
         channel: &ChannelId,
         users: &[UserId],
     ) -> Result<Conversation> {
+        self.conversations_invite_force(channel, users, false).await
+    }
+
+    /// `conversations.invite` with optional `force=true` (continue inviting valid users even when
+    /// some invitees are already in the channel or ineligible).
+    pub async fn conversations_invite_force(
+        &self,
+        channel: &ChannelId,
+        users: &[UserId],
+        force: bool,
+    ) -> Result<Conversation> {
         let joined = users
             .iter()
             .map(UserId::as_str)
             .collect::<Vec<_>>()
             .join(",");
-        let params = vec![("channel", channel.to_string()), ("users", joined)];
+        let mut params = vec![("channel", channel.to_string()), ("users", joined)];
+        if force {
+            params.push(("force", "true".to_owned()));
+        }
         Ok(self
             .call::<ChannelWire>(method::CONVERSATIONS_INVITE, params)
             .await?
@@ -618,6 +632,104 @@ impl SlackApi {
             .call(method::CONVERSATIONS_TEAM_CONNECTIONS, params)
             .await?
             .data)
+    }
+
+    /// `conversations.listPrefs`: channel posting, threading, huddle, and `@channel` permissions
+    /// (`docs/research/api-channels.md`).
+    pub async fn conversations_list_prefs(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<slackless_types::ChannelPrefs> {
+        let params = vec![("channel", channel.to_string())];
+        let resp: wire::ChannelPrefsResponse = self
+            .call(method::CONVERSATIONS_LIST_PREFS, params)
+            .await?
+            .data;
+        Ok(resp.prefs)
+    }
+
+    /// `conversations.inviteShared`: send a Slack Connect channel invitation to an external email
+    /// (`docs/research/api-channels.md`).
+    pub async fn conversations_invite_shared(
+        &self,
+        channel: &ChannelId,
+        email: &str,
+        external_limited: bool,
+    ) -> Result<SharedInviteSent> {
+        let params = vec![
+            ("channel", channel.to_string()),
+            ("emails", email.trim().to_owned()),
+            (
+                "external_limited",
+                if external_limited { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        Ok(self
+            .call(method::CONVERSATIONS_INVITE_SHARED, params)
+            .await?
+            .data)
+    }
+
+    /// `conversations.acceptSharedInvite`: accept an incoming Slack Connect channel invitation
+    /// (`docs/research/api-channels.md`).
+    pub async fn conversations_accept_shared_invite(
+        &self,
+        invite_id: &str,
+        channel_name: &str,
+        is_private: bool,
+    ) -> Result<SharedInviteAccepted> {
+        let params = vec![
+            ("invite_id", invite_id.to_owned()),
+            ("channel_name", channel_name.trim().to_owned()),
+            (
+                "is_private",
+                if is_private { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        Ok(self
+            .call(method::CONVERSATIONS_ACCEPT_SHARED_INVITE, params)
+            .await?
+            .data)
+    }
+
+    /// `conversations.listConnectInvites`: list sent and received Slack Connect channel invites
+    /// across cursor pages (`docs/research/api-channels.md`).
+    pub async fn conversations_list_connect_invites(
+        &self,
+        count: u32,
+    ) -> Result<Vec<ConnectInvite>> {
+        const MAX_PAGES: usize = 10;
+        let per_page = count.clamp(1, 100).to_string();
+        let mut cursor: Option<String> = None;
+        let mut all = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let mut params = vec![("count", per_page.clone())];
+            if let Some(c) = &cursor {
+                params.push(("cursor", c.clone()));
+            }
+            let resp = self
+                .call::<serde_json::Value>(method::CONVERSATIONS_LIST_CONNECT_INVITES, params)
+                .await?;
+            let next = resp
+                .next_cursor()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            all.extend(wire::parse_connect_invites(&resp.data));
+            match next {
+                Some(c) if cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    /// `conversations.revokeSharedInvite`: revoke a pending outgoing Slack Connect channel invite
+    /// (`docs/research/api-channels.md`).
+    pub async fn conversations_revoke_shared_invite(&self, invite_id: &str) -> Result<()> {
+        let params = vec![("invite_id", invite_id.to_owned())];
+        self.call_ok(method::CONVERSATIONS_REVOKE_SHARED_INVITE, params)
+            .await
     }
 
     /// `subscriptions.thread.getView`: the followed threads of the Threads view, newest

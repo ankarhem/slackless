@@ -597,7 +597,10 @@ pub(crate) fn reply_bar(
                             .text_color(muted),
                     ),
             )
-            .on_click(move |_, window, cx| on_open(window, cx)),
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_open(window, cx);
+            }),
     )
 }
 

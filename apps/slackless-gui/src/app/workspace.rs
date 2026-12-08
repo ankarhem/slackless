@@ -272,6 +272,23 @@ pub(super) fn subscribe_workspace(
                         page: *page,
                     });
                 }
+                SearchEvent::MessageAction {
+                    channel,
+                    message,
+                    action,
+                } => {
+                    this.handle_message_action(
+                        MessageTarget {
+                            surface: MessageSurface::Search,
+                            channel: channel.clone(),
+                            thread_ts: None,
+                        },
+                        (**message).clone(),
+                        action.clone(),
+                        window,
+                        cx,
+                    );
+                }
             },
         ),
         cx.subscribe_in(
@@ -360,6 +377,20 @@ pub(super) fn subscribe_workspace(
                             crate::app::dialogs::sample_external_suggestions(&request.value);
                         this.messages.update(cx, |list, cx| {
                             list.set_block_suggestions(request.key.clone(), options, cx);
+                        });
+                    } else if let Some(legacy) = &request.legacy_attachment {
+                        this.bridge.send(CollabCommand::AttachmentSuggestions {
+                            key: request.key.clone(),
+                            service_id: bot.clone(),
+                            payload: slackless_core::api::AttachmentSuggestionPayload {
+                                channel: channel.clone(),
+                                message_ts: message_ts.clone(),
+                                attachment_id: legacy.attachment_id.clone(),
+                                callback_id: legacy.callback_id.clone(),
+                                is_ephemeral: *is_ephemeral,
+                                name: request.action_id.clone(),
+                                value: request.value.clone(),
+                            },
                         });
                     } else {
                         let team = team.clone().unwrap_or_else(|| this.workspace_team_id());

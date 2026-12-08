@@ -978,7 +978,28 @@ impl App {
                 } else {
                     self.ws.pins.get(&self.channel)
                 };
-                let panel = pins::pins_panel(&self.fixtures, pinned, title, close, cx);
+                let this_action = cx.weak_entity();
+                let pin_channel = self.channel.clone();
+                let on_action: pins::PinActionHandler =
+                    Rc::new(move |message, action, window, cx| {
+                        this_action
+                            .update(cx, |app, cx| {
+                                app.handle_message_action(
+                                    MessageTarget {
+                                        surface: MessageSurface::Pins,
+                                        channel: pin_channel.clone(),
+                                        thread_ts: None,
+                                    },
+                                    message,
+                                    action,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    });
+                let panel =
+                    pins::pins_panel(&self.fixtures, pinned, title, close, Some(on_action), cx);
                 Some(wrap(panel.into_any_element()))
             }
         }

@@ -88,6 +88,7 @@ pub fn reaction_chips(
             .when_some(handler.cloned(), |chip, handler| {
                 let name = reaction.name.clone();
                 chip.cursor_pointer().on_click(move |_, window, cx| {
+                    cx.stop_propagation();
                     handler(MessageAction::ToggleReaction(name.clone()), window, cx);
                 })
             });
@@ -112,6 +113,7 @@ pub fn reaction_chips(
                 )
                 .tooltip(|window, cx| Tooltip::new("Add reaction").build(window, cx))
                 .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
                     handler(MessageAction::PickReaction(event.position()), window, cx);
                 }),
         );

@@ -790,6 +790,20 @@ return "FREE"
     }
 }
 
+/// Seconds elapsed since the last combined-session HID input event (`F-SHELL-026`).
+pub(crate) fn system_idle_seconds() -> Option<f64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+    const ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+    let secs = unsafe {
+        CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION_STATE, ANY_INPUT_EVENT_TYPE)
+    };
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

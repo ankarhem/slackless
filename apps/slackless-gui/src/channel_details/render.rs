@@ -539,6 +539,35 @@ impl ChannelDetails {
         } else {
             manager_names.join(", ")
         };
+        let tab_policy = conversation
+            .properties
+            .as_ref()
+            .and_then(|p| p.extra.get("who_can_manage_tabs"))
+            .and_then(|v| {
+                v.as_str().map(str::to_owned).or_else(|| {
+                    v.get("type").and_then(|t| t.as_array()).map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                })
+            })
+            .filter(|s| !s.is_empty())
+            .and_then(|who| {
+                let lower = who.to_ascii_lowercase();
+                if lower.contains("admin")
+                    || lower.contains("manager")
+                    || lower.contains("owner")
+                    || lower.contains("creator")
+                {
+                    Some("Tabs: only Channel Managers & Admins can add or remove tabs.".to_owned())
+                } else if matches!(lower.as_str(), "everyone" | "all" | "ra" | "members") {
+                    Some("Tabs: everyone in this channel can add or remove tabs.".to_owned())
+                } else {
+                    None
+                }
+            });
         v_flex()
             .flex_none()
             .gap_1p5()
@@ -564,6 +593,9 @@ impl ChannelDetails {
                     .text_color(muted_foreground)
                     .child(mention_policy),
             )
+            .when_some(tab_policy, |col, line| {
+                col.child(div().text_xs().text_color(muted_foreground).child(line))
+            })
             .child(
                 div()
                     .text_xs()
@@ -762,6 +794,45 @@ impl ChannelDetails {
                         this.follow_all_threads = !this.follow_all_threads;
                         cx.emit(ChannelDetailsEvent::ToggleFollowThreads(follow_ch.clone()));
                         cx.notify();
+                    })),
+            );
+        }
+
+        // Slack Connect external channel sharing (`conversations.inviteShared`).
+        let is_guest = self
+            .fixtures
+            .user(&self.fixtures.self_user)
+            .is_some_and(|u| u.is_restricted || u.is_ultra_restricted);
+        if !conversation.is_im
+            && !conversation.is_mpim
+            && !conversation.is_archived
+            && !conversation.is_general
+            && conversation.is_member
+            && !is_guest
+        {
+            let share_ch = self.channel.clone();
+            actions = actions.child(
+                h_flex()
+                    .id("details-share-external")
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .text_sm()
+                    .hover(move |row| row.bg(accent_color))
+                    .child(
+                        Icon::new(IconName::Building2)
+                            .size(px(15.))
+                            .text_color(link_color),
+                    )
+                    .child("Share channel externally (Slack Connect)")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChannelDetailsEvent::ShareExternally(share_ch.clone()));
                     })),
             );
         }

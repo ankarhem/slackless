@@ -222,7 +222,9 @@ fn parse_slack(url: &Url, raw: &str) -> Result<DeepLink> {
         }
         "open" => SlackLinkKind::Open {
             team_id: id_param("team"),
-            target_id: id_param("id"),
+            target_id: id_param("id")
+                .or_else(|| id_param("channel"))
+                .or_else(|| id_param("user")),
         },
         "file" => {
             let file_id = id_param("id")
@@ -286,7 +288,7 @@ fn parse_slack(url: &Url, raw: &str) -> Result<DeepLink> {
         SlackLinkKind::Channel { .. } => &["id", "team", "message", "thread_ts"],
         SlackLinkKind::User { .. } | SlackLinkKind::File { .. } => &["id", "team"],
         SlackLinkKind::Team { .. } => &["id", "team"],
-        SlackLinkKind::Open { .. } => &["team", "id"],
+        SlackLinkKind::Open { .. } => &["team", "id", "channel", "user"],
     };
     let extra = collect_extra(pairs, consumed);
 
@@ -373,19 +375,91 @@ fn parse_web_client(url: &Url, raw: &str) -> Result<DeepLink> {
         }));
     }
 
-    // Workspace permalink: `https://<domain>.slack.com/archives/<C...>[/p<ts_digits>[?thread_ts=...&cid=...]]`
+    // Browser-to-app redirect (`F-SHELL-186`):
+    // `https://slack.com/app_redirect?channel=C...&team=T...` (or `https://<ws>.slack.com/app_redirect?...`)
+    if !host.starts_with('.')
+        && is_trusted_slack_host(&host)
+        && path.first().map(String::as_str) == Some("app_redirect")
+    {
+        let workspace_domain = host
+            .strip_suffix(".slack.com")
+            .filter(|sub| !sub.is_empty() && *sub != "app")
+            .map(str::to_owned);
+        let team_id = query_param_ci(url, "team").and_then(|v| sanitize_id(&v));
+        if let Some(app_id) = query_param_ci(url, "app").and_then(|v| sanitize_id(&v)) {
+            let tab = query_param_ci(url, "tab")
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty());
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            return Ok(DeepLink::AppHome {
+                team_id,
+                app_id,
+                tab,
+                extra: collect_extra(pairs, &["app", "team", "tab"]),
+                raw: raw.to_string(),
+            });
+        }
+        if let Some(user_id) = query_param_ci(url, "user").and_then(|v| sanitize_id(&v)) {
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let mut extra = collect_extra(pairs, &["user", "team"]);
+            if let Some(domain) = workspace_domain {
+                extra.entry("workspace_domain".to_owned()).or_insert(domain);
+            }
+            return Ok(DeepLink::Slack(SlackLink {
+                kind: SlackLinkKind::User { user_id, team_id },
+                extra,
+                raw: raw.to_string(),
+            }));
+        }
+        let channel_id = query_param_ci(url, "channel").and_then(|v| sanitize_id(&v));
+        if channel_id.is_none() && team_id.is_none() && workspace_domain.is_none() {
+            return Err(PlatformError::BadLink(format!(
+                "{raw}: app_redirect missing channel, user, app, or team"
+            )));
+        }
+        let thread_ts = query_param_ci(url, "thread_ts").and_then(|v| normalize_slack_ts(&v));
+        let message_ts = query_param_ci(url, "message").and_then(|v| normalize_slack_ts(&v));
+        return Ok(DeepLink::WebClient(WebClientLink {
+            team_id,
+            workspace_domain,
+            channel_id,
+            message_ts,
+            thread_ts,
+            raw: raw.to_string(),
+        }));
+    }
+
+    // Workspace permalink or classic messages URL:
+    // `https://<domain>.slack.com/archives/<C...>[/p<ts_digits>[?thread_ts=...&cid=...]]`
+    // `https://<domain>.slack.com/messages/<C|G|D...>[/p<ts_digits>]`
     if !host.starts_with('.')
         && is_trusted_slack_host(&host)
         && host != "slack.com"
-        && path.first().map(String::as_str) == Some("archives")
+        && matches!(
+            path.first().map(String::as_str),
+            Some("archives" | "messages")
+        )
     {
+        let is_classic_messages = path.first().map(String::as_str) == Some("messages");
         let workspace_domain = host
             .strip_suffix(".slack.com")
             .filter(|sub| !sub.is_empty())
             .map(str::to_owned);
         let team_id = query_param_ci(url, "team").and_then(|v| sanitize_id(&v));
         let cid_query = query_param_ci(url, "cid").and_then(|v| sanitize_id(&v));
-        let channel_id = cid_query.or_else(|| path.get(1).and_then(|s| sanitize_id(s)));
+        let path_ch = path.get(1).and_then(|s| sanitize_id(s)).filter(|id| {
+            !is_classic_messages
+                || (id.len() >= 2
+                    && id.starts_with(['C', 'G', 'D'])
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        });
+        let channel_id = cid_query.or(path_ch);
         if channel_id.is_none() {
             return Err(PlatformError::BadLink(format!(
                 "{raw}: archive link missing channel id"
@@ -402,6 +476,32 @@ fn parse_web_client(url: &Url, raw: &str) -> Result<DeepLink> {
             channel_id,
             message_ts,
             thread_ts,
+            raw: raw.to_string(),
+        }));
+    }
+
+    // Workspace user profile web URL: `https://<domain>.slack.com/team/<U...>`
+    if !host.starts_with('.')
+        && is_trusted_slack_host(&host)
+        && host != "slack.com"
+        && path.first().map(String::as_str) == Some("team")
+        && let Some(user_id) = path
+            .get(1)
+            .and_then(|s| sanitize_id(s))
+            .filter(|id| id.starts_with('U') || id.starts_with('W'))
+    {
+        let workspace_domain = host
+            .strip_suffix(".slack.com")
+            .filter(|sub| !sub.is_empty())
+            .map(str::to_owned);
+        let team_id = query_param_ci(url, "team").and_then(|v| sanitize_id(&v));
+        let mut extra = BTreeMap::new();
+        if let Some(domain) = workspace_domain {
+            extra.insert("workspace_domain".to_owned(), domain);
+        }
+        return Ok(DeepLink::Slack(SlackLink {
+            kind: SlackLinkKind::User { user_id, team_id },
+            extra,
             raw: raw.to_string(),
         }));
     }
@@ -957,5 +1057,83 @@ mod tests {
         // Leading-dot Slack hosts must be rejected, not parsed as workspace permalinks.
         assert!(parse_deep_link("https://.slack.com/archives/C0456DEF").is_err());
         assert!(parse_deep_link("https://.acme.slack.com/archives/C0456DEF").is_err());
+
+        // Browser-to-app handoff URLs (`F-SHELL-186`): app_redirect, /messages/, /team/, slack://open?channel=
+        let redir_ch = parse_deep_link(
+            "https://slack.com/app_redirect?team=T01&channel=C02&message=1700000001.234567",
+        )
+        .expect("app_redirect channel");
+        assert!(matches!(
+            redir_ch,
+            DeepLink::WebClient(WebClientLink {
+                team_id: Some(ref t),
+                channel_id: Some(ref c),
+                message_ts: Some(ref ts),
+                ..
+            }) if t == "T01" && c == "C02" && ts == "1700000001.234567"
+        ));
+
+        let redir_app = parse_deep_link("https://acme.slack.com/app_redirect?app=A01&tab=home")
+            .expect("app_redirect app");
+        assert!(matches!(
+            redir_app,
+            DeepLink::AppHome {
+                ref app_id,
+                tab: Some(ref tab),
+                ..
+            } if app_id == "A01" && tab == "home"
+        ));
+
+        let redir_user = parse_deep_link("https://acme.slack.com/app_redirect?user=U09")
+            .expect("app_redirect user");
+        assert!(matches!(
+            redir_user,
+            DeepLink::Slack(SlackLink {
+                kind: SlackLinkKind::User { ref user_id, .. },
+                ref extra,
+                ..
+            }) if user_id == "U09" && extra.get("workspace_domain").map(String::as_str) == Some("acme")
+        ));
+        assert!(parse_deep_link("https://slack.com/app_redirect").is_err());
+
+        let classic_msg = parse_deep_link("https://acme.slack.com/messages/C09/p1700000001234567")
+            .expect("classic /messages/ link");
+        assert!(matches!(
+            classic_msg,
+            DeepLink::WebClient(WebClientLink {
+                workspace_domain: Some(ref ws),
+                channel_id: Some(ref ch),
+                message_ts: Some(ref ts),
+                ..
+            }) if ws == "acme" && ch == "C09" && ts == "1700000001.234567"
+        ));
+        assert!(
+            parse_deep_link("https://acme.slack.com/messages/general").is_err(),
+            "channel-name /messages/ URLs must not be treated as channel IDs"
+        );
+
+        let team_profile =
+            parse_deep_link("https://acme.slack.com/team/U042").expect("/team/ profile link");
+        assert!(matches!(
+            team_profile,
+            DeepLink::Slack(SlackLink {
+                kind: SlackLinkKind::User { ref user_id, .. },
+                ref extra,
+                ..
+            }) if user_id == "U042" && extra.get("workspace_domain").map(String::as_str) == Some("acme")
+        ));
+
+        let open_ch = parse_deep_link("slack://open?team=T01&channel=C05")
+            .expect("slack://open channel alias");
+        assert!(matches!(
+            open_ch,
+            DeepLink::Slack(SlackLink {
+                kind: SlackLinkKind::Open {
+                    team_id: Some(ref t),
+                    target_id: Some(ref ch),
+                },
+                ..
+            }) if t == "T01" && ch == "C05"
+        ));
     }
 }

@@ -9285,6 +9285,8 @@ async fn channels_tabs_dnd_presence_profile_usergroups_and_sign_out_commands() {
         name: "Core".into(),
         handle: "core".into(),
         description: "Core team".into(),
+        channels: Vec::new(),
+        users: Vec::new(),
     }))
     .await;
     core.handle(Command::Workspace(WorkspaceCommand::UpdateUsergroup {
@@ -9292,6 +9294,7 @@ async fn channels_tabs_dnd_presence_profile_usergroups_and_sign_out_commands() {
         name: "Core v2".into(),
         handle: "core".into(),
         description: "Updated".into(),
+        channels: None,
     }))
     .await;
     core.handle(Command::Workspace(WorkspaceCommand::FetchUserProfile(
@@ -10486,5 +10489,105 @@ async fn hydrate_fetches_missing_counts_mpims_and_empty_mpim_members() {
         stored_dms.members,
         vec![UserId::from("U_ME"), UserId::from("U_ALICE")]
     );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn everyday_gaps_core_bulk_invite_dialog_token_gate_and_channel_prefs() {
+    let fake = FakeBackend::with_history(1..=1);
+    let ch = ChannelId::from("C_ENG");
+    let ug = crate::types::UsergroupId::from("S_TEAM");
+    // Channel already contains U_ALICE; group has U_ALICE, U_BOB, U_CAROL.
+    fake.set_members(vec![UserId::from("U_ALICE")]);
+    fake.state.lock().unwrap().usergroup_users.insert(
+        ug.clone(),
+        vec![
+            UserId::from("U_ALICE"),
+            UserId::from("U_BOB"),
+            UserId::from("U_CAROL"),
+        ],
+    );
+
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws,
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. InviteUsergroupToChannel filters out existing members (U_ALICE) before inviting.
+    core.handle(Command::Channel(ChannelCommand::InviteUsergroupToChannel {
+        channel: ch.clone(),
+        usergroup: ug.clone(),
+    }))
+    .await;
+    let ev = tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+        .await
+        .expect("conversations event");
+    assert!(matches!(ev, Event::Conversations(ref ids) if ids == std::slice::from_ref(&ch)));
+    let invites = fake.state.lock().unwrap().invite_calls.clone();
+    assert_eq!(
+        invites,
+        vec![(
+            ch.clone(),
+            vec![UserId::from("U_BOB"), UserId::from("U_CAROL")]
+        )]
+    );
+
+    // 2. dialog_opened ignores missing/foreign client_token, and opens only when token matches.
+    let foreign = slackless_types::SlackEvent::Unknown {
+        r#type: "dialog_opened".into(),
+        raw: serde_json::json!({
+            "type": "dialog_opened",
+            "dialog_id": "D_FOREIGN",
+            "client_token": "web-someone-else",
+            "dialog": { "title": "Foreign" }
+        }),
+    };
+    core.on_rtm(RtmEvent::Event(foreign)).await;
+    let missing_tok = slackless_types::SlackEvent::Unknown {
+        r#type: "dialog_opened".into(),
+        raw: serde_json::json!({
+            "type": "dialog_opened",
+            "dialog_id": "D_NOTOK",
+            "dialog": { "title": "No Token" }
+        }),
+    };
+    core.on_rtm(RtmEvent::Event(missing_tok)).await;
+
+    let ours_token = core.mint_client_token();
+    let ours = slackless_types::SlackEvent::Unknown {
+        r#type: "dialog_opened".into(),
+        raw: serde_json::json!({
+            "type": "dialog_opened",
+            "dialog_id": "D_OURS",
+            "client_token": ours_token,
+            "dialog": { "title": "Snooze Alert", "notify_on_cancel": true }
+        }),
+    };
+    core.on_rtm(RtmEvent::Event(ours)).await;
+    let opened = tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+        .await
+        .expect("dialog opened");
+    assert!(matches!(
+        opened,
+        Event::LegacyDialogOpened { ref dialog_id, ref dialog }
+            if dialog_id == "D_OURS" && dialog.title == "Snooze Alert" && dialog.notify_on_cancel
+    ));
+
+    // 3. FetchChannelPrefs emits Event::ChannelPrefs.
+    core.handle(Command::Channel(ChannelCommand::FetchChannelPrefs {
+        channel: ch.clone(),
+    }))
+    .await;
+    let prefs_ev = tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+        .await
+        .expect("channel prefs event");
+    assert!(matches!(prefs_ev, Event::ChannelPrefs { ref channel, .. } if *channel == ch));
+
     core.shutdown().await;
 }

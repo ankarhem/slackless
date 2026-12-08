@@ -78,6 +78,40 @@ impl ChannelsBackend for SlackApi {
     async fn channel_managers(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
         SlackApi::channel_managers(self, &channel).await
     }
+
+    async fn channel_prefs(
+        &self,
+        channel: ChannelId,
+    ) -> api::Result<slackless_types::ChannelPrefs> {
+        SlackApi::conversations_list_prefs(self, &channel).await
+    }
+
+    async fn invite_shared_channel(
+        &self,
+        channel: ChannelId,
+        email: String,
+        external_limited: bool,
+    ) -> api::Result<api::SharedInviteSent> {
+        SlackApi::conversations_invite_shared(self, &channel, &email, external_limited).await
+    }
+
+    async fn accept_shared_invite(
+        &self,
+        invite_id: String,
+        channel_name: String,
+        is_private: bool,
+    ) -> api::Result<api::SharedInviteAccepted> {
+        SlackApi::conversations_accept_shared_invite(self, &invite_id, &channel_name, is_private)
+            .await
+    }
+
+    async fn list_connect_invites(&self, count: u32) -> api::Result<Vec<api::ConnectInvite>> {
+        SlackApi::conversations_list_connect_invites(self, count).await
+    }
+
+    async fn revoke_shared_invite(&self, invite_id: String) -> api::Result<()> {
+        SlackApi::conversations_revoke_shared_invite(self, &invite_id).await
+    }
     async fn open_dm(&self, users: Vec<UserId>) -> api::Result<Conversation> {
         helpers::open_dm(self, users).await
     }
@@ -105,6 +139,14 @@ impl ChannelsBackend for SlackApi {
         users: Vec<UserId>,
     ) -> api::Result<Conversation> {
         SlackApi::conversations_invite(self, &channel, &users).await
+    }
+    async fn invite_to_channel_force(
+        &self,
+        channel: ChannelId,
+        users: Vec<UserId>,
+        force: bool,
+    ) -> api::Result<Conversation> {
+        SlackApi::conversations_invite_force(self, &channel, &users, force).await
     }
     async fn create_section(&self, name: String) -> api::Result<SectionCreated> {
         self.users_channel_sections_create(&name, "").await
@@ -239,6 +281,21 @@ impl MessagingBackend for SlackApi {
         )
         .await
     }
+    async fn run_command_with_token(
+        &self,
+        target: (ChannelId, Option<Ts>, TeamId),
+        invocation: (String, String, Option<String>),
+        client_token: String,
+    ) -> api::Result<api::CommandResponse> {
+        let (channel, thread_ts, team) = target;
+        let (command, args, app_id) = invocation;
+        self.chat_command_with_token(
+            (&channel, thread_ts.as_ref(), &team),
+            (&command, &args, app_id.as_deref()),
+            &client_token,
+        )
+        .await
+    }
     async fn block_action(
         &self,
         bot: BotId,
@@ -250,12 +307,33 @@ impl MessagingBackend for SlackApi {
         self.blocks_actions(&bot, &app_id, &team, &action, &container)
             .await
     }
+    async fn block_action_with_token(
+        &self,
+        bot: BotId,
+        app_id: String,
+        team: TeamId,
+        action: serde_json::Value,
+        container: ActionContainer,
+        client_token: String,
+    ) -> api::Result<()> {
+        self.blocks_actions_with_token(&bot, &app_id, &team, &action, &container, &client_token)
+            .await
+    }
     async fn attachment_action(
         &self,
         service_id: BotId,
         payload: AttachmentActionPayload,
     ) -> api::Result<()> {
         self.chat_attachment_action(&service_id, &payload).await
+    }
+    async fn attachment_action_with_token(
+        &self,
+        service_id: BotId,
+        payload: AttachmentActionPayload,
+        client_token: String,
+    ) -> api::Result<()> {
+        self.chat_attachment_action_with_token(&service_id, &payload, &client_token)
+            .await
     }
     async fn threads_view(&self) -> api::Result<ThreadsView> {
         self.subscriptions_thread_get_view(THREADS_PAGE_LIMIT).await
@@ -465,8 +543,10 @@ impl UsersBackend for SlackApi {
         name: String,
         handle: String,
         description: String,
+        channels: Vec<ChannelId>,
     ) -> api::Result<Usergroup> {
-        self.usergroups_create(&name, &handle, &description).await
+        self.usergroups_create(&name, &handle, &description, &channels)
+            .await
     }
     async fn update_usergroup(
         &self,
@@ -474,9 +554,16 @@ impl UsersBackend for SlackApi {
         name: String,
         handle: String,
         description: String,
+        channels: Option<Vec<ChannelId>>,
     ) -> api::Result<Usergroup> {
-        self.usergroups_update(&usergroup, &name, &handle, &description)
-            .await
+        self.usergroups_update(
+            &usergroup,
+            &name,
+            &handle,
+            &description,
+            channels.as_deref(),
+        )
+        .await
     }
     async fn usergroups(&self) -> api::Result<Vec<Usergroup>> {
         self.usergroups_list().await
@@ -778,6 +865,34 @@ impl CollabBackend for SlackApi {
         req: BlockSuggestionsRequest<'_>,
     ) -> api::Result<Vec<(String, String)>> {
         self.blocks_suggestions_for(&req).await
+    }
+    async fn attachment_suggestions(
+        &self,
+        service_id: BotId,
+        payload: api::AttachmentSuggestionPayload,
+    ) -> api::Result<Vec<(String, String)>> {
+        self.chat_attachment_suggestion(&service_id, &payload).await
+    }
+    async fn dialog_get(&self, dialog_id: String) -> api::Result<slackless_types::LegacyDialog> {
+        SlackApi::dialog_get(self, &dialog_id).await
+    }
+    async fn dialog_submit(
+        &self,
+        dialog_id: String,
+        submission: serde_json::Value,
+    ) -> api::Result<api::DialogSubmitResponse> {
+        SlackApi::dialog_submit(self, &dialog_id, &submission).await
+    }
+    async fn dialog_select_suggestion(
+        &self,
+        dialog_id: String,
+        name: String,
+        value: String,
+    ) -> api::Result<Vec<(String, String)>> {
+        SlackApi::dialog_select_suggestion(self, &dialog_id, &name, &value).await
+    }
+    async fn dialog_notify_cancel(&self, dialog_id: String) -> api::Result<()> {
+        SlackApi::dialog_notify_cancel(self, &dialog_id).await
     }
     async fn calls_info(&self, call_id: String) -> api::Result<api::CallInfo> {
         SlackApi::calls_info(self, &call_id).await

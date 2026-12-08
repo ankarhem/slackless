@@ -32,6 +32,7 @@ pub(in crate::blockkit) fn button(
         .when_some(url.clone(), |button, _| button.icon(IconName::ExternalLink))
         .when_some(tooltip, |button, tip| button.tooltip(tip))
         .on_click(move |_, window, cx| {
+            cx.stop_propagation();
             let url = url.clone();
             let on_action = on_action.clone();
             let action = action.clone();
@@ -111,6 +112,7 @@ pub(in crate::blockkit) fn workflow_button(
         button
             .when_some(tooltip, |b, tip| b.tooltip(tip))
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 let trigger_url = run_trigger_url.clone();
                 let on_action = run_on_action.clone();
                 let links = run_links.clone();

@@ -161,6 +161,20 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
             Ok(api::CommandResponse::default())
         }
     }
+    /// Run a slash command with a tracked `client_token` (`chat.command`).
+    fn run_command_with_token(
+        &self,
+        target: (ChannelId, Option<Ts>, TeamId),
+        invocation: (String, String, Option<String>),
+        _client_token: String,
+    ) -> impl Future<Output = api::Result<api::CommandResponse>> + Send {
+        let (channel, thread_ts, team) = target;
+        let (command, args, app_id) = invocation;
+        async move {
+            self.run_command_for_app(channel, command, args, thread_ts, team, app_id)
+                .await
+        }
+    }
     /// Dispatch a Block Kit interaction (`blocks.actions`).
     fn block_action(
         &self,
@@ -172,6 +186,21 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = api::Result<()>> + Send {
         async { Ok(()) }
     }
+    /// Dispatch a Block Kit interaction with a tracked `client_token` (`blocks.actions`).
+    fn block_action_with_token(
+        &self,
+        bot: BotId,
+        app_id: String,
+        team: TeamId,
+        action: serde_json::Value,
+        container: ActionContainer,
+        _client_token: String,
+    ) -> impl Future<Output = api::Result<()>> + Send {
+        async move {
+            self.block_action(bot, app_id, team, action, container)
+                .await
+        }
+    }
     /// Dispatch a legacy interactive attachment action (`chat.attachmentAction`, `F-COLLAB-654`).
     fn attachment_action(
         &self,
@@ -179,6 +208,15 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         _payload: AttachmentActionPayload,
     ) -> impl Future<Output = api::Result<()>> + Send {
         async { Ok(()) }
+    }
+    /// Dispatch a legacy interactive attachment action with a tracked `client_token`.
+    fn attachment_action_with_token(
+        &self,
+        service_id: BotId,
+        payload: AttachmentActionPayload,
+        _client_token: String,
+    ) -> impl Future<Output = api::Result<()>> + Send {
+        async move { self.attachment_action(service_id, payload).await }
     }
     /// The followed threads of the Threads view (`subscriptions.thread.getView`), page one.
     fn threads_view(&self) -> impl Future<Output = api::Result<ThreadsView>> + Send;
@@ -389,6 +427,45 @@ pub trait ChannelsBackend: Clone + Send + Sync + 'static {
         &self,
         channel: ChannelId,
     ) -> impl Future<Output = api::Result<Vec<UserId>>> + Send;
+    /// Per-channel permissions and feature flags (`conversations.listPrefs`). Read-only.
+    fn channel_prefs(
+        &self,
+        _channel: ChannelId,
+    ) -> impl Future<Output = api::Result<slackless_types::ChannelPrefs>> + Send {
+        async { Ok(slackless_types::ChannelPrefs::default()) }
+    }
+    /// Send a Slack Connect channel invitation by email (`conversations.inviteShared`).
+    fn invite_shared_channel(
+        &self,
+        _channel: ChannelId,
+        _email: String,
+        _external_limited: bool,
+    ) -> impl Future<Output = api::Result<api::SharedInviteSent>> + Send {
+        async { Ok(api::SharedInviteSent::default()) }
+    }
+    /// Accept an incoming Slack Connect channel invitation (`conversations.acceptSharedInvite`).
+    fn accept_shared_invite(
+        &self,
+        _invite_id: String,
+        _channel_name: String,
+        _is_private: bool,
+    ) -> impl Future<Output = api::Result<api::SharedInviteAccepted>> + Send {
+        async { Ok(api::SharedInviteAccepted::default()) }
+    }
+    /// List Slack Connect channel invitations (`conversations.listConnectInvites`).
+    fn list_connect_invites(
+        &self,
+        _count: u32,
+    ) -> impl Future<Output = api::Result<Vec<api::ConnectInvite>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Revoke an outgoing Slack Connect channel invitation (`conversations.revokeSharedInvite`).
+    fn revoke_shared_invite(
+        &self,
+        _invite_id: String,
+    ) -> impl Future<Output = api::Result<()>> + Send {
+        async { Ok(()) }
+    }
     /// Open (or find) the DM or group DM with `users` (`conversations.open`).
     fn open_dm(&self, users: Vec<UserId>)
     -> impl Future<Output = api::Result<Conversation>> + Send;
@@ -466,6 +543,15 @@ pub trait ChannelsBackend: Clone + Send + Sync + 'static {
                 ..Default::default()
             })
         }
+    }
+    /// Invite users to a channel with optional `force=true` (`conversations.invite`).
+    fn invite_to_channel_force(
+        &self,
+        channel: ChannelId,
+        users: Vec<UserId>,
+        _force: bool,
+    ) -> impl Future<Output = api::Result<Conversation>> + Send {
+        async move { self.invite_to_channel(channel, users).await }
     }
     /// Add a conversation tab (`conversations.addTab`, `F-CORE-061`).
     fn add_conversation_tab(
@@ -596,6 +682,7 @@ pub trait UsersBackend: Clone + Send + Sync + 'static {
         _name: String,
         _handle: String,
         _description: String,
+        _channels: Vec<ChannelId>,
     ) -> impl Future<Output = api::Result<Usergroup>> + Send {
         async { Err(api::ApiError::Slack("unsupported".to_owned())) }
     }
@@ -606,6 +693,7 @@ pub trait UsersBackend: Clone + Send + Sync + 'static {
         _name: String,
         _handle: String,
         _description: String,
+        _channels: Option<Vec<ChannelId>>,
     ) -> impl Future<Output = api::Result<Usergroup>> + Send {
         async { Err(api::ApiError::Slack("unsupported".to_owned())) }
     }
@@ -1041,6 +1129,45 @@ pub trait CollabBackend: Clone + Send + Sync + 'static {
         _req: BlockSuggestionsRequest<'_>,
     ) -> impl Future<Output = api::Result<Vec<(String, String)>>> + Send {
         async { Ok(Vec::new()) }
+    }
+    /// Fetch dynamic options for a legacy interactive attachment select (`chat.attachmentSuggestion`).
+    fn attachment_suggestions(
+        &self,
+        _service_id: BotId,
+        _payload: api::AttachmentSuggestionPayload,
+    ) -> impl Future<Output = api::Result<Vec<(String, String)>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Fetch a legacy interactive dialog (`dialog.get`).
+    fn dialog_get(
+        &self,
+        _dialog_id: String,
+    ) -> impl Future<Output = api::Result<slackless_types::LegacyDialog>> + Send {
+        async { Ok(slackless_types::LegacyDialog::default()) }
+    }
+    /// Submit a legacy interactive dialog (`dialog.submit`).
+    fn dialog_submit(
+        &self,
+        _dialog_id: String,
+        _submission: serde_json::Value,
+    ) -> impl Future<Output = api::Result<api::DialogSubmitResponse>> + Send {
+        async { Ok(api::DialogSubmitResponse::Accepted) }
+    }
+    /// Fetch external select options inside a legacy interactive dialog (`dialog.selectSuggestion`).
+    fn dialog_select_suggestion(
+        &self,
+        _dialog_id: String,
+        _name: String,
+        _value: String,
+    ) -> impl Future<Output = api::Result<Vec<(String, String)>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Notify Slack that a legacy interactive dialog was cancelled (`dialog.notifyCancel`).
+    fn dialog_notify_cancel(
+        &self,
+        _dialog_id: String,
+    ) -> impl Future<Output = api::Result<()>> + Send {
+        async { Ok(()) }
     }
     /// Hydrate a third-party `call` block (`calls.info`).
     fn calls_info(

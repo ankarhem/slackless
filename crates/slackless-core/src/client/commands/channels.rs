@@ -211,6 +211,79 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    pub(super) fn fetch_channel_prefs(&self, channel: ChannelId) {
+        let ctx = self.ctx();
+        self.spawn("conversations.listPrefs", async move {
+            let prefs = ctx.backend.channel_prefs(channel.clone()).await?;
+            ctx.events.emit(Event::ChannelPrefs {
+                channel,
+                prefs: Box::new(prefs),
+            });
+            Ok(())
+        });
+    }
+
+    pub(super) fn invite_shared_channel(
+        &self,
+        channel: ChannelId,
+        email: String,
+        external_limited: bool,
+    ) {
+        let ctx = self.ctx();
+        self.spawn("conversations.inviteShared", async move {
+            let sent = ctx
+                .backend
+                .invite_shared_channel(channel.clone(), email, external_limited)
+                .await?;
+            ctx.events.emit(Event::SharedInviteSent {
+                channel,
+                invite_id: sent.invite_id,
+            });
+            Ok(())
+        });
+    }
+
+    pub(super) fn accept_shared_invite(
+        &self,
+        invite_id: String,
+        channel_name: String,
+        is_private: bool,
+    ) {
+        let ctx = self.ctx();
+        self.spawn("conversations.acceptSharedInvite", async move {
+            let accepted = ctx
+                .backend
+                .accept_shared_invite(invite_id.clone(), channel_name, is_private)
+                .await?;
+            ctx.events.emit(Event::SharedInviteAccepted {
+                invite_id: if accepted.invite_id.is_empty() {
+                    invite_id
+                } else {
+                    accepted.invite_id
+                },
+                channel_id: accepted.channel_id,
+            });
+            Ok(())
+        });
+    }
+
+    pub(super) fn list_connect_invites(&self) {
+        let ctx = self.ctx();
+        self.spawn("conversations.listConnectInvites", async move {
+            let invites = ctx.backend.list_connect_invites(100).await;
+            answer_load(&ctx.events, invites, Event::ConnectInvitesLoaded)
+        });
+    }
+
+    pub(super) fn revoke_shared_invite(&self, invite_id: String) {
+        let ctx = self.ctx();
+        self.spawn("conversations.revokeSharedInvite", async move {
+            ctx.backend.revoke_shared_invite(invite_id.clone()).await?;
+            ctx.events.emit(Event::SharedInviteRevoked { invite_id });
+            Ok(())
+        });
+    }
+
     pub(super) fn open_dm(&self, users: Vec<UserId>) {
         let ctx = self.ctx();
         let self_user = self
@@ -663,14 +736,44 @@ impl<B: Backend> Core<B> {
         });
     }
 
-    pub(super) fn create_usergroup(&self, name: String, handle: String, description: String) {
+    pub(super) fn create_usergroup(
+        &self,
+        name: String,
+        handle: String,
+        description: String,
+        channels: Vec<ChannelId>,
+        users: Vec<UserId>,
+    ) {
         let ctx = self.ctx();
         self.spawn("usergroups.create", async move {
-            let _ = ctx
+            let created = ctx
                 .backend
-                .create_usergroup(name, handle, description)
+                .create_usergroup(name, handle, description, channels)
                 .await?;
-            refresh_usergroups(&ctx.backend, &ctx.events).await
+            let mut member_err = None;
+            if !users.is_empty() {
+                match ctx
+                    .backend
+                    .update_usergroup_users(created.id.clone(), users.clone())
+                    .await
+                {
+                    Ok(_) => {
+                        ctx.events.emit(Event::UsergroupUsersLoaded {
+                            usergroup: created.id,
+                            users,
+                        });
+                    }
+                    Err(err) => {
+                        member_err = Some(err);
+                    }
+                }
+            }
+            let refresh_res = refresh_usergroups(&ctx.backend, &ctx.events).await;
+            if let Some(err) = member_err {
+                ctx.events
+                    .emit(Event::Error(format!("usergroups.users.update: {err}")));
+            }
+            refresh_res
         });
     }
 
@@ -680,15 +783,71 @@ impl<B: Backend> Core<B> {
         name: String,
         handle: String,
         description: String,
+        channels: Option<Vec<ChannelId>>,
     ) {
         let ctx = self.ctx();
         self.spawn("usergroups.update", async move {
             let _ = ctx
                 .backend
-                .update_usergroup(usergroup, name, handle, description)
+                .update_usergroup(usergroup, name, handle, description, channels)
                 .await?;
             refresh_usergroups(&ctx.backend, &ctx.events).await
         });
+    }
+
+    pub(super) fn invite_usergroup_to_channel(
+        &self,
+        channel: ChannelId,
+        usergroup: crate::types::UsergroupId,
+    ) {
+        /// Slack's documented maximum user IDs per `conversations.invite` call.
+        const MAX_INVITE_BATCH: usize = 1000;
+        let ctx = self.ctx();
+        let self_user = self
+            .self_user_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.spawn("conversations.invite", async move {
+            let group_users = ctx.backend.usergroup_users(usergroup).await?;
+            let existing: HashSet<UserId> = ctx
+                .backend
+                .conversation_members(channel.clone())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let to_invite: Vec<UserId> = group_users
+                .into_iter()
+                .filter(|u| self_user.as_ref() != Some(u) && !existing.contains(u))
+                .collect();
+            if to_invite.is_empty() {
+                return Ok(());
+            }
+            let mut latest_conv = None;
+            for chunk in to_invite.chunks(MAX_INVITE_BATCH) {
+                let updated = ctx
+                    .backend
+                    .invite_to_channel_force(channel.clone(), chunk.to_vec(), true)
+                    .await?;
+                latest_conv = Some(updated);
+            }
+            if let Some(updated) = latest_conv {
+                let ws = ctx.workspace.clone();
+                with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+                ctx.events.emit(Event::Conversations(vec![channel]));
+            }
+            Ok(())
+        });
+    }
+
+    pub(super) fn send_tickle(&self, reason: crate::rtm::TickleReason) {
+        if self.stealth_mode.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(Err(err)) = self.rtm.as_ref().map(|r| r.tickle(reason.clone())) {
+            tracing::debug!(%err, ?reason, "presence tickle skipped");
+        }
     }
 
     pub(super) fn disable_usergroup(&self, usergroup: crate::types::UsergroupId) {

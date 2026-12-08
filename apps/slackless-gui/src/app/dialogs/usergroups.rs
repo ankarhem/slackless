@@ -379,6 +379,622 @@ impl Render for UsergroupMembersModal {
     }
 }
 
+/// Slack's documented maximum number of default channels per user group (`F-COLLAB-1166`).
+const MAX_DEFAULT_CHANNELS: usize = 100;
+
+fn usergroup_default_channels(group: &Usergroup) -> Vec<ChannelId> {
+    group
+        .extra
+        .get("prefs")
+        .and_then(|p| p.get("channels"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(ChannelId::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn filtered_channel_candidates(
+    fixtures: &Fixtures,
+    needle: &str,
+    member_only: bool,
+) -> Vec<(ChannelId, String, bool)> {
+    let needle = needle.trim().to_lowercase();
+    let mut out: Vec<(ChannelId, String, bool)> = fixtures
+        .channels
+        .iter()
+        .filter(|c| !c.is_archived && !c.is_im && !c.is_mpim && (!member_only || c.is_member))
+        .filter_map(|c| {
+            let label = fixtures.conversation_label(c);
+            if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
+                return None;
+            }
+            Some((c.id.clone(), label, c.is_private))
+        })
+        .collect();
+    out.sort_by_key(|a| a.1.to_lowercase());
+    out
+}
+
+struct UsergroupDetailsInput {
+    name: String,
+    handle: String,
+    description: String,
+    channels: Option<Vec<ChannelId>>,
+}
+
+/// Shared Create / Edit User Group modal supporting name, `@handle`, description, default
+/// channels (`F-COLLAB-1163`, `1166`), and initial members on creation (`F-COLLAB-1165`).
+struct UsergroupFormModal {
+    app: gpui::WeakEntity<App>,
+    fixtures: Arc<Fixtures>,
+    editing_id: Option<UsergroupId>,
+    name_in: Entity<TextareaState>,
+    handle_in: Entity<TextareaState>,
+    desc_in: Entity<TextareaState>,
+    channel_filter: Entity<TextareaState>,
+    initial_channels: Vec<ChannelId>,
+    channels: Vec<ChannelId>,
+    member_filter: Option<Entity<TextareaState>>,
+    members: Vec<UserId>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl UsergroupFormModal {
+    fn new(
+        app: gpui::WeakEntity<App>,
+        fixtures: Arc<Fixtures>,
+        editing: Option<Usergroup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name_in = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .placeholder("Group name (e.g. Checkout Engineers)")
+                .auto_grow(1, 1);
+            if let Some(g) = &editing {
+                st.set_value(g.name.clone(), window, cx);
+            }
+            st
+        });
+        let handle_in = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .placeholder("Handle without @ (e.g. checkout-eng)")
+                .auto_grow(1, 1);
+            if let Some(g) = &editing {
+                st.set_value(g.handle.clone(), window, cx);
+            }
+            st
+        });
+        let desc_in = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .placeholder("Purpose / description (optional)")
+                .auto_grow(1, 2);
+            if let Some(desc) = editing.as_ref().and_then(|g| g.description.as_ref()) {
+                st.set_value(desc.clone(), window, cx);
+            }
+            st
+        });
+        let channel_filter = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Search default channels to add\u{2026}")
+                .auto_grow(1, 1)
+        });
+        let mut subscriptions = vec![cx.subscribe(
+            &channel_filter,
+            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+        )];
+        let member_filter = if editing.is_none() {
+            let mf = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Search initial members (optional)\u{2026}")
+                    .auto_grow(1, 1)
+            });
+            subscriptions.push(cx.subscribe(
+                &mf,
+                |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+            ));
+            Some(mf)
+        } else {
+            None
+        };
+        name_in.read(cx).focus_handle(cx).focus(window, cx);
+        let channels = editing
+            .as_ref()
+            .map(usergroup_default_channels)
+            .unwrap_or_default();
+        let editing_id = editing.map(|g| g.id);
+        Self {
+            app,
+            fixtures,
+            editing_id,
+            name_in,
+            handle_in,
+            desc_in,
+            channel_filter,
+            initial_channels: channels.clone(),
+            channels,
+            member_filter,
+            members: Vec::new(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn toggle_channel(&mut self, id: &ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pos) = self.channels.iter().position(|c| c == id) {
+            self.channels.remove(pos);
+        } else if self.channels.len() >= MAX_DEFAULT_CHANNELS {
+            notify(
+                "Default channel limit reached",
+                format!("User groups can have at most {MAX_DEFAULT_CHANNELS} default channels."),
+                window,
+                cx,
+            );
+            return;
+        } else {
+            self.channels.push(id.clone());
+        }
+        cx.notify();
+    }
+}
+
+impl Render for UsergroupFormModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, bg, fg, hover, border, chip_bg, chip_hover) = (
+            theme.muted_foreground,
+            theme.background,
+            theme.foreground,
+            theme.accent,
+            theme.border,
+            theme.secondary,
+            theme.secondary_hover,
+        );
+        let is_edit = self.editing_id.is_some();
+        let field = |label: String, st: &Entity<TextareaState>, multi_line: bool| {
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(preferences::text_input_box(st, multi_line, cx).bg(bg))
+        };
+
+        let ch_needle = self.channel_filter.read(cx).value().to_string();
+        let ch_candidates = filtered_channel_candidates(&self.fixtures, &ch_needle, false);
+        let ch_chips: Vec<_> = self
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(ix, cid)| {
+                let label = self
+                    .fixtures
+                    .conversation(cid)
+                    .map(|c| self.fixtures.conversation_label(c))
+                    .unwrap_or_else(|| cid.to_string());
+                let rm_id = cid.clone();
+                h_flex()
+                    .id(("ug-form-ch-chip", ix))
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(chip_bg)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(label)
+                    .child(
+                        div()
+                            .id(("ug-form-ch-rm", ix))
+                            .px_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .hover(move |el| el.bg(chip_hover).text_color(fg))
+                            .child("\u{d7}")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_channel(&rm_id, window, cx);
+                            })),
+                    )
+            })
+            .collect();
+        let ch_rows: Vec<_> = ch_candidates
+            .into_iter()
+            .take(25)
+            .enumerate()
+            .map(|(ix, (cid, label, is_private))| {
+                let selected = self.channels.contains(&cid);
+                let toggle_id = cid.clone();
+                h_flex()
+                    .id(("ug-form-ch-pick", ix))
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(hover))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(
+                                Icon::new(if is_private {
+                                    IconName::Lock
+                                } else {
+                                    IconName::Hash
+                                })
+                                .size(px(12.))
+                                .text_color(muted),
+                            )
+                            .child(label),
+                    )
+                    .when(selected, |row| {
+                        row.child(Icon::new(IconName::Check).size(px(12.)).text_color(fg))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_channel(&toggle_id, window, cx);
+                    }))
+            })
+            .collect();
+
+        let members_section = self.member_filter.as_ref().map(|mf| {
+            let needle = mf.read(cx).value().to_string();
+            let candidates = filtered_workspace_candidates(&self.fixtures, &needle);
+            let fixtures = self.fixtures.clone();
+            let chips: Vec<_> = self
+                .members
+                .iter()
+                .enumerate()
+                .map(|(ix, uid)| {
+                    let uid_rm = uid.clone();
+                    let label = fixtures.user_name(uid).to_owned();
+                    h_flex()
+                        .id(("ug-create-mem-chip", ix))
+                        .items_center()
+                        .gap_1()
+                        .pl_1p5()
+                        .pr_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(chip_bg)
+                        .text_xs()
+                        .text_color(fg)
+                        .child(user_chip(&fixtures, uid, 16.))
+                        .child(label)
+                        .child(
+                            div()
+                                .id(("ug-create-mem-rm", ix))
+                                .px_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_color(muted)
+                                .hover(move |el| el.bg(chip_hover).text_color(fg))
+                                .child("\u{d7}")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    toggle_member_id(&mut this.members, &uid_rm);
+                                    cx.notify();
+                                })),
+                        )
+                })
+                .collect();
+            let rows: Vec<_> = candidates
+                .into_iter()
+                .take(25)
+                .enumerate()
+                .map(|(ix, (uid, name, handle))| {
+                    let selected = self.members.contains(&uid);
+                    let toggle_uid = uid.clone();
+                    h_flex()
+                        .id(("ug-create-mem-pick", ix))
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |el| el.bg(hover))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(user_chip(&fixtures, &uid, 18.))
+                                .child(name)
+                                .child(div().text_color(muted).child(format!("@{handle}"))),
+                        )
+                        .when(selected, |row| {
+                            row.child(Icon::new(IconName::Check).size(px(12.)).text_color(fg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            toggle_member_id(&mut this.members, &toggle_uid);
+                            cx.notify();
+                        }))
+                })
+                .collect();
+            v_flex()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(format!("Initial members ({} selected)", self.members.len())),
+                )
+                .when(!chips.is_empty(), |col| {
+                    col.child(div().flex().flex_wrap().gap_1().children(chips))
+                })
+                .child(preferences::text_input_box(mf, false, cx).bg(bg))
+                .child(
+                    v_flex()
+                        .id("ug-create-mem-list")
+                        .max_h(px(110.))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .p_1()
+                        .children(rows),
+                )
+        });
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .max_h(px(580.))
+            .child(
+                v_flex()
+                    .id("ug-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .child(field("Name".to_owned(), &self.name_in, false))
+                    .child(field("Handle (@handle)".to_owned(), &self.handle_in, false))
+                    .child(field("Description".to_owned(), &self.desc_in, true))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(format!(
+                                        "Default channels ({} / {MAX_DEFAULT_CHANNELS})",
+                                        self.channels.len()
+                                    )),
+                            )
+                            .when(!ch_chips.is_empty(), |col| {
+                                col.child(div().flex().flex_wrap().gap_1().children(ch_chips))
+                            })
+                            .child(
+                                preferences::text_input_box(&self.channel_filter, false, cx).bg(bg),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("ug-form-ch-list")
+                                    .max_h(px(110.))
+                                    .overflow_y_scroll()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .p_1()
+                                    .children(ch_rows),
+                            ),
+                    )
+                    .when_some(members_section, |col, section| col.child(section)),
+            )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        preferences::form_button(
+                            Button::new("ug-form-cancel").outline().label("Cancel"),
+                            cx,
+                        )
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        preferences::form_button(
+                            Button::new("ug-form-submit").primary().label(if is_edit {
+                                "Save changes"
+                            } else {
+                                "Create group"
+                            }),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let name = this.name_in.read(cx).value().trim().to_owned();
+                            let handle = this
+                                .handle_in
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .trim_start_matches('@')
+                                .to_owned();
+                            let description = this.desc_in.read(cx).value().trim().to_owned();
+                            if name.is_empty() {
+                                return;
+                            }
+                            let channels = if this.editing_id.is_some() {
+                                (this.channels != this.initial_channels)
+                                    .then(|| this.channels.clone())
+                            } else {
+                                Some(this.channels.clone())
+                            };
+                            let input = UsergroupDetailsInput {
+                                name,
+                                handle,
+                                description,
+                                channels,
+                            };
+                            let members = this.members.clone();
+                            let editing_id = this.editing_id.clone();
+                            window.close_dialog(cx);
+                            let _ = this.app.update(cx, |app, cx| {
+                                if let Some(id) = editing_id {
+                                    app.save_usergroup_details(id, input, window, cx);
+                                } else {
+                                    app.create_usergroup_action(input, members, window, cx);
+                                }
+                            });
+                        })),
+                    ),
+            )
+    }
+}
+
+/// Modal picker to bulk-invite every member of a user group into a chosen channel (`F-COLLAB-1167`).
+struct AddUsergroupToChannelModal {
+    app: gpui::WeakEntity<App>,
+    fixtures: Arc<Fixtures>,
+    group: Usergroup,
+    filter: Entity<TextareaState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AddUsergroupToChannelModal {
+    fn new(
+        app: gpui::WeakEntity<App>,
+        fixtures: Arc<Fixtures>,
+        group: Usergroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Search channels\u{2026}")
+                .auto_grow(1, 1)
+        });
+        filter.read(cx).focus_handle(cx).focus(window, cx);
+        let subscriptions = vec![cx.subscribe(
+            &filter,
+            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+        )];
+        Self {
+            app,
+            fixtures,
+            group,
+            filter,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+impl Render for AddUsergroupToChannelModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, bg, fg, hover, border) = (
+            theme.muted_foreground,
+            theme.background,
+            theme.foreground,
+            theme.accent,
+            theme.border,
+        );
+        let needle = self.filter.read(cx).value().to_string();
+        let candidates = filtered_channel_candidates(&self.fixtures, &needle, true);
+        let rows: Vec<_> = candidates
+            .into_iter()
+            .take(50)
+            .enumerate()
+            .map(|(ix, (cid, label, is_private))| {
+                let target_ch = cid.clone();
+                h_flex()
+                    .id(("ug-invite-ch-row", ix))
+                    .items_center()
+                    .justify_between()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(hover))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_sm()
+                            .text_color(fg)
+                            .child(
+                                Icon::new(if is_private {
+                                    IconName::Lock
+                                } else {
+                                    IconName::Hash
+                                })
+                                .size(px(14.))
+                                .text_color(muted),
+                            )
+                            .child(label),
+                    )
+                    .child(div().text_xs().text_color(muted).child("Invite"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let group = this.group.clone();
+                        let ch = target_ch.clone();
+                        window.close_dialog(cx);
+                        let _ = this.app.update(cx, |app, cx| {
+                            app.invite_usergroup_to_channel_action(&group, ch, window, cx);
+                        });
+                    }))
+            })
+            .collect();
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Pick a channel to invite all members of this user group into."),
+            )
+            .child(preferences::text_input_box(&self.filter, false, cx).bg(bg))
+            .child(
+                v_flex()
+                    .id("ug-invite-ch-list")
+                    .h(px(260.))
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .p_1()
+                    .when(rows.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .p_3()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No matching channels."),
+                        )
+                    })
+                    .children(rows),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    preferences::form_button(
+                        Button::new("ug-invite-ch-cancel").outline().label("Cancel"),
+                        cx,
+                    )
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    }
+}
+
 impl App {
     /// Install the GPUI global router connecting Directory user-group row actions (`Members`,
     /// `Edit`, `Disable`, `Enable`) back to this [`App`] instance.
@@ -402,11 +1018,17 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         match action {
+            UsergroupAction::Create => {
+                self.open_create_usergroup_dialog(window, cx);
+            }
             UsergroupAction::InspectMembers(group) => {
                 self.open_usergroup_members_dialog(group, window, cx);
             }
             UsergroupAction::Edit(group) => {
                 self.open_edit_usergroup_dialog(group, window, cx);
+            }
+            UsergroupAction::AddToChannel(group) => {
+                self.open_add_usergroup_to_channel_dialog(group, window, cx);
             }
             UsergroupAction::Disable(group) => {
                 self.disable_usergroup_action(group, window, cx);
@@ -462,123 +1084,112 @@ impl App {
         });
     }
 
-    /// Open the Edit User Group details modal (`usergroups.update`).
+    /// Open the Create User Group modal with default channels (`F-COLLAB-1163`, `1166`) and
+    /// initial members (`F-COLLAB-1165`).
+    pub(in crate::app) fn open_create_usergroup_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app_weak = cx.weak_entity();
+        let fixtures = self.fixtures.clone();
+        let modal = cx.new(|cx| UsergroupFormModal::new(app_weak, fixtures, None, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Create user group")
+                .w(px(500.))
+                .child(modal.clone())
+        });
+    }
+
+    /// Open the Edit User Group details modal (`usergroups.update`, including default channels).
     pub(in crate::app) fn open_edit_usergroup_dialog(
         &mut self,
         group: Usergroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("Group name")
-                .auto_grow(1, 1);
-            st.set_value(group.name.clone(), window, cx);
-            st
-        });
-        let handle_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("Handle without @")
-                .auto_grow(1, 1);
-            st.set_value(group.handle.clone(), window, cx);
-            st
-        });
-        let desc_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("Purpose / description (optional)")
-                .auto_grow(1, 2);
-            if let Some(desc) = &group.description {
-                st.set_value(desc.clone(), window, cx);
-            }
-            st
-        });
-        name_in.read(cx).focus_handle(cx).focus(window, cx);
         let app_weak = cx.weak_entity();
-        let group_id = group.id.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let theme = cx.theme();
-            let (muted, bg) = (theme.muted_foreground, theme.background);
-            let (n_c, h_c, d_c, app_c, id_c) = (
-                name_in.clone(),
-                handle_in.clone(),
-                desc_in.clone(),
-                app_weak.clone(),
-                group_id.clone(),
-            );
-            let field = |label: &'static str, st: &Entity<TextareaState>, multi_line: bool| {
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
-                            .child(label),
-                    )
-                    .child(preferences::text_input_box(st, multi_line, cx).bg(bg))
-            };
-            dialog.title("Edit user group").w(px(420.)).child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .child(field("Name", &name_in, false))
-                    .child(field("Handle (@handle)", &handle_in, false))
-                    .child(field("Description", &desc_in, true))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                preferences::form_button(
-                                    Button::new("ug-edit-cancel").outline().label("Cancel"),
-                                    cx,
-                                )
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                preferences::form_button(
-                                    Button::new("ug-edit-save").primary().label("Save changes"),
-                                    cx,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let name = n_c.read(cx).value().trim().to_owned();
-                                    let handle = h_c
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .trim_start_matches('@')
-                                        .to_owned();
-                                    let description = d_c.read(cx).value().trim().to_owned();
-                                    if name.is_empty() {
-                                        return;
-                                    }
-                                    window.close_dialog(cx);
-                                    let _ = app_c.update(cx, |app, cx| {
-                                        app.save_usergroup_details(
-                                            id_c.clone(),
-                                            name,
-                                            handle,
-                                            description,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            ),
-                    ),
-            )
+        let fixtures = self.fixtures.clone();
+        let modal =
+            cx.new(|cx| UsergroupFormModal::new(app_weak, fixtures, Some(group), window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Edit user group")
+                .w(px(500.))
+                .child(modal.clone())
         });
+    }
+
+    /// Open a channel picker modal to bulk-invite every member of `group` into a channel
+    /// (`usergroups.users.list` -> `conversations.invite`, `F-COLLAB-1167`).
+    pub(in crate::app) fn open_add_usergroup_to_channel_dialog(
+        &mut self,
+        group: Usergroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = if group.handle.is_empty() {
+            format!("Add {} to a channel", group.name)
+        } else {
+            format!("Add @{} to a channel", group.handle)
+        };
+        let app_weak = cx.weak_entity();
+        let fixtures = self.fixtures.clone();
+        let modal =
+            cx.new(|cx| AddUsergroupToChannelModal::new(app_weak, fixtures, group, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title(title.clone()).w(px(460.)).child(modal.clone())
+        });
+    }
+
+    fn create_usergroup_action(
+        &mut self,
+        input: UsergroupDetailsInput,
+        users: Vec<UserId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let UsergroupDetailsInput {
+            name,
+            handle,
+            description,
+            channels,
+        } = input;
+        if !self.fixtures.sample {
+            self.bridge.send(WorkspaceCommand::CreateUsergroup {
+                name: name.clone(),
+                handle: handle.clone(),
+                description,
+                channels: channels.unwrap_or_default(),
+                users,
+            });
+        }
+        notify(
+            "User group created",
+            if handle.is_empty() {
+                name
+            } else {
+                format!("{name} (@{handle})")
+            },
+            window,
+            cx,
+        );
     }
 
     fn save_usergroup_details(
         &mut self,
         id: UsergroupId,
-        name: String,
-        handle: String,
-        description: String,
+        input: UsergroupDetailsInput,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let UsergroupDetailsInput {
+            name,
+            handle,
+            description,
+            channels,
+        } = input;
         let ws_id = self
             .fixtures
             .own_team()
@@ -599,6 +1210,7 @@ impl App {
                 name: name.clone(),
                 handle: handle.clone(),
                 description,
+                channels,
             });
         }
         self.directory.update(cx, |_, cx| cx.notify());
@@ -609,6 +1221,37 @@ impl App {
             } else {
                 format!("{name} (@{handle})")
             },
+            window,
+            cx,
+        );
+    }
+
+    fn invite_usergroup_to_channel_action(
+        &mut self,
+        group: &Usergroup,
+        channel: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ch_label = self
+            .fixtures
+            .conversation(&channel)
+            .map(|c| self.fixtures.conversation_label(c))
+            .unwrap_or_else(|| channel.to_string());
+        if !self.fixtures.sample {
+            self.bridge.send(ChannelCommand::InviteUsergroupToChannel {
+                channel,
+                usergroup: group.id.clone(),
+            });
+        }
+        let group_label = if group.handle.is_empty() {
+            group.name.clone()
+        } else {
+            format!("@{}", group.handle)
+        };
+        notify(
+            "Adding user group to channel",
+            format!("Inviting members of {group_label} to {ch_label}."),
             window,
             cx,
         );

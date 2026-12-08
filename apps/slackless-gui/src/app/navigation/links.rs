@@ -162,8 +162,14 @@ impl App {
                     )
                 }
                 SlackLinkKind::User { user_id, team_id } => {
-                    if !self.resolve_deep_link_workspace(team_id.as_deref(), None, None, window, cx)
-                    {
+                    let domain = slack.extra.get("workspace_domain").map(String::as_str);
+                    if !self.resolve_deep_link_workspace(
+                        team_id.as_deref(),
+                        domain,
+                        None,
+                        window,
+                        cx,
+                    ) {
                         return true;
                     }
                     let uid = UserId::from(user_id.as_str());
@@ -468,6 +474,50 @@ impl App {
                 window,
                 cx,
             );
+        }
+    }
+
+    /// Send a presence `tickle` to every signed-in live workspace (active + parked slots) so
+    /// non-focused workspaces don't silently go auto-away while the user is actively using the app.
+    fn broadcast_tickle(&self, reason: slackless_core::rtm::TickleReason) {
+        if !self.fixtures.sample {
+            self.bridge.send(WorkspaceCommand::Tickle {
+                reason: reason.clone(),
+            });
+        }
+        for slot in &self.slots {
+            if let Some(bridge) = &slot.bridge {
+                bridge.send(WorkspaceCommand::Tickle {
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+
+    /// Record explicit user activity (window focus / input) and emit a throttled websocket
+    /// `tickle` frame across all live workspaces when active (`F-SHELL-026`).
+    pub(in crate::app) fn note_presence_activity(
+        &mut self,
+        reason: slackless_core::rtm::TickleReason,
+    ) {
+        if let Some(reason) =
+            self.idle_presence
+                .on_activity(std::time::Instant::now(), self.self_state.away, reason)
+        {
+            self.broadcast_tickle(reason);
+        }
+    }
+
+    /// Periodic automatic presence keep-alive driven by the 10s timer (`F-SHELL-026`): checks the
+    /// OS HID idle clock and sends `tickle(polling)` every 4 minutes while active, pausing once
+    /// OS idle exceeds Slack's 10-minute auto-away threshold.
+    pub(in crate::app) fn poll_idle_presence(&mut self) {
+        let idle_secs = slackless_platform::system_idle_seconds();
+        if let Some(reason) =
+            self.idle_presence
+                .on_poll(std::time::Instant::now(), self.self_state.away, idle_secs)
+        {
+            self.broadcast_tickle(reason);
         }
     }
 
