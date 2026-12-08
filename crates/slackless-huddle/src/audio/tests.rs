@@ -590,3 +590,27 @@ fn remote_audio_playout_holds_its_invariants_across_network_scenarios() {
         assert!(step <= 3.0 * max_step(&signal), "{ctx}");
     }
 }
+
+#[test]
+fn compute_rms_interleaved_downmixes_clamps_and_sanitizes_non_finite() {
+    use super::dsp::compute_rms_interleaved;
+
+    assert_eq!(compute_rms_interleaved(&[], 2), 0.0);
+    assert_eq!(compute_rms_interleaved(&[0.5], 2), 0.0);
+    // channels=0 treated as mono (ch.max(1)).
+    assert!((compute_rms_interleaved(&[0.5, -0.5], 0) - 0.5).abs() < 1e-6);
+    // Stereo cancels opposite phase and averages in-phase; trailing partial sample ignored.
+    assert!((compute_rms_interleaved(&[0.6, -0.6, 0.4, -0.4], 2)).abs() < 1e-6);
+    assert!((compute_rms_interleaved(&[0.2, 0.6, 99.0], 2) - 0.4).abs() < 1e-6);
+    // Quad downmix and upper clamp to 1.0.
+    assert!((compute_rms_interleaved(&[0.8, 0.8, 0.0, 0.0], 4) - 0.4).abs() < 1e-6);
+    assert_eq!(compute_rms_interleaved(&[2.0, 2.0], 2), 1.0);
+    // Non-finite samples must not poison the returned RMS to NaN/Inf.
+    let sanitized = compute_rms_interleaved(&[f32::NAN, 0.8, f32::INFINITY, f32::NEG_INFINITY], 2);
+    // Frame 0: (0 + 0.8)/2 = 0.4; Frame 1: (0 + 0)/2 = 0.0 -> sqrt((0.16 + 0) / 2) = sqrt(0.08).
+    assert!((sanitized - 0.08f32.sqrt()).abs() < 1e-6);
+    // Finite samples whose sum/square overflows f32 must peg to 1.0 rather than collapsing to 0.0.
+    assert_eq!(compute_rms_interleaved(&[f32::MAX, f32::MAX], 2), 1.0);
+    assert_eq!(compute_rms_interleaved(&[1e20, 1e20], 2), 1.0);
+    assert_eq!(compute_rms_mono(&[1e20, 1e20]), 1.0);
+}

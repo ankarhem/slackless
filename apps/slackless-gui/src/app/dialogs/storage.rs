@@ -2722,17 +2722,10 @@ fn fold_search_char(c: char) -> char {
     }
 }
 
-/// Render one transcript line as `StyledText`, highlighting any `query_terms` matches with a
-/// subtle background tint while keeping every UTF-8 byte range strictly on char boundaries.
-fn render_highlighted_transcript_line(
-    text: &str,
-    query_terms: &[Vec<char>],
-    fg: gpui::Hsla,
-    hl_bg: gpui::Hsla,
-    font_family: &SharedString,
-) -> gpui::StyledText {
+/// Find merged, char-boundary UTF-8 byte ranges of all diacritic-folded `query_terms` in `text`.
+fn find_folded_highlight_ranges(text: &str, query_terms: &[Vec<char>]) -> Vec<(usize, usize)> {
     if query_terms.is_empty() || text.is_empty() {
-        return gpui::StyledText::new(text.to_owned());
+        return Vec::new();
     }
     let chars: Vec<(usize, usize, char)> = text
         .char_indices()
@@ -2755,7 +2748,7 @@ fn render_highlighted_transcript_line(
         }
     }
     if ranges.is_empty() {
-        return gpui::StyledText::new(text.to_owned());
+        return Vec::new();
     }
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
@@ -2767,6 +2760,22 @@ fn render_highlighted_transcript_line(
         } else {
             merged.push((s, e));
         }
+    }
+    merged
+}
+
+/// Render one transcript line as `StyledText`, highlighting any `query_terms` matches with a
+/// subtle background tint while keeping every UTF-8 byte range strictly on char boundaries.
+fn render_highlighted_transcript_line(
+    text: &str,
+    query_terms: &[Vec<char>],
+    fg: gpui::Hsla,
+    hl_bg: gpui::Hsla,
+    font_family: &SharedString,
+) -> gpui::StyledText {
+    let merged = find_folded_highlight_ranges(text, query_terms);
+    if merged.is_empty() {
+        return gpui::StyledText::new(text.to_owned());
     }
     let mut runs = Vec::with_capacity(merged.len() * 2 + 1);
     let mut cursor = 0usize;
@@ -2798,7 +2807,14 @@ fn render_highlighted_transcript_line(
 
 #[cfg(test)]
 mod tests {
-    use super::remove_cached_files;
+    use std::path::Path;
+
+    use slackless_core::types::{ChannelId, Message, Team, TeamId, Ts, User, UserId};
+
+    use super::{
+        App, build_fixture_channel_export, build_fixture_thread_export,
+        find_folded_highlight_ranges, fold_search_char, remove_cached_files,
+    };
 
     #[test]
     fn remove_cached_files_clears_cache_dirs_and_never_archives() {
@@ -2844,5 +2860,101 @@ mod tests {
             assert!(path.is_file(), "{path:?} is an archive and must survive");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_url_percent_encodes_reserved_and_utf8() {
+        assert_eq!(
+            App::file_url(Path::new("/Users/a b/c#1?x=2%/Å.txt")),
+            "file:///Users/a%20b/c%231%3Fx%3D2%25/%C3%85.txt"
+        );
+        assert_eq!(
+            App::file_url(Path::new("/tmp/plain-file_1.0~ok")),
+            "file:///tmp/plain-file_1.0~ok"
+        );
+    }
+
+    #[test]
+    fn folded_highlight_ranges_match_diacritics_and_merge_overlaps() {
+        for (input, expected) in [
+            ('Å', 'a'),
+            ('ä', 'a'),
+            ('Ö', 'o'),
+            ('ø', 'o'),
+            ('É', 'e'),
+            ('Ü', 'u'),
+            ('Í', 'i'),
+            ('Z', 'z'),
+        ] {
+            assert_eq!(fold_search_char(input), expected, "char={input}");
+        }
+
+        assert!(find_folded_highlight_ranges("", &[vec!['a']]).is_empty());
+        assert!(find_folded_highlight_ranges("Ångström café", &[]).is_empty());
+        assert!(find_folded_highlight_ranges("Ångström café", &[vec!['z', 'z']]).is_empty());
+        let line = "Ångström övning café";
+        let ranges = find_folded_highlight_ranges(
+            line,
+            &[
+                "angstrom".chars().collect(),
+                "strom".chars().collect(),
+                "ovning".chars().collect(),
+                "cafe".chars().collect(),
+            ],
+        );
+        let slices: Vec<&str> = ranges.into_iter().map(|(s, e)| &line[s..e]).collect();
+        assert_eq!(slices, vec!["Ångström", "övning", "café"]);
+    }
+
+    #[test]
+    fn fixture_exports_nest_replies_and_dedup_root() {
+        let ch = ChannelId::from("C1");
+        let root_ts = Ts::from("1700000001.000100");
+        let reply_ts = Ts::from("1700000002.000200");
+        let u1 = UserId::from("U1");
+        let mut fx = crate::fixtures::load();
+        fx.messages.clear();
+        fx.threads.clear();
+        fx.users_mut().clear();
+        fx.users_mut().push(User {
+            id: u1.clone(),
+            name: "alice".into(),
+            real_name: Some("Alice Ada".into()),
+            ..Default::default()
+        });
+        let root_msg = Message {
+            ts: root_ts.clone(),
+            user: Some(u1.clone()),
+            text: "Root post".into(),
+            ..Default::default()
+        };
+        let reply_msg = Message {
+            ts: reply_ts.clone(),
+            user: Some(u1),
+            text: "Thread reply".into(),
+            thread_ts: Some(root_ts.clone()),
+            ..Default::default()
+        };
+        fx.messages.insert(ch.clone(), vec![root_msg.clone()]);
+        fx.threads
+            .insert((ch.clone(), root_ts.clone()), vec![root_msg, reply_msg]);
+
+        let team = Team {
+            id: TeamId::from("T1"),
+            name: "Acme".into(),
+            ..Default::default()
+        };
+        let ch_doc = build_fixture_channel_export(&fx, &team, &ch, "#general");
+        assert_eq!(ch_doc.kind, "channel");
+        assert_eq!(ch_doc.count, 1);
+        assert_eq!(ch_doc.messages[0].replies.len(), 1);
+        assert_eq!(ch_doc.messages[0].replies[0].ts, reply_ts.as_str());
+
+        let th_doc = build_fixture_thread_export(&fx, &team, &ch, "#general", &root_ts);
+        assert_eq!(th_doc.kind, "thread");
+        assert_eq!(th_doc.thread_ts.as_deref(), Some(root_ts.as_str()));
+        assert_eq!(th_doc.count, 2, "root ts must not be duplicated");
+        assert_eq!(th_doc.messages[0].ts, root_ts.as_str());
+        assert_eq!(th_doc.messages[1].ts, reply_ts.as_str());
     }
 }

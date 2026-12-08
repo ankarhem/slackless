@@ -257,12 +257,8 @@ pub fn compute_rms_mono(samples: &[f32]) -> f32 {
         .iter()
         .map(|&s| if s.is_finite() { s * s } else { 0.0 })
         .sum();
-    let rms = (sum_sq / samples.len() as f32).sqrt();
-    if rms.is_finite() {
-        rms.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+    // Each squared term is >= 0.0 (never NaN); overflow yields +inf which pegs to 1.0.
+    (sum_sq / samples.len() as f32).sqrt().min(1.0)
 }
 
 /// Zero-allocation interleaved RMS computation safe for real-time audio callbacks.
@@ -275,12 +271,14 @@ pub(super) fn compute_rms_interleaved(samples: &[f32], channels: usize) -> f32 {
     let mut sum_sq = 0.0f32;
     let mut frames = 0usize;
     for frame in samples.chunks_exact(ch) {
-        let mono = frame.iter().sum::<f32>() * inv_ch;
+        let mono = frame
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .sum::<f32>()
+            * inv_ch;
         sum_sq += mono * mono;
         frames += 1;
     }
-    if frames == 0 {
-        return 0.0;
-    }
-    (sum_sq / frames as f32).sqrt().clamp(0.0, 1.0)
+    // `frames >= 1` because `samples.len() >= ch`, and `sum_sq >= 0.0` (overflow yields +inf -> 1.0).
+    (sum_sq / frames as f32).sqrt().min(1.0)
 }

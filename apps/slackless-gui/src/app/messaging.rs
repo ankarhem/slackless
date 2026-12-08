@@ -871,6 +871,8 @@ pub(crate) struct BroadcastGuard {
     pub body: String,
     pub member_count: usize,
     pub is_large_enterprise: bool,
+    /// Whether this broadcast is restricted for the signed-in user (non-admins in restricted or
+    /// large enterprise channels).
     pub is_restricted: bool,
     pub restriction_note: Option<String>,
 }
@@ -1136,7 +1138,6 @@ pub(crate) fn evaluate_broadcast_guard(
         .unwrap_or(conversation.id.as_str());
     let title = match range {
         BroadcastRange::Here => format!("Notify active members in #{channel_name}?"),
-        BroadcastRange::Everyone => format!("Notify everyone in #{channel_name}?"),
         _ => format!("Notify everyone in #{channel_name}?"),
     };
     let count_phrase = if member_count > 0 {
@@ -1181,7 +1182,7 @@ pub(crate) fn evaluate_broadcast_guard(
         body,
         member_count,
         is_large_enterprise,
-        is_restricted: restricted_for_user || restricted_channel,
+        is_restricted: restricted_for_user,
         restriction_note,
     })
 }
@@ -2359,18 +2360,237 @@ pub(crate) fn parse_dnd_minutes(args: &str) -> Option<Option<u32>> {
 }
 
 #[cfg(test)]
-mod dnd_tests {
-    use super::parse_dnd_minutes;
+mod tests {
+    use serde_json::json;
+    use slackless_core::api::AppCommand;
+    use slackless_core::types::{ChannelId, Conversation, ConversationProperties, User, UserId};
+
+    use super::{
+        BROADCAST_WARN_THRESHOLD, BroadcastRange, ENTERPRISE_BROADCAST_LIMIT, Invocation,
+        broadcast_guard, evaluate_broadcast_guard, is_broadcast_restricted,
+        matching_slash_candidates, parse_dnd_minutes,
+    };
 
     #[test]
     fn parses_dnd_slash_command_durations() {
-        assert_eq!(parse_dnd_minutes(""), Some(Some(60)));
-        assert_eq!(parse_dnd_minutes("off"), Some(None));
-        assert_eq!(parse_dnd_minutes("RESUME"), Some(None));
-        assert_eq!(parse_dnd_minutes("30"), Some(Some(30)));
-        assert_eq!(parse_dnd_minutes("45m"), Some(Some(45)));
-        assert_eq!(parse_dnd_minutes("2h"), Some(Some(120)));
-        assert_eq!(parse_dnd_minutes("1h30m"), Some(Some(90)));
-        assert_eq!(parse_dnd_minutes("banana"), None);
+        let cases: &[(&str, Option<Option<u32>>)] = &[
+            ("", Some(Some(60))),
+            ("   ", Some(Some(60))),
+            ("off", Some(None)),
+            ("0", Some(None)),
+            ("RESUME", Some(None)),
+            ("30", Some(Some(30))),
+            ("45m", Some(Some(45))),
+            ("2h", Some(Some(120))),
+            ("1h30m", Some(Some(90))),
+            ("1h 30", Some(Some(90))),
+            ("25h", Some(Some(1440))),
+            ("9999", Some(Some(1440))),
+            ("0m", None),
+            ("0h", None),
+            ("h", None),
+            ("m", None),
+            ("banana", None),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(parse_dnd_minutes(input), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn is_broadcast_restricted_covers_all_property_sources() {
+        let base = Conversation {
+            id: ChannelId::from("C1"),
+            name: Some("ops".into()),
+            is_channel: true,
+            ..Default::default()
+        };
+        let with_extra = |props: serde_json::Value| {
+            let mut c = base.clone();
+            c.extra.insert("properties".into(), props);
+            c
+        };
+        let mut via_struct = base.clone();
+        via_struct.properties = Some(ConversationProperties {
+            extra: [("at_channel_restricted".into(), json!(true))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        let mut org_mandatory = base.clone();
+        org_mandatory.is_org_mandatory = true;
+
+        let cases = [
+            ("plain channel", base.clone(), false),
+            ("properties.at_channel_restricted", via_struct, true),
+            (
+                "extra.can_broadcast=false",
+                with_extra(json!({ "can_broadcast": false })),
+                true,
+            ),
+            (
+                "extra.can_broadcast=true + null",
+                with_extra(json!({ "can_broadcast": true, "broadcast_restricted_to": null })),
+                false,
+            ),
+            (
+                "extra.broadcast_restricted_to",
+                with_extra(json!({ "broadcast_restricted_to": { "type": ["admin"] } })),
+                true,
+            ),
+            (
+                "extra.posting_restricted_to",
+                with_extra(json!({ "posting_restricted_to": { "type": ["admin"] } })),
+                true,
+            ),
+            ("is_org_mandatory", org_mandatory, true),
+        ];
+        for (label, conv, expected) in cases {
+            assert_eq!(is_broadcast_restricted(&conv), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn evaluate_broadcast_guard_respects_admin_exemption_and_fresh_member_count() {
+        let mut restricted = Conversation {
+            id: ChannelId::from("C1"),
+            name: Some("ops".into()),
+            is_channel: true,
+            ..Default::default()
+        };
+        restricted.extra.insert(
+            "properties".into(),
+            json!({ "at_channel_restricted": true }),
+        );
+        let plain = Conversation {
+            id: ChannelId::from("C2"),
+            name: Some("general".into()),
+            is_channel: true,
+            ..Default::default()
+        };
+        let dm = Conversation {
+            id: ChannelId::from("D1"),
+            is_im: true,
+            ..Default::default()
+        };
+        let admin = User {
+            id: UserId::from("U_ADMIN"),
+            is_admin: true,
+            ..Default::default()
+        };
+        let member = User {
+            id: UserId::from("U_MEM"),
+            ..Default::default()
+        };
+
+        type GuardCase<'a> = (
+            &'a str,
+            &'a Conversation,
+            usize,
+            Option<&'a User>,
+            Option<(bool, bool, bool)>,
+        );
+        // (label, conv, count, user, expected: Option<(is_restricted, is_large_enterprise, has_note)>)
+        let cases: &[GuardCase<'_>] = &[
+            ("dm never guarded", &dm, 50, Some(&member), None),
+            (
+                "below threshold unrestricted",
+                &plain,
+                BROADCAST_WARN_THRESHOLD - 1,
+                Some(&member),
+                None,
+            ),
+            (
+                "admin in restricted channel is not restricted",
+                &restricted,
+                1,
+                Some(&admin),
+                Some((false, false, true)),
+            ),
+            (
+                "member in restricted channel is restricted",
+                &restricted,
+                0,
+                Some(&member),
+                Some((true, false, true)),
+            ),
+            (
+                "admin at enterprise limit is not restricted",
+                &plain,
+                ENTERPRISE_BROADCAST_LIMIT,
+                Some(&admin),
+                Some((false, true, true)),
+            ),
+        ];
+        for &(label, conv, count, user, expected) in cases {
+            let got =
+                evaluate_broadcast_guard(&BroadcastRange::Channel, conv, count, user).map(|g| {
+                    (
+                        g.is_restricted,
+                        g.is_large_enterprise,
+                        g.restriction_note.is_some(),
+                    )
+                });
+            assert_eq!(got, expected, "{label}");
+        }
+
+        // `broadcast_guard` prefers `fresh_members` over stale cached `num_members`.
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        let mut small_cached = plain.clone();
+        small_cached.num_members = Some(2);
+        fx.channels.push(small_cached);
+        let content = crate::composer::content_of("<!channel> heads up", &fx);
+        assert!(broadcast_guard(&content, &fx, &plain.id, None).is_none());
+        let with_fresh = broadcast_guard(&content, &fx, &plain.id, Some(12))
+            .expect("fresh_members should trigger guard");
+        assert_eq!(with_fresh.member_count, 12);
+    }
+
+    #[test]
+    fn matching_slash_candidates_dedups_case_insensitively_with_provider_fallbacks() {
+        let inv = Invocation {
+            name: "deploy".into(),
+            args: String::new(),
+            command: None,
+            app_id: None,
+            app_name: None,
+            force_builtin: false,
+        };
+        let cmds = vec![
+            AppCommand {
+                name: "DEPLOY".into(),
+                description: "First".into(),
+                usage: String::new(),
+                app_id: Some("A1".into()),
+                app_name: Some("ShipBot".into()),
+            },
+            AppCommand {
+                name: "deploy".into(),
+                description: "Duplicate".into(),
+                usage: String::new(),
+                app_id: Some("A1".into()),
+                app_name: Some("shipbot".into()),
+            },
+            AppCommand {
+                name: "deploy".into(),
+                description: "Id only".into(),
+                usage: String::new(),
+                app_id: Some("A2".into()),
+                app_name: None,
+            },
+            AppCommand {
+                name: "deploy".into(),
+                description: "Anonymous".into(),
+                usage: String::new(),
+                app_id: None,
+                app_name: None,
+            },
+        ];
+        let labels: Vec<String> = matching_slash_candidates(&inv, &cmds)
+            .into_iter()
+            .map(|c| c.provider_label)
+            .collect();
+        assert_eq!(labels, vec!["ShipBot", "App (A2)", "Workspace app"]);
     }
 }

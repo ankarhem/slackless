@@ -1173,7 +1173,9 @@ impl App {
 /// a DM's peers (an IM's other party, an MPIM's members but the signed-in user).
 fn is_dm_with(fixtures: &Fixtures, conversation: &Conversation, users: &[UserId]) -> bool {
     let peers = fixtures.peers(conversation);
-    peers.len() == users.len() && users.iter().all(|user| peers.contains(&user))
+    peers.len() == users.len()
+        && users.iter().all(|user| peers.contains(&user))
+        && peers.iter().all(|peer| users.contains(peer))
 }
 
 /// Maps user-triggered mutation error prefixes to a toast title so failures surface in the UI,
@@ -1316,6 +1318,17 @@ mod tests {
             user_facing_error_title("conversations.open: slack api error: user_not_found"),
             Some("Could not open conversation")
         );
+        for code in [
+            "at_channel_restricted",
+            "restricted_action",
+            "too_many_mentions",
+        ] {
+            assert_eq!(
+                user_facing_error_title(&format!("chat.postMessage: slack api error: {code}")),
+                Some("Channel mention restricted"),
+                "code={code}"
+            );
+        }
         // Background sync/hydration/presence noise must stay log-only.
         for bg in [
             "websocket: connection reset",
@@ -1416,5 +1429,61 @@ mod tests {
             "unclassified slackless-core command spawn contexts (add to user_facing_error_title or READ_OR_BACKGROUND):\n{}",
             unclassified.join("\n")
         );
+    }
+
+    #[test]
+    fn is_dm_with_enforces_exact_peer_set() {
+        use super::{Conversation, UserId, is_dm_with};
+
+        let mut fx = crate::fixtures::load();
+        fx.self_user = UserId::from("U_ME");
+        let u1 = UserId::from("U1");
+        let u2 = UserId::from("U2");
+        let u3 = UserId::from("U3");
+
+        let channel = Conversation {
+            is_channel: true,
+            members: vec![fx.self_user.clone(), u1.clone()],
+            ..Default::default()
+        };
+        let im = Conversation {
+            is_im: true,
+            user: Some(u1.clone()),
+            ..Default::default()
+        };
+        let mpim = Conversation {
+            is_mpim: true,
+            members: vec![fx.self_user.clone(), u1.clone(), u2.clone()],
+            ..Default::default()
+        };
+
+        let cases: &[(&str, &Conversation, &[UserId], bool)] = &[
+            (
+                "channel never matches",
+                &channel,
+                std::slice::from_ref(&u1),
+                false,
+            ),
+            ("im exact", &im, std::slice::from_ref(&u1), true),
+            ("im wrong peer", &im, std::slice::from_ref(&u2), false),
+            ("im superset", &im, &[u1.clone(), u2.clone()], false),
+            (
+                "mpim order-independent",
+                &mpim,
+                &[u2.clone(), u1.clone()],
+                true,
+            ),
+            ("mpim subset", &mpim, std::slice::from_ref(&u1), false),
+            ("mpim wrong peer", &mpim, &[u1.clone(), u3], false),
+            (
+                "mpim duplicate user list",
+                &mpim,
+                &[u1.clone(), u1.clone()],
+                false,
+            ),
+        ];
+        for &(label, conv, users, expected) in cases {
+            assert_eq!(is_dm_with(&fx, conv, users), expected, "{label}");
+        }
     }
 }
