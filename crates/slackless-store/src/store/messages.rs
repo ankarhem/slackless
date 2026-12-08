@@ -753,8 +753,17 @@ fn upsert_message_in_tx(
     same: SameRevision,
 ) -> Result<()> {
     let edit_ts = message.edited.as_ref().map_or("", |e| e.ts.as_str());
-    let json = serde_json::to_string(message)?;
     let ephemeral = is_ephemeral_message(message);
+    // Normalize `extra["is_ephemeral"] = true` onto the typed field so SQLite's
+    // `json_extract(json, '$.is_ephemeral')` never sees a duplicate leading `"is_ephemeral":false`.
+    let json = if ephemeral && !message.is_ephemeral {
+        let mut normalized = message.clone();
+        normalized.is_ephemeral = true;
+        normalized.extra.remove("is_ephemeral");
+        serde_json::to_string(&normalized)?
+    } else {
+        serde_json::to_string(message)?
+    };
     let stored_json = encode_json_value(&json, ephemeral);
     let current: Option<(String, bool, i64)> = {
         let mut stmt = tx.prepare_cached(

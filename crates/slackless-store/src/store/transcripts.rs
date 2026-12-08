@@ -63,13 +63,28 @@ const SESSION_SELECT_PREFIX: &str = "SELECT call_id,
         COUNT(*),
         COALESCE(GROUP_CONCAT(DISTINCT LOWER(SUBSTR(lang, 1, 2))), ''),
         (SELECT t2.text FROM huddle_transcript t2
-         WHERE t2.workspace_id = t.workspace_id AND t2.call_id = t.call_id
+         WHERE t2.workspace_id = t.workspace_id
+           AND t2.call_id = t.call_id
+           AND t2.channel_id = t.channel_id
          ORDER BY t2.at_ms ASC, t2.id ASC LIMIT 1)
  FROM huddle_transcript t
  WHERE workspace_id = ?1";
 
 const SESSION_GROUP_SUFFIX: &str = " GROUP BY call_id, channel_id
  ORDER BY MAX(at_ms) DESC";
+
+fn escape_like_prefix(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len() + 1);
+    for ch in lower.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
 
 fn row_to_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<HuddleTranscriptSegment> {
     let channel_s: String = row.get(1)?;
@@ -265,7 +280,7 @@ impl Store {
         let lang_prefix = lang
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("{}%", s.to_ascii_lowercase()));
+            .map(escape_like_prefix);
 
         let (mut sql, mut bind) = if let Some(fts) = fts {
             (
@@ -298,7 +313,7 @@ impl Store {
         if let Some(lp) = lang_prefix {
             bind.push(SqlValue::Text(lp));
             sql.push_str(&format!(
-                " AND LOWER(COALESCE(t.lang, '')) LIKE ?{}",
+                " AND LOWER(COALESCE(t.lang, '')) LIKE ?{} ESCAPE '\\'",
                 bind.len()
             ));
         }
@@ -331,7 +346,7 @@ impl Store {
         let lang_prefix = lang
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("{}%", s.to_ascii_lowercase()));
+            .map(escape_like_prefix);
 
         let (mut sql, mut bind) = if let Some(fts) = fts {
             (
@@ -358,7 +373,7 @@ impl Store {
         if let Some(lp) = lang_prefix {
             bind.push(SqlValue::Text(lp));
             sql.push_str(&format!(
-                " AND LOWER(COALESCE(t.lang, '')) LIKE ?{}",
+                " AND LOWER(COALESCE(t.lang, '')) LIKE ?{} ESCAPE '\\'",
                 bind.len()
             ));
         }

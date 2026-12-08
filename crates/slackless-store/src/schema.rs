@@ -4,7 +4,7 @@
 
 use rusqlite::{Connection, Transaction, params};
 
-use crate::store::{decode_json_value, extract_inline_file_transcript};
+use crate::store::{decode_json_value, extract_inline_file_body, extract_inline_file_transcript};
 use crate::types::Message;
 use crate::{Result, StoreError};
 
@@ -499,8 +499,14 @@ fn backfill_v11_message_files_and_transcripts(tx: &Transaction<'_>) -> Result<()
                 if !file.id.as_str().is_empty() {
                     file_ids.push(file.id.as_str().to_owned());
                 }
-                if let Some(t) = extract_inline_file_transcript(file) {
-                    transcripts.push(t);
+                let transcript = extract_inline_file_transcript(file);
+                if let Some(t) = &transcript {
+                    transcripts.push(t.clone());
+                }
+                if let Some(body) = extract_inline_file_body(file)
+                    && transcript.as_deref() != Some(body.as_str())
+                {
+                    transcripts.push(body);
                 }
             }
             let combined = if transcripts.is_empty() {

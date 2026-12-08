@@ -28,7 +28,8 @@ impl ConversationSummary {
     /// `#name`-style label, falling back to the channel id.
     pub fn label(&self) -> String {
         self.name
-            .as_ref()
+            .as_deref()
+            .filter(|name| !name.is_empty())
             .map_or_else(|| self.id.to_string(), |name| format!("#{name}"))
     }
 }
@@ -541,11 +542,14 @@ impl Store {
         cutoff_secs: i64,
         limit: usize,
     ) -> Result<Vec<DigestChannel>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let cutoff_key = cutoff_secs.saturating_mul(1_000_000);
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_read_tx(|tx| {
             let mut stmt = tx.prepare_cached(
-                "SELECT channel_id, COUNT(*), COUNT(DISTINCT COALESCE(user_id, '')), MAX(ts_key)
+                "SELECT channel_id, COUNT(*), COUNT(DISTINCT NULLIF(user_id, '')), MAX(ts_key)
                  FROM message_current
                  WHERE workspace_id = ?1 AND ts_key >= ?2 AND deleted = 0
                  GROUP BY channel_id
@@ -651,7 +655,7 @@ impl Store {
                         .unwrap_or_else(|| uid.to_owned())
                 });
                 let label = match convs.get(&channel_id) {
-                    Some(conv) if conv.name.is_some() => {
+                    Some(conv) if conv.name.as_deref().is_some_and(|n| !n.is_empty()) => {
                         format!("#{}", conv.name.as_deref().unwrap_or_default())
                     }
                     Some(conv) if conv.kind == "im" || conv.kind == "mpim" => conv

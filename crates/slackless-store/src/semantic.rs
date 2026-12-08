@@ -246,9 +246,13 @@ pub fn l2_normalize(vec: &mut [f32]) {
         }
         return;
     }
-    let inv = (1.0 / sum_sq.sqrt()) as f32;
+    let norm = sum_sq.sqrt();
     for x in vec.iter_mut() {
-        *x = if x.is_finite() { *x * inv } else { 0.0 };
+        *x = if x.is_finite() {
+            (f64::from(*x) / norm) as f32
+        } else {
+            0.0
+        };
     }
 }
 
@@ -303,11 +307,11 @@ fn cosine_against_blob(query_unit: &[f32], blob: &[u8]) -> Option<f32> {
     if blob.len() != query_unit.len().checked_mul(4)? {
         return None;
     }
-    let mut dot = 0.0_f32;
-    let mut norm_b = 0.0_f32;
+    let mut dot = 0.0_f64;
+    let mut norm_b = 0.0_f64;
     for (&q, &bytes) in query_unit.iter().zip(blob.as_chunks::<4>().0) {
-        let b = f32::from_le_bytes(bytes);
-        dot += q * b;
+        let b = f64::from(f32::from_le_bytes(bytes));
+        dot += f64::from(q) * b;
         norm_b += b * b;
     }
     if norm_b <= 0.0 || !norm_b.is_finite() {
@@ -319,7 +323,7 @@ fn cosine_against_blob(query_unit: &[f32], blob: &[u8]) -> Option<f32> {
     } else {
         dot / norm_b.sqrt()
     };
-    Some(score.clamp(-1.0, 1.0))
+    Some(score.clamp(-1.0, 1.0) as f32)
 }
 
 const SEMANTIC_SCHEMA: &str = r#"
@@ -431,11 +435,26 @@ impl SemanticIndex {
     /// Ensure the index is configured for `(model_id, dims)`. If an existing index used a
     /// different model or dimensionality, clears stale vectors automatically and returns `true`.
     pub fn ensure_model(&mut self, model_id: &str, dims: usize) -> Result<bool> {
-        let prev_model = self.model_id()?;
-        let prev_dims = self.dims()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prev_model: Option<String> = tx
+            .query_row(
+                "SELECT value FROM semantic_meta WHERE key = 'model_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let prev_dims: Option<usize> = tx
+            .query_row(
+                "SELECT value FROM semantic_meta WHERE key = 'dims'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<usize>().ok());
         let changed = prev_model.as_deref().is_some_and(|m| m != model_id)
             || prev_dims.is_some_and(|d| d != dims);
-        let tx = self.conn.transaction()?;
         if changed {
             tx.execute("DELETE FROM semantic_embedding", [])?;
         }
@@ -1093,5 +1112,94 @@ mod tests {
         let mut nan_vec = [f32::NAN, 1.0];
         l2_normalize(&mut nan_vec);
         assert!(nan_vec.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn subnormal_vectors_and_extreme_unnormalized_blobs_score_accurately() {
+        // Subnormal f32 inputs previously overflowed `(1.0 / norm) as f32` to `inf` / `NaN`.
+        let mut sub = [0.0_f32, 1e-40_f32];
+        l2_normalize(&mut sub);
+        assert_eq!(sub, [0.0, 1.0]);
+
+        let mut sub_diag = [1e-40_f32, 1e-40_f32];
+        l2_normalize(&mut sub_diag);
+        assert!(sub_diag.iter().all(|v| v.is_finite()));
+        assert!((sub_diag[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((sub_diag[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+
+        // `cosine_against_blob` handles unnormalized blobs with very small or very large magnitudes.
+        let tiny_blob = encode_f32_blob(&[0.0, 1e-30_f32]);
+        let huge_blob = encode_f32_blob(&[0.0, 1e30_f32]);
+        let score_tiny = cosine_against_blob(&[0.0, 1.0], &tiny_blob).expect("tiny score");
+        let score_huge = cosine_against_blob(&[0.0, 1.0], &huge_blob).expect("huge score");
+        assert!((score_tiny - 1.0).abs() < 1e-5, "got {score_tiny}");
+        assert!((score_huge - 1.0).abs() < 1e-5, "got {score_huge}");
+
+        // End-to-end SemanticIndex search with subnormal query and stored embeddings.
+        let mut idx = SemanticIndex::open_in_memory().expect("open");
+        idx.ensure_model("test", 2).expect("model");
+        idx.upsert_batch(&[
+            SemanticDocInput {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Message,
+                doc_id: "aligned".into(),
+                channel_id: "C1".into(),
+                ts: "1.0".into(),
+                content_hash: "h1".into(),
+                embedding: vec![0.0, 1e-40_f32],
+            },
+            SemanticDocInput {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Snippet,
+                doc_id: "ortho".into(),
+                channel_id: "C1".into(),
+                ts: "2.0".into(),
+                content_hash: "h2".into(),
+                embedding: vec![1.0, 0.0],
+            },
+        ])
+        .expect("upsert");
+
+        let hits = idx
+            .search(&[0.0, 1e-40_f32], None, None, 10, 0.9)
+            .expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "aligned");
+        assert!((hits[0].score - 1.0).abs() < 1e-5);
+
+        // `existing_hashes` returns known kinds and skips unknown kinds / zero dims.
+        idx.conn
+            .execute(
+                "INSERT INTO semantic_embedding
+                 (workspace_id, doc_kind, doc_id, channel_id, ts, content_hash, dims, vec_blob, updated_at)
+                 VALUES ('T1', 'bogus_kind', 'x', 'C1', '3.0', 'hx', 2, X'0000000000000000', 0)",
+                [],
+            )
+            .expect("insert bogus");
+        let hashes = idx.existing_hashes(&TeamId::from("T1")).expect("hashes");
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(
+            hashes.get(&(SemanticDocKind::Message, "aligned".to_owned())),
+            Some(&("h1".to_owned(), 2))
+        );
+        assert_eq!(
+            hashes.get(&(SemanticDocKind::Snippet, "ortho".to_owned())),
+            Some(&("h2".to_owned(), 2))
+        );
+
+        // SearchMode & SemanticDocKind helpers.
+        assert_eq!(SearchMode::Keyword.label(), "Keyword");
+        assert_eq!(SearchMode::Semantic.as_str(), "semantic");
+        assert!(!SearchMode::Keyword.uses_embeddings());
+        assert!(SearchMode::Hybrid.uses_embeddings());
+        assert_eq!(
+            SemanticDocKind::from_tag("snippet"),
+            Some(SemanticDocKind::Snippet)
+        );
+        assert_eq!(
+            SemanticDocKind::from_tag("file_transcript"),
+            Some(SemanticDocKind::FileTranscript)
+        );
+        assert_eq!(SemanticDocKind::from_tag("nope"), None);
     }
 }

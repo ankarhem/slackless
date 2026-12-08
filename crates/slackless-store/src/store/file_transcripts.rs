@@ -205,6 +205,9 @@ impl Store {
         cues: &[TranscriptCue],
     ) -> Result<usize> {
         self.ensure_writable()?;
+        if file_id.as_str().trim().is_empty() {
+            return Ok(0);
+        }
         let trimmed = text.trim();
         let fallback_from_cues = if trimmed.is_empty() && !cues.is_empty() {
             TranscriptCue::plain_text(cues)
@@ -372,7 +375,9 @@ impl Store {
             .map(|t| t.trim_end_matches('*').to_lowercase())
             .filter(|t| !t.is_empty())
             .collect();
-        if terms.is_empty() && excluded.is_empty() {
+        if (!query.terms.is_empty() && terms.is_empty())
+            || (terms.is_empty() && excluded.is_empty())
+        {
             return Ok(Vec::new());
         }
 
@@ -424,7 +429,10 @@ impl Store {
             if !matches_pos {
                 continue;
             }
-            if excluded.iter().any(|t| lower.contains(t.as_str())) {
+            if excluded
+                .iter()
+                .any(|t| lower.contains(t.as_str()) || id_lower.contains(t.as_str()))
+            {
                 continue;
             }
             out.push(entry);

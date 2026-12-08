@@ -5350,3 +5350,292 @@ fn corrupt_rows_duplicate_keys_outbox_target_and_ephemeral_revision_stats() {
             .expect("sending entry is still active")
     );
 }
+
+#[test]
+fn search_handles_punctuation_and_wildcard_edge_queries_without_fts_errors() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_message(
+            &ws(),
+            &general(),
+            &msg("1700000001.000100", "U1", "hello deploy world"),
+        )
+        .unwrap();
+
+    for raw in [
+        "*",
+        "**",
+        "***",
+        "...*",
+        "---*",
+        "\"\"",
+        "\"\"*",
+        "\0",
+        "\0*",
+        "hello -**",
+        "hello -...*",
+        "-**",
+        "-...*",
+        "-\0*",
+        "deploy*",
+        "deploy**",
+    ] {
+        let q = SearchQuery::parse(raw);
+        let res = store.search(&ws(), &q, 10);
+        assert!(
+            res.is_ok(),
+            "query {raw:?} (fts={:?}, excl={:?}) failed: {res:?}",
+            q.fts_match(),
+            q.fts_excluded_match()
+        );
+    }
+    assert_eq!(
+        store
+            .search(&ws(), &SearchQuery::parse("deploy*"), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn drop_ephemeral_and_vacuum_handle_extra_is_ephemeral_flag() {
+    let mut store = Store::open_in_memory().expect("store");
+    let mut eph = msg("1700000100.000100", "U1", &"ephemeral payload ".repeat(20));
+    eph.is_ephemeral = false;
+    eph.extra
+        .insert("is_ephemeral".into(), serde_json::Value::Bool(true));
+    store
+        .upsert_message(&ws(), &general(), &eph)
+        .expect("upsert");
+
+    // Vacuum must not zlib-compress the ephemeral row away from `drop_ephemeral`.
+    store.vacuum().expect("vacuum");
+    assert_eq!(store.drop_ephemeral(&ws()).expect("drop"), 1);
+    assert!(
+        store
+            .message(&ws(), &general(), &eph.ts)
+            .expect("lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn file_transcripts_and_huddle_transcripts_edge_cases() {
+    let mut store = Store::open_in_memory().expect("store");
+    assert!(store.path().is_none());
+
+    // Empty file_id is ignored safely.
+    assert_eq!(
+        store
+            .upsert_file_transcript_with_cues(&ws(), &FileId::from(""), "vtt", "ignored", &[])
+            .expect("empty id"),
+        0
+    );
+    // Empty text + empty cues is a no-op; empty text with cues falls back to cue plain text.
+    assert_eq!(
+        store
+            .upsert_file_transcript_with_cues(&ws(), &FileId::from("F1"), "vtt", "   ", &[])
+            .expect("empty text & cues"),
+        0
+    );
+    let cues = vec![slackless_types::TranscriptCue {
+        start_secs: 0.0,
+        end_secs: 2.0,
+        text: "Quarterly budget review".into(),
+    }];
+    store
+        .upsert_file_transcript_with_cues(&ws(), &FileId::from("F1"), "vtt", "  ", &cues)
+        .expect("cue fallback");
+    let loaded = store
+        .file_transcript(&ws(), &FileId::from("F1"))
+        .expect("read")
+        .expect("present");
+    assert_eq!(loaded.text, "Quarterly budget review");
+    assert_eq!(loaded.cues.len(), 1);
+
+    // Updating with identical text and empty cues preserves stored cues; changing text clears cues.
+    store
+        .upsert_file_transcript_with_cues(
+            &ws(),
+            &FileId::from("F1"),
+            "vtt",
+            "Quarterly budget review",
+            &[],
+        )
+        .expect("keep cues");
+    assert_eq!(
+        store
+            .file_transcript(&ws(), &FileId::from("F1"))
+            .unwrap()
+            .unwrap()
+            .cues
+            .len(),
+        1
+    );
+    store
+        .upsert_file_transcript_with_cues(
+            &ws(),
+            &FileId::from("F1"),
+            "vtt",
+            "Updated transcript text",
+            &[],
+        )
+        .expect("clear cues");
+    assert!(
+        store
+            .file_transcript(&ws(), &FileId::from("F1"))
+            .unwrap()
+            .unwrap()
+            .cues
+            .is_empty()
+    );
+
+    // Wildcard-only positive term + exclusion must NOT match everything, and `-F1` excludes by file_id.
+    assert!(
+        store
+            .search_file_transcripts(Some(&ws()), &SearchQuery::parse("* -noise"), 10)
+            .expect("wildcard")
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_file_transcripts(Some(&ws()), &SearchQuery::parse("updated -F1"), 10)
+            .expect("exclude file_id")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_file_transcripts(Some(&ws()), &SearchQuery::parse("F1"), 10)
+            .expect("match file_id")
+            .len(),
+        1
+    );
+
+    // Huddle transcript lang LIKE escaping + channel-scoped session preview.
+    let c1 = ChannelId::from("C1");
+    let c2 = ChannelId::from("C2");
+    store
+        .insert_huddle_transcript_segment(
+            &ws(),
+            &NewHuddleTranscriptSegment {
+                channel: &c1,
+                call_id: "R_SHARED",
+                thread_root_ts: None,
+                speaker_id: Some(&UserId::from("U1")),
+                lang: Some("en-US"),
+                source: "local",
+                text: "channel one opening",
+                at_ms: 1_000,
+            },
+        )
+        .expect("seg 1");
+    store
+        .insert_huddle_transcript_segment(
+            &ws(),
+            &NewHuddleTranscriptSegment {
+                channel: &c2,
+                call_id: "R_SHARED",
+                thread_root_ts: None,
+                speaker_id: Some(&UserId::from("U2")),
+                lang: Some("sv-SE"),
+                source: "local",
+                text: "channel two opening",
+                at_ms: 2_000,
+            },
+        )
+        .expect("seg 2");
+
+    // `%` and `_` in lang must be treated literally, not as SQL LIKE wildcards.
+    assert!(
+        store
+            .search_huddle_transcripts(&ws(), "opening", None, Some("%"), 10)
+            .expect("percent lang")
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_huddle_transcripts(&ws(), "opening", None, Some("__"), 10)
+            .expect("underscore lang")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_huddle_transcripts(&ws(), "opening", None, Some("sv"), 10)
+            .expect("sv lang")
+            .len(),
+        1
+    );
+
+    // Session preview for (R_SHARED, C2) must show C2's opening line, not C1's.
+    let c2_sessions = store
+        .list_huddle_transcript_sessions(&ws(), Some(&c2), 10)
+        .expect("c2 sessions");
+    assert_eq!(c2_sessions.len(), 1);
+    assert_eq!(c2_sessions[0].preview, "channel two opening");
+    let recent = store
+        .recent_huddle_sessions_since(&ws(), 0, 10)
+        .expect("recent");
+    let c2_recent = recent.iter().find(|s| s.channel == c2).expect("c2 recent");
+    assert_eq!(c2_recent.preview, "channel two opening");
+}
+
+#[test]
+fn user_lookup_channel_message_count_and_digest_edge_cases() {
+    let mut store = Store::open_in_memory().expect("store");
+    let u1 = User {
+        id: UserId::from("U1"),
+        name: "alice".into(),
+        ..Default::default()
+    };
+    store.upsert_user(&ws(), &u1).expect("user");
+    assert_eq!(
+        store
+            .user(&ws(), &UserId::from("U1"))
+            .unwrap()
+            .unwrap()
+            .name,
+        "alice"
+    );
+    assert!(
+        store
+            .user(&ws(), &UserId::from("U_MISS"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .user(&TeamId::from("T2"), &UserId::from("U1"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Channel with empty name falls back to channel id rather than `"#"`.
+    let blank_conv = Conversation {
+        id: ChannelId::from("C_BLANK"),
+        name: Some(String::new()),
+        ..Default::default()
+    };
+    store.upsert_conversation(&ws(), &blank_conv).expect("conv");
+    let mut bot_msg = msg("1700000200.000100", "", "webhook alert");
+    bot_msg.user = None;
+    store
+        .upsert_message(&ws(), &blank_conv.id, &bot_msg)
+        .expect("bot msg");
+    assert_eq!(
+        store.channel_message_count(&ws(), &blank_conv.id).unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .channel_message_count(&ws(), &ChannelId::from("C_EMPTY"))
+            .unwrap(),
+        0
+    );
+
+    assert!(store.digest_since(&ws(), 0, 0).unwrap().is_empty());
+    let digest = store.digest_since(&ws(), 1_700_000_000, 10).unwrap();
+    assert_eq!(digest.len(), 1);
+    assert_eq!(digest[0].label, "C_BLANK");
+    assert_eq!(digest[0].author_count, 0);
+}

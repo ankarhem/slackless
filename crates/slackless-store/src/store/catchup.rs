@@ -138,7 +138,9 @@ impl Store {
                     COUNT(*),
                     COALESCE(GROUP_CONCAT(DISTINCT LOWER(SUBSTR(lang, 1, 2))), ''),
                     (SELECT t2.text FROM huddle_transcript t2
-                     WHERE t2.workspace_id = t.workspace_id AND t2.call_id = t.call_id
+                     WHERE t2.workspace_id = t.workspace_id
+                       AND t2.call_id = t.call_id
+                       AND t2.channel_id = t.channel_id
                      ORDER BY t2.at_ms ASC, t2.id ASC LIMIT 1)
              FROM huddle_transcript t
              WHERE workspace_id = ?1
