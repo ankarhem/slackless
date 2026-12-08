@@ -2,7 +2,8 @@
 //! messages, snippets, canvases, file transcripts, and huddle transcripts across ALL workspaces.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -621,6 +622,13 @@ pub fn hybrid_search_disk_archives(
         }
     }
 
+    if opened.is_empty() {
+        return Ok(UnifiedSearchResults {
+            workspaces_searched: Vec::new(),
+            hits: Vec::new(),
+        });
+    }
+
     let query_vec = embedder.embed_query(&free_text)?;
     let sem_raw = index
         .search(
@@ -781,7 +789,32 @@ pub fn hybrid_search_huddle_transcripts_in_disk_archives(
     validate_index_model(index, embedder)?;
 
     let candidate_limit = (limit.saturating_mul(3)).max(40);
-    let workspaces: Vec<TeamId> = archives.iter().map(|(w, _)| w.clone()).collect();
+    let mut store_by_ws: HashMap<TeamId, Rc<Store>> = HashMap::new();
+    let mut workspaces: Vec<TeamId> = Vec::new();
+    for (ws, path) in archives {
+        let Ok(store) = Store::open_for_reading(path) else {
+            continue;
+        };
+        let store = Rc::new(store);
+        let inner = store.list_workspaces().unwrap_or_default();
+        if inner.is_empty() {
+            if store_by_ws.insert(ws.clone(), Rc::clone(&store)).is_none() {
+                workspaces.push(ws.clone());
+            }
+        } else {
+            for inner_ws in inner {
+                if store_by_ws
+                    .insert(inner_ws.clone(), Rc::clone(&store))
+                    .is_none()
+                {
+                    workspaces.push(inner_ws);
+                }
+            }
+        }
+    }
+    if workspaces.is_empty() {
+        return Ok(Vec::new());
+    }
     let query_vec = embedder.embed_query(query)?;
     let sem_raw = index
         .search(
@@ -793,11 +826,6 @@ pub fn hybrid_search_huddle_transcripts_in_disk_archives(
         )
         .map_err(|e| format!("semantic huddle transcript search failed: {e}"))?;
 
-    let mut path_by_ws: HashMap<&str, &Path> = HashMap::new();
-    for (ws, p) in archives {
-        path_by_ws.insert(ws.as_str(), p.as_path());
-    }
-    let mut store_cache: HashMap<String, Store> = HashMap::new();
     let mut channel_names: HashMap<TeamId, HashMap<String, String>> = HashMap::new();
     let lang_prefix = lang
         .map(str::trim)
@@ -809,13 +837,7 @@ pub fn hybrid_search_huddle_transcripts_in_disk_archives(
         let Ok(seg_id) = hit.doc_id.parse::<i64>() else {
             continue;
         };
-        if !store_cache.contains_key(hit.workspace.as_str())
-            && let Some(path) = path_by_ws.get(hit.workspace.as_str())
-            && let Ok(s) = Store::open_for_reading(path)
-        {
-            store_cache.insert(hit.workspace.as_str().to_owned(), s);
-        }
-        let Some(store) = store_cache.get(hit.workspace.as_str()) else {
+        let Some(store) = store_by_ws.get(&hit.workspace) else {
             continue;
         };
         let Ok(Some(segment)) = store.huddle_transcript_segment(&hit.workspace, seg_id) else {
@@ -1139,12 +1161,7 @@ fn hydrate_one_hit(
             {
                 return None;
             }
-            let lower = tr.text.to_lowercase();
-            if query
-                .excluded_terms
-                .iter()
-                .any(|ex| lower.contains(&ex.trim_end_matches('*').to_lowercase()))
-            {
+            if text_matches_excluded_terms(&tr.text, &query.excluded_terms) {
                 return None;
             }
             let channel = if !sem.channel_id.is_empty() {
@@ -1288,17 +1305,40 @@ fn message_matches_filters(
     if f.threads_only && message.thread_ts.is_none() {
         return false;
     }
-    if !query.excluded_terms.is_empty() {
-        let lower = message.text.to_lowercase();
-        if query
-            .excluded_terms
-            .iter()
-            .any(|ex| lower.contains(&ex.trim_end_matches('*').to_lowercase()))
-        {
-            return false;
-        }
+    if text_matches_excluded_terms(&message.text, &query.excluded_terms) {
+        return false;
     }
     true
+}
+
+/// Match `-term` exclusions consistently with FTS token-level `NOT`: plain alphanumeric terms match
+/// whole tokens (so `-cat` does not drop `"category"`), trailing `*` matches token prefixes, and
+/// multi-token/punctuated terms fall back to case-insensitive substring matching.
+fn text_matches_excluded_terms(text: &str, excluded_terms: &[String]) -> bool {
+    if excluded_terms.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    excluded_terms.iter().any(|ex| {
+        let is_prefix = ex.ends_with('*');
+        let needle = ex.trim_end_matches('*').to_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        if needle.chars().all(char::is_alphanumeric) {
+            if is_prefix {
+                tokens.iter().any(|tok| tok.starts_with(&needle))
+            } else {
+                tokens.iter().any(|tok| *tok == needle)
+            }
+        } else {
+            lower.contains(&needle)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1836,5 +1876,380 @@ mod tests {
             excl_user.hits.is_empty(),
             "excluded user leaked: {excl_user:?}"
         );
+    }
+
+    #[test]
+    fn message_matches_filters_matrix() {
+        use slackless_types::{Attachment, Reaction};
+
+        let ch = ChannelId::from("C_ENG");
+        let u1 = UserId::from("U1");
+        let meta = HydrateMeta {
+            workspace_name: Some("Acme".into()),
+            channels: HashMap::from([("C_ENG".into(), "engineering".into())]),
+            users: HashMap::from([(
+                u1.clone(),
+                UserSummary {
+                    id: u1.clone(),
+                    name: "alice".into(),
+                    display_name: Some("Ali".into()),
+                    real_name: Some("Alice Lovelace".into()),
+                    is_bot: false,
+                    deleted: false,
+                },
+            )]),
+        };
+        // 2024-06-15 12:00:00 UTC = 1718452800; exact midnight 2024-06-15 00:00:00 UTC = 1718409600
+        let rich = Message {
+            ts: Ts::from("1718452800.000100"),
+            user: Some(u1),
+            text: "Check https://example.com ping category <@U2|bob> deploy".into(),
+            thread_ts: Some(Ts::from("1718452700.000100")),
+            files: vec![File {
+                id: FileId::from("F1"),
+                ..Default::default()
+            }],
+            pinned_to: vec![ch.clone()],
+            reactions: vec![Reaction {
+                name: "rocket".into(),
+                count: 1,
+                users: vec![UserId::from("U2")],
+            }],
+            ..Default::default()
+        };
+        let plain_attach_link = Message {
+            ts: Ts::from("1718452800.000200"),
+            user: Some(UserId::from("U1")),
+            text: "Ping <@U2> without inline url".into(),
+            attachments: vec![Attachment {
+                from_url: Some("https://attach.example".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let title_link_only = Message {
+            ts: Ts::from("1718409600.000000"), // exact UTC midnight 2024-06-15T00:00:00Z
+            user: Some(UserId::from("U1")),
+            text: "Midnight release note".into(),
+            attachments: vec![Attachment {
+                title_link: Some("https://title.example".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let no_link = Message {
+            ts: Ts::from("1718409599.000000"), // 2024-06-14T23:59:59Z
+            user: Some(UserId::from("U1")),
+            text: "Plain message without any link".into(),
+            ..Default::default()
+        };
+
+        let cases: &[(&str, &Message, bool, bool)] = &[
+            ("in:#engineering deploy", &rich, false, true),
+            ("in:C_ENG deploy", &rich, false, true),
+            ("in:#other deploy", &rich, false, false),
+            ("-in:#ENGINEERING deploy", &rich, false, false),
+            ("-in:#other deploy", &rich, false, true),
+            ("from:@alice deploy", &rich, false, true),
+            ("from:Ali deploy", &rich, false, true),
+            ("from:U1 deploy", &rich, false, true),
+            ("from:@bob deploy", &rich, false, false),
+            ("-from:@alice deploy", &rich, false, false),
+            ("-from:@bob deploy", &rich, false, true),
+            ("before:2024-06-16 deploy", &rich, false, true),
+            ("before:2024-06-15 deploy", &rich, false, false),
+            ("before:2024-06-15", &title_link_only, false, false),
+            ("before:2024-06-15", &no_link, false, true),
+            ("after:2024-06-14 deploy", &rich, false, true),
+            ("after:2024-06-15 deploy", &rich, false, false),
+            ("after:2024-06-14", &title_link_only, false, true),
+            ("after:2024-06-14", &no_link, false, false),
+            (
+                "has:link has:file has:pin has:reaction deploy",
+                &rich,
+                false,
+                true,
+            ),
+            ("has:link", &plain_attach_link, false, true),
+            ("has:link", &title_link_only, false, true),
+            ("has:link", &no_link, false, false),
+            ("has:file", &plain_attach_link, false, false),
+            ("has:pin", &plain_attach_link, false, false),
+            ("has:reaction", &plain_attach_link, false, false),
+            // Token-level exclusion: `-cat` does NOT drop "category", while `-cat*` and `-ping` do.
+            ("deploy -cat", &rich, false, true),
+            ("deploy -cat*", &rich, false, false),
+            ("deploy -ping", &rich, false, false),
+            ("deploy -ping*", &rich, false, false),
+            ("deploy -missing*", &rich, false, true),
+            ("deploy", &rich, true, false),
+        ];
+        for &(raw_q, msg, deleted, expected) in cases {
+            let q = SearchQuery::parse(raw_q);
+            assert_eq!(
+                message_matches_filters(msg, &ch, deleted, &meta, &q),
+                expected,
+                "query={raw_q:?} deleted={deleted}"
+            );
+        }
+
+        // Programmatic filters (`includes_user`, `threads_only`, `include_deleted`).
+        for (uid, msg, expected) in [
+            ("U2", &rich, true),
+            ("U2", &plain_attach_link, true),
+            ("U999", &rich, false),
+        ] {
+            let mut q = SearchQuery::parse("deploy");
+            q.filters.includes_user = Some(uid.into());
+            assert_eq!(
+                message_matches_filters(msg, &ch, false, &meta, &q),
+                expected,
+                "includes_user={uid}"
+            );
+        }
+        let mut threads_q = SearchQuery::parse("deploy");
+        threads_q.filters.threads_only = true;
+        assert!(message_matches_filters(
+            &rich, &ch, false, &meta, &threads_q
+        ));
+        assert!(!message_matches_filters(
+            &plain_attach_link,
+            &ch,
+            false,
+            &meta,
+            &threads_q
+        ));
+
+        let mut inc_del = SearchQuery::parse("deploy");
+        inc_del.filters.include_deleted = true;
+        assert!(message_matches_filters(&rich, &ch, true, &meta, &inc_del));
+    }
+
+    #[test]
+    fn disk_archive_indexing_hybrid_search_sort_and_huddle_lang_filter() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct FailingEmbedder<'a>(&'a str);
+        impl Embedder for FailingEmbedder<'_> {
+            fn model_id(&self) -> &str {
+                self.0
+            }
+            fn dims(&self) -> usize {
+                64
+            }
+            fn embed_document(&self, _text: &str) -> std::result::Result<Vec<f32>, String> {
+                Err("embed_document must not be called".into())
+            }
+            fn embed_query(&self, _query: &str) -> std::result::Result<Vec<f32>, String> {
+                Err("embed_query must not be called when no archive opened".into())
+            }
+        }
+
+        let dir_guard = TempDirGuard(
+            std::env::temp_dir().join(format!("slackless-sem-disk-test-{}", std::process::id())),
+        );
+        let dir = &dir_guard.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("mkdir");
+        // Deliberately use a file stem (`T_STEM`) different from inner workspace (`T_INNER`) to
+        // verify both message and huddle-transcript disk searches resolve inner workspaces.
+        let db_path = dir.join("T_STEM.sqlite");
+        let file_ws = TeamId::from("T_STEM");
+        let inner_ws = TeamId::from("T_INNER");
+        let older_ts = Ts::from("1700000100.000000");
+        let newer_ts = Ts::from("1700000900.000000");
+
+        {
+            let mut store = Store::open(&db_path).expect("open store");
+            seed_ws(&mut store, "T_INNER", "DiskCo", "C1", "eng", "U1", "alice");
+            store
+                .upsert_messages(
+                    &inner_ws,
+                    &ChannelId::from("C1"),
+                    &[
+                        // Older message is the stronger relevance match for "kubernetes".
+                        Message {
+                            ts: older_ts.clone(),
+                            user: Some(UserId::from("U1")),
+                            text: "kubernetes kubernetes kubernetes".into(),
+                            ..Default::default()
+                        },
+                        // Newer message is a weaker relevance match (long filler around one hit).
+                        Message {
+                            ts: newer_ts.clone(),
+                            user: Some(UserId::from("U1")),
+                            text: "kubernetes quarterly office snacks inventory checklist agenda"
+                                .into(),
+                            ..Default::default()
+                        },
+                    ],
+                )
+                .expect("msgs");
+            store
+                .insert_huddle_transcript_segment(
+                    &inner_ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ChannelId::from("C1"),
+                        call_id: "R1",
+                        thread_root_ts: None,
+                        speaker_id: Some(&UserId::from("U1")),
+                        lang: Some("en-US"),
+                        source: "parakeet-v3",
+                        text: "kubernetes failover rehearsal went smoothly",
+                        at_ms: 1_700_000_500_000,
+                    },
+                )
+                .expect("en seg");
+            store
+                .insert_huddle_transcript_segment(
+                    &inner_ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ChannelId::from("C1"),
+                        call_id: "R2",
+                        thread_root_ts: None,
+                        speaker_id: Some(&UserId::from("U1")),
+                        lang: Some("sv-SE"),
+                        source: "parakeet-v3",
+                        text: "kubernetes failover övning gick bra",
+                        at_ms: 1_700_000_600_000,
+                    },
+                )
+                .expect("sv seg");
+        }
+
+        let emb = HashProjectionEmbedder::new(64);
+        let mut index = SemanticIndex::open_in_memory().expect("index");
+        let missing = (TeamId::from("T_NONE"), dir.join("missing.sqlite"));
+        let archives = vec![missing.clone(), (file_ws, db_path)];
+
+        let report = index_disk_archives(&archives, &mut index, &emb, |_| {}).expect("index disk");
+        assert_eq!(report.embedded, 4);
+
+        // Missing-only archives return empty WITHOUT calling embed_query (pinned by FailingEmbedder).
+        let failing_emb = FailingEmbedder(emb.model_id());
+        let q = SearchQuery::parse("kubernetes");
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            assert!(
+                hybrid_search_disk_archives(
+                    std::slice::from_ref(&missing),
+                    &index,
+                    &failing_emb,
+                    &q,
+                    mode,
+                    SearchSort::Relevant,
+                    10,
+                )
+                .expect("missing-only message search must skip embed_query")
+                .hits
+                .is_empty()
+            );
+            assert!(
+                hybrid_search_huddle_transcripts_in_disk_archives(
+                    std::slice::from_ref(&missing),
+                    &index,
+                    &failing_emb,
+                    "kubernetes failover",
+                    None,
+                    mode,
+                    10,
+                )
+                .expect("missing-only transcript search must skip embed_query")
+                .is_empty()
+            );
+        }
+        assert!(
+            hybrid_search_disk_archives(
+                &archives,
+                &index,
+                &emb,
+                &q,
+                SearchMode::Hybrid,
+                SearchSort::Recent,
+                0,
+            )
+            .expect("limit 0")
+            .hits
+            .is_empty()
+        );
+
+        // SearchSort::Relevant puts the older (stronger) match first; SearchSort::Recent flips the
+        // order so the newer message is first across Semantic, Hybrid, and Keyword modes.
+        for mode in [
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+            SearchMode::Keyword,
+        ] {
+            let relevant = hybrid_search_disk_archives(
+                &archives,
+                &index,
+                &emb,
+                &q,
+                mode,
+                SearchSort::Relevant,
+                10,
+            )
+            .expect("relevant disk search");
+            assert_eq!(relevant.hits.len(), 2, "mode={mode:?}");
+            assert_eq!(
+                relevant.hits[0].message.ts, older_ts,
+                "SearchSort::Relevant must rank stronger older match first for {mode:?}"
+            );
+
+            let recent = hybrid_search_disk_archives(
+                &archives,
+                &index,
+                &emb,
+                &q,
+                mode,
+                SearchSort::Recent,
+                10,
+            )
+            .expect("recent disk search");
+            assert_eq!(recent.hits.len(), 2, "mode={mode:?}");
+            assert_eq!(
+                recent.hits[0].message.ts, newer_ts,
+                "SearchSort::Recent must rank newer message first for {mode:?}"
+            );
+        }
+
+        // Huddle transcripts disk search resolves inner workspace ids (`T_INNER` inside `T_STEM.sqlite`)
+        // and respects case-insensitive `lang` prefix filter across all three modes.
+        for mode in [
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+            SearchMode::Keyword,
+        ] {
+            let en = hybrid_search_huddle_transcripts_in_disk_archives(
+                &archives,
+                &index,
+                &emb,
+                "kubernetes failover",
+                Some("EN"),
+                mode,
+                10,
+            )
+            .expect("en transcripts");
+            assert_eq!(en.len(), 1, "mode={mode:?}");
+            assert_eq!(en[0].segment.call_id, "R1");
+            assert_eq!(en[0].workspace, inner_ws);
+
+            let sv = hybrid_search_huddle_transcripts_in_disk_archives(
+                &archives,
+                &index,
+                &emb,
+                "kubernetes failover",
+                Some("sv"),
+                mode,
+                10,
+            )
+            .expect("sv transcripts");
+            assert_eq!(sv.len(), 1, "mode={mode:?}");
+            assert_eq!(sv[0].segment.call_id, "R2");
+            assert_eq!(sv[0].workspace, inner_ws);
+        }
     }
 }

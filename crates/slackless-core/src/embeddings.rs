@@ -1210,4 +1210,111 @@ mod tests {
         assert!(pool_embedding_tensor(&[1, 3, 2], &data[..4], 1, 3, &mask, false).is_err());
         assert!(pool_embedding_tensor(&[1, 4], &[1.0, 2.0], 1, 3, &mask, false).is_err());
     }
+
+    #[tokio::test]
+    async fn download_files_to_dir_skips_existing_downloads_missing_and_rejects_empty() {
+        use wiremock::matchers::{method as http_method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let server = MockServer::start().await;
+        let dir_guard = TempDirGuard(
+            std::env::temp_dir().join(format!("slackless-embed-dl-test-{}", std::process::id())),
+        );
+        let dir = &dir_guard.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("mkdir");
+
+        // Pre-seed vocab.txt so it must NOT be re-downloaded.
+        let vocab_bytes = b"[PAD]\n[UNK]\n";
+        let onnx_bytes = b"fake-onnx-bytes";
+        std::fs::write(dir.join("vocab.txt"), vocab_bytes).expect("seed vocab");
+        assert!(!embedding_files_present(dir));
+
+        Mock::given(http_method("GET"))
+            .and(path("/vocab.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should not fetch"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("GET"))
+            .and(path("/model_quantized.onnx"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(onnx_bytes.as_slice()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let seen_files = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_files);
+        download_files_to_dir(
+            dir,
+            vec![
+                (format!("{}/vocab.txt", server.uri()), "vocab.txt"),
+                (
+                    format!("{}/model_quantized.onnx", server.uri()),
+                    "model_quantized.onnx",
+                ),
+            ],
+            move |p| {
+                seen_clone.lock().expect("lock").push(p.file_name);
+            },
+        )
+        .await
+        .expect("download_files_to_dir");
+
+        assert!(embedding_files_present(dir));
+        assert_eq!(
+            resolve_onnx_file(dir).as_deref(),
+            Some(dir.join("model_quantized.onnx").as_path())
+        );
+        assert_eq!(
+            dir_disk_bytes(dir),
+            (vocab_bytes.len() + onnx_bytes.len()) as u64
+        );
+        assert!(
+            seen_files
+                .lock()
+                .expect("lock")
+                .contains(&"model_quantized.onnx".to_owned())
+        );
+
+        // 0-byte download is rejected cleanly.
+        Mock::given(http_method("GET"))
+            .and(path("/empty.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = download_files_to_dir(
+            dir,
+            vec![(format!("{}/empty.bin", server.uri()), "empty.bin")],
+            |_| {},
+        )
+        .await
+        .expect_err("0-byte file must error");
+        assert!(err.contains("0 bytes"), "unexpected error: {err}");
+
+        // Empty vocab & missing ONNX file errors preserve actionable reasons.
+        let vocab_err =
+            WordPieceTokenizer::from_vocab_str("\r\n\n").expect_err("empty vocab must error");
+        assert!(
+            vocab_err.contains("vocabulary is empty"),
+            "unexpected vocab error: {vocab_err}"
+        );
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        let load_err = OnnxEmbedder::load_from_dir(EmbeddingModel::AllMiniLmL6V2, &empty_dir)
+            .err()
+            .expect("missing model must error");
+        assert!(
+            load_err.contains("missing model_quantized.onnx"),
+            "unexpected load error: {load_err}"
+        );
+    }
 }

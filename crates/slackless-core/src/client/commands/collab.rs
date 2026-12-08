@@ -972,3 +972,237 @@ async fn reload_files_extras<B: Backend>(backend: &B, events: &Emitter) -> Resul
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::api::SlackApi;
+    use crate::store::Store;
+
+    async fn mock_core() -> (MockServer, Core<SlackApi>, UnboundedReceiver<Event>) {
+        let server = MockServer::start().await;
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("store")));
+        let (tx, rx) = mpsc::unbounded();
+        let (huddle_tx, _huddle_rx) = mpsc::channel(4);
+        let core = Core::new(api, store, TeamId::from("T1"), Emitter(tx), huddle_tx).await;
+        (server, core, rx)
+    }
+
+    async fn mount_post(server: &MockServer, endpoint: &str, body: serde_json::Value) {
+        Mock::given(http_method("POST"))
+            .and(path(format!("/api/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn collect_until(
+        rx: &mut UnboundedReceiver<Event>,
+        pred: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(ev) = rx.next().await {
+                let done = pred(&ev);
+                seen.push(ev);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for expected Event");
+        seen
+    }
+
+    #[tokio::test]
+    async fn access_helpers_and_per_access_side_ordering_and_short_circuit() {
+        assert_eq!(access_targets(0, 0), None);
+        assert_eq!(access_targets(2, 0).as_deref(), Some("2 channel(s)"));
+        assert_eq!(access_targets(0, 1).as_deref(), Some("1 user(s)"));
+        assert_eq!(
+            access_targets(2, 3).as_deref(),
+            Some("2 channel(s) and 3 user(s)")
+        );
+        assert_eq!(
+            access_summary(Some("write"), 1, 2),
+            "Granted write access to 1 channel(s) and 2 user(s)"
+        );
+        assert_eq!(access_summary(Some("read"), 0, 0), "Updated read access");
+        assert_eq!(
+            access_summary(None, 1, 0),
+            "Revoked access for 1 channel(s)"
+        );
+        assert_eq!(access_summary(None, 0, 0), "Revoked access");
+
+        // Both sides empty -> invalid_parameters without invoking callback.
+        let err = per_access_side(vec![], vec![], |_, _| async { Ok::<(), ApiError>(()) })
+            .await
+            .expect_err("empty sides must error");
+        assert!(matches!(err, ApiError::Slack(ref c) if c == "invalid_parameters"));
+
+        // Both sides non-empty -> channels call runs first, then users call.
+        let mut order = Vec::new();
+        let res = per_access_side(
+            vec![ChannelId::from("C1")],
+            vec![UserId::from("U1")],
+            |chs, us| {
+                order.push((chs.len(), us.len()));
+                async { Ok::<usize, ApiError>(1) }
+            },
+        )
+        .await
+        .expect("both sides");
+        assert_eq!(order, vec![(1, 0), (0, 1)]);
+        assert_eq!(res.len(), 2);
+
+        // Failure on channels side short-circuits before users side is called.
+        let mut calls = 0;
+        let err = per_access_side(
+            vec![ChannelId::from("C1")],
+            vec![UserId::from("U1")],
+            |_, _| {
+                calls += 1;
+                async { Err::<(), ApiError>(ApiError::Slack("denied".into())) }
+            },
+        )
+        .await
+        .expect_err("first side error propagates");
+        assert_eq!(calls, 1);
+        assert!(matches!(err, ApiError::Slack(ref c) if c == "denied"));
+    }
+
+    #[tokio::test]
+    async fn collab_commands_preserve_error_invariants_and_partial_revoke_reporting() {
+        let (server, core, mut rx) = mock_core().await;
+
+        // 1. search_gifs error STILL emits empty GifResults so UI clears spinner.
+        mount_post(
+            &server,
+            "gif.search",
+            serde_json::json!({ "ok": false, "error": "internal_error" }),
+        )
+        .await;
+        core.search_gifs("cats".into());
+        let events = collect_until(&mut rx, |e| matches!(e, Event::GifResults { .. })).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::GifResults { gifs, .. } if gifs.is_empty()))
+        );
+
+        // 2. block_suggestions error STILL emits empty BlockSuggestions.
+        mount_post(
+            &server,
+            "blocks.suggestions",
+            serde_json::json!({ "ok": false, "error": "timeout" }),
+        )
+        .await;
+        core.block_suggestions(BlockSuggestionsParams {
+            key: "k1".into(),
+            bot: BotId::from("B1"),
+            app_id: "A1".into(),
+            team: TeamId::from("T1"),
+            action_id: "act".into(),
+            block_id: "blk".into(),
+            value: "q".into(),
+            container: ActionContainer {
+                channel: ChannelId::from("C1"),
+                message_ts: Ts::from("1.0"),
+                attachment_id: None,
+                is_ephemeral: false,
+                view_id: None,
+            },
+        });
+        let events = collect_until(&mut rx, |e| matches!(e, Event::BlockSuggestions { .. })).await;
+        assert!(events.iter().any(
+            |e| matches!(e, Event::BlockSuggestions { key, options } if key == "k1" && options.is_empty())
+        ));
+
+        // 3. delete_list_access turns ok:true + failed_to_update_* (both channels & users sides)
+        //    into Err(...) on ListAccessUpdated.
+        Mock::given(http_method("POST"))
+            .and(path("/api/slackLists.access.delete"))
+            .and(wiremock::matchers::body_string_contains("channel_ids"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "failed_to_update_channel_ids": ["C1"],
+                "failed_to_update_user_ids": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/slackLists.access.delete"))
+            .and(wiremock::matchers::body_string_contains("user_ids"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "failed_to_update_channel_ids": [],
+                "failed_to_update_user_ids": ["U2"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        core.delete_list_access(
+            "F_L1".into(),
+            vec![ChannelId::from("C1")],
+            vec![UserId::from("U2")],
+        );
+        let events = collect_until(&mut rx, |e| matches!(e, Event::ListAccessUpdated { .. })).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ListAccessUpdated { result: Err(msg), .. }
+                if msg.contains("1 channel(s)") && msg.contains("1 user(s)")
+        )));
+
+        // 4. create_channel_canvas still emits ChannelCanvasCreated when follow-up conversations.info fails.
+        mount_post(
+            &server,
+            "conversations.canvases.create",
+            serde_json::json!({ "ok": true, "canvas_id": "F_CH_CAN" }),
+        )
+        .await;
+        mount_post(
+            &server,
+            "conversations.info",
+            serde_json::json!({ "ok": false, "error": "internal_error" }),
+        )
+        .await;
+        core.create_channel_canvas(ChannelId::from("C1"));
+        let events =
+            collect_until(&mut rx, |e| matches!(e, Event::ChannelCanvasCreated { .. })).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::ChannelCanvasCreated { canvas_id, .. } if canvas_id == "F_CH_CAN"
+        )));
+
+        // 5. reload_files_extras prioritizes AuthExpired over an earlier non-auth error.
+        mount_post(
+            &server,
+            "files.favorites.list",
+            serde_json::json!({ "ok": false, "error": "internal_error" }),
+        )
+        .await;
+        mount_post(
+            &server,
+            "files.collections.list",
+            serde_json::json!({ "ok": false, "error": "invalid_auth" }),
+        )
+        .await;
+        mount_post(
+            &server,
+            "files.recentlyDeleted",
+            serde_json::json!({ "ok": true, "files": [] }),
+        )
+        .await;
+        core.load_files_extras();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::AuthExpired(_))).await;
+        assert!(events.iter().any(|e| matches!(e, Event::AuthExpired(_))));
+    }
+}
