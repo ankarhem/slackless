@@ -19,6 +19,8 @@ mod status;
 mod watch;
 
 #[cfg(test)]
+mod runner_tests;
+#[cfg(test)]
 mod tests;
 
 pub use canvas::{

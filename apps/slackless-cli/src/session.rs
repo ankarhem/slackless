@@ -62,6 +62,15 @@ impl Ctx {
         }
     }
 
+    /// Test constructor seeding in-memory sessions so live commands never read the user's Keychain.
+    #[cfg(test)]
+    pub(crate) fn with_sessions(json: bool, flag: Option<String>, sessions: Vec<Session>) -> Self {
+        Self {
+            sessions: OnceLock::from(sessions),
+            ..Self::new(json, flag)
+        }
+    }
+
     /// The `--workspace` flag.
     pub(crate) fn flag(&self) -> Option<&str> {
         self.flag.as_deref()
