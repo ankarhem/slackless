@@ -169,7 +169,7 @@ impl CappedBody {
 }
 
 /// Buffers `response`'s body, capped like [`CappedBody`].
-async fn read_capped(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
+pub(crate) async fn read_capped(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
     let mut body = CappedBody::new(response, limit)?;
     let capacity = body
         .announced
@@ -199,10 +199,13 @@ pub(crate) async fn stream_to_path(
         PART_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let path = PathBuf::from(path);
-    let mut file = tokio::fs::File::create(&path)
+    // Declare `part` before `file` so on error/cancellation `file` drops (closing the OS handle)
+    // before `PartFile::drop` removes the `.part` file (required on Windows).
+    let mut part = PartFile { path, kept: true };
+    let mut file = tokio::fs::File::create(&part.path)
         .await
         .map_err(DownloadError::Write)?;
-    let part = PartFile { path, kept: false };
+    part.kept = false;
     on_progress(0, body.announced);
     let mut reported = 0;
     while let Some(chunk) = body.chunk().await? {

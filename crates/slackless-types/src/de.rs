@@ -64,19 +64,17 @@ pub fn lenient_i64<'de, D>(d: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
+    let float_to_i64 = |f: f64| {
+        (f.is_finite() && f >= (i64::MIN as f64) && f < (i64::MAX as f64)).then_some(f as i64)
+    };
     Ok(match Option::<Value>::deserialize(d)? {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().and_then(float_to_i64)),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            trimmed.parse::<i64>().ok().or_else(|| {
-                trimmed
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .map(|f| f as i64)
-            })
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(float_to_i64))
         }
         _ => None,
     })
@@ -89,14 +87,12 @@ pub fn lenient_u64<'de, D>(d: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
+    let float_to_u64 =
+        |f: f64| (f.is_finite() && f >= 0.0 && f < (u64::MAX as f64)).then_some(f as u64);
     Ok(match Value::deserialize(d)? {
         Value::Number(n) => n
             .as_u64()
-            .or_else(|| {
-                n.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| f as u64)
-            })
+            .or_else(|| n.as_f64().and_then(float_to_u64))
             .unwrap_or(0),
         Value::String(s) => {
             let trimmed = s.trim();
@@ -112,8 +108,7 @@ where
                 trimmed
                     .parse::<f64>()
                     .ok()
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| f as u64)
+                    .and_then(float_to_u64)
                     .unwrap_or(0)
             }
         }
@@ -357,5 +352,50 @@ mod tests {
         assert_eq!(from_missing.text, "");
 
         assert!(serde_json::from_value::<Holder>(json!({ "text": 123 })).is_err());
+    }
+
+    #[test]
+    fn lenient_i64_and_u64_reject_out_of_range_floats_and_types_handle_nulls() {
+        #[derive(Deserialize)]
+        struct Nums {
+            #[serde(default, deserialize_with = "lenient_i64")]
+            i: Option<i64>,
+            #[serde(default, deserialize_with = "lenient_u64")]
+            u: u64,
+        }
+
+        let big_num: Nums = serde_json::from_value(json!({ "i": 1e30, "u": 1e30 })).unwrap();
+        assert_eq!(big_num.i, None);
+        assert_eq!(big_num.u, 0);
+
+        let big_str: Nums = serde_json::from_value(json!({ "i": "1e30", "u": "1e30" })).unwrap();
+        assert_eq!(big_str.i, None);
+        assert_eq!(big_str.u, 0);
+
+        let u64_max_in_i64: Nums = serde_json::from_value(json!({ "i": u64::MAX })).unwrap();
+        assert_eq!(u64_max_in_i64.i, None);
+
+        // Reaction and ChannelSection tolerate explicit JSON null values.
+        let r: crate::Reaction =
+            serde_json::from_value(json!({ "name": null, "count": null, "users": null })).unwrap();
+        assert_eq!(r.name, "");
+        assert_eq!(r.count, 0);
+        assert!(r.users.is_empty());
+
+        let s: crate::ChannelSection = serde_json::from_value(json!({
+            "id": null,
+            "name": null,
+            "emoji": null,
+            "channel_ids": null
+        }))
+        .unwrap();
+        assert_eq!(s.id, "");
+        assert_eq!(s.name, "");
+        assert_eq!(s.emoji, "");
+        assert!(s.channel_ids.is_empty());
+        assert_eq!(
+            crate::endpoints::workspace_api_base("acme"),
+            "https://acme.slack.com/api/"
+        );
     }
 }

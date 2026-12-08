@@ -382,7 +382,7 @@ pub(in crate::methods) fn message_row(
         feed_ts,
         key,
         channel: message.channel.clone().unwrap_or_default(),
-        thread_ts: None,
+        thread_ts: message.thread_ts.clone(),
         ts: message.ts.clone(),
         actor: message.user.clone(),
         reaction: None,

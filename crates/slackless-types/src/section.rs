@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::de::null_default;
 use crate::ids::ChannelId;
 use crate::macros::string_enum;
 
@@ -10,20 +11,20 @@ use crate::macros::string_enum;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelSection {
     /// Section id (`L…`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub name: String,
     /// Built-in buckets have a fixed type; user-created sections are `Standard`.
     #[serde(default = "standard_kind")]
     pub kind: SectionKind,
     /// Bare emoji name for the section header, empty when none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub emoji: String,
     /// The section displayed directly below this one; `None` at the end of the chain.
     #[serde(default)]
     pub next_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub channel_ids: Vec<ChannelId>,
 }
 

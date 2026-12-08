@@ -255,8 +255,10 @@ fn comment_author(msg: &Message) -> Option<UserId> {
                 .get("document_comment")
                 .and_then(|dc| dc.get("authors"))
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().find_map(Value::as_str))
-                .filter(|s| !s.is_empty())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                })
                 .map(UserId::from)
         })
 }

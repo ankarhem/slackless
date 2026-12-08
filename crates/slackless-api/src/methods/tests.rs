@@ -1162,3 +1162,209 @@ fn dm_wire_into_conversation_fills_missing_id_and_latest() {
     assert!(!conv.is_im);
     assert_eq!(conv.latest, Some(Latest::Ts(Ts::from("4.0"))));
 }
+
+#[test]
+fn wire_parsers_handle_empty_string_fallbacks_nulls_and_activity_thread_ts() {
+    // 1. `parse_workflow_trigger_info` skips empty strings and null workflow arrays.
+    let wf = parse_workflow_trigger_info(
+        "Ft1",
+        &serde_json::json!({
+            "trigger": {
+                "name": "   ",
+                "title": "Deploy Prod",
+                "shortcut_url": "",
+                "url": "https://slack.com/shortcuts/Ft1",
+                "steps": [{ "title": "", "name": "Run tests" }],
+                "collaborators": ["", "U1"]
+            },
+            "workflow": {
+                "steps": null,
+                "collaborators": null
+            }
+        }),
+    );
+    assert_eq!(wf.name, "Deploy Prod");
+    assert_eq!(wf.url.as_deref(), Some("https://slack.com/shortcuts/Ft1"));
+    assert_eq!(wf.steps.len(), 1);
+    assert_eq!(wf.steps[0].title, "Run tests");
+    assert_eq!(wf.collaborators, vec!["U1"]);
+
+    // 2. `parse_canvas_comment_threads` skips empty author strings.
+    let mut root = Message {
+        ts: Ts::from("1700000001.000100"),
+        text: "Looks good".into(),
+        ..Default::default()
+    };
+    root.extra.insert(
+        "document_comment".into(),
+        serde_json::json!({ "authors": ["", "   ", "U123"] }),
+    );
+    let threads = parse_canvas_comment_threads(&[root], &HashMap::new());
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].author, Some(UserId::from("U123")));
+
+    // 3. `parse_draft_handle` falls back past empty `last_updated_ts` and supports float `date_last_updated`.
+    let handle_empty = parse_draft_handle(&serde_json::json!({
+        "draft": { "id": "Dr1", "last_updated_ts": "", "date_last_updated": 1700000000 }
+    }))
+    .expect("draft handle");
+    assert_eq!(
+        handle_empty.last_updated_ts.as_deref(),
+        Some("1700000000.0000000")
+    );
+    let handle_float = parse_draft_handle(&serde_json::json!({
+        "draft": { "id": "Dr2", "date_last_updated": 1700000000.5 }
+    }))
+    .expect("draft handle float");
+    assert_eq!(
+        handle_float.last_updated_ts.as_deref(),
+        Some("1700000000.5000000")
+    );
+
+    // 4. `GifListData` tolerates explicit JSON nulls.
+    let gif_data: GifListData = serde_json::from_value(serde_json::json!({
+        "gifs": [{
+            "id": "g1",
+            "content_description": null,
+            "url": null,
+            "media_formats": { "tinygif": { "url": "https://cdn.example/1.gif" } }
+        }]
+    }))
+    .expect("gif list with nulls");
+    let gifs = parse_gif_list(gif_data);
+    assert_eq!(gifs.len(), 1);
+    assert_eq!(gifs[0].preview_url, "https://cdn.example/1.gif");
+
+    // 5. `message_row` preserves `thread_ts` from DM/channel activity messages.
+    let dm_msg = Message {
+        ts: Ts::from("1700000002.000100"),
+        thread_ts: Some(Ts::from("1700000001.000100")),
+        channel: Some(ChannelId::from("D1")),
+        ..Default::default()
+    };
+    let row_item = message_row(
+        ActivityKind::Dm,
+        true,
+        Ts::from("1700000002.000100"),
+        "k1".into(),
+        Some(dm_msg),
+        1,
+    )
+    .expect("row");
+    assert_eq!(row_item.thread_ts, Some(Ts::from("1700000001.000100")));
+
+    // 6. `parse_list_schema` falls back to `"List"` when both `title` and `name` are empty.
+    let (title, _, _) = parse_list_schema(&serde_json::json!({ "title": "", "name": "" }));
+    assert_eq!(title, "List");
+}
+
+#[tokio::test]
+async fn edge_url_encoding_huddle_links_and_usergroup_handle_trimming() {
+    use wiremock::matchers::{body_string_contains, method as http_method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+        .expect("api")
+        .with_edge_base(&format!("{}/cache/", server.uri()))
+        .expect("edge base");
+
+    // 1. `call_edge_json` percent-encodes `team_id` so `../` cannot escape `/cache/`.
+    Mock::given(http_method("POST"))
+        .and(path("/cache/T1%2F..%2F..%2Fother/users/search"))
+        .and(query_param("_x_app_name", "client"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    let _: crate::types::ApiResponse<serde_json::Value> = api
+        .call_edge_json("T1/../../other", "users/search", serde_json::json!({}))
+        .await
+        .expect("edge call percent-encoded");
+
+    // 2. `rooms_get_link` falls back `link` -> `huddle_link` -> `url`, skipping blanks.
+    Mock::given(http_method("POST"))
+        .and(path("/api/rooms.getLink"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "link": "   ",
+            "huddle_link": "",
+            "url": "https://app.slack.com/huddle/T1/C1"
+        })))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        api.rooms_get_link(&ChannelId::from("C1"))
+            .await
+            .expect("link")
+            .as_deref(),
+        Some("https://app.slack.com/huddle/T1/C1")
+    );
+
+    // 3. `usergroups_create` omits `handle` when it consists only of `@` sigils.
+    Mock::given(http_method("POST"))
+        .and(path("/api/usergroups.create"))
+        .and(body_string_contains("name=Infra"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "usergroup": { "id": "S1", "name": "Infra", "handle": "" }
+        })))
+        .mount(&server)
+        .await;
+    let ug = api
+        .usergroups_create("Infra", "@@@", "")
+        .await
+        .expect("usergroup create");
+    assert_eq!(ug.id.as_str(), "S1");
+    let reqs = server.received_requests().await.expect("requests");
+    let ug_req = reqs
+        .iter()
+        .find(|r| r.url.path() == "/api/usergroups.create")
+        .expect("ug req");
+    let body = String::from_utf8_lossy(&ug_req.body);
+    assert!(!body.contains("handle="), "empty handle was sent: {body}");
+
+    // 4. Smoke-test additional huddle & conversation tab methods.
+    for ep in [
+        "/api/rooms.notifyMember",
+        "/api/screenhero.rooms.rename",
+        "/api/rooms.startTranscription",
+        "/api/rooms.stopTranscription",
+        "/api/rooms.inviteResponse",
+        "/api/huddles.update",
+        "/api/conversations.addTab",
+        "/api/conversations.removeTab",
+        "/api/conversations.moveTab",
+        "/api/auth.revoke",
+    ] {
+        Mock::given(http_method("POST"))
+            .and(path(ep))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&server)
+            .await;
+    }
+    let ch = ChannelId::from("C1");
+    api.rooms_notify_member(&ch, &UserId::from("U1"))
+        .await
+        .expect("notify");
+    api.rooms_rename("R1", "Sync").await.expect("rename");
+    api.rooms_start_transcription("R1").await.expect("start tx");
+    api.rooms_stop_transcription("R1").await.expect("stop tx");
+    api.rooms_invite_response(&ch, "R1", "decline")
+        .await
+        .expect("invite resp");
+    api.huddles_update_background("R1", "bg_1")
+        .await
+        .expect("bg");
+    api.conversations_add_tab(&ch, "canvas", Some("Notes"))
+        .await
+        .expect("add tab");
+    api.conversations_remove_tab(&ch, "T1")
+        .await
+        .expect("rm tab");
+    api.conversations_move_tab(&ch, "T1", Some("T0"))
+        .await
+        .expect("move tab");
+    api.auth_revoke().await.expect("revoke");
+}

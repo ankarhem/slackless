@@ -274,7 +274,12 @@ pub(in crate::methods) fn parse_list_schema(
         .get("title")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| list_obj.get("name").and_then(Value::as_str))
+        .or_else(|| {
+            list_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("List")
         .to_owned();
     let meta = list_obj.get("list_metadata");

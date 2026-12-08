@@ -18,7 +18,19 @@ pub(crate) fn value_as_u64(v: &Value) -> Option<u64> {
                 .filter(|f| f.is_finite() && *f >= 0.0 && *f < (u64::MAX as f64))
                 .map(|f| f as u64)
         }),
-        Value::String(s) => s.trim().split('.').next().and_then(|w| w.parse().ok()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(v) = trimmed.parse::<u64>() {
+                Some(v)
+            } else if let Some((whole, frac)) = trimmed.split_once('.')
+                && !frac.is_empty()
+                && frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                whole.parse().ok()
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -53,6 +65,8 @@ mod tests {
             value_as_u64(&json!(" 1700000000.123 ")),
             Some(1_700_000_000)
         );
+        assert_eq!(value_as_u64(&json!("12.abc")), None);
+        assert_eq!(value_as_u64(&json!("12.")), None);
         assert_eq!(value_as_u64(&json!(null)), None);
 
         assert_eq!(value_as_lenient_bool(&json!(true)), Some(true));

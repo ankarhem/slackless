@@ -1495,3 +1495,34 @@ async fn inband_401_on_reconnect_url_falls_back_to_base_url() {
     let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
     server.await.unwrap();
 }
+
+#[test]
+fn is_trusted_cookie_host_rejects_leading_dot_and_scheme_downgrades() {
+    use crate::driver::is_trusted_cookie_host;
+
+    let base = "wss://wss-primary.slack.com/";
+    assert!(is_trusted_cookie_host(
+        base,
+        "wss://wss-backup.slack.com/link"
+    ));
+    assert!(!is_trusted_cookie_host(base, "wss://.slack.com/link"));
+    assert!(!is_trusted_cookie_host(base, "wss://.acme.slack.com/link"));
+    assert!(!is_trusted_cookie_host(
+        base,
+        "ws://wss-primary.slack.com/link"
+    ));
+    assert!(!is_trusted_cookie_host(
+        base,
+        "https://wss-primary.slack.com/link"
+    ));
+    assert!(!is_trusted_cookie_host(base, "wss://evil.com/link"));
+    // Local mock server on ws:// matches same host without downgrade.
+    assert!(is_trusted_cookie_host(
+        "ws://127.0.0.1:9000/link",
+        "ws://127.0.0.1:9001/reconnect"
+    ));
+    assert!(!is_trusted_cookie_host(
+        "ws://127.0.0.1:9000/link",
+        "ws://localhost:9001/reconnect"
+    ));
+}

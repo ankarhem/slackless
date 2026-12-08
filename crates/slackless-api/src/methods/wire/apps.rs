@@ -426,11 +426,13 @@ pub(in crate::methods) fn parse_workflow_trigger_info(
         .filter(|v| v.is_object());
 
     let str_at = |obj: &Value, keys: &[&str]| -> Option<String> {
-        keys.iter()
-            .find_map(|k| obj.get(*k).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
     };
 
     let trigger_id =
@@ -453,6 +455,7 @@ pub(in crate::methods) fn parse_workflow_trigger_info(
 
     let steps = workflow
         .and_then(|w| w.get("steps"))
+        .filter(|v| v.is_array())
         .or_else(|| trigger.get("steps"))
         .and_then(Value::as_array)
         .map(|arr| {
@@ -482,12 +485,15 @@ pub(in crate::methods) fn parse_workflow_trigger_info(
 
     let collaborators = workflow
         .and_then(|w| w.get("collaborators"))
+        .filter(|v| v.is_array())
         .or_else(|| trigger.get("collaborators"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| {
                     v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .or_else(|| str_at(v, &["user_id", "id"]))
                 })

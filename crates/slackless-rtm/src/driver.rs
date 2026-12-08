@@ -492,7 +492,10 @@ pub(crate) fn is_trusted_cookie_host(base_url: &str, target_url: &str) -> bool {
         return false;
     }
 
-    if target_scheme == "wss" && slackless_types::net::is_trusted_slack_host(target_host) {
+    if target_scheme == "wss"
+        && !target_host.starts_with('.')
+        && slackless_types::net::is_trusted_slack_host(target_host)
+    {
         return true;
     }
 

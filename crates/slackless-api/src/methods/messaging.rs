@@ -577,8 +577,9 @@ impl SlackApi {
             params.push(("usergroup", id.to_owned()));
         }
         params.push(("name", name.to_owned()));
-        if !handle.trim().is_empty() {
-            params.push(("handle", handle.trim().trim_start_matches('@').to_owned()));
+        let clean_handle = handle.trim().trim_start_matches('@');
+        if !clean_handle.is_empty() {
+            params.push(("handle", clean_handle.to_owned()));
         }
         if !description.trim().is_empty() {
             params.push(("description", description.trim().to_owned()));

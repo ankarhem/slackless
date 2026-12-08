@@ -213,33 +213,37 @@ impl GifItem {
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct GifMediaFormat {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) url: String,
 }
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct GifMediaFormats {
+    #[serde(default)]
     pub(in crate::methods) gif: Option<GifMediaFormat>,
+    #[serde(default)]
     pub(in crate::methods) tinygif: Option<GifMediaFormat>,
+    #[serde(default)]
     pub(in crate::methods) tinygifpreview: Option<GifMediaFormat>,
+    #[serde(default)]
     pub(in crate::methods) gifpreview: Option<GifMediaFormat>,
 }
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct WireGif {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) content_description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) media_formats: GifMediaFormats,
 }
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct GifListData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) gifs: Vec<WireGif>,
 }
 
@@ -460,12 +464,22 @@ pub(in crate::methods) fn parse_scheduled_drafts(
 
 /// A draft object's 7-decimal padded `last_updated_ts` (or `date_last_updated`).
 fn draft_last_updated_ts(draft: &Value) -> Option<String> {
-    let raw_ts = draft["last_updated_ts"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .or_else(|| draft["last_updated_ts"].as_f64().map(|f| format!("{f:.7}")))
+    let non_empty_str = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let finite_f64 = |v: &Value| {
+        v.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| format!("{f:.7}"))
+    };
+    let raw_ts = non_empty_str(&draft["last_updated_ts"])
+        .or_else(|| finite_f64(&draft["last_updated_ts"]))
         .or_else(|| draft["date_last_updated"].as_u64().map(|n| n.to_string()))
-        .or_else(|| draft["date_last_updated"].as_str().map(ToOwned::to_owned))?;
+        .or_else(|| finite_f64(&draft["date_last_updated"]))
+        .or_else(|| non_empty_str(&draft["date_last_updated"]))?;
     let padded = pad_draft_ts(&raw_ts);
     (!padded.is_empty()).then_some(padded)
 }

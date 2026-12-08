@@ -360,10 +360,18 @@ impl SlackApi {
         path: &str,
         mut payload: serde_json::Value,
     ) -> Result<ApiResponse<T>> {
-        let url = Url::parse(&format!(
-            "{}{}/{}?_x_app_name=client",
-            self.edge_base, team_id, path
-        ))?;
+        let mut url = self.edge_base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| ApiError::UntrustedUrl(self.edge_base.to_string()))?;
+            segs.pop_if_empty();
+            segs.push(team_id);
+            for seg in path.split('/').filter(|s| !s.is_empty()) {
+                segs.push(seg);
+            }
+        }
+        url.query_pairs_mut().append_pair("_x_app_name", "client");
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "token".to_owned(),
@@ -385,12 +393,16 @@ impl SlackApi {
         decode_api_response(resp).await
     }
 
-    /// Downloads a Slack-hosted file (`url_private`, `url_private_download`, thumbnails).
+    /// Downloads a Slack-hosted file (`url_private`, `url_private_download`, thumbnails) into
+    /// memory (capped at 64 MiB; use [`SlackApi::download_file_to_path`] for larger files).
     ///
     /// File hosts authenticate the browser way, with the `d` cookie only. The cookie is sent only
     /// to `https` Slack hosts (or this client's own API host); anything else is refused.
     pub async fn download_file(&self, url_private: &str) -> Result<Bytes> {
-        Ok(self.file_response(url_private).await?.bytes().await?)
+        const MAX_IN_MEMORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        let resp = self.file_response(url_private).await?;
+        let bytes = crate::assets::read_capped(resp, MAX_IN_MEMORY_FILE_BYTES).await?;
+        Ok(Bytes::from(bytes))
     }
 
     /// Streams a Slack-hosted file into `dest` with [`SlackApi::download_file`]'s host and
@@ -443,10 +455,11 @@ impl SlackApi {
     /// the `d` cookie only to trusted Slack file hosts. Rejects Slack sign-in redirects/pages
     /// with [`ApiError::FileAuthRejected`].
     pub async fn download_html_file(&self, url_private: &str) -> Result<String> {
+        const MAX_HTML_FILE_BYTES: u64 = 32 * 1024 * 1024;
         let resp = self.fetch_trusted_file(url_private).await?;
         let status = resp.status();
         let final_path = resp.url().path().to_ascii_lowercase();
-        let body = resp.bytes().await?;
+        let body = crate::assets::read_capped(resp, MAX_HTML_FILE_BYTES).await?;
         if !status.is_success() {
             return Err(status_error(status, &body));
         }
