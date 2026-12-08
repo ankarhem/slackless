@@ -264,8 +264,8 @@ impl SlackApi {
     /// `draft`'s conflict token: the one its last write returned, else the one `drafts.list`
     /// shows (propagates auth expiry; returns `Ok(None)` on non-auth lookup failure).
     async fn draft_token(&self, draft: &DraftHandle) -> Result<Option<String>> {
-        if let Some(ts) = &draft.last_updated_ts {
-            return Ok(Some(ts.clone()));
+        if let Some(ts) = draft.last_updated_ts.as_deref().filter(|s| !s.is_empty()) {
+            return Ok(Some(ts.to_owned()));
         }
         let raw = match self.drafts_list_raw().await {
             Ok(raw) => raw,

@@ -666,11 +666,10 @@ impl SlackApi {
             ("reason", "add-to-list".to_owned()),
         ];
         let wire: ListRecordCreateWire = self.call(method::LISTS_ADD_TO_LIST, params).await?.data;
-        let id = wire
-            .record
-            .as_ref()
-            .and_then(|v| v.get("id"))
-            .and_then(Value::as_str)
+        let id = [wire.record.as_ref(), wire.item.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.get("id")?.as_str())
             .unwrap_or_default()
             .to_owned();
         Ok(id)

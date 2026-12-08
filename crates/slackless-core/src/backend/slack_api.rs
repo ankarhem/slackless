@@ -812,3 +812,409 @@ impl HuddleBackend for SlackApi {
         SlackApi::huddles_update_background(self, &huddle_id, &background_id).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{body_string_contains, method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    async fn mock_api() -> (MockServer, SlackApi) {
+        let server = MockServer::start().await;
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api")
+            .with_edge_base(&format!("{}/cache/", server.uri()))
+            .expect("edge base");
+        (server, api)
+    }
+
+    async fn mount_ok(server: &MockServer, endpoint: &str, body: serde_json::Value) {
+        Mock::given(http_method("POST"))
+            .and(path(format!("/api/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn helpers_handle_edge_search_partial_failure_and_auth_expiry() {
+        // 1. Users succeeds, channels fails with non-auth error -> partial results kept.
+        let (server, api) = mock_api().await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/users/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "results": [{ "id": "U1", "name": "ada" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/channels/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "error": "internal_error"
+            })))
+            .mount(&server)
+            .await;
+        let res = CollabBackend::edge_search(&api, TeamId::from("T1"), "ada".into())
+            .await
+            .expect("partial edge_search (users ok)");
+        assert_eq!(res.users.len(), 1);
+        assert!(res.channels.is_empty());
+
+        // 2. Symmetric partial failure: users fails, channels succeeds -> channels kept.
+        let (server_sym, api_sym) = mock_api().await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/users/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "error": "internal_error"
+            })))
+            .mount(&server_sym)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/channels/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "results": [{ "id": "C1", "name": "eng" }]
+            })))
+            .mount(&server_sym)
+            .await;
+        let sym = CollabBackend::edge_search(&api_sym, TeamId::from("T1"), "eng".into())
+            .await
+            .expect("partial edge_search (channels ok)");
+        assert!(sym.users.is_empty());
+        assert_eq!(sym.channels.len(), 1);
+
+        // 3. Auth expiry on either branch propagates error immediately.
+        let (server2, api2) = mock_api().await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/users/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "results": []
+            })))
+            .mount(&server2)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/cache/T1/channels/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "error": "invalid_auth"
+            })))
+            .mount(&server2)
+            .await;
+        let err = CollabBackend::edge_search(&api2, TeamId::from("T1"), "ada".into())
+            .await
+            .expect_err("auth error must propagate");
+        assert!(err.is_auth_expired());
+
+        // 4. Both non-auth failures propagate error.
+        let (server3, api3) = mock_api().await;
+        for p in ["/cache/T1/users/search", "/cache/T1/channels/search"] {
+            Mock::given(http_method("POST"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": false,
+                    "error": "service_unavailable"
+                })))
+                .mount(&server3)
+                .await;
+        }
+        assert!(
+            CollabBackend::edge_search(&api3, TeamId::from("T1"), "ada".into())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn helpers_handle_app_home_rooms_link_and_create_canvas_errors() {
+        // 1. load_app_home skips dispatchOpenEvent when home_tab_enabled=false.
+        let (server_off, api_off) = mock_api().await;
+        mount_ok(
+            &server_off,
+            "conversations.info",
+            serde_json::json!({ "ok": true, "app_home": { "home_tab_enabled": false } }),
+        )
+        .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/apps.home.dispatchOpenEvent"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .expect(0)
+            .mount(&server_off)
+            .await;
+        let home_off = CollabBackend::load_app_home(&api_off, ChannelId::from("DAPP"))
+            .await
+            .expect("home_tab_enabled=false");
+        assert!(!home_off.home_tab_enabled);
+
+        // 2. load_app_home swallows non-auth dispatchOpenEvent error, propagates auth expiry.
+        let (server, api) = mock_api().await;
+        mount_ok(
+            &server,
+            "conversations.info",
+            serde_json::json!({
+                "ok": true,
+                "app_home": { "home_tab_enabled": true, "messages_tab_enabled": true }
+            }),
+        )
+        .await;
+        mount_ok(
+            &server,
+            "apps.home.dispatchOpenEvent",
+            serde_json::json!({ "ok": false, "error": "not_in_channel" }),
+        )
+        .await;
+        let home = CollabBackend::load_app_home(&api, ChannelId::from("DAPP"))
+            .await
+            .expect("non-auth dispatch error swallowed");
+        assert!(home.home_tab_enabled);
+
+        let (server2, api2) = mock_api().await;
+        mount_ok(
+            &server2,
+            "conversations.info",
+            serde_json::json!({ "ok": true, "app_home": { "home_tab_enabled": true } }),
+        )
+        .await;
+        mount_ok(
+            &server2,
+            "apps.home.dispatchOpenEvent",
+            serde_json::json!({ "ok": false, "error": "token_revoked" }),
+        )
+        .await;
+        let err = CollabBackend::load_app_home(&api2, ChannelId::from("DAPP"))
+            .await
+            .expect_err("auth expiry propagates");
+        assert!(err.is_auth_expired());
+
+        // 3. rooms_get_link passes through returned link, falls back on non-auth failure, propagates auth expiry.
+        mount_ok(
+            &server_off,
+            "rooms.getLink",
+            serde_json::json!({ "ok": true, "link": "https://app.slack.com/huddle/T1/C1/custom" }),
+        )
+        .await;
+        assert_eq!(
+            HuddleBackend::rooms_get_link(&api_off, TeamId::from("T1"), ChannelId::from("C1"))
+                .await
+                .expect("returned link"),
+            "https://app.slack.com/huddle/T1/C1/custom"
+        );
+
+        mount_ok(
+            &server,
+            "rooms.getLink",
+            serde_json::json!({ "ok": false, "error": "not_allowed" }),
+        )
+        .await;
+        let url = HuddleBackend::rooms_get_link(&api, TeamId::from("T1"), ChannelId::from("C1"))
+            .await
+            .expect("fallback huddle link");
+        assert_eq!(url, "https://app.slack.com/huddle/T1/C1");
+
+        mount_ok(
+            &server2,
+            "rooms.getLink",
+            serde_json::json!({ "ok": false, "error": "invalid_auth" }),
+        )
+        .await;
+        let err = HuddleBackend::rooms_get_link(&api2, TeamId::from("T1"), ChannelId::from("C1"))
+            .await
+            .expect_err("auth expiry propagates");
+        assert!(err.is_auth_expired());
+
+        // 4. create_canvas rejects blank canvas_id and trims padded valid ids.
+        mount_ok(
+            &server,
+            "conversations.canvases.create",
+            serde_json::json!({ "ok": true, "canvas_id": "   " }),
+        )
+        .await;
+        let err = CollabBackend::create_canvas(&api, ChannelId::from("C1"))
+            .await
+            .expect_err("blank canvas_id");
+        assert!(matches!(err, api::ApiError::Slack(ref c) if c == "missing_canvas_id"));
+
+        mount_ok(
+            &server_off,
+            "conversations.canvases.create",
+            serde_json::json!({ "ok": true, "canvas_id": "  F_CAN1  " }),
+        )
+        .await;
+        assert_eq!(
+            CollabBackend::create_canvas(&api_off, ChannelId::from("C1"))
+                .await
+                .expect("trimmed canvas_id"),
+            "F_CAN1"
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_request_shapes_match_slack_api_contracts() {
+        let (server, api) = mock_api().await;
+        let ch = ChannelId::from("C1");
+        let ts = Ts::from("1700000001.000100");
+
+        // channel_memberships sends public+private channel types and exclude_archived=true.
+        Mock::given(http_method("POST"))
+            .and(path("/api/users.conversations"))
+            .and(body_string_contains(
+                "types=public_channel%2Cprivate_channel",
+            ))
+            .and(body_string_contains("exclude_archived=true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channels": [{ "id": "C1", "name": "general" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            WorkspaceBackend::channel_memberships(&api)
+                .await
+                .expect("memberships")
+                .len(),
+            1
+        );
+
+        // latest_message sends limit=1; recent_history(5) sends limit=5.
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("limit=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [{ "ts": "1700000001.000100", "text": "latest" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("limit=5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [{ "ts": "1700000001.000100", "text": "m1" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            MessagingBackend::latest_message(&api, ch.clone())
+                .await
+                .expect("latest")
+                .is_some()
+        );
+        assert_eq!(
+            MessagingBackend::recent_history(&api, ch.clone(), 5)
+                .await
+                .expect("recent")
+                .len(),
+            1
+        );
+
+        // open_dm joins multiple users with a comma.
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.open"))
+            .and(body_string_contains("users=U1%2CU2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channel": { "id": "G1", "is_mpim": true }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            ChannelsBackend::open_dm(&api, vec![UserId::from("U1"), UserId::from("U2")])
+                .await
+                .expect("open_dm")
+                .id
+                .as_str(),
+            "G1"
+        );
+
+        // move_channel sends insert payload and omits remove when None.
+        Mock::given(http_method("POST"))
+            .and(path("/api/users.channelSections.channels.bulkUpdate"))
+            .and(body_string_contains("insert="))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        ChannelsBackend::move_channel(&api, Some(("L1".into(), ch.clone())), None)
+            .await
+            .expect("move_channel");
+
+        // set_pinned routes true -> pins.add, false -> pins.remove.
+        Mock::given(http_method("POST"))
+            .and(path("/api/pins.add"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/pins.remove"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        MessagingBackend::set_pinned(&api, ch.clone(), ts.clone(), true)
+            .await
+            .expect("pin");
+        MessagingBackend::set_pinned(&api, ch.clone(), ts, false)
+            .await
+            .expect("unpin");
+
+        // files uses count=100 for channel scope and count=200 for workspace scope.
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.list"))
+            .and(body_string_contains("count=100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "files": [{ "id": "F1", "name": "a.txt" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.list"))
+            .and(body_string_contains("count=200"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "files": [{ "id": "F1" }, { "id": "F2" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            FilesBackend::files(
+                &api,
+                FilesFilter {
+                    channel: Some(ch),
+                    ..Default::default()
+                }
+            )
+            .await
+            .expect("ch files")
+            .len(),
+            1
+        );
+        assert_eq!(
+            FilesBackend::files(&api, FilesFilter::default())
+                .await
+                .expect("ws files")
+                .len(),
+            2
+        );
+    }
+}

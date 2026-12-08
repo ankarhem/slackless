@@ -121,10 +121,11 @@ pub(super) async fn set_pinned(
 
 pub(super) async fn create_canvas(api: &SlackApi, channel: ChannelId) -> api::Result<String> {
     let id = api.conversations_canvases_create(&channel).await?.canvas_id;
-    if id.trim().is_empty() {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
         return Err(api::ApiError::Slack("missing_canvas_id".to_owned()));
     }
-    Ok(id)
+    Ok(trimmed.to_owned())
 }
 
 pub(super) async fn edge_search(
