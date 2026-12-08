@@ -420,4 +420,112 @@ mod tests {
         assert!(parsed.attrs_at(&rt_doc, 14).style.contains(Style::STRIKE));
         assert!(!parsed.attrs_at(&rt_doc, 19).style.contains(Style::STRIKE));
     }
+
+    #[test]
+    fn mrkdwn_spans_code_fences_skin_tones_and_rich_text_atoms() {
+        // 1. Unescaped `<` inside wrapped `*...*` must not jump over the closing `*`.
+        assert_eq!(
+            parse_mrkdwn_spans("*a < b* and <https://example.com|docs>"),
+            vec![
+                MrkdwnSpan::Text {
+                    text: "a < b".into(),
+                    style: Style::BOLD,
+                },
+                MrkdwnSpan::Text {
+                    text: " and ".into(),
+                    style: Style::NONE,
+                },
+                MrkdwnSpan::Link {
+                    url: "https://example.com".into(),
+                    label: Some("docs".into()),
+                    style: Style::NONE,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_mrkdwn_spans("*a < b* and *c > d*"),
+            vec![
+                MrkdwnSpan::Text {
+                    text: "a < b".into(),
+                    style: Style::BOLD,
+                },
+                MrkdwnSpan::Text {
+                    text: " and ".into(),
+                    style: Style::NONE,
+                },
+                MrkdwnSpan::Text {
+                    text: "c > d".into(),
+                    style: Style::BOLD,
+                },
+            ]
+        );
+
+        // 2. Standard newline-delimited fenced code blocks must not gain spurious blank lines.
+        let code_doc = from_mrkdwn("```\nhello\n```", &TestDir);
+        assert_eq!(code_doc.text(), "```\nhello\n```");
+        // Interior blank lines inside fenced code blocks are preserved.
+        let blank_interior = from_mrkdwn("```\na\n\nb\n```", &TestDir);
+        assert_eq!(blank_interior.text(), "```\na\n\nb\n```");
+        // Single-line fenced block works too.
+        let single_line = from_mrkdwn("```hello```", &TestDir);
+        assert_eq!(single_line.text(), "```\nhello\n```");
+
+        // 3. `parse_shortcode` rejects non-digit or out-of-range skin-tone suffixes.
+        assert_eq!(
+            parse_shortcode(":wave::skin-tone-3:"),
+            Some((19, "wave::skin-tone-3".to_owned()))
+        );
+        assert_eq!(
+            parse_shortcode(":wave::skin-tone-x:"),
+            Some((6, "wave".to_owned()))
+        );
+        assert_eq!(
+            parse_shortcode(":wave::skin-tone-9:"),
+            Some((6, "wave".to_owned()))
+        );
+
+        // 4. `from_rich_text` preserves MessageMention labels and uses double markers for
+        //    intraword bold/strike atoms.
+        use crate::types::Block;
+        use crate::types::rich_text::{
+            MessageMentionElement, RichTextBlock, RichTextContainer, RichTextElement,
+            RichTextSection, TextElement, TextStyle, UserElement,
+        };
+        let blocks = vec![Block::RichText(RichTextBlock {
+            block_id: None,
+            elements: vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![
+                    RichTextElement::Text(TextElement {
+                        text: "hi".into(),
+                        style: None,
+                    }),
+                    RichTextElement::User(UserElement {
+                        user_id: UserId::from("U1"),
+                        style: Some(TextStyle {
+                            bold: true,
+                            ..Default::default()
+                        }),
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: " ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::MessageMention(MessageMentionElement {
+                        text: Some("See message".into()),
+                        url: Some("https://acme.slack.com/archives/C1/p1".into()),
+                        author_id: None,
+                        channel_id: ChannelId::from("C1"),
+                        message_ts: crate::types::Ts::from("1.0"),
+                    }),
+                ],
+            })],
+        })];
+        let rt = from_rich_text(&blocks, &TestDir).expect("rich_text");
+        assert_eq!(
+            rt.text(),
+            "hi**@alice** [See message](https://acme.slack.com/archives/C1/p1)"
+        );
+        let parsed = rt.parse();
+        assert!(parsed.attrs_at(&rt, 5).style.contains(Style::BOLD));
+    }
 }

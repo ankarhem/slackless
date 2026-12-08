@@ -16,10 +16,16 @@ pub(crate) fn update_conversation_last_read(
     unread_count: Option<u32>,
 ) -> store::Result<()> {
     if let Some(mut conv) = store.conversation(ws, channel)? {
-        conv.last_read = Some(ts);
         if let Some(unread) = unread_count {
             conv.unread_count_display = Some(unread);
+        } else if conv
+            .latest
+            .as_ref()
+            .is_some_and(|latest| &ts >= latest.ts())
+        {
+            conv.unread_count_display = Some(0);
         }
+        conv.last_read = Some(ts);
         store.upsert_conversation(ws, &conv)?;
     }
     Ok(())
@@ -125,11 +131,21 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
                 ts: m.ts,
             })
         }
-        SlackEvent::ThreadMarked(m) => Some(Event::ThreadReadMarker {
-            channel: m.subscription.channel,
-            thread_ts: m.subscription.thread_ts,
-            last_read: m.subscription.last_read,
-        }),
+        SlackEvent::ThreadMarked(m) => {
+            if let Some(last_read) = m.subscription.last_read.as_ref()
+                && let Some(mut root) = store
+                    .message(ws, &m.subscription.channel, &m.subscription.thread_ts)?
+                    .filter(|stored| !stored.deleted)
+            {
+                root.message.last_read = Some(last_read.clone());
+                store.upsert_message(ws, &m.subscription.channel, &root.message)?;
+            }
+            Some(Event::ThreadReadMarker {
+                channel: m.subscription.channel,
+                thread_ts: m.subscription.thread_ts,
+                last_read: m.subscription.last_read,
+            })
+        }
         SlackEvent::UserTyping(t) => Some(Event::Typing {
             channel: t.channel,
             user: t.user,
@@ -181,9 +197,31 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
         return Ok(None);
     };
     match ev {
-        MessageEvent::Message(m) => store.upsert_message(ws, &channel, &m)?,
+        MessageEvent::Message(m) => {
+            store.upsert_message(ws, &channel, &m)?;
+            let advances_channel_latest = m.thread_ts.as_ref().is_none_or(|t| t == &m.ts)
+                || matches!(
+                    m.subtype,
+                    Some(
+                        crate::types::MessageSubtype::ThreadBroadcast
+                            | crate::types::MessageSubtype::ReplyBroadcast
+                    )
+                );
+            if advances_channel_latest
+                && !m.hidden
+                && !m.is_ephemeral
+                && let Some(mut conv) = store.conversation(ws, &channel)?
+                && conv
+                    .latest
+                    .as_ref()
+                    .is_none_or(|latest| &m.ts > latest.ts())
+            {
+                conv.latest = Some(crate::types::conversation::Latest::Message(m));
+                store.upsert_conversation(ws, &conv)?;
+            }
+        }
         MessageEvent::Changed(mut c) => {
-            preserve_stored_message_metadata(store, ws, &channel, &mut c.message)?;
+            preserve_stored_message_metadata(store, ws, &channel, &mut c.message, false)?;
             store.upsert_message(ws, &channel, &c.message)?;
         }
         MessageEvent::Deleted(d) => store.record_deletion(
@@ -195,7 +233,7 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
         )?,
         MessageEvent::Replied(r) => match r.message {
             Some(mut root) => {
-                preserve_stored_message_metadata(store, ws, &channel, &mut root)?;
+                preserve_stored_message_metadata(store, ws, &channel, &mut root, true)?;
                 store.upsert_message(ws, &channel, &root)?;
             }
             None => return Ok(None),
@@ -207,12 +245,14 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
 /// Slack's `message_changed` and `message_replied` RTM envelopes frequently omit `reactions`,
 /// `pinned_to`, `bot_profile`, and thread root metadata (`reply_count`, `reply_users_count`,
 /// `reply_users`, `latest_reply`, `subscribed`, `last_read`) even when the stored message already
-/// carries them. Preserve those fields when absent on the incoming partial payload.
+/// carries them. `message_replied` also omits the root's `files`, `attachments`, and `blocks`.
+/// Preserve those fields when absent on the incoming partial payload.
 fn preserve_stored_message_metadata(
     store: &Store,
     ws: &TeamId,
     channel: &ChannelId,
     incoming: &mut Message,
+    preserve_content: bool,
 ) -> store::Result<()> {
     let Some(existing) = store
         .message(ws, channel, &incoming.ts)?
@@ -220,6 +260,17 @@ fn preserve_stored_message_metadata(
     else {
         return Ok(());
     };
+    if preserve_content {
+        if incoming.files.is_empty() && !existing.message.files.is_empty() {
+            incoming.files = existing.message.files;
+        }
+        if incoming.attachments.is_empty() && !existing.message.attachments.is_empty() {
+            incoming.attachments = existing.message.attachments;
+        }
+        if incoming.blocks.is_empty() && !existing.message.blocks.is_empty() {
+            incoming.blocks = existing.message.blocks;
+        }
+    }
     if incoming.reactions.is_empty() && !existing.message.reactions.is_empty() {
         incoming.reactions = existing.message.reactions;
     }
@@ -1244,5 +1295,108 @@ mod tests {
             .expect("read dm")
             .expect("dm");
         assert_eq!(caught_up.unread_count_display, Some(0));
+    }
+
+    #[test]
+    fn message_replied_preserves_files_attachments_blocks_and_read_markers_stay_consistent() {
+        use crate::types::{Attachment, Block, File, FileId};
+
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = ChannelId::from("C1");
+        let root_ts = Ts::from("1700000100.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            text: "root with rich content".into(),
+            files: vec![File {
+                id: FileId::from("F1"),
+                name: Some("spec.pdf".into()),
+                ..Default::default()
+            }],
+            attachments: vec![Attachment {
+                title: Some("Link preview".into()),
+                ..Default::default()
+            }],
+            blocks: vec![
+                serde_json::from_value::<Block>(serde_json::json!({"type": "divider"}))
+                    .expect("block"),
+            ],
+            ..Default::default()
+        };
+        store.upsert_message(&ws(), &ch, &root).expect("seed root");
+
+        // `message_replied` omitting files/attachments/blocks must preserve them on the stored root.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                    "message":{"ts":"1700000100.000100","text":"root with rich content",
+                               "reply_count":1,"latest_reply":"1700000101.000100"}}"#,
+            ),
+        );
+        let after_reply = store
+            .message(&ws(), &ch, &root_ts)
+            .expect("read")
+            .expect("present")
+            .message;
+        assert_eq!(after_reply.reply_count, Some(1));
+        assert_eq!(after_reply.files.len(), 1);
+        assert_eq!(after_reply.attachments.len(), 1);
+        assert_eq!(after_reply.blocks.len(), 1);
+
+        // `thread_marked` persists `last_read` onto the stored thread root.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"thread_marked","subscription":{
+                    "channel":"C1","thread_ts":"1700000100.000100","last_read":"1700000101.000100"
+                }}"#,
+            ),
+        );
+        let after_thread_mark = store
+            .message(&ws(), &ch, &root_ts)
+            .expect("read")
+            .expect("present")
+            .message;
+        assert_eq!(
+            after_thread_mark.last_read,
+            Some(Ts::from("1700000101.000100"))
+        );
+
+        // Live RTM top-level message advances `conv.latest`, so a stale mark_read(100) does NOT
+        // falsely zero `unread_count_display`, while an authoritative channel_marked(102) without
+        // explicit unread_count_display DOES clear it to 0.
+        let conv = crate::types::Conversation {
+            id: ch.clone(),
+            unread_count_display: Some(2),
+            latest: Some(crate::types::conversation::Latest::Message(Box::new(root))),
+            ..Default::default()
+        };
+        store.upsert_conversation(&ws(), &conv).expect("seed conv");
+
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","channel":"C1","user":"U2","ts":"1700000102.000100","text":"newer"}"#,
+            ),
+        );
+        update_conversation_last_read_monotonic(&mut store, &ws(), &ch, root_ts.clone())
+            .expect("stale mark");
+        let after_stale = store.conversation(&ws(), &ch).unwrap().unwrap();
+        assert_eq!(
+            after_stale.unread_count_display,
+            Some(2),
+            "stale mark must not clear unread count when newer RTM message exists"
+        );
+
+        apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"channel_marked","channel":"C1","ts":"1700000102.000100"}"#),
+        );
+        let after_caught_up = store.conversation(&ws(), &ch).unwrap().unwrap();
+        assert_eq!(after_caught_up.unread_count_display, Some(0));
     }
 }

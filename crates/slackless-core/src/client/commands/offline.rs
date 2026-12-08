@@ -814,8 +814,24 @@ impl<B: Backend> Core<B> {
     ) {
         let ctx = self.ctx();
         let stealth_mode = Arc::clone(&self.stealth_mode);
+        let offline_flush_lock = Arc::clone(&self.offline_flush_lock);
         self.tasks.spawn(async move {
-            Self::run_queued_mutations_batch(ctx, stealth_mode, queued, emit_zero_on_empty).await;
+            let _guard = offline_flush_lock.lock().await;
+            let ws = ctx.workspace.clone();
+            let live_ids: Option<HashSet<i64>> =
+                with_store(&ctx.store, move |s| s.list_offline(&ws))
+                    .await
+                    .ok()
+                    .map(|rows| rows.into_iter().map(|(id, _)| id).collect());
+            let still_pending: Vec<(i64, QueuedMutation)> = queued
+                .into_iter()
+                .filter(|(id, _)| *id <= 0 || live_ids.as_ref().is_none_or(|ids| ids.contains(id)))
+                .collect();
+            if still_pending.is_empty() {
+                return;
+            }
+            Self::run_queued_mutations_batch(ctx, stealth_mode, still_pending, emit_zero_on_empty)
+                .await;
         });
     }
 

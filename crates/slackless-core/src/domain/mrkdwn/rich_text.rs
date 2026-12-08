@@ -182,6 +182,7 @@ impl RichTextReader<'_> {
                         Atom::User(user.user_id.clone()),
                         &format!("@{name}"),
                         style,
+                        next_char,
                     );
                 }
                 RichTextElement::Channel(channel) => {
@@ -191,6 +192,7 @@ impl RichTextReader<'_> {
                         Atom::Channel(channel.channel_id.clone()),
                         &format!("#{name}"),
                         style,
+                        next_char,
                     );
                 }
                 RichTextElement::Broadcast(broadcast) => {
@@ -199,6 +201,7 @@ impl RichTextReader<'_> {
                         Atom::Broadcast(broadcast.range.clone()),
                         &format!("@{}", broadcast.range.as_str()),
                         style,
+                        next_char,
                     );
                 }
                 RichTextElement::Emoji(emoji) => {
@@ -211,7 +214,12 @@ impl RichTextReader<'_> {
                         .emoji_text(&shortcode)
                         .unwrap_or_else(|| format!(":{shortcode}:"));
                     let style = from_text_style(emoji.style);
-                    self.append_styled_atom(Atom::Emoji(Arc::from(shortcode)), &shown, style);
+                    self.append_styled_atom(
+                        Atom::Emoji(Arc::from(shortcode)),
+                        &shown,
+                        style,
+                        next_char,
+                    );
                 }
                 RichTextElement::Date(date) => {
                     let text = date.fallback.as_deref().unwrap_or(date.format.as_str());
@@ -231,13 +239,21 @@ impl RichTextReader<'_> {
                     self.append_styled_multiline(label, style, url, continuation, next_char);
                 }
                 RichTextElement::MessageMention(mention) => {
+                    let url = mention.url.as_deref().filter(|s| !s.is_empty());
                     let label = mention
-                        .url
+                        .text
                         .as_deref()
-                        .or(mention.text.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .or(url)
                         .unwrap_or_default();
-                    let url = mention.url.as_deref().filter(|u| *u != label);
-                    self.append_styled_multiline(label, Style::NONE, url, continuation, next_char);
+                    let link_url = url.filter(|u| *u != label);
+                    self.append_styled_multiline(
+                        label,
+                        Style::NONE,
+                        link_url,
+                        continuation,
+                        next_char,
+                    );
                 }
                 RichTextElement::Usergroup(group) => {
                     let handle = self.names.usergroup_handle(&group.usergroup_id);
@@ -246,6 +262,7 @@ impl RichTextReader<'_> {
                         Atom::Usergroup(group.usergroup_id.clone()),
                         &format!("@{handle}"),
                         style,
+                        next_char,
                     );
                 }
                 RichTextElement::Team(team) => {
@@ -263,8 +280,17 @@ impl RichTextReader<'_> {
         }
     }
 
-    fn append_styled_atom(&mut self, atom: Atom, shown: &str, style: Style) {
-        let (open, close) = style_wrappers(style);
+    fn append_styled_atom(
+        &mut self,
+        atom: Atom,
+        shown: &str,
+        style: Style,
+        next_char: Option<char>,
+    ) {
+        let prev_char = self.doc.text().chars().next_back();
+        let abuts_word = prev_char.is_some_and(char::is_alphanumeric)
+            || next_char.is_some_and(char::is_alphanumeric);
+        let (open, close) = style_wrappers_for(style, abuts_word, prev_char, next_char);
         self.doc.append(&open);
         self.doc.append_atom(atom, shown);
         self.doc.append(&close);
@@ -424,10 +450,6 @@ fn leading_char_of_element(el: &RichTextElement, names: &dyn Directory) -> Optio
         RichTextElement::Channel(_) => Some('#'),
         RichTextElement::Canvas(_) | RichTextElement::Unknown { .. } => None,
     }
-}
-
-fn style_wrappers(style: Style) -> (String, String) {
-    style_wrappers_for(style, false, None, None)
 }
 
 fn style_wrappers_for(

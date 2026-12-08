@@ -90,7 +90,10 @@ pub fn parse_shortcode(rest: &str) -> Option<(usize, String)> {
     if let Some(tone) = after
         .strip_prefix(":skin-tone-")
         .and_then(|tone| tone.get(..2))
-        .filter(|tone| tone.ends_with(':'))
+        .filter(|tone| {
+            let b = tone.as_bytes();
+            (b'2'..=b'6').contains(&b[0]) && b[1] == b':'
+        })
     {
         return Some((
             len + ":skin-tone-".len() + 2,
@@ -450,8 +453,37 @@ fn parse_span_code(rest: &str, active: Style, out: &mut Vec<MrkdwnSpan>) -> Opti
     Some(close + 1)
 }
 
+/// Byte length of a valid Slack `<...>` reference starting at `rest[0] == '<'`, or `None` if `<`
+/// is literal punctuation (e.g. `a < b`).
+fn slack_reference_len(rest: &str) -> Option<usize> {
+    let close = rest.find('>')?;
+    let body = &rest[1..close];
+    let target = body.split_once('|').map_or(body, |(t, _)| t);
+    if target.contains('<') {
+        return None;
+    }
+    let valid = if let Some(id) = target
+        .strip_prefix('@')
+        .or_else(|| target.strip_prefix('#'))
+        .or_else(|| target.strip_prefix("!subteam^"))
+    {
+        is_valid_mention_id(id)
+    } else if let Some(date_rest) = target.strip_prefix("!date^") {
+        date_rest
+            .split('^')
+            .next()
+            .and_then(|ts| ts.parse::<i64>().ok())
+            .is_some()
+    } else if let Some(name) = target.strip_prefix('!') {
+        !matches!(BroadcastRange::from(name), BroadcastRange::Other(_))
+    } else {
+        is_valid_slack_link_target(target)
+    };
+    valid.then_some(close + 1)
+}
+
 /// Find the closing inline formatting `marker` in `line[inner_start..end]`, skipping markers
-/// embedded inside `` `...` `` inline code spans or `<...>` Slack references/links.
+/// embedded inside `` `...` `` inline code spans or valid `<...>` Slack references/links.
 fn find_closing_marker(line: &str, inner_start: usize, end: usize, marker: char) -> Option<usize> {
     let is_word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
     let bytes = line.as_bytes();
@@ -467,8 +499,8 @@ fn find_closing_marker(line: &str, inner_start: usize, end: usize, marker: char)
                 }
             }
             b'<' => {
-                if let Some(rel) = line[i + 1..end].find('>') {
-                    i = i + 1 + rel + 1;
+                if let Some(ref_len) = slack_reference_len(&line[i..end]) {
+                    i += ref_len;
                     continue;
                 }
             }
@@ -703,7 +735,7 @@ pub fn from_mrkdwn(text: &str, names: &dyn Directory) -> Doc {
     let mut list = List::default();
     for raw in text.split('\n') {
         if in_code {
-            let (continues, tail) = reader.code_line(raw);
+            let (continues, tail) = reader.code_line(raw, false);
             in_code = continues;
             if !in_code {
                 reader.begin_line("```");
@@ -730,7 +762,7 @@ pub fn from_mrkdwn(text: &str, names: &dyn Directory) -> Doc {
         match kind {
             Some((LineKind::Code, prefix)) => {
                 reader.begin_line("```");
-                let (continues, tail) = reader.code_line(&raw[prefix..]);
+                let (continues, tail) = reader.code_line(&raw[prefix..], true);
                 in_code = continues;
                 if !in_code {
                     reader.begin_line("```");
@@ -825,12 +857,17 @@ impl Reader<'_> {
         self.doc.append(prefix);
     }
 
-    fn code_line<'a>(&mut self, raw: &'a str) -> (bool, Option<&'a str>) {
+    fn code_line<'a>(&mut self, raw: &'a str, opening_fence: bool) -> (bool, Option<&'a str>) {
         let (code, continues, tail) = raw
             .split_once(FENCE)
             .map_or((raw, true, None), |(code, rest)| (code, false, Some(rest)));
-        self.begin_line("");
-        self.doc.append(&unescape_mrkdwn(code));
+        // A bare opening ```` ``` ```` or closing ```` ``` ```` line carries no code text on that
+        // line itself; skip emitting a spurious blank line inside the fenced block while keeping
+        // genuine blank interior lines (`!opening_fence && continues`).
+        if !code.is_empty() || (!opening_fence && continues) {
+            self.begin_line("");
+            self.doc.append(&unescape_mrkdwn(code));
+        }
         (continues, tail)
     }
 

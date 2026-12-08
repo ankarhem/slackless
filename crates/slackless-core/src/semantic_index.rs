@@ -1120,6 +1120,7 @@ fn hydrate_one_hit(
             let f = &query.filters;
             let has_incompatible_filter = !f.in_channels.is_empty()
                 || !f.from_users.is_empty()
+                || !f.exclude_users.is_empty()
                 || f.includes_user.is_some()
                 || f.threads_only
                 || f.has.iter().any(|h| *h != Has::File);
@@ -1152,6 +1153,16 @@ fn hydrate_one_hit(
                 ChannelId::from(format!("file:{}", tr.file_id))
             };
             let channel_name = meta.channels.get(channel.as_str()).cloned();
+            if !f.exclude_channels.is_empty()
+                && f.exclude_channels.iter().any(|c| {
+                    channel.as_str().eq_ignore_ascii_case(c)
+                        || channel_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(c))
+                })
+            {
+                return None;
+            }
             let ts = if !sem.ts.is_empty() {
                 Ts::from(sem.ts.as_str())
             } else {
@@ -1730,5 +1741,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, TeamId::from("T100"));
+    }
+
+    #[test]
+    fn semantic_file_transcript_hydration_honors_exclude_channels_and_exclude_users() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ws = TeamId::from("T1");
+        let secret_ch = ChannelId::from("C_SECRET");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: secret_ch.clone(),
+                    name: Some("secret".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("conv");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_CLIP1"),
+                "vtt",
+                "quarterly launch roadmap review",
+            )
+            .expect("upsert transcript");
+
+        let emb = HashProjectionEmbedder::with_model_id(64, "test:hash");
+        let mut index = SemanticIndex::open_in_memory().expect("index");
+        index
+            .ensure_model(emb.model_id(), emb.dims())
+            .expect("model");
+        let vec = emb
+            .embed_query("quarterly launch roadmap review")
+            .expect("embed");
+        index
+            .upsert_batch(&[SemanticDocInput {
+                workspace: ws.clone(),
+                kind: SemanticDocKind::FileTranscript,
+                doc_id: "F_CLIP1".into(),
+                channel_id: secret_ch.as_str().to_owned(),
+                ts: "1700001000.000100".into(),
+                content_hash: "h1".into(),
+                embedding: vec,
+            }])
+            .expect("upsert vec");
+
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            store: Arc::new(Mutex::new(store)),
+        }];
+
+        // Unfiltered semantic search finds the FileTranscript hit.
+        let unfiltered = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("quarterly launch roadmap"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("unfiltered");
+        assert_eq!(unfiltered.hits.len(), 1);
+
+        // `-in:#secret` and `-from:@alice` must filter out the FileTranscript hit.
+        let excl_ch = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("quarterly launch roadmap -in:#secret"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("exclude channel");
+        assert!(
+            excl_ch.hits.is_empty(),
+            "excluded channel leaked: {excl_ch:?}"
+        );
+
+        let excl_user = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("quarterly launch roadmap -from:@alice"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("exclude user");
+        assert!(
+            excl_user.hits.is_empty(),
+            "excluded user leaked: {excl_user:?}"
+        );
     }
 }

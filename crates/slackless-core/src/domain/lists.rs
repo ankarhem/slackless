@@ -220,8 +220,12 @@ where
     F: Fn(&UserId) -> String,
 {
     let mut out = String::new();
-    let header: Vec<&str> = std::iter::once("id")
-        .chain(data.columns.iter().map(|c| c.name.as_str()))
+    let header: Vec<String> = std::iter::once("id".to_owned())
+        .chain(
+            data.columns
+                .iter()
+                .map(|c| c.name.replace(['\t', '\n', '\r'], " ")),
+        )
         .collect();
     out.push_str(&header.join("\t"));
     out.push('\n');
@@ -395,8 +399,10 @@ pub fn map_csv_row_to_cells(
             }
             "number" | "rating" | "currency" => trimmed
                 .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
                 .map(|n| ListCellInputValue::Number(vec![n]))
-                .unwrap_or_else(|_| ListCellInputValue::Text(trimmed.to_owned())),
+                .unwrap_or_else(|| ListCellInputValue::Text(trimmed.to_owned())),
             "link" => ListCellInputValue::Link {
                 url: trimmed.to_owned(),
                 display_name: None,
@@ -590,5 +596,71 @@ mod tests {
                 .to_lowercase()
                 .contains("permission")
         );
+    }
+
+    #[test]
+    fn tsv_sanitizes_header_whitespace_and_csv_rejects_non_finite_numbers() {
+        let data = SlackListData {
+            file_id: "F1".into(),
+            title: "Metrics".into(),
+            description: String::new(),
+            columns: vec![
+                SlackListColumn {
+                    id: "C_SCORE".into(),
+                    key: "score".into(),
+                    name: "Score\t(pts)\n2026".into(),
+                    kind: "number".into(),
+                    is_primary: false,
+                    choices: vec![],
+                },
+                SlackListColumn {
+                    id: "C_LINK".into(),
+                    key: "link".into(),
+                    name: "Link".into(),
+                    kind: "link".into(),
+                    is_primary: false,
+                    choices: vec![],
+                },
+            ],
+            rows: vec![],
+        };
+        let tsv = list_to_tsv(&data, |u| u.to_string());
+        let first_line = tsv.lines().next().expect("header");
+        assert_eq!(
+            first_line.split('\t').count(),
+            3,
+            "raw header: {first_line:?}"
+        );
+        assert_eq!(first_line, "id\tScore (pts) 2026\tLink");
+
+        let headers = vec!["score".to_owned(), "link".to_owned()];
+        let col_specs: Vec<(String, String, String)> = data
+            .columns
+            .iter()
+            .map(|c| (c.id.clone(), c.key.clone(), c.kind.clone()))
+            .collect();
+        for non_finite in ["NaN", "inf", "-inf", "infinity"] {
+            let cells = map_csv_row_to_cells(
+                &headers,
+                &[non_finite.to_owned(), "https://example.com".to_owned()],
+                &col_specs,
+                0,
+            );
+            assert!(
+                matches!(cells[0].value, ListCellInputValue::Text(ref s) if s == non_finite),
+                "expected Text fallback for {non_finite}, got {:?}",
+                cells[0].value
+            );
+            assert!(matches!(
+                cells[1].value,
+                ListCellInputValue::Link { ref url, .. } if url == "https://example.com"
+            ));
+        }
+        let finite =
+            map_csv_row_to_cells(&headers, &["42.5".to_owned(), String::new()], &col_specs, 0);
+        assert!(matches!(
+            finite[0].value,
+            ListCellInputValue::Number(ref nums) if nums == &[42.5]
+        ));
     }
 }

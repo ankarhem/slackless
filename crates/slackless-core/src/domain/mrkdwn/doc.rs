@@ -248,3 +248,120 @@ impl Doc {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_and_attrs_bitmask_operations() {
+        assert!(Style::NONE.is_plain());
+        assert!(PLAIN.is_plain());
+
+        let bi = Style::BOLD.with(Style::ITALIC);
+        assert!(!bi.is_plain());
+        assert!(bi.contains(Style::BOLD));
+        assert!(bi.contains(Style::ITALIC));
+        assert!(!bi.contains(Style::STRIKE));
+        assert_eq!(bi.common(Style::ITALIC.with(Style::CODE)), Style::ITALIC);
+        assert_eq!(Style::UNDERLINE.common(Style::BOLD), Style::NONE);
+
+        let linked = Attrs {
+            style: Style::NONE,
+            link: Some(Arc::from("https://example.com")),
+        };
+        assert!(!linked.is_plain());
+    }
+
+    #[test]
+    fn line_kind_markdown_prefixes_cover_all_variants() {
+        assert_eq!(LineKind::Bullet.markdown_prefix(), "- ");
+        assert_eq!(LineKind::Ordered.markdown_prefix(), "1. ");
+        assert_eq!(LineKind::Quote.markdown_prefix(), "> ");
+        assert_eq!(LineKind::Soft.markdown_prefix(), "    ");
+        assert_eq!(LineKind::Heading(1).markdown_prefix(), "# ");
+        assert_eq!(LineKind::Heading(2).markdown_prefix(), "## ");
+        assert_eq!(LineKind::Heading(3).markdown_prefix(), "### ");
+        assert_eq!(LineKind::Divider.markdown_prefix(), "---");
+        assert_eq!(LineKind::Code.markdown_prefix(), "");
+        assert_eq!(LineKind::Fence.markdown_prefix(), "");
+    }
+
+    #[test]
+    fn doc_is_blank_handles_whitespace_prefixes_fences_dividers_and_atoms() {
+        assert!(Doc::default().is_empty());
+        assert!(Doc::from("").is_blank());
+        assert!(Doc::from("   \n\t  ").is_blank());
+        assert!(Doc::from("- \n> \n1. ").is_blank());
+        assert!(Doc::from("```\n   \n```").is_blank());
+        assert!(!Doc::from("```\nx\n```").is_blank());
+        assert!(!Doc::from("---").is_blank());
+        assert!(!Doc::from("hello").is_blank());
+
+        let mut with_atom = Doc::from("  ");
+        with_atom.append_atom(Atom::User(UserId::from("U1")), "@alice");
+        assert!(!with_atom.is_blank());
+        assert!(!with_atom.is_empty());
+    }
+
+    #[test]
+    fn doc_replace_and_place_shift_and_dissolve_atoms_correctly() {
+        let mut doc = Doc::from("hi ");
+        doc.append_atom(Atom::User(UserId::from("U1")), "@alice");
+        doc.append(" and ");
+        doc.append_atom(Atom::Channel(ChannelId::from("C1")), "#general");
+        assert_eq!(doc.text(), "hi @alice and #general");
+        assert_eq!(doc.atoms().len(), 2);
+        assert_eq!(doc.atoms()[0].range, 3..9);
+        assert_eq!(doc.atoms()[1].range, 14..22);
+
+        // Insert before first atom -> shifts both atoms right.
+        doc.replace(0..0, "oh ");
+        assert_eq!(doc.text(), "oh hi @alice and #general");
+        assert_eq!(doc.atoms()[0].range, 6..12);
+        assert_eq!(doc.atoms()[1].range, 17..25);
+
+        // Insert right at start of first atom -> shifts both atoms right without dissolving.
+        doc.replace(6..6, "!");
+        assert_eq!(doc.text(), "oh hi !@alice and #general");
+        assert_eq!(doc.atoms()[0].range, 7..13);
+        assert_eq!(doc.atoms()[1].range, 18..26);
+
+        // Insert right at end of first atom -> first stays, second shifts right.
+        doc.replace(13..13, ",");
+        assert_eq!(doc.text(), "oh hi !@alice, and #general");
+        assert_eq!(doc.atoms()[0].range, 7..13);
+        assert_eq!(doc.atoms()[1].range, 19..27);
+
+        // Edit touching inside first atom dissolves only the first atom.
+        doc.replace(9..10, "A");
+        assert_eq!(doc.text(), "oh hi !@aAice, and #general");
+        assert_eq!(doc.atoms().len(), 1);
+        assert_eq!(doc.atoms()[0].atom, Atom::Channel(ChannelId::from("C1")));
+        assert_eq!(doc.atoms()[0].range, 19..27);
+
+        // Place a new atom before the remaining one -> kept sorted by range.start.
+        doc.place(0..2, Atom::Broadcast(BroadcastRange::Here), "@here");
+        assert_eq!(doc.text(), "@here hi !@aAice, and #general");
+        assert_eq!(doc.atoms().len(), 2);
+        assert_eq!(doc.atoms()[0].range, 0..5);
+        assert_eq!(doc.atoms()[1].range, 22..30);
+    }
+
+    #[test]
+    fn doc_trimmed_strips_outer_whitespace_and_empty_trailing_lines_while_keeping_atoms() {
+        let mut doc = Doc::from("  \n");
+        doc.append_atom(Atom::User(UserId::from("U1")), "@alice");
+        doc.append("  \n- \n> \n   ");
+        let trimmed = doc.trimmed();
+        assert_eq!(trimmed.text(), "@alice");
+        assert_eq!(trimmed.atoms().len(), 1);
+        assert_eq!(trimmed.atoms()[0].range, 0..6);
+
+        // Dividers and fenced code blocks at the end are preserved.
+        assert_eq!(Doc::from("hi\n---\n  ").trimmed().text(), "hi\n---");
+        assert_eq!(Doc::from("```\nx\n```\n").trimmed().text(), "```\nx\n```");
+        // Empty-prefix-only document trims to empty.
+        assert_eq!(Doc::from("- ").trimmed().text(), "");
+    }
+}

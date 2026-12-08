@@ -550,6 +550,9 @@ pub(crate) struct Core<B: Backend> {
     has_connected_once: bool,
     /// Outgoing mutations persisted in SQLite `offline_queue`, flushed FIFO on reconnect.
     offline_queue: VecDeque<(i64, QueuedMutation)>,
+    /// Serializes `offline_queue` flushes across reconnect flaps and manual retries so rows are
+    /// never replayed concurrently before deletion.
+    offline_flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes durable V13 `outbox` flushes per workspace so reconnect / manual flushes are
     /// strictly FIFO and idempotent.
     outbox_flush_lock: Arc<tokio::sync::Mutex<()>>,
@@ -666,6 +669,7 @@ impl<B: Backend> Core<B> {
             is_offline: false,
             has_connected_once: false,
             offline_queue: persisted,
+            offline_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_retry: OutboxRetry::default(),
             stealth_mode: Arc::new(AtomicBool::new(false)),

@@ -973,7 +973,7 @@ pub fn strip_numbered_prefix(line: &str) -> Option<&str> {
 
 pub fn is_markdown_table_separator(line: &str) -> bool {
     let trimmed = line.trim();
-    if !trimmed.contains('|') && !trimmed.contains('-') {
+    if !trimmed.contains('|') || !trimmed.contains('-') {
         return false;
     }
     let inner = trimmed.trim_matches('|');
@@ -2819,5 +2819,70 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn table_separator_rejects_bare_divider_and_canvas_block_helpers_cover_variants() {
+        assert!(!is_markdown_table_separator("---"));
+        assert!(!is_markdown_table_separator(":---:"));
+        assert!(is_markdown_table_separator("| --- | :---: |"));
+        assert!(is_markdown_table_separator("--- | ---"));
+
+        // A horizontal rule after a line with `|` must stay a paragraph + divider, not a table.
+        let blocks = parse_canvas_markdown("a | b\n---");
+        assert_eq!(
+            blocks,
+            vec![CanvasBlock::Paragraph("a | b".into()), CanvasBlock::Divider,]
+        );
+
+        // `CanvasUserProfile::initials` and `resolve_profile_card`.
+        let p = resolve_profile_card(
+            "U1",
+            Some("  Ada Lovelace "),
+            Some("Engineer"),
+            Some("ada"),
+            None::<fn(&str) -> Option<CanvasUserProfile>>,
+        );
+        assert_eq!(p.display_name, "Ada Lovelace");
+        assert_eq!(p.initials(), "AL");
+        let single = CanvasUserProfile {
+            user_id: "U2".into(),
+            display_name: "@bob".into(),
+            title: None,
+            handle: None,
+        };
+        assert_eq!(single.initials(), "BO");
+        let empty = CanvasUserProfile {
+            user_id: "".into(),
+            display_name: "   ".into(),
+            title: None,
+            handle: None,
+        };
+        assert_eq!(empty.initials(), "?");
+
+        // `CanvasBlock::matches` & `preview_label` across embed variants.
+        let media = CanvasBlock::MediaEmbed {
+            kind: CanvasMediaKind::Audio,
+            title: "Standup clip".into(),
+            url: "https://files.slack.com/clip.mp3".into(),
+            file_id: Some("F99".into()),
+            duration: Some("1:20".into()),
+            mime: Some("audio/mpeg".into()),
+        };
+        assert!(media.matches("audio"));
+        assert!(media.matches("F99"));
+        assert!(!media.matches("video"));
+        assert!(!media.preview_label().is_empty());
+
+        let doc_embed = CanvasBlock::DocEmbed {
+            kind: CanvasEmbedKind::List,
+            file_id: "F_LIST".into(),
+            title: "Q4 Roadmap".into(),
+            url: "https://acme.slack.com/lists/T1/F_LIST".into(),
+        };
+        assert!(doc_embed.matches("roadmap"));
+        assert!(doc_embed.matches("list"));
+        assert!(!CanvasBlock::Divider.matches("anything"));
+        assert!(CanvasBlock::Divider.matches(""));
     }
 }

@@ -78,32 +78,54 @@ pub fn parse_webvtt_timestamp(token: &str) -> Option<f64> {
     Some(hours * 3600.0 + mins * 60.0 + secs)
 }
 
+fn is_vtt_block_keyword(trimmed: &str, keyword: &str) -> bool {
+    trimmed
+        .strip_prefix(keyword)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+fn is_vtt_header_or_meta_block(trimmed: &str) -> bool {
+    is_vtt_block_keyword(trimmed, "WEBVTT")
+        || is_vtt_block_keyword(trimmed, "NOTE")
+        || is_vtt_block_keyword(trimmed, "STYLE")
+        || is_vtt_block_keyword(trimmed, "REGION")
+}
+
 /// Strip inline WebVTT cue markup (`<v Speaker>`, `<i>`, `<b>`, `<c>`, `<00:00:01.000>`) and
 /// decode common HTML entities into clean display text.
 fn clean_webvtt_cue_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = raw;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        if let Some(gt) = after_lt.find('>')
+            && !after_lt[..gt].contains('<')
+        {
+            rest = &after_lt[gt + 1..];
+        } else {
+            out.push('<');
+            rest = after_lt;
         }
     }
+    out.push_str(rest);
+    // Decode `&amp;` last so double-escaped entities like `&amp;lt;` decode to `&lt;`, not `<`.
     let decoded = out
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
-        .replace("&quot;", "\"");
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse a WebVTT document into timed [`TranscriptCue`] entries (`start_secs`, `end_secs`, `text`),
 /// skipping `WEBVTT` headers, `NOTE`/`STYLE`/`REGION` blocks, cue identifiers, and cue settings.
 pub fn parse_webvtt_cues(raw: &str) -> Vec<TranscriptCue> {
-    let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let normalized = raw
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut cues = Vec::new();
     let lines: Vec<&str> = normalized.lines().collect();
     let mut i = 0usize;
@@ -115,11 +137,7 @@ pub fn parse_webvtt_cues(raw: &str) -> Vec<TranscriptCue> {
             continue;
         }
         // Skip WEBVTT header / NOTE / STYLE / REGION blocks until the next blank line.
-        if trimmed.starts_with("WEBVTT")
-            || trimmed.starts_with("NOTE")
-            || trimmed.starts_with("STYLE")
-            || trimmed.starts_with("REGION")
-        {
+        if is_vtt_header_or_meta_block(trimmed) {
             i += 1;
             while i < lines.len() && !lines[i].trim().is_empty() {
                 i += 1;
@@ -186,10 +204,7 @@ pub fn parse_webvtt(raw: &str) -> String {
     for line in raw.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
-            || trimmed.starts_with("WEBVTT")
-            || trimmed.starts_with("NOTE")
-            || trimmed.starts_with("STYLE")
-            || trimmed.starts_with("REGION")
+            || is_vtt_header_or_meta_block(trimmed)
             || trimmed.contains("-->")
             || trimmed.chars().all(|c| c.is_ascii_digit())
         {
@@ -317,5 +332,52 @@ Second cue after an hour.
         // Non-http URL is ignored.
         file.extra.insert("vtt".into(), json!("file:///etc/passwd"));
         assert_eq!(clip_vtt_url(&file), None);
+    }
+
+    #[test]
+    fn clean_entities_do_not_double_decode_and_cue_ids_with_keyword_prefixes_survive() {
+        let vtt = "WEBVTT\r\
+\r\
+NOTE-1\r\
+00:00:01.000 --> 00:00:00.500\r\
+Use &amp;lt;tag&amp;gt; and &quot;quotes&quot; &nbsp; here\r\
+\r\
+STYLE_2\r\
+00:00:02.000 --> 00:00:04.000\r\
+REGION1 cue text\r\
+";
+        let cues = parse_webvtt_cues(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_secs, 1.0);
+        // end_secs is clamped up to start_secs when reversed.
+        assert_eq!(cues[0].end_secs, 1.0);
+        assert_eq!(cues[0].text, "Use &lt;tag&gt; and \"quotes\" here");
+        assert_eq!(cues[1].text, "REGION1 cue text");
+
+        // Fallback plain-text mode preserves words starting with NOTE/STYLE/REGION.
+        assert_eq!(
+            parse_webvtt("WEBVTT\n\nNOTE ignore this\nNOTES: keep this\nSTYLES stay"),
+            "NOTES: keep this STYLES stay"
+        );
+
+        // Unclosed `<` in plain cue text (e.g. comparison operator) does not truncate the cue.
+        let unclosed =
+            "WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nif x < 5 then <v Bob>ship it</v>\n";
+        let unclosed_cues = parse_webvtt_cues(unclosed);
+        assert_eq!(unclosed_cues.len(), 1);
+        assert_eq!(unclosed_cues[0].text, "if x < 5 then ship it");
+    }
+
+    #[test]
+    fn parse_webvtt_timestamp_rejects_invalid_and_negative_tokens() {
+        assert_eq!(parse_webvtt_timestamp(""), None);
+        assert_eq!(parse_webvtt_timestamp("12"), None);
+        assert_eq!(parse_webvtt_timestamp("01:02:03:04"), None);
+        assert_eq!(parse_webvtt_timestamp("-01:00.000"), None);
+        assert_eq!(parse_webvtt_timestamp("00:-01.000"), None);
+        assert_eq!(parse_webvtt_timestamp("NaN:00"), None);
+        assert_eq!(parse_webvtt_timestamp("inf:00"), None);
+        assert_eq!(parse_webvtt_timestamp("00:00.000"), Some(0.0));
+        assert_eq!(parse_webvtt_timestamp("01:02,250"), Some(62.25));
     }
 }

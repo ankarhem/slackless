@@ -408,9 +408,9 @@ fn rich_text_handles_skin_tone_date_color_usergroup_team_offset_list_header_clam
 #[test]
 fn mrkdwn_read_and_write_handle_unclosed_fence_trailing_text_subteam_mailto_underline_and_retarget()
 {
-    // Unclosed fence auto-closes on read.
+    // Unclosed fence auto-closes on read without inserting a spurious blank line.
     let unclosed = from_mrkdwn("```\nlet x = 1;", &Names);
-    assert_eq!(unclosed.text(), "```\n\nlet x = 1;\n```");
+    assert_eq!(unclosed.text(), "```\nlet x = 1;\n```");
 
     // Trailing text after closing ``` on the same line becomes a paragraph line.
     let trailing = from_mrkdwn("```code```after *bold*", &Names);

@@ -68,8 +68,10 @@ impl<B: Backend> Core<B> {
                         // older SQLite rows are never stranded behind new offline mutations.
                         let ctx = self.ctx();
                         let stealth_mode = Arc::clone(&self.stealth_mode);
+                        let offline_flush_lock = Arc::clone(&self.offline_flush_lock);
                         let emitted_zero = !in_mem.is_empty();
                         self.tasks.spawn(async move {
+                            let _guard = offline_flush_lock.lock().await;
                             let ws = ctx.workspace.clone();
                             let mut combined: Vec<(i64, QueuedMutation)> =
                                 match with_store(&ctx.store, move |s| s.list_offline(&ws)).await {

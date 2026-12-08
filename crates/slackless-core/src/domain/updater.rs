@@ -502,6 +502,18 @@ pub async fn download_and_verify_release(
         )
     })?;
 
+    struct UnverifiedTarball {
+        path: PathBuf,
+        verified: bool,
+    }
+    impl Drop for UnverifiedTarball {
+        fn drop(&mut self) {
+            if !self.verified {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let tarball_path = staging_dir.join(&release.asset_name);
     AssetClient::with_http_client(build_updater_client(user_agent, DOWNLOAD_TIMEOUT)?)
         .download_to_path(
@@ -512,6 +524,10 @@ pub async fn download_and_verify_release(
         )
         .await
         .map_err(|e| format!("download failed: {e}"))?;
+    let mut guard = UnverifiedTarball {
+        path: tarball_path,
+        verified: false,
+    };
 
     let client = build_updater_client(user_agent, METADATA_TIMEOUT)?;
     let sums_resp = client
@@ -521,7 +537,6 @@ pub async fn download_and_verify_release(
         .map_err(|e| format!("failed to fetch SHA256SUMS.txt: {e}"))?;
     let sums_status = sums_resp.status();
     if !sums_status.is_success() {
-        let _ = std::fs::remove_file(&tarball_path);
         return Err(format!(
             "failed to fetch SHA256SUMS.txt (HTTP {})",
             sums_status.as_u16()
@@ -532,20 +547,19 @@ pub async fn download_and_verify_release(
         .await
         .map_err(|e| format!("failed reading SHA256SUMS.txt: {e}"))?;
     let expected = find_sha256_entry(&sums_text, &release.asset_name).ok_or_else(|| {
-        let _ = std::fs::remove_file(&tarball_path);
         format!(
             "SHA256SUMS.txt has no checksum entry for {}",
             release.asset_name
         )
     })?;
-    let actual = sha256_file(&tarball_path)?;
+    let actual = sha256_file(&guard.path)?;
     if actual != expected {
-        let _ = std::fs::remove_file(&tarball_path);
         return Err(format!(
             "SHA-256 mismatch (expected {expected}, got {actual})"
         ));
     }
-    Ok(tarball_path)
+    guard.verified = true;
+    Ok(guard.path.clone())
 }
 
 /// Blocking wrapper around [`download_and_verify_release`] for non-Tokio callers (e.g. GPUI
@@ -1710,5 +1724,117 @@ mod tests {
             "2026.11.25-01-beta-9",
             "2026.11.25-01-rc-2"
         ));
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_release_verifies_checksum_and_cleans_up_on_every_failure() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let payload = b"fake-tarball-payload-bytes".to_vec();
+        let digest = sha256_bytes(&payload);
+        let asset_name = "Slackless-2026.12.01-01-macos-arm64.app.tar.gz".to_owned();
+
+        let server = MockServer::start().await;
+        Mock::given(path("/app.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/good.txt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!("{digest}  {asset_name}\n")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/bad-hash.txt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{}  {asset_name}\n", "0".repeat(64))),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/missing-entry.txt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{digest}  other-file.tar.gz\n")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/not-found.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-updater-dl-verify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base_release = ReleaseInfo {
+            version: "2026.12.01-01".into(),
+            html_url: "https://example.com/rel".into(),
+            asset_name: asset_name.clone(),
+            download_url: format!("{}/app.tar.gz", server.uri()),
+            sha256_url: Some(format!("{}/good.txt", server.uri())),
+            notes: vec![],
+            is_prerelease: false,
+        };
+
+        // 1. Unsafe asset name rejected before touching disk.
+        let mut bad_name = base_release.clone();
+        bad_name.asset_name = "../escape.tar.gz".into();
+        let err = download_and_verify_release(&bad_name, &dir, "Slackless/test")
+            .await
+            .expect_err("unsafe asset name");
+        assert!(err.contains("invalid release asset name"), "{err}");
+
+        // 2. Missing sha256_url rejected before download.
+        let mut no_sums = base_release.clone();
+        no_sums.sha256_url = None;
+        let err = download_and_verify_release(&no_sums, &dir, "Slackless/test")
+            .await
+            .expect_err("missing sums");
+        assert!(err.contains("SHA256SUMS.txt"), "{err}");
+
+        // 3. Valid download + matching checksum succeeds and keeps tarball.
+        let verified = download_and_verify_release(&base_release, &dir, "Slackless/test")
+            .await
+            .expect("valid download");
+        assert_eq!(std::fs::read(&verified).expect("read verified"), payload);
+        std::fs::remove_file(&verified).expect("remove verified");
+
+        // 4. Every post-download failure removes the unverified tarball from staging_dir.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        for (sums_url, expected_err) in [
+            (format!("{}/bad-hash.txt", server.uri()), "SHA-256 mismatch"),
+            (
+                format!("{}/missing-entry.txt", server.uri()),
+                "no checksum entry",
+            ),
+            (format!("{}/not-found.txt", server.uri()), "HTTP 404"),
+            (
+                format!("http://127.0.0.1:{closed_port}/SHA256SUMS.txt"),
+                "failed to fetch SHA256SUMS.txt",
+            ),
+        ] {
+            let mut rel = base_release.clone();
+            rel.sha256_url = Some(sums_url);
+            let err = download_and_verify_release(&rel, &dir, "Slackless/test")
+                .await
+                .expect_err("verification failure");
+            assert!(
+                err.contains(expected_err),
+                "expected {expected_err}, got {err}"
+            );
+            assert!(
+                !dir.join(&asset_name).exists(),
+                "unverified tarball leaked after {expected_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

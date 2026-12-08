@@ -184,14 +184,22 @@ async fn run_hydrate<B: Backend>(
                 // Ensure any joined channel returned by `users.conversations` that `client.userBoot`
                 // omitted (or when `user_boot` failed) is inserted before updating memberships.
                 let mut ids = Vec::with_capacity(members.len());
+                let mut inserted = Vec::new();
                 for mut conv in members {
                     ids.push(conv.id.clone());
                     if s.conversation(&ws, &conv.id)?.is_none() {
                         conv.is_member = true;
+                        inserted.push(conv.id.clone());
                         s.upsert_conversation(&ws, &conv)?;
                     }
                 }
-                s.set_channel_memberships(&ws, &ids)
+                let mut changed = s.set_channel_memberships(&ws, &ids)?;
+                for id in inserted {
+                    if !changed.contains(&id) {
+                        changed.push(id);
+                    }
+                }
+                Ok(changed)
             })
             .await;
             match flipped {
