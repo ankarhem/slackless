@@ -178,7 +178,10 @@ impl SessionStore {
     pub fn upsert(&self, session: Session) -> Result<()> {
         let _lock = lock_private_file(&self.path)?;
         let mut sessions = self.read_file()?;
-        self.migrate_plaintext_secrets_to_keychain(&sessions, Some(&session.team_id))?;
+        self.migrate_plaintext_secrets_to_keychain(
+            &sessions,
+            session.has_secrets().then_some(&session.team_id),
+        )?;
         let secrets_changed = match sessions.iter_mut().find(|s| s.team_id == session.team_id) {
             Some(existing) => {
                 let changed = if self.use_keychain {
@@ -648,5 +651,39 @@ mod tests {
                 .filter(|p| !p.as_os_str().is_empty())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn upsert_without_secrets_preserves_legacy_plaintext_secrets_in_keychain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sessions.json");
+
+        // Seed plaintext secrets for T1 on disk.
+        let file_store = SessionStore::with_path(&path);
+        file_store
+            .save(&[Session::new(
+                "https://a.slack.com/",
+                "T1",
+                "xoxc-legacy",
+                "xoxd-legacy",
+                "U1",
+            )])
+            .expect("save plaintext");
+
+        // Upserting metadata for T1 with blank secrets in Keychain mode must migrate T1's
+        // legacy plaintext secrets into Keychain instead of wiping them.
+        let kc = Arc::new(MockKeychain::default());
+        let kc_store = SessionStore::with_keychain(&path, kc);
+        kc_store
+            .upsert(Session::new("https://a.slack.com/", "T1", "", "", "U1_new"))
+            .expect("upsert metadata");
+
+        let loaded = kc_store
+            .get(&TeamId::from("T1"))
+            .expect("get T1")
+            .expect("T1 present");
+        assert_eq!(loaded.user_id.as_str(), "U1_new");
+        assert_eq!(loaded.xoxc_token, "xoxc-legacy");
+        assert_eq!(loaded.d_cookie, "xoxd-legacy");
     }
 }

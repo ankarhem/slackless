@@ -374,7 +374,8 @@ fn parse_web_client(url: &Url, raw: &str) -> Result<DeepLink> {
     }
 
     // Workspace permalink: `https://<domain>.slack.com/archives/<C...>[/p<ts_digits>[?thread_ts=...&cid=...]]`
-    if is_trusted_slack_host(&host)
+    if !host.starts_with('.')
+        && is_trusted_slack_host(&host)
         && host != "slack.com"
         && path.first().map(String::as_str) == Some("archives")
     {
@@ -952,5 +953,9 @@ mod tests {
         ));
         assert!(parse_deep_link("slack://huddle?team=T01").is_err());
         assert!(parse_deep_link("slack://app?team=T01").is_err());
+
+        // Leading-dot Slack hosts must be rejected, not parsed as workspace permalinks.
+        assert!(parse_deep_link("https://.slack.com/archives/C0456DEF").is_err());
+        assert!(parse_deep_link("https://.acme.slack.com/archives/C0456DEF").is_err());
     }
 }

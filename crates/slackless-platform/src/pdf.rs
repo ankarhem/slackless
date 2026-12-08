@@ -151,3 +151,22 @@ mod imp {
         Err("PDF export is not supported on this platform".to_owned())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_capability_and_off_main_thread_guard() {
+        assert_eq!(is_supported(), cfg!(target_os = "macos"));
+        // Running on a freshly spawned worker thread is never the main thread on macOS,
+        // and returns unsupported on non-macOS — either way it fails cleanly without panicking.
+        let res = std::thread::spawn(|| {
+            futures::executor::block_on(render_html_to_pdf("<html><body>hi</body></html>"))
+        })
+        .join()
+        .expect("worker thread");
+        let err = res.expect_err("off-main-thread / unsupported render must error");
+        assert!(!err.is_empty());
+    }
+}

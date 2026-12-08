@@ -86,3 +86,44 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::write(path, bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_private_file_writes_atomically_sets_0600_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("nested").join("secrets.json");
+        let lock = lock_private_file(&target).expect("lock creates parent and lock file");
+        assert!(dir.path().join("nested").join("secrets.json.lock").exists());
+
+        replace_private_file(&target, b"first").expect("first write");
+        assert_eq!(std::fs::read(&target).expect("read"), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        replace_private_file(&target, b"second").expect("overwrite");
+        assert_eq!(std::fs::read(&target).expect("read"), b"second");
+
+        // Renaming over an existing directory fails and must leave no `.tmp` file behind.
+        let as_dir = dir.path().join("nested").join("not-a-file");
+        std::fs::create_dir(&as_dir).expect("mkdir");
+        assert!(replace_private_file(&as_dir, b"fail").is_err());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path().join("nested"))
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp: {leftover_tmps:?}");
+        drop(lock);
+    }
+}

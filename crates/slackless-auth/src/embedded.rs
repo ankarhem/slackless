@@ -123,7 +123,7 @@ pub fn capture_sessions(capture: &WebviewCapture) -> Result<Vec<Session>> {
 /// The session's token and `d` cookie go to this URL on every API call, so an entry whose URL is
 /// not an `https` Slack URL ([`is_slack_https_url`]) is unroutable.
 fn team_workspace_url(team: &Value) -> Option<String> {
-    let url = match team
+    let raw = match team
         .get("url")
         .and_then(Value::as_str)
         .filter(|u| !u.is_empty())
@@ -135,7 +135,12 @@ fn team_workspace_url(team: &Value) -> Option<String> {
                 .filter(|d| !d.is_empty())?,
         )?,
     };
-    is_slack_https_url(&url).then_some(url)
+    if !is_slack_https_url(&raw) {
+        return None;
+    }
+    let parsed = Url::parse(&raw).ok()?;
+    let host = parsed.host_str()?;
+    Some(format!("https://{host}/"))
 }
 
 /// Whether `raw` is an `https` URL on a Slack host: the only pages trusted to hand over a
@@ -646,5 +651,12 @@ mod tests {
         assert_eq!(domain_url("-acme"), None);
         assert_eq!(domain_url("acme-"), None);
         assert_eq!(domain_url("a.-b"), None);
+
+        // `team_workspace_url` normalizes non-root URLs (paths/queries) to `https://<host>/`.
+        let team_with_path = serde_json::json!({ "url": "https://acme.slack.com/client/T1?foo=1" });
+        assert_eq!(
+            team_workspace_url(&team_with_path).as_deref(),
+            Some("https://acme.slack.com/")
+        );
     }
 }

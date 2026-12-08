@@ -122,7 +122,7 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 struct WriterState {
-    file: File,
+    file: Option<File>,
     written: u64,
 }
 
@@ -145,7 +145,10 @@ impl RollingWriter {
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path,
-            state: Mutex::new(WriterState { file, written }),
+            state: Mutex::new(WriterState {
+                file: Some(file),
+                written,
+            }),
         })
     }
 
@@ -153,29 +156,37 @@ impl RollingWriter {
         // Recover from a poisoned mutex so panic-hook logs still reach disk.
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.written >= MAX_LOG_BYTES {
-            let _ = guard.file.flush();
-            let rotated = fs::rename(&self.path, backup_path(&self.path)).is_ok();
-            if (rotated || !self.path.exists())
-                && let Ok(file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)
-            {
-                guard.file = file;
+            // Flush and close the open handle BEFORE renaming so rotation also succeeds on Windows.
+            if let Some(mut f) = guard.file.take() {
+                let _ = f.flush();
             }
+            let _ = fs::rename(&self.path, backup_path(&self.path));
+            guard.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
             // Reset the byte counter even if rotation/reopen failed so a persistent filesystem
             // error cannot spin trying to rename+reopen on every subsequent log line.
             guard.written = 0;
         }
-        if guard.file.write_all(line.as_bytes()).is_ok() {
+        let wrote = guard.file.as_mut().is_some_and(|file| {
+            let ok = file.write_all(line.as_bytes()).is_ok();
+            if ok {
+                let _ = file.flush();
+            }
+            ok
+        });
+        if wrote {
             guard.written = guard.written.saturating_add(line.len() as u64);
-            let _ = guard.file.flush();
         }
     }
 
     fn flush(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = guard.file.flush();
+        if let Some(file) = guard.file.as_mut() {
+            let _ = file.flush();
+        }
     }
 }
 

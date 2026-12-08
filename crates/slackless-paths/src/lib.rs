@@ -4,10 +4,13 @@
 
 use std::path::PathBuf;
 
-fn env_dir(name: &str) -> Option<PathBuf> {
-    let raw = std::env::var(name).ok()?;
-    let trimmed = raw.trim();
+fn parse_env_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    parse_env_dir(std::env::var(name).ok().as_deref())
 }
 
 /// Current user's home directory (`$HOME` on Unix/macOS, `%USERPROFILE%` on Windows).
@@ -138,5 +141,16 @@ mod tests {
             let huddle_data = huddle_data_dir();
             assert!(!huddle_data.as_os_str().is_empty());
         }
+    }
+
+    #[test]
+    fn parse_env_dir_trims_and_rejects_blank_overrides() {
+        assert_eq!(parse_env_dir(None), None);
+        assert_eq!(parse_env_dir(Some("")), None);
+        assert_eq!(parse_env_dir(Some("   \t\n ")), None);
+        assert_eq!(
+            parse_env_dir(Some("  /tmp/slackless-custom  ")),
+            Some(PathBuf::from("/tmp/slackless-custom"))
+        );
     }
 }
