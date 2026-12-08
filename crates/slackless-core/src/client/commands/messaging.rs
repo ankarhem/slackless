@@ -4,7 +4,8 @@
 use super::super::*;
 use super::offline::{enqueue_and_flush_outbox, park_transient_send};
 use crate::api::{
-    ActionContainer, ActivityEntry, DraftHandle, MessageContent, SavedMark, new_client_msg_id,
+    ActionContainer, ActivityEntry, AttachmentActionPayload, DraftHandle, MessageContent,
+    SavedMark, new_client_msg_id,
 };
 use crate::outbox::{OutboxPayload, is_transient_send_error};
 use crate::reducer::update_conversation_last_read_monotonic;
@@ -254,6 +255,13 @@ impl<B: Backend> Core<B> {
                 .backend
                 .block_action(bot, app_id, team, action, container)
                 .await?)
+        });
+    }
+
+    pub(super) fn attachment_action(&self, service_id: BotId, payload: AttachmentActionPayload) {
+        let ctx = self.ctx();
+        self.spawn("chat.attachmentAction", async move {
+            Ok(ctx.backend.attachment_action(service_id, payload).await?)
         });
     }
 

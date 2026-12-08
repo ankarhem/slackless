@@ -157,6 +157,28 @@ where
     })
 }
 
+/// An optional string field that Slack sometimes sends as a number (e.g. legacy attachment action
+/// `id` or `value`: `"1"` or `1`); `null` and other shapes become `None`.
+pub fn lenient_opt_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::String(s)) => Some(s),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+/// A string field that Slack sometimes sends as a number or `null`; non-string/number shapes
+/// become `""`.
+pub fn lenient_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(lenient_opt_string(d)?.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

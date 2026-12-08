@@ -52,6 +52,33 @@ impl ActionContainer {
     }
 }
 
+/// Request payload for `chat.attachmentAction` (legacy `attachments[].actions`, `F-COLLAB-654`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentActionPayload {
+    pub channel: ChannelId,
+    pub message_ts: Ts,
+    /// 1-based attachment ID, serialized as a JSON string (`"1"`, `"2"`, ...) on the wire.
+    pub attachment_id: String,
+    pub callback_id: String,
+    pub is_ephemeral: bool,
+    /// The single clicked button or selected menu action object sent inside `payload.actions`.
+    pub action: Value,
+}
+
+impl AttachmentActionPayload {
+    pub(in crate::methods) fn json(&self) -> Value {
+        serde_json::json!({
+            "actions": [self.action],
+            "attachment_id": self.attachment_id,
+            "callback_id": self.callback_id,
+            "channel_id": self.channel.as_str(),
+            "is_ephemeral": self.is_ephemeral,
+            "message_ts": self.message_ts.as_str(),
+            "prompt_app_install": false,
+        })
+    }
+}
+
 /// App Home metadata and Block Kit view returned by `conversations.info` with
 /// `return_app_home=true` (`F-COLLAB-480`, `docs/research/api-apps-blocks.md`).
 #[derive(Debug, Clone, Default, PartialEq)]

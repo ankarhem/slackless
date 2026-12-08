@@ -32,7 +32,10 @@ pub use event::{
 };
 pub use file::{File, FileMode, TranscriptCue};
 pub use ids::{BotId, ChannelId, FileId, TeamId, Ts, UserId, UsergroupId};
-pub use message::{Attachment, BotProfile, Edited, Message, MessageSubtype};
+pub use message::{
+    Attachment, AttachmentAction, AttachmentActionOption, AttachmentActionOptionGroup,
+    AttachmentConfirm, AttachmentField, BotProfile, Edited, Message, MessageSubtype,
+};
 pub use reaction::Reaction;
 pub use response::{ApiEnvelope, ApiResponse, Empty, ResponseError, ResponseMetadata};
 pub use rich_text::{

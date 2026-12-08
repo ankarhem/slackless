@@ -1270,6 +1270,7 @@ pub(crate) fn user_facing_error_title(error: &str) -> Option<&'static str> {
         ("workflows.triggers.trip:", "Could not run workflow"),
         ("views.submit:", "Could not submit form"),
         ("blocks.actions:", "Action failed"),
+        ("chat.attachmentAction:", "Action failed"),
         ("rooms.join:", "Could not join huddle"),
         ("rooms.notifyMember:", "Could not invite to huddle"),
         ("rooms.getLink:", "Could not get huddle link"),

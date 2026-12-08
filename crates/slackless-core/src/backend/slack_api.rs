@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use crate::api::{
-    self, ActionContainer, ActivityEntry, ActivityFeed, BlockSuggestionsRequest, ChannelBookmark,
-    ClientCounts, FilesFilter, MessageContent, Page, PinnedItem, PostedMessage, ScheduledMessage,
-    ScheduledMessageCreated, SectionCreated, SlackApi, ThreadsView, UploadFile, UserBoot,
+    self, ActionContainer, ActivityEntry, ActivityFeed, AttachmentActionPayload,
+    BlockSuggestionsRequest, ChannelBookmark, ClientCounts, FilesFilter, MessageContent, Page,
+    PinnedItem, PostedMessage, ScheduledMessage, ScheduledMessageCreated, SectionCreated, SlackApi,
+    ThreadsView, UploadFile, UserBoot,
 };
 use crate::types::{
     BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team,
@@ -248,6 +249,13 @@ impl MessagingBackend for SlackApi {
     ) -> api::Result<()> {
         self.blocks_actions(&bot, &app_id, &team, &action, &container)
             .await
+    }
+    async fn attachment_action(
+        &self,
+        service_id: BotId,
+        payload: AttachmentActionPayload,
+    ) -> api::Result<()> {
+        self.chat_attachment_action(&service_id, &payload).await
     }
     async fn threads_view(&self) -> api::Result<ThreadsView> {
         self.subscriptions_thread_get_view(THREADS_PAGE_LIMIT).await

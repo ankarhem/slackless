@@ -24,8 +24,8 @@ use slackless_core::types::{Ts, UserId};
 use crate::later::Remind;
 
 pub use self::edit::{
-    apply_edit, build_save_request, dispatch_block_action, open_custom_remind_for_message,
-    toggle_pin,
+    apply_edit, build_save_request, dispatch_attachment_action, dispatch_block_action,
+    open_custom_remind_for_message, toggle_pin,
 };
 pub use self::hover::{HoverOverlay, hover_toolbar};
 pub use self::menu::{
@@ -71,6 +71,8 @@ pub enum MessageAction {
         action: crate::blockkit::Json,
         attachment: Option<i64>,
     },
+    /// A legacy interactive attachment button or select menu was activated (`chat.attachmentAction`).
+    AttachmentAction(AttachmentActionClick),
     /// Dismiss an ephemeral ("Only visible to you") message locally.
     DismissEphemeral,
     /// One of the message's images was clicked: open the image viewer on it.
@@ -83,6 +85,14 @@ pub enum MessageAction {
     SendToChannel,
     /// Join the live huddle linked to a `huddle_thread` card (`F-COLLAB-003`).
     JoinHuddle,
+}
+
+/// Payload of a legacy interactive attachment click (`chat.attachmentAction`).
+#[derive(Clone, Debug)]
+pub struct AttachmentActionClick {
+    pub action: crate::blockkit::Json,
+    pub attachment_id: String,
+    pub callback_id: String,
 }
 
 /// Which actions apply to one message.
@@ -141,6 +151,8 @@ pub enum MessageChange {
     },
     /// A Block Kit button press for the app that posted the message (`blocks.actions`).
     BlockAction(crate::blockkit::BlockDispatch),
+    /// A legacy interactive attachment button/select click (`chat.attachmentAction`).
+    AttachmentAction(crate::blockkit::AttachmentActionDispatch),
 }
 
 /// A `Ts` for "now", matching the fixture timestamp shape.

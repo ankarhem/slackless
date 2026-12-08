@@ -10,9 +10,10 @@ use std::future::Future;
 #[cfg(doc)]
 use crate::api::SlackApi;
 use crate::api::{
-    self, ActionContainer, ActivityEntry, ActivityFeed, BlockSuggestionsRequest, ChannelBookmark,
-    ClientCounts, FilesFilter, MessageContent, Page, PinnedItem, PostedMessage, ScheduledMessage,
-    ScheduledMessageCreated, SectionCreated, ThreadsView, UploadFile, UserBoot,
+    self, ActionContainer, ActivityEntry, ActivityFeed, AttachmentActionPayload,
+    BlockSuggestionsRequest, ChannelBookmark, ClientCounts, FilesFilter, MessageContent, Page,
+    PinnedItem, PostedMessage, ScheduledMessage, ScheduledMessageCreated, SectionCreated,
+    ThreadsView, UploadFile, UserBoot,
 };
 use crate::types::{
     BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team,
@@ -168,6 +169,14 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         _team: TeamId,
         _action: serde_json::Value,
         _container: ActionContainer,
+    ) -> impl Future<Output = api::Result<()>> + Send {
+        async { Ok(()) }
+    }
+    /// Dispatch a legacy interactive attachment action (`chat.attachmentAction`, `F-COLLAB-654`).
+    fn attachment_action(
+        &self,
+        _service_id: BotId,
+        _payload: AttachmentActionPayload,
     ) -> impl Future<Output = api::Result<()>> + Send {
         async { Ok(()) }
     }

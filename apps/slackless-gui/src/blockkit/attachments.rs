@@ -41,6 +41,7 @@ pub(super) fn is_page_preview_attachment(attachment: &Attachment) -> bool {
         && attachment.from_url.is_some()
         && attachment.service_name.is_some()
         && attachment.color.is_none()
+        && attachment.actions.is_empty()
         && attachment
             .extra
             .get("is_app_unfurl")
@@ -553,6 +554,9 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
     for (ix, nested_block) in attachment.blocks.iter().enumerate() {
         body = body.children(messages::render_block(nested_block, ix, &nested, false, cx));
     }
+    if let Some(actions_row) = render_attachment_actions(attachment, n, kcx) {
+        body = body.child(actions_row);
+    }
     if let Some(url) = attachment.image_url.as_deref() {
         let img_w = attachment
             .extra
@@ -575,6 +579,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         && attachment.pretext.is_none()
         && attachment.fields.is_empty()
         && attachment.blocks.is_empty()
+        && attachment.actions.is_empty()
         && attachment.image_url.is_none();
     if empty_rich
         && let Some(fallback) = attachment
@@ -626,6 +631,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         || attachment.title.is_some()
         || attachment.text.is_some()
         || !attachment.fields.is_empty()
+        || !attachment.actions.is_empty()
         || attachment.image_url.is_some()
         || attachment.footer.is_some();
 
@@ -652,4 +658,443 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         } else {
             body.into_any_element()
         })
+}
+
+/// 1-based string attachment ID required by `chat.attachmentAction`.
+pub(super) fn attachment_action_id(attachment: &Attachment, index: usize) -> String {
+    attachment
+        .id
+        .map_or_else(|| (index + 1).to_string(), |id| id.to_string())
+}
+
+/// Convert a legacy `AttachmentConfirm` into the JSON shape consumed by [`elements::maybe_confirm`].
+/// Defaults `ok_text` to `"Okay"` per Slack's legacy interactive message specification.
+pub(super) fn legacy_confirm_json(
+    action: &slackless_core::types::AttachmentAction,
+) -> Option<Json> {
+    let confirm = action.confirm.as_ref()?;
+    let mut obj = serde_json::Map::new();
+    if let Some(text) = &confirm.text {
+        obj.insert("text".into(), Json::String(text.clone()));
+    }
+    if let Some(title) = &confirm.title {
+        obj.insert("title".into(), Json::String(title.clone()));
+    }
+    obj.insert(
+        "ok_text".into(),
+        Json::String(
+            confirm
+                .ok_text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Okay")
+                .to_owned(),
+        ),
+    );
+    if let Some(dismiss_text) = &confirm.dismiss_text {
+        obj.insert("dismiss_text".into(), Json::String(dismiss_text.clone()));
+    }
+    if action.style.as_deref() == Some("danger") {
+        obj.insert("style".into(), Json::String("danger".into()));
+    }
+    Some(Json::Object(obj))
+}
+
+/// Build the single action object sent in `chat.attachmentAction`'s `payload.actions` for either a
+/// button (`selected_value == None`) or a select pick (`selected_value == Some(val)`), matching
+/// Slack's web-client key set and insertion order (`id`, `name`, `text`, `type`, `value`, `style`,
+/// optional `url`/`confirm`, plus `data_source`/`min_query_length`/`selected_options` for selects).
+pub(super) fn build_legacy_action_payload(
+    action: &slackless_core::types::AttachmentAction,
+    selected_value: Option<&str>,
+) -> Json {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "id".into(),
+        Json::String(action.id.clone().unwrap_or_default()),
+    );
+    obj.insert("name".into(), Json::String(action.name.clone()));
+    obj.insert("text".into(), Json::String(action.text.clone()));
+    let kind = if selected_value.is_some() {
+        "select"
+    } else if action.kind.is_empty() {
+        "button"
+    } else {
+        action.kind.as_str()
+    };
+    obj.insert("type".into(), Json::String(kind.to_owned()));
+    obj.insert(
+        "value".into(),
+        Json::String(action.value.clone().unwrap_or_default()),
+    );
+    obj.insert(
+        "style".into(),
+        Json::String(action.style.clone().unwrap_or_default()),
+    );
+    if let Some(url) = &action.url {
+        obj.insert("url".into(), Json::String(url.clone()));
+    }
+    if let Some(confirm) = &action.confirm
+        && let Ok(val) = serde_json::to_value(confirm)
+    {
+        obj.insert("confirm".into(), val);
+    }
+    if let Some(val) = selected_value {
+        obj.insert(
+            "data_source".into(),
+            Json::String(
+                action
+                    .data_source
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("static")
+                    .to_owned(),
+            ),
+        );
+        if let Some(min_q) = action.min_query_length {
+            obj.insert("min_query_length".into(), Json::from(min_q));
+        }
+        obj.insert(
+            "selected_options".into(),
+            serde_json::json!([{ "value": val }]),
+        );
+    }
+    Json::Object(obj)
+}
+
+/// One optional heading + its `(label, value)` choices in a legacy select dropdown.
+pub(super) type LegacySelectGroup = (Option<String>, Vec<(String, String)>);
+
+/// Resolve selectable options for a legacy attachment `select` menu (`static`, `users`, `channels`,
+/// or `conversations`), preserving `option_groups` headings when present. Called lazily when the
+/// dropdown opens so per-frame renders never clone workspace user/channel directories.
+pub(super) fn legacy_select_option_groups(
+    action: &slackless_core::types::AttachmentAction,
+    fixtures: &Fixtures,
+) -> Vec<LegacySelectGroup> {
+    match action.data_source.as_deref() {
+        Some("users") => {
+            let opts: Vec<(String, String)> = fixtures
+                .people()
+                .filter(|u| !u.deleted)
+                .map(|u| (u.display_name().to_owned(), u.id.to_string()))
+                .collect();
+            if opts.is_empty() {
+                Vec::new()
+            } else {
+                vec![(None, opts)]
+            }
+        }
+        Some("channels") => {
+            let opts = elements::filtered_conversations(&Json::Null, "channels_select", fixtures);
+            if opts.is_empty() {
+                Vec::new()
+            } else {
+                vec![(None, opts)]
+            }
+        }
+        Some("conversations") => {
+            let opts: Vec<(String, String)> = fixtures
+                .channels
+                .iter()
+                .chain(fixtures.dms.iter())
+                .map(|ch| (fixtures.conversation_label(ch), ch.id.to_string()))
+                .collect();
+            if opts.is_empty() {
+                Vec::new()
+            } else {
+                vec![(None, opts)]
+            }
+        }
+        _ => {
+            let mut groups = Vec::new();
+            if !action.options.is_empty() {
+                groups.push((
+                    None,
+                    action
+                        .options
+                        .iter()
+                        .map(|o| (emoji::replace_shortcodes(&o.text), o.value.clone()))
+                        .collect(),
+                ));
+            }
+            for grp in &action.option_groups {
+                if !grp.options.is_empty() {
+                    groups.push((
+                        (!grp.text.is_empty()).then(|| emoji::replace_shortcodes(&grp.text)),
+                        grp.options
+                            .iter()
+                            .map(|o| (emoji::replace_shortcodes(&o.text), o.value.clone()))
+                            .collect(),
+                    ));
+                }
+            }
+            groups
+        }
+    }
+}
+
+/// Resolve the displayed label for a legacy select menu in O(1) directly from the server's
+/// `selected_options` (or the menu's placeholder), avoiding stale local state after
+/// `message_changed` and avoiding rebuilding full user/channel lists on every frame.
+pub(super) fn legacy_select_label(
+    action: &slackless_core::types::AttachmentAction,
+    fixtures: &Fixtures,
+) -> String {
+    if let Some(sel) = action.selected_options.first() {
+        if !sel.text.is_empty() {
+            return emoji::replace_shortcodes(&sel.text);
+        }
+        match action.data_source.as_deref() {
+            Some("users") => {
+                if let Some(u) = fixtures.user(&UserId::from(sel.value.as_str())) {
+                    return u.display_name().to_owned();
+                }
+            }
+            Some("channels" | "conversations") => {
+                if let Some(ch) = fixtures.conversation(&ChannelId::from(sel.value.as_str())) {
+                    return fixtures.conversation_label(ch);
+                }
+            }
+            _ => {
+                if let Some(opt) = action
+                    .options
+                    .iter()
+                    .chain(action.option_groups.iter().flat_map(|g| g.options.iter()))
+                    .find(|o| o.value == sel.value && !o.text.is_empty())
+                {
+                    return emoji::replace_shortcodes(&opt.text);
+                }
+            }
+        }
+        if !sel.value.is_empty() {
+            return sel.value.clone();
+        }
+    }
+    emoji::replace_shortcodes(if action.text.is_empty() {
+        "Select an option"
+    } else {
+        action.text.as_str()
+    })
+}
+
+/// Render legacy interactive attachment buttons and select menus (`attachments[].actions`,
+/// `F-COLLAB-654`), matching official Slack's action row beneath attachment fields.
+fn render_attachment_actions(
+    attachment: &Attachment,
+    att_index: usize,
+    kcx: &KitCx,
+) -> Option<Div> {
+    if attachment.actions.is_empty() {
+        return None;
+    }
+    let att_id = attachment_action_id(attachment, att_index);
+    let callback_id = attachment.callback_id.clone().unwrap_or_default();
+    let controls: Vec<AnyElement> = attachment
+        .actions
+        .iter()
+        .enumerate()
+        .filter_map(|(act_ix, action)| {
+            let key = format!("{}-att-{att_index}-act-{act_ix}", kcx.ts.as_str());
+            match action.kind.as_str() {
+                "select" => Some(render_legacy_select(
+                    action,
+                    key,
+                    att_id.clone(),
+                    callback_id.clone(),
+                    kcx,
+                )),
+                "button" | "" => Some(render_legacy_button(
+                    action,
+                    key,
+                    att_id.clone(),
+                    callback_id.clone(),
+                    kcx,
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+    if controls.is_empty() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .children(controls),
+    )
+}
+
+fn render_legacy_button(
+    action: &slackless_core::types::AttachmentAction,
+    key: String,
+    attachment_id: String,
+    callback_id: String,
+    kcx: &KitCx,
+) -> AnyElement {
+    use gpui_kit::component::Disableable as _;
+
+    let label = emoji::replace_shortcodes(if action.text.is_empty() {
+        "Button"
+    } else {
+        action.text.as_str()
+    });
+    let url = action
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    // In live mode on read-only preview surfaces (Pins / Search / Toast) with no action handler,
+    // keep non-link buttons disabled so a click never fires a misleading fixture toast.
+    let read_only_live = url.is_none() && !kcx.fixtures.sample && kcx.on_action.is_none();
+    let confirm = legacy_confirm_json(action);
+    let payload = build_legacy_action_payload(action, None);
+    let on_action = kcx.on_action.clone();
+    let links = kcx.links.clone();
+
+    let debug_id = format!("bk-att-btn-{key}");
+    let button = Button::new(SharedString::from(debug_id.clone()))
+        .with_size(Size::Small)
+        .label(label)
+        .disabled(read_only_live);
+    let button = match action.style.as_deref() {
+        Some("primary") => button.primary(),
+        Some("danger") => button.danger(),
+        _ => button.outline(),
+    };
+    button
+        .debug_selector(move || debug_id.clone())
+        .when_some(url.clone(), |btn, _| btn.icon(IconName::ExternalLink))
+        .on_click(move |_, window, cx| {
+            let url = url.clone();
+            let links = links.clone();
+            let on_action = on_action.clone();
+            let payload = payload.clone();
+            let attachment_id = attachment_id.clone();
+            let callback_id = callback_id.clone();
+            elements::maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
+                if let Some(url) = &url {
+                    messages::route_link(
+                        links.as_ref(),
+                        LinkTarget::Url(url.clone().into()),
+                        window,
+                        cx,
+                    );
+                } else if let Some(on_action) = &on_action {
+                    on_action(
+                        actions::MessageAction::AttachmentAction(actions::AttachmentActionClick {
+                            action: payload.clone(),
+                            attachment_id: attachment_id.clone(),
+                            callback_id: callback_id.clone(),
+                        }),
+                        window,
+                        cx,
+                    );
+                } else {
+                    log_attachment_action(&payload, window, cx);
+                }
+            });
+        })
+        .into_any_element()
+}
+
+fn render_legacy_select(
+    action: &slackless_core::types::AttachmentAction,
+    key: String,
+    attachment_id: String,
+    callback_id: String,
+    kcx: &KitCx,
+) -> AnyElement {
+    use gpui_kit::component::Disableable as _;
+
+    let label = legacy_select_label(action, kcx.fixtures);
+    let is_external_empty = action.data_source.as_deref() == Some("external")
+        && action.options.is_empty()
+        && action.option_groups.is_empty();
+    let read_only_live = !kcx.fixtures.sample && kcx.on_action.is_none();
+    let debug_id = format!("bk-att-sel-{key}");
+
+    if is_external_empty || read_only_live {
+        return Button::new(SharedString::from(debug_id.clone()))
+            .outline()
+            .with_size(Size::Small)
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(true)
+            .when(is_external_empty, |b| {
+                b.tooltip("External search options are not yet supported")
+            })
+            .debug_selector(move || debug_id.clone())
+            .into_any_element();
+    }
+
+    let selected_val = action.selected_options.first().map(|o| o.value.clone());
+    let confirm = legacy_confirm_json(action);
+    let action_owned = action.clone();
+    let fixtures = Arc::clone(kcx.fixtures);
+    let on_action = kcx.on_action.clone();
+
+    Button::new(SharedString::from(debug_id.clone()))
+        .outline()
+        .with_size(Size::Small)
+        .label(label)
+        .dropdown_caret(true)
+        .debug_selector(move || debug_id.clone())
+        .dropdown_menu(move |mut menu, _, _| {
+            // Resolve option groups lazily only when the user actually opens the dropdown.
+            let groups = legacy_select_option_groups(&action_owned, &fixtures);
+            for (heading, opts) in groups {
+                if let Some(heading) = heading {
+                    menu = menu.label(heading);
+                }
+                for (text, value) in opts {
+                    let is_selected = selected_val.as_deref() == Some(value.as_str());
+                    let value = value.clone();
+                    let on_action = on_action.clone();
+                    let confirm = confirm.clone();
+                    let action_owned = action_owned.clone();
+                    let attachment_id = attachment_id.clone();
+                    let callback_id = callback_id.clone();
+                    menu = menu.item(PopupMenuItem::new(text).checked(is_selected).on_click(
+                        move |_, window, cx| {
+                            let value = value.clone();
+                            let on_action = on_action.clone();
+                            let action_owned = action_owned.clone();
+                            let attachment_id = attachment_id.clone();
+                            let callback_id = callback_id.clone();
+                            elements::maybe_confirm(
+                                confirm.as_ref(),
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let payload =
+                                        build_legacy_action_payload(&action_owned, Some(&value));
+                                    if let Some(on_action) = &on_action {
+                                        on_action(
+                                            actions::MessageAction::AttachmentAction(
+                                                actions::AttachmentActionClick {
+                                                    action: payload,
+                                                    attachment_id: attachment_id.clone(),
+                                                    callback_id: callback_id.clone(),
+                                                },
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        log_attachment_action(&payload, window, cx);
+                                    }
+                                },
+                            );
+                        },
+                    ));
+                }
+            }
+            menu
+        })
+        .into_any_element()
 }

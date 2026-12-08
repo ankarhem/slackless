@@ -935,6 +935,17 @@ impl ThreadPanel {
                     self.post(change, cx);
                 }
             }
+            MessageAction::AttachmentAction(click) => {
+                let live = !self.fixtures.sample;
+                if let Some((channel, _)) = self.thread.clone()
+                    && let Some(message) = self.message_at_mut(ts).cloned()
+                    && let Some(change) = actions::dispatch_attachment_action(
+                        live, &message, &channel, click, window, cx,
+                    )
+                {
+                    self.post(change, cx);
+                }
+            }
         }
     }
 

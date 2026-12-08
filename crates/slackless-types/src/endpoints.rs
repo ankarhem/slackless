@@ -50,6 +50,7 @@ pub mod method {
     pub const CANVASES_DELETE: &str = "canvases.delete";
     pub const CANVASES_EDIT: &str = "canvases.edit";
     pub const CANVASES_GET_CONTENT: &str = "canvases.getContent";
+    pub const CHAT_ATTACHMENT_ACTION: &str = "chat.attachmentAction";
     pub const CHAT_COMMAND: &str = "chat.command";
     pub const CHAT_DELETE: &str = "chat.delete";
     pub const CHAT_DELETE_SCHEDULED_MESSAGE: &str = "chat.deleteScheduledMessage";

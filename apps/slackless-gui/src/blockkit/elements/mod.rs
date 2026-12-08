@@ -36,6 +36,29 @@ pub(crate) fn log_button(action: &Json, window: &mut Window, cx: &mut App) {
     );
 }
 
+/// A legacy attachment action in fixture mode: log it with a toast.
+pub(crate) fn log_attachment_action(action: &Json, window: &mut Window, cx: &mut App) {
+    let label = emoji::replace_shortcodes(
+        action["text"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Action"),
+    );
+    let key = action["name"].as_str().unwrap_or_default();
+    let detail = if let Some(val) = action["selected_options"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|o| o["value"].as_str())
+    {
+        format!("selected \u{201C}{val}\u{201D} in \u{201C}{label}\u{201D}")
+    } else {
+        let value = action["value"].as_str().unwrap_or_default();
+        format!("pressed \u{201C}{label}\u{201D} (value {value})")
+    };
+    tracing::warn!("slackless: attachment action {key}: {detail}");
+    actions::notify("Attachment action", format!("{detail} ({key})"), window, cx);
+}
+
 /// A button press bound for `blocks.actions`: the app that posted the message and where the
 /// element sits.
 pub struct BlockDispatch {
@@ -73,6 +96,47 @@ impl BlockDispatch {
     }
 }
 
+/// A legacy attachment button/select interaction bound for `chat.attachmentAction`
+/// (`F-COLLAB-654`). Unlike [`BlockDispatch`], legacy attachments do not require `app_id`.
+pub struct AttachmentActionDispatch {
+    pub service_id: BotId,
+    pub payload: slackless_core::api::AttachmentActionPayload,
+}
+
+impl AttachmentActionDispatch {
+    pub fn new(
+        message: &Message,
+        channel: &ChannelId,
+        action: Json,
+        attachment_id: String,
+        callback_id: String,
+    ) -> Self {
+        let service_id = message
+            .bot_id
+            .clone()
+            .filter(|b| !b.as_str().is_empty())
+            .or_else(|| {
+                message
+                    .bot_profile
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .filter(|b| !b.as_str().is_empty())
+            })
+            .unwrap_or_else(|| BotId::from("B01"));
+        Self {
+            service_id,
+            payload: slackless_core::api::AttachmentActionPayload {
+                channel: channel.clone(),
+                message_ts: message.ts.clone(),
+                attachment_id,
+                callback_id,
+                is_ephemeral: message.is_ephemeral,
+                action,
+            },
+        }
+    }
+}
+
 /// Build a Slack `blocks.actions` payload from `element` + `block["block_id"]`.
 pub(super) fn action_base(element: &Json, block: &Json) -> Json {
     let mut action = element.clone();
@@ -82,10 +146,11 @@ pub(super) fn action_base(element: &Json, block: &Json) -> Json {
     action
 }
 
-/// Run `proceed` immediately unless `confirm` is a Slack Block Kit confirmation dialog object
-/// (`F-COLLAB-765`, `F-COLLAB-766`), in which case show an alert dialog with Slack's title,
-/// body, confirm/deny labels, and `danger`/`primary` button variant first.
-pub(super) fn maybe_confirm(
+/// Run `proceed` immediately unless `confirm` is a Slack Block Kit or legacy attachment
+/// confirmation dialog object (`F-COLLAB-765`, `F-COLLAB-766`, `F-COLLAB-654`), in which case
+/// show an alert dialog with Slack's title, body, confirm/deny labels, and `danger`/`primary`
+/// button variant first.
+pub(in crate::blockkit) fn maybe_confirm(
     confirm: Option<&Json>,
     window: &mut Window,
     cx: &mut App,
@@ -108,11 +173,13 @@ pub(super) fn maybe_confirm(
     let ok_label = emoji::replace_shortcodes(
         text_of(&obj["confirm"])
             .or_else(|| obj["confirm"].as_str())
+            .or_else(|| obj["ok_text"].as_str())
             .unwrap_or("Confirm"),
     );
     let cancel_label = emoji::replace_shortcodes(
         text_of(&obj["deny"])
             .or_else(|| obj["deny"].as_str())
+            .or_else(|| obj["dismiss_text"].as_str())
             .unwrap_or("Cancel"),
     );
     let ok_variant = match obj["style"].as_str() {

@@ -897,3 +897,407 @@ fn standard_markdown_to_mrkdwn_does_not_swallow_preceding_brackets_into_links() 
         "*Heading*\n[unclosed <https://ok.com|ok>"
     );
 }
+
+#[test]
+fn legacy_attachment_actions_wire_payload_labels_options_and_service_id() {
+    use serde_json::json;
+    use slackless_core::types::{AttachmentAction, BotProfile};
+
+    // 1. Table: action JSON -> expected wire action JSON (web-client fidelity).
+    let payload_cases: &[(&str, Json, Option<&str>, Json)] = &[
+        (
+            "unstyled button sends empty id and style",
+            json!({"name": "unack", "text": "Unacknowledge", "type": "button", "value": 65557}),
+            None,
+            json!({
+                "id": "",
+                "name": "unack",
+                "text": "Unacknowledge",
+                "type": "button",
+                "value": "65557",
+                "style": "",
+            }),
+        ),
+        (
+            "primary button with confirm preserves web-client confirm order",
+            json!({
+                "id": 2,
+                "name": "close",
+                "text": "Close",
+                "type": "button",
+                "value": "65557",
+                "style": "primary",
+                "confirm": {"title": "Close?", "text": "Resolves alert", "ok_text": "Yes", "dismiss_text": "No"}
+            }),
+            None,
+            json!({
+                "id": "2",
+                "name": "close",
+                "text": "Close",
+                "type": "button",
+                "value": "65557",
+                "style": "primary",
+                "confirm": {"text": "Resolves alert", "title": "Close?", "ok_text": "Yes", "dismiss_text": "No"},
+            }),
+        ),
+        (
+            "select echoes full action shape + default data_source=static + selected_options",
+            json!({
+                "id": "3",
+                "name": "other_actions",
+                "text": "Other actions...",
+                "type": "select",
+                "min_query_length": 2
+            }),
+            Some("snooze"),
+            json!({
+                "id": "3",
+                "name": "other_actions",
+                "text": "Other actions...",
+                "type": "select",
+                "value": "",
+                "style": "",
+                "data_source": "static",
+                "min_query_length": 2,
+                "selected_options": [{"value": "snooze"}],
+            }),
+        ),
+        (
+            "link button preserves url",
+            json!({"id": "4", "name": "open", "text": "View", "type": "button", "url": "https://example.com/a"}),
+            None,
+            json!({
+                "id": "4",
+                "name": "open",
+                "text": "View",
+                "type": "button",
+                "value": "",
+                "style": "",
+                "url": "https://example.com/a",
+            }),
+        ),
+    ];
+    for (label, raw, pick, expected) in payload_cases {
+        let action: AttachmentAction = serde_json::from_value(raw.clone()).expect("parse action");
+        let got = attachments::build_legacy_action_payload(&action, *pick);
+        assert_eq!(got, *expected, "{label}");
+        // Verify confirm field order (`text` before `title`) when confirm is present.
+        if let Some(c) = got.get("confirm").and_then(Json::as_object) {
+            let keys: Vec<&str> = c.keys().map(String::as_str).collect();
+            assert_eq!(keys, vec!["text", "title", "ok_text", "dismiss_text"]);
+        }
+    }
+
+    // 2. Legacy confirm defaults `ok_text` to "Okay" and forwards danger style.
+    let danger_confirm_action: AttachmentAction = serde_json::from_value(json!({
+        "name": "del",
+        "text": "Delete",
+        "type": "button",
+        "style": "danger",
+        "confirm": {"title": "Delete?", "text": "Cannot undo"}
+    }))
+    .expect("parse danger confirm");
+    let confirm_json = attachments::legacy_confirm_json(&danger_confirm_action).expect("confirm");
+    assert_eq!(confirm_json["ok_text"], "Okay");
+    assert_eq!(confirm_json["style"], "danger");
+
+    // 3. Attachments with actions are never downgraded to page previews; ID falls back to 1-based.
+    let mut att = Attachment {
+        from_url: Some("https://opsgenie.example/alert/65557".into()),
+        service_name: Some("Opsgenie".into()),
+        actions: vec![danger_confirm_action],
+        ..Default::default()
+    };
+    assert!(!attachments::is_page_preview_attachment(&att));
+    assert_eq!(attachments::attachment_action_id(&att, 0), "1");
+    att.id = Some(4);
+    assert_eq!(attachments::attachment_action_id(&att, 0), "4");
+
+    // 4. Select label follows server `selected_options` directly (H1) and options cover all sources.
+    let fx = crate::fixtures::load();
+    let sel_no_pick: AttachmentAction = serde_json::from_value(json!({
+        "name": "other_actions",
+        "text": "Other actions...",
+        "type": "select",
+        "options": [{"text": "Assign", "value": "assign"}, {"text": "Snooze", "value": "snooze"}],
+        "option_groups": [{"text": "More", "options": [{"text": "Add Note", "value": "add_note"}]}]
+    }))
+    .expect("parse select");
+    assert_eq!(
+        attachments::legacy_select_label(&sel_no_pick, &fx),
+        "Other actions..."
+    );
+    let mut sel_server_picked = sel_no_pick.clone();
+    sel_server_picked.selected_options = vec![
+        serde_json::from_value(json!({"text": "", "value": "snooze"})).expect("selected option"),
+    ];
+    assert_eq!(
+        attachments::legacy_select_label(&sel_server_picked, &fx),
+        "Snooze"
+    );
+    let static_groups = attachments::legacy_select_option_groups(&sel_no_pick, &fx);
+    assert_eq!(static_groups.len(), 2);
+    assert_eq!(static_groups[1].0.as_deref(), Some("More"));
+    for ds in ["users", "channels", "conversations"] {
+        let dyn_sel = AttachmentAction {
+            kind: "select".into(),
+            data_source: Some(ds.into()),
+            ..Default::default()
+        };
+        let opts = attachments::legacy_select_option_groups(&dyn_sel, &fx);
+        assert!(
+            !opts.is_empty() && !opts[0].1.is_empty(),
+            "data_source={ds} should populate workspace options"
+        );
+    }
+
+    // 5. AttachmentActionDispatch resolves service_id: bot_id -> bot_profile.id -> "B01".
+    let ch = ChannelId::from("C1");
+    let dummy_action = json!({"name": "close", "type": "button"});
+    let cases = [
+        ("bot_id wins", Some("B_BOT"), Some("B_PROF"), false, "B_BOT"),
+        (
+            "bot_profile fallback",
+            None,
+            Some("B_PROF"),
+            false,
+            "B_PROF",
+        ),
+        ("webhook fallback", None, None, true, "B01"),
+    ];
+    for (label, bot_id, prof_id, ephemeral, expected_service) in cases {
+        let msg = Message {
+            ts: Ts::from("1700000001.000100"),
+            bot_id: bot_id.map(BotId::from),
+            bot_profile: prof_id.map(|id| BotProfile {
+                id: BotId::from(id),
+                ..Default::default()
+            }),
+            is_ephemeral: ephemeral,
+            ..Default::default()
+        };
+        let d =
+            AttachmentActionDispatch::new(&msg, &ch, dummy_action.clone(), "1".into(), "cb".into());
+        assert_eq!(d.service_id, BotId::from(expected_service), "{label}");
+        assert_eq!(d.payload.is_ephemeral, ephemeral, "{label}");
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn legacy_opsgenie_attachment_actions_render_dispatch_confirm_and_reset_on_update(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::cell::RefCell;
+
+    use gpui::{Context, Modifiers, MouseButton, Render, Window};
+
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::init);
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let dispatched: Rc<RefCell<Vec<actions::AttachmentActionClick>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let captured = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        if let actions::MessageAction::AttachmentAction(click) = act {
+            captured.borrow_mut().push(click);
+        }
+    });
+    let opened_links: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let links_captured = opened_links.clone();
+    let links: LinkHandler = Rc::new(move |target, _, _| {
+        if let LinkTarget::Url(u) = target {
+            links_captured.borrow_mut().push(u.to_string());
+        }
+    });
+
+    let opsgenie_msg = |selected_json: &str| -> Message {
+        serde_json::from_str(&format!(
+            r##"{{
+              "ts": "1700000999.000100",
+              "bot_id": "B0OPSGENIE",
+              "attachments": [{{
+                "id": 1,
+                "callback_id": "alert_65557",
+                "color": "2196f3",
+                "title": "#65557: [Norce] Timeout Error P1",
+                "fields": [{{"title": "Priority", "value": "P1", "short": false}}],
+                "actions": [
+                  {{"id": "1", "name": "unack", "text": "Unacknowledge", "type": "button", "value": "65557"}},
+                  {{"id": "2", "name": "close", "text": "Close", "type": "button", "value": "65557", "style": "primary"}},
+                  {{
+                    "id": "3",
+                    "name": "other_actions",
+                    "text": "Other actions...",
+                    "type": "select",
+                    "options": [
+                      {{"text": "Assign", "value": "assign"}},
+                      {{"text": "Snooze", "value": "snooze"}}
+                    ],
+                    "selected_options": {selected_json}
+                  }},
+                  {{
+                    "id": "4",
+                    "name": "delete_alert",
+                    "text": "Delete",
+                    "type": "button",
+                    "value": "65557",
+                    "style": "danger",
+                    "confirm": {{"title": "Delete alert?", "text": "Permanent"}}
+                  }},
+                  {{
+                    "id": "5",
+                    "name": "open_opsgenie",
+                    "text": "Open",
+                    "type": "button",
+                    "url": "https://opsgenie.example/alert/65557"
+                  }},
+                  {{
+                    "id": "6",
+                    "name": "ext_picker",
+                    "text": "Find owner",
+                    "type": "select",
+                    "data_source": "external"
+                  }}
+                ]
+              }}]
+            }}"##
+        ))
+        .expect("parse opsgenie message")
+    };
+
+    struct Host {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        message: Message,
+        on_action: Option<actions::ActionHandler>,
+        links: LinkHandler,
+    }
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.message.ts)
+                .with_links(self.links.clone());
+            if let Some(on_action) = &self.on_action {
+                kcx = kcx.dispatching_actions(on_action.clone());
+            }
+            div().children(attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    let host_slot: Rc<RefCell<Option<Entity<Host>>>> = Rc::new(RefCell::new(None));
+    let slot_in = host_slot.clone();
+    let fx_in = fixtures.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = cx.new(|_| Host {
+            fixtures: fx_in,
+            kit,
+            message: opsgenie_msg("[]"),
+            on_action: Some(on_action.clone()),
+            links,
+        });
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::base::Root::new(entity, window, cx)
+    });
+    let view = host_slot.borrow_mut().take().expect("host entity");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Clicking unstyled "Unacknowledge" sends `"style": ""`, and "Close" sends `"style": "primary"`.
+    for (selector, expected_name, expected_style) in [
+        ("bk-att-btn-1700000999.000100-att-0-act-0", "unack", ""),
+        (
+            "bk-att-btn-1700000999.000100-att-0-act-1",
+            "close",
+            "primary",
+        ),
+    ] {
+        let center = vcx.debug_bounds(selector).expect(selector).center();
+        vcx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(center, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        let clicks = dispatched.borrow();
+        let last = clicks.last().expect("dispatched click");
+        assert_eq!(last.attachment_id, "1");
+        assert_eq!(last.callback_id, "alert_65557");
+        assert_eq!(last.action["name"], expected_name);
+        assert_eq!(last.action["style"], expected_style);
+    }
+    assert_eq!(dispatched.borrow().len(), 2);
+
+    // 2. Confirm-gated "Delete" button opens alert dialog and must NOT dispatch before confirm.
+    let del_center = vcx
+        .debug_bounds("bk-att-btn-1700000999.000100-att-0-act-3")
+        .expect("delete btn")
+        .center();
+    vcx.simulate_mouse_down(del_center, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(del_center, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        dispatched.borrow().len(),
+        2,
+        "confirm-gated button must wait for dialog confirmation"
+    );
+    vcx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "confirm-gated legacy button must open a confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 3. Link button routes URL and does NOT emit chat.attachmentAction.
+    let link_center = vcx
+        .debug_bounds("bk-att-btn-1700000999.000100-att-0-act-4")
+        .expect("link btn")
+        .center();
+    vcx.simulate_mouse_down(link_center, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(link_center, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(dispatched.borrow().len(), 2);
+    assert_eq!(
+        opened_links.borrow().as_slice(),
+        ["https://opsgenie.example/alert/65557"]
+    );
+
+    // 4. External select with no static options renders disabled (present, non-zero bounds).
+    let ext_bounds = vcx
+        .debug_bounds("bk-att-sel-1700000999.000100-att-0-act-5")
+        .expect("external select renders disabled");
+    assert!(ext_bounds.size.width > px(0.));
+
+    // 5. Server `message_changed` on the same ts controls select label (no stale local choice, H1).
+    let updated_with_pick = opsgenie_msg(r#"[{"text": "Snooze", "value": "snooze"}]"#);
+    assert_eq!(
+        attachments::legacy_select_label(&updated_with_pick.attachments[0].actions[2], &fixtures),
+        "Snooze"
+    );
+    let updated_reset = opsgenie_msg("[]");
+    assert_eq!(
+        attachments::legacy_select_label(&updated_reset.attachments[0].actions[2], &fixtures),
+        "Other actions..."
+    );
+
+    // 6. Live mode with no action handler (Pins/Search/Toast) disables buttons so clicks are inert (M3).
+    let mut live_fx = crate::fixtures::load();
+    live_fx.sample = false;
+    view.update(vcx, |host, cx| {
+        host.fixtures = Arc::new(live_fx);
+        host.on_action = None;
+        host.message = updated_reset;
+        cx.notify();
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let close_live_inert = vcx
+        .debug_bounds("bk-att-btn-1700000999.000100-att-0-act-1")
+        .expect("disabled close button in live read-only view")
+        .center();
+    vcx.simulate_mouse_down(close_live_inert, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(close_live_inert, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(dispatched.borrow().len(), 2);
+}

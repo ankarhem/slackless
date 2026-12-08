@@ -98,6 +98,31 @@ pub fn dispatch_block_action(
     None
 }
 
+/// Build a live `MessageChange::AttachmentAction` when `live`, otherwise log the legacy
+/// attachment button/select click with a toast.
+pub fn dispatch_attachment_action(
+    live: bool,
+    message: &Message,
+    channel: &ChannelId,
+    click: super::AttachmentActionClick,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<MessageChange> {
+    if live {
+        return Some(MessageChange::AttachmentAction(
+            crate::blockkit::AttachmentActionDispatch::new(
+                message,
+                channel,
+                click.action,
+                click.attachment_id,
+                click.callback_id,
+            ),
+        ));
+    }
+    crate::blockkit::log_attachment_action(&click.action, window, cx);
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

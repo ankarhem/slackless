@@ -139,6 +139,22 @@ impl SlackApi {
         self.call_ok(method::BLOCKS_ACTIONS, params).await
     }
 
+    /// `chat.attachmentAction`: dispatch a legacy interactive attachment button click or select
+    /// pick (`attachments[].actions`, `F-COLLAB-654`). Effects arrive on the websocket.
+    pub async fn chat_attachment_action(
+        &self,
+        service_id: &BotId,
+        payload: &AttachmentActionPayload,
+    ) -> Result<()> {
+        let params = vec![
+            ("service_id", service_id.to_string()),
+            ("payload", payload.json().to_string()),
+            ("client_token", client_token()),
+            ("_x_mode", MODE_ONLINE.to_owned()),
+        ];
+        self.call_ok(method::CHAT_ATTACHMENT_ACTION, params).await
+    }
+
     /// `blocks.suggestions`: fetch dynamic option suggestions for `external_select` /
     /// `multi_external_select` elements (`F-COLLAB-786`).
     pub async fn blocks_suggestions_for(

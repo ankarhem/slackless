@@ -354,6 +354,10 @@ impl<B: Backend> Core<B> {
                 action,
                 container,
             } => self.block_action(bot, app_id, team, action, container),
+            CollabCommand::AttachmentAction {
+                service_id,
+                payload,
+            } => self.attachment_action(service_id, payload),
             CollabCommand::BlockSuggestions {
                 key,
                 bot,

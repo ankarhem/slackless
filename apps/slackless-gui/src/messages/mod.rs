@@ -1136,6 +1136,16 @@ impl MessageList {
                     cx.emit(MessageListEvent::Changed { channel, change });
                 }
             }
+            MessageAction::AttachmentAction(click) => {
+                let live = !self.fixtures.sample;
+                if let Some(message) = self.current(ts).cloned()
+                    && let Some(change) = actions::dispatch_attachment_action(
+                        live, &message, &channel, click, window, cx,
+                    )
+                {
+                    cx.emit(MessageListEvent::Changed { channel, change });
+                }
+            }
         }
     }
 

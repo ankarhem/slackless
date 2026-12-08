@@ -4,7 +4,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::de::{is_false, lenient_i64, null_default, ok_or_none};
+use crate::de::{
+    is_false, lenient_i64, lenient_opt_string, lenient_string, lenient_vec, null_default,
+    ok_or_none,
+};
 use crate::file::File;
 use crate::ids::{BotId, ChannelId, TeamId, Ts, UserId};
 use crate::macros::string_enum;
@@ -255,9 +258,138 @@ pub struct Attachment {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub blocks: Vec<Block>,
-    /// Fields this crate does not model (`actions`, `mrkdwn_in`, ...), preserved verbatim.
+    /// Legacy interactive attachment callback identifier (dispatched via `chat.attachmentAction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_id: Option<String>,
+    /// Legacy interactive buttons and select menus (`attachments[].actions`, `F-COLLAB-654`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub actions: Vec<AttachmentAction>,
+    /// Fields this crate does not model (`mrkdwn_in`, ...), preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A legacy interactive button or select menu inside [`Attachment::actions`] (`F-COLLAB-654`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentAction {
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub text: String,
+    /// `"button"` or `"select"`.
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
+    pub kind: String,
+    /// `""`, `"default"`, `"primary"`, or `"danger"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm: Option<AttachmentConfirm>,
+    /// Select data source: `"static"` (default), `"users"`, `"channels"`, `"conversations"`, `"external"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub options: Vec<AttachmentActionOption>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub option_groups: Vec<AttachmentActionOptionGroup>,
+    #[serde(
+        default,
+        deserialize_with = "lenient_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub selected_options: Vec<AttachmentActionOption>,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_query_length: Option<u32>,
+    /// Unmodeled action fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Confirmation dialog attached to a legacy [`AttachmentAction`].
+/// Field order (`text`, `title`, `ok_text`, `dismiss_text`) matches Slack's web client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentConfirm {
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ok_text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dismiss_text: Option<String>,
+}
+
+/// One selectable option in a legacy attachment `select` menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentActionOption {
+    #[serde(default, deserialize_with = "null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub value: String,
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<String>,
+}
+
+/// A labeled group of options in a legacy attachment `select` menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentActionOptionGroup {
+    #[serde(default, deserialize_with = "null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub options: Vec<AttachmentActionOption>,
 }
 
 /// A title/value pair inside an attachment.
@@ -446,5 +578,83 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["subtype"], "brand_new_subtype_2027");
         assert_eq!(json["blocks"][0]["type"], "section");
+    }
+
+    #[test]
+    fn legacy_attachment_actions_parse_opsgenie_buttons_selects_and_round_trip() {
+        let msg: Message = serde_json::from_str(
+            r##"{
+              "ts": "1700000000.000100",
+              "bot_id": "B0OPSGENIE",
+              "attachments": [{
+                "id": 1,
+                "callback_id": "alert_65557",
+                "color": "2196f3",
+                "title": "#65557: [Norce] Timeout Error P1",
+                "actions": [
+                  {
+                    "id": 1,
+                    "name": "unacknowledge",
+                    "text": "Unacknowledge",
+                    "type": "button",
+                    "value": 65557,
+                    "style": "default"
+                  },
+                  {
+                    "id": "2",
+                    "name": "close",
+                    "text": "Close",
+                    "type": "button",
+                    "value": "65557",
+                    "style": "primary",
+                    "confirm": {
+                      "title": "Close alert?",
+                      "text": "This resolves the alert.",
+                      "ok_text": "Yes",
+                      "dismiss_text": "No"
+                    }
+                  },
+                  {
+                    "id": "3",
+                    "name": "other_actions",
+                    "text": "Other actions...",
+                    "type": "select",
+                    "data_source": "static",
+                    "options": [
+                      {"text": "Assign", "value": "assign"},
+                      {"text": "Snooze", "value": "snooze"}
+                    ],
+                    "option_groups": [
+                      {"text": "More", "options": [{"text": "Add Note", "value": "add_note"}]}
+                    ]
+                  }
+                ]
+              }]
+            }"##,
+        )
+        .expect("parse opsgenie attachment");
+
+        let att = &msg.attachments[0];
+        assert_eq!(att.id, Some(1));
+        assert_eq!(att.callback_id.as_deref(), Some("alert_65557"));
+        assert_eq!(att.actions.len(), 3);
+        assert_eq!(att.actions[0].id.as_deref(), Some("1"));
+        assert_eq!(att.actions[0].value.as_deref(), Some("65557"));
+        assert_eq!(att.actions[0].kind, "button");
+        assert_eq!(att.actions[1].style.as_deref(), Some("primary"));
+        assert_eq!(
+            att.actions[1]
+                .confirm
+                .as_ref()
+                .and_then(|c| c.ok_text.as_deref()),
+            Some("Yes")
+        );
+        assert_eq!(att.actions[2].kind, "select");
+        assert_eq!(att.actions[2].options.len(), 2);
+        assert_eq!(att.actions[2].option_groups[0].options[0].value, "add_note");
+
+        let back: Message = serde_json::from_value(serde_json::to_value(&msg).expect("serialize"))
+            .expect("round-trip");
+        assert_eq!(back, msg);
     }
 }

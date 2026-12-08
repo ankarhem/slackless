@@ -128,6 +128,11 @@ impl App {
                 container: dispatch.container.clone(),
             }
             .into(),
+            MessageChange::AttachmentAction(dispatch) => CollabCommand::AttachmentAction {
+                service_id: dispatch.service_id.clone(),
+                payload: dispatch.payload.clone(),
+            }
+            .into(),
         };
         self.bridge.send(cmd);
     }
@@ -2152,6 +2157,18 @@ impl App {
                     &channel,
                     action,
                     attachment,
+                    window,
+                    cx,
+                ) {
+                    self.post_change(&channel, &change);
+                }
+            }
+            MessageAction::AttachmentAction(click) => {
+                if let Some(change) = actions::dispatch_attachment_action(
+                    !self.fixtures.sample,
+                    &message,
+                    &channel,
+                    click,
                     window,
                     cx,
                 ) {

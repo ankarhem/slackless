@@ -238,6 +238,7 @@ struct FakeState {
     run_command_calls: Vec<(ChannelId, String, String, Option<String>)>,
     run_command_response: api::CommandResponse,
     block_action_calls: Vec<(BotId, String, TeamId)>,
+    attachment_action_calls: Vec<(BotId, api::AttachmentActionPayload)>,
     rename_channel_calls: Vec<(ChannelId, String)>,
     archive_calls: Vec<ChannelId>,
     unarchive_calls: Vec<ChannelId>,
@@ -940,6 +941,19 @@ impl crate::backend::MessagingBackend for FakeBackend {
             .unwrap()
             .block_action_calls
             .push((bot, app_id, team));
+        Ok(())
+    }
+
+    async fn attachment_action(
+        &self,
+        service_id: BotId,
+        payload: api::AttachmentActionPayload,
+    ) -> api::Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .attachment_action_calls
+            .push((service_id, payload));
         Ok(())
     }
 
@@ -6092,6 +6106,20 @@ async fn command_groups_slash_block_mark_all_close_and_channel_admin() {
         },
     }))
     .await;
+    // AttachmentAction forwards service_id + payload to chat.attachmentAction.
+    let att_payload = api::AttachmentActionPayload {
+        channel: c1(),
+        message_ts: Ts::from("1.0"),
+        attachment_id: "1".into(),
+        callback_id: "alert_65557".into(),
+        is_ephemeral: false,
+        action: serde_json::json!({"name": "close", "type": "button", "value": "65557"}),
+    };
+    core.handle(Command::Collab(CollabCommand::AttachmentAction {
+        service_id: BotId::from("B0OPS"),
+        payload: att_payload.clone(),
+    }))
+    .await;
     // MarkAllRead calls mark_all_read + emits Counts.
     core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
         .await;
@@ -6099,6 +6127,10 @@ async fn command_groups_slash_block_mark_all_close_and_channel_admin() {
     assert_eq!(
         fake.state.lock().unwrap().block_action_calls,
         vec![(BotId::from("B1"), "A1".into(), TeamId::from("T1"))]
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().attachment_action_calls,
+        vec![(BotId::from("B0OPS"), att_payload)]
     );
     assert_eq!(fake.state.lock().unwrap().mark_all_read_calls, 1);
 

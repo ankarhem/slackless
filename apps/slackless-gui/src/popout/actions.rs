@@ -501,6 +501,26 @@ impl PopoutWindow {
                     );
                 }
             }
+            MessageAction::AttachmentAction(click) => {
+                if let Some(MessageChange::AttachmentAction(dispatch)) =
+                    actions::dispatch_attachment_action(
+                        !self.fixtures.sample,
+                        &message,
+                        &channel,
+                        click,
+                        window,
+                        cx,
+                    )
+                {
+                    (self.send)(
+                        CollabCommand::AttachmentAction {
+                            service_id: dispatch.service_id,
+                            payload: dispatch.payload,
+                        }
+                        .into(),
+                    );
+                }
+            }
             MessageAction::DismissEphemeral => {
                 self.messages.retain(|m| m.ts != ts);
                 self.huddle_thread_store_msgs.retain(|m| m.ts != ts);

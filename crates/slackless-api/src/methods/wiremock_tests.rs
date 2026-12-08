@@ -432,4 +432,54 @@ async fn fallbacks_draft_token_recovery_and_list_record_threads() {
         (title.as_str(), html.as_str()),
         ("Fallback", "<p>From getContent</p>")
     );
+
+    // 6. chat.attachmentAction sends service_id + JSON payload with string attachment_id.
+    Mock::given(http_method("POST"))
+        .and(path("/api/chat.attachmentAction"))
+        .and(body_string_contains("service_id=B0OPS"))
+        .and(body_string_contains("client_token="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    api.chat_attachment_action(
+        &BotId::from("B0OPS"),
+        &AttachmentActionPayload {
+            channel: ch.clone(),
+            message_ts: Ts::from("1700000001.000100"),
+            attachment_id: "1".into(),
+            callback_id: "alert_65557".into(),
+            is_ephemeral: false,
+            action: serde_json::json!({
+                "id": "2",
+                "name": "close",
+                "text": "Close",
+                "type": "button",
+                "value": "65557",
+                "style": "primary",
+            }),
+        },
+    )
+    .await
+    .expect("chat.attachmentAction");
+    let reqs = server.received_requests().await.expect("requests");
+    let att_req = reqs
+        .iter()
+        .find(|r| r.url.path() == "/api/chat.attachmentAction")
+        .expect("chat.attachmentAction request");
+    let form: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&att_req.body)
+            .into_owned()
+            .collect();
+    assert_eq!(form.get("service_id").map(String::as_str), Some("B0OPS"));
+    let payload: serde_json::Value =
+        serde_json::from_str(form.get("payload").expect("payload param")).expect("json payload");
+    assert_eq!(payload["attachment_id"], "1");
+    assert_eq!(payload["callback_id"], "alert_65557");
+    assert_eq!(payload["channel_id"], "C1");
+    assert_eq!(payload["message_ts"], "1700000001.000100");
+    assert_eq!(payload["is_ephemeral"], false);
+    assert_eq!(payload["prompt_app_install"], false);
+    assert_eq!(payload["actions"][0]["name"], "close");
+    assert_eq!(payload["actions"][0]["style"], "primary");
 }

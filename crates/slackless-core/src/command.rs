@@ -481,6 +481,11 @@ pub enum CollabCommand {
         action: serde_json::Value,
         container: api::ActionContainer,
     },
+    /// Dispatch a legacy interactive attachment button/select action (`chat.attachmentAction`).
+    AttachmentAction {
+        service_id: BotId,
+        payload: api::AttachmentActionPayload,
+    },
     /// Fetch dynamic option suggestions for an `external_select` element (`blocks.suggestions`).
     BlockSuggestions {
         key: String,

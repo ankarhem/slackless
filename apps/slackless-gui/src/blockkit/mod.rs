@@ -777,9 +777,9 @@ mod tests;
 
 pub use attachments::attachments;
 use blocks::*;
-pub use elements::BlockDispatch;
-pub(crate) use elements::log_button;
 use elements::*;
+pub use elements::{AttachmentActionDispatch, BlockDispatch};
+pub(crate) use elements::{log_attachment_action, log_button};
 
 /// Prepare text input controls for raw modal JSON blocks (`views.open`, `F-COLLAB-725`).
 pub fn prepare_raw_inputs(
