@@ -636,12 +636,12 @@ impl CanvasDoc {
         }
     }
 
-    /// Append an empty row matching the header width to a table block.
+    /// Append an empty row matching the widest row / header width to a table block.
     pub fn table_add_row(&mut self, block_ix: usize) -> Option<String> {
         let CanvasBlock::Table { header, rows } = self.blocks.get_mut(block_ix)? else {
             return None;
         };
-        let cols = header.len().max(1);
+        let cols = table_width(header, rows);
         rows.push(vec![String::new(); cols]);
         Some(serialize_markdown_table(header, rows))
     }
@@ -651,6 +651,10 @@ impl CanvasDoc {
         let CanvasBlock::Table { header, rows } = self.blocks.get_mut(block_ix)? else {
             return None;
         };
+        let width = table_width(header, rows);
+        if header.len() < width {
+            header.resize(width, String::new());
+        }
         let next_col = header.len() + 1;
         header.push(format!("Column {next_col}"));
         let cols = header.len();
@@ -676,16 +680,8 @@ impl CanvasDoc {
         for (block_ix, block) in self.blocks.iter().enumerate() {
             match block {
                 CanvasBlock::Image { url, alt, .. } => {
-                    let fallback_name = url
-                        .split('?')
-                        .next()
-                        .unwrap_or(url)
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Image");
                     let title = if alt.trim().is_empty() {
-                        fallback_name.to_owned()
+                        filename_from_url(url).unwrap_or_else(|| "Image".to_owned())
                     } else {
                         alt.trim().to_owned()
                     };
@@ -841,11 +837,14 @@ pub fn media_format_pill(mime: Option<&str>, url: &str) -> Option<String> {
         let lower = m.trim().to_ascii_lowercase();
         let sub = lower.split('/').nth(1).unwrap_or(lower.as_str());
         let clean = sub.split(';').next().unwrap_or(sub).trim();
+        let clean = clean.strip_prefix("x-").unwrap_or(clean);
         let pill = match clean {
+            "mpeg" if lower.starts_with("video/") => "MPEG",
             "mpeg" => "MP3",
             "quicktime" => "MOV",
-            "x-matroska" => "MKV",
-            "x-wav" | "wave" => "WAV",
+            "matroska" => "MKV",
+            "wav" | "wave" => "WAV",
+            "msvideo" => "AVI",
             "" => "",
             other => return Some(other.to_ascii_uppercase()),
         };
@@ -885,6 +884,13 @@ pub fn parse_slack_profile_url(url: &str) -> Option<String> {
 /// Parse a Slack Canvas (`/docs/<T>/<F>`) or List (`/lists/<T>/<F>`) URL (`F-COLLAB-148`).
 pub fn parse_slack_doc_url(url: &str) -> Option<(CanvasEmbedKind, String)> {
     let trimmed = url.trim();
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host != "slack.com" && !host.ends_with(".slack.com") {
+            return None;
+        }
+    }
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let clean = without_query.trim_end_matches('/');
@@ -900,7 +906,7 @@ pub fn parse_slack_doc_url(url: &str) -> Option<(CanvasEmbedKind, String)> {
             let second = parts.next();
             let candidate = match second {
                 Some(fid) if is_slack_file_id(fid) => fid,
-                None if is_slack_file_id(first) => first,
+                _ if is_slack_file_id(first) => first,
                 _ => continue,
             };
             return Some((kind, candidate.to_owned()));
@@ -913,12 +919,24 @@ pub fn parse_slack_doc_url(url: &str) -> Option<(CanvasEmbedKind, String)> {
 pub fn filename_from_url(url: &str) -> Option<String> {
     let without_frag = url.split('#').next().unwrap_or(url);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    let seg = without_query.trim_end_matches('/').rsplit('/').next()?;
+    let path_only = if let Some((_, after_scheme)) = without_query.split_once("://") {
+        after_scheme.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        without_query
+    };
+    let seg = path_only.trim_end_matches('/').rsplit('/').next()?;
     if seg.is_empty() {
         None
     } else {
         Some(seg.to_owned())
     }
+}
+
+fn table_width(header: &[String], rows: &[Vec<String>]) -> usize {
+    header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1)
 }
 
 /// Escape pipe characters inside a markdown table cell.
@@ -928,10 +946,7 @@ fn escape_table_cell(cell: &str) -> String {
 
 /// Serialize a table to normalized markdown pipe-table syntax (`F-COLLAB-136`).
 pub fn serialize_markdown_table(header: &[String], rows: &[Vec<String>]) -> String {
-    let col_count = header
-        .len()
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(1);
+    let col_count = table_width(header, rows);
     let fmt_row = |cells: &[String]| {
         let mut padded = Vec::with_capacity(col_count);
         for i in 0..col_count {
@@ -1410,8 +1425,20 @@ impl<'a> HtmlParser<'a> {
         }
         match tag(&sole) {
             Some("control") => self.control_profile_card(&sole),
-            Some("img") => self.image_block(&sole),
-            _ => self.link_embed(&sole),
+            Some("img") => {
+                if self.is_emoji_img(&sole) {
+                    None
+                } else {
+                    self.image_block(&sole)
+                }
+            }
+            _ => self.link_embed(&sole).or_else(|| {
+                let img = first_descendant(&sole, &["img"])?;
+                if self.is_emoji_img(&img) || !self.line_text(&sole, Some(&img)).is_empty() {
+                    return None;
+                }
+                self.image_block(&img)
+            }),
         }
     }
 
@@ -1489,6 +1516,11 @@ impl<'a> HtmlParser<'a> {
         })
     }
 
+    /// Whether an `<img>` represents an inline emoji rather than a full-width canvas image.
+    fn is_emoji_img(&self, img: &Handle) -> bool {
+        self.emoji_from_img(img).is_some() || marker_haystack(img).contains("emoji")
+    }
+
     /// Glyph for an emoji `<img>`: `data-emoji`, `alt=":shortcode:"`, or an emoji-class image.
     fn emoji_from_img(&self, img: &Handle) -> Option<String> {
         if let Some(code) = attr(img, "data-emoji") {
@@ -1505,7 +1537,8 @@ impl<'a> HtmlParser<'a> {
             return Some(self.resolve(bare).unwrap_or_else(|| trimmed.to_owned()));
         }
         if marker_haystack(img).contains("emoji") && !trimmed.is_empty() {
-            return self.resolve(trimmed.trim_matches(':'));
+            let bare = trimmed.trim_matches(':');
+            return Some(self.resolve(bare).unwrap_or_else(|| format!(":{bare}:")));
         }
         None
     }
@@ -2884,5 +2917,651 @@ mod tests {
         assert!(doc_embed.matches("list"));
         assert!(!CanvasBlock::Divider.matches("anything"));
         assert!(CanvasBlock::Divider.matches(""));
+    }
+
+    #[test]
+    fn canvas_doc_mutations_and_embedded_files() {
+        let mut doc = CanvasDoc::from_html(
+            "Plan".into(),
+            r#"<h1 id="s1">Title</h1><p id="s2">Intro</p><ul id="s3" class="checklist"><li data-checked="false">First</li></ul>"#,
+        );
+        let assert_aligned = |doc: &CanvasDoc, expected_ids: &[Option<&str>]| {
+            assert_eq!(doc.blocks.len(), doc.section_ids.len());
+            let got: Vec<Option<&str>> = doc.section_ids.iter().map(Option::as_deref).collect();
+            assert_eq!(got, expected_ids);
+        };
+
+        assert_eq!(doc.block_plain_text(0).as_deref(), Some("# Title"));
+        assert_eq!(doc.block_plain_text(99), None);
+
+        assert!(doc.duplicate_block(1));
+        assert!(!doc.duplicate_block(99));
+        assert_aligned(&doc, &[Some("s1"), Some("s2"), None, Some("s3")]);
+
+        // insert_block_after pads truncated section_ids and inserts None at index + 1
+        doc.section_ids.truncate(2);
+        assert!(doc.insert_block_after(2, CanvasBlock::Divider));
+        assert!(!doc.insert_block_after(99, CanvasBlock::Divider));
+        assert_aligned(&doc, &[Some("s1"), Some("s2"), None, None, None]);
+        assert_eq!(doc.blocks[3], CanvasBlock::Divider);
+
+        // push_block pads truncated section_ids and appends None
+        doc.section_ids.truncate(1);
+        doc.push_block(CanvasBlock::Image {
+            url: "https://files.slack.com/pics/hero.png?sig=1#top".into(),
+            alt: String::new(),
+            width: Some(640),
+            height: Some(480),
+        });
+        assert_aligned(&doc, &[Some("s1"), None, None, None, None, None]);
+
+        // set_image_alt
+        assert_eq!(doc.set_image_alt(0, "wrong".into()), None);
+        assert_eq!(doc.set_image_alt(99, "oob".into()), None);
+        let img_md = doc
+            .set_image_alt(5, "  Hero banner  ".into())
+            .expect("image alt");
+        assert_eq!(
+            img_md,
+            "![Hero banner](https://files.slack.com/pics/hero.png?sig=1#top)"
+        );
+
+        // reorder_block, reorder_block_op, and move_block keep ids attached to their blocks
+        assert!(!doc.reorder_block(0, 0));
+        assert!(!doc.reorder_block(0, 99));
+        assert!(!doc.reorder_block(99, 0));
+        doc.section_ids.push(Some("extra".into()));
+        let op = doc.reorder_block_op(0, 1).expect("reorder op");
+        assert_eq!(
+            op,
+            CanvasEditOp::Replace {
+                section_id: None,
+                markdown: doc.to_markdown(),
+            }
+        );
+        assert_aligned(&doc, &[None, Some("s1"), None, None, None, None]);
+        assert!(doc.reorder_block_op(1, 1).is_none());
+        assert!(!doc.move_block(0, -1));
+        assert!(!doc.move_block(99, 1));
+        assert!(doc.move_block(1, -1));
+        assert_aligned(&doc, &[Some("s1"), None, None, None, None, None]);
+        assert!(matches!(doc.blocks[0], CanvasBlock::Heading { .. }));
+
+        // Checklist add / toggle / delete (including removing block when empty)
+        let chk_ix = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, CanvasBlock::Checklist(_)))
+            .expect("checklist index");
+        assert!(doc.add_checklist_item(chk_ix, "   ".into()).is_none());
+        assert!(doc.add_checklist_item(0, "Not checklist".into()).is_none());
+        assert_eq!(
+            doc.add_checklist_item(chk_ix, "  Second  ".into())
+                .as_deref(),
+            Some("- [ ] First\n- [ ] Second")
+        );
+        assert!(doc.toggle_checklist_item(0, 0).is_none());
+        assert!(doc.toggle_checklist_item(chk_ix, 9).is_none());
+        assert!(doc.delete_checklist_item(0, 0).is_none());
+        assert!(doc.delete_checklist_item(chk_ix, 9).is_none());
+        assert_eq!(
+            doc.delete_checklist_item(chk_ix, 0),
+            Some(Some("- [ ] Second".into()))
+        );
+        assert_eq!(doc.delete_checklist_item(chk_ix, 0), Some(None));
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b, CanvasBlock::Checklist(_)))
+        );
+        assert_eq!(doc.blocks.len(), doc.section_ids.len());
+
+        // Uneven table: table_add_row & table_add_column respect widest row without truncating cells
+        let uneven = CanvasTable {
+            header: vec!["A".into()],
+            rows: vec![vec!["1".into(), "2".into()]],
+        };
+        assert_eq!(uneven.to_markdown(), "| A |  |\n| --- | --- |\n| 1 | 2 |");
+        doc.push_block(CanvasBlock::from(uneven));
+        let tbl_ix = doc.blocks.len() - 1;
+        assert!(doc.table_add_row(0).is_none());
+        assert!(doc.table_add_column(0).is_none());
+        let _ = doc.table_add_row(tbl_ix).expect("add row");
+        if let CanvasBlock::Table { rows, .. } = &doc.blocks[tbl_ix] {
+            assert_eq!(rows.last().map(Vec::len), Some(2));
+        } else {
+            panic!("expected Table block");
+        }
+        let after_col = doc.table_add_column(tbl_ix).expect("add col");
+        assert_eq!(
+            after_col,
+            "| A |  | Column 3 |\n| --- | --- | --- |\n| 1 | 2 |  |\n|  |  |  |"
+        );
+
+        // delete_block removes matching section_id
+        assert!(!doc.delete_block(99));
+        assert!(doc.delete_block(0));
+        assert_eq!(doc.blocks.len(), doc.section_ids.len());
+        assert!(doc.section_ids[0].is_none());
+
+        // embedded_files strips `#frag` without `?` and handles pathless URLs
+        doc.push_block(CanvasBlock::Image {
+            url: "https://files.slack.com/raw/shot.webp#frag".into(),
+            alt: "   ".into(),
+            width: None,
+            height: None,
+        });
+        doc.push_block(CanvasBlock::Image {
+            url: "https://files.slack.com/".into(),
+            alt: String::new(),
+            width: None,
+            height: None,
+        });
+        doc.push_block(CanvasBlock::MediaEmbed {
+            kind: CanvasMediaKind::Video,
+            title: "Demo".into(),
+            url: "https://files.slack.com/demo.mp4".into(),
+            file_id: Some("F01VID".into()),
+            duration: Some("0:30".into()),
+            mime: Some("video/mp4".into()),
+        });
+        doc.push_block(CanvasBlock::DocEmbed {
+            kind: CanvasEmbedKind::Canvas,
+            file_id: "F02DOC".into(),
+            title: "Design".into(),
+            url: "https://acme.slack.com/docs/T1/F02DOC".into(),
+        });
+        let files = doc.embedded_files();
+        let titles: Vec<(&str, &str)> = files
+            .iter()
+            .map(|f| (f.kind_label, f.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                ("Image", "Hero banner"),
+                ("Image", "shot.webp"),
+                ("Image", "Image"),
+                ("Video", "Demo"),
+                ("Canvas", "Design"),
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_resolution_media_classification_and_block_helpers() {
+        let lookup = |uid: &str| {
+            (uid == "U01A").then(|| CanvasUserProfile {
+                user_id: uid.into(),
+                display_name: "  Alice Smith  ".into(),
+                title: Some("  Staff Eng ".into()),
+                handle: Some("alice".into()),
+            })
+        };
+        let resolved = resolve_profile_card(
+            "U01A",
+            Some("Fallback"),
+            Some("Old"),
+            Some("fb"),
+            Some(lookup),
+        );
+        assert_eq!(
+            (
+                resolved.display_name.as_str(),
+                resolved.title.as_deref(),
+                resolved.handle.as_deref(),
+                resolved.initials().as_str()
+            ),
+            ("Alice Smith", Some("Staff Eng"), Some("alice"), "AS")
+        );
+        let from_handle = resolve_profile_card("U02B", Some("  "), None, Some("bob"), Some(lookup));
+        assert_eq!(
+            (
+                from_handle.display_name.as_str(),
+                from_handle.initials().as_str()
+            ),
+            ("@bob", "BO")
+        );
+        let from_uid = resolve_profile_card("U03C", None, None, None, Some(lookup));
+        assert_eq!(
+            (from_uid.display_name.as_str(), from_uid.initials().as_str()),
+            ("U03C", "U0")
+        );
+
+        for (url, expected) in [
+            ("a.mp3", Some((CanvasMediaKind::Audio, "audio/mpeg"))),
+            ("a.m4a", Some((CanvasMediaKind::Audio, "audio/mp4"))),
+            ("a.wav", Some((CanvasMediaKind::Audio, "audio/wav"))),
+            ("a.ogg", Some((CanvasMediaKind::Audio, "audio/ogg"))),
+            ("a.oga", Some((CanvasMediaKind::Audio, "audio/ogg"))),
+            ("a.aac", Some((CanvasMediaKind::Audio, "audio/aac"))),
+            ("a.flac", Some((CanvasMediaKind::Audio, "audio/flac"))),
+            ("a.opus", Some((CanvasMediaKind::Audio, "audio/opus"))),
+            ("v.mp4", Some((CanvasMediaKind::Video, "video/mp4"))),
+            ("v.m4v", Some((CanvasMediaKind::Video, "video/mp4"))),
+            ("v.mov", Some((CanvasMediaKind::Video, "video/quicktime"))),
+            ("v.webm", Some((CanvasMediaKind::Video, "video/webm"))),
+            ("v.mkv", Some((CanvasMediaKind::Video, "video/x-matroska"))),
+            ("doc.pdf", None),
+            ("   ", None),
+        ] {
+            assert_eq!(classify_media_url(url), expected, "{url}");
+        }
+
+        for (mime, expected) in [
+            ("video/webm", Some((CanvasMediaKind::Video, "video/webm"))),
+            ("slack_audio", Some((CanvasMediaKind::Audio, "audio/mpeg"))),
+            ("slack_video", Some((CanvasMediaKind::Video, "video/mp4"))),
+            ("FLAC", Some((CanvasMediaKind::Audio, "audio/flac"))),
+            ("text/plain", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                classify_media_mime(mime),
+                expected.map(|(k, m)| (k, m.to_owned())),
+                "{mime}"
+            );
+        }
+
+        for (mime, url, expected) in [
+            (Some("audio/mpeg"), "", Some("MP3")),
+            (Some("video/mpeg"), "", Some("MPEG")),
+            (Some("video/quicktime"), "", Some("MOV")),
+            (Some("video/x-matroska"), "", Some("MKV")),
+            (Some("video/x-msvideo"), "", Some("AVI")),
+            (Some("audio/x-m4a"), "", Some("M4A")),
+            (Some("audio/x-wav"), "", Some("WAV")),
+            (Some("audio/webm; codecs=opus"), "", Some("WEBM")),
+            (Some("audio/"), "https://x/clip.ogg?a=1#b", Some("OGG")),
+            (None, "https://x/noext", None),
+            (None, "https://x/file.toolongext", None),
+        ] {
+            assert_eq!(
+                media_format_pill(mime, url).as_deref(),
+                expected,
+                "{mime:?} {url}"
+            );
+        }
+
+        // parse_slack_doc_url enforces Slack host when absolute and supports direct file IDs + subpath
+        for (url, expected) in [
+            (
+                "https://acme.slack.com/docs/F01DIRECT",
+                Some((CanvasEmbedKind::Canvas, "F01DIRECT")),
+            ),
+            (
+                "https://slack.com/docs/F01DIRECT/section",
+                Some((CanvasEmbedKind::Canvas, "F01DIRECT")),
+            ),
+            (
+                "/lists/T01TEAM/F02REL",
+                Some((CanvasEmbedKind::List, "F02REL")),
+            ),
+            ("https://example.com/docs/FAQS/intro", None),
+            ("https://evilslack.com/docs/T01/F01BAD", None),
+            ("https://acme.slack.com/docs/T01TEAM/not_a_file", None),
+        ] {
+            assert_eq!(
+                parse_slack_doc_url(url),
+                expected.map(|(k, f)| (k, f.to_owned())),
+                "{url}"
+            );
+        }
+
+        assert_eq!(filename_from_url("https://example.com/"), None);
+        assert_eq!(filename_from_url("https://example.com"), None);
+        assert_eq!(
+            filename_from_url("https://example.com/a/b.png#frag"),
+            Some("b.png".into())
+        );
+        assert_eq!(filename_from_url(""), None);
+
+        // Preview label truncation & serialization edge cases
+        let trunc = CanvasBlock::Paragraph("x".repeat(50)).preview_label();
+        assert!(trunc.ends_with('…') && trunc.chars().count() < 50);
+        assert_eq!(
+            CanvasBlock::Quote("hello\n\nworld".into()).to_markdown(),
+            "> hello\n>\n> world"
+        );
+        assert_eq!(
+            CanvasBlock::Heading {
+                level: 9,
+                text: "Clamped".into(),
+            }
+            .to_markdown(),
+            "### Clamped"
+        );
+        assert_eq!(
+            CanvasBlock::ProfileCard {
+                user_id: "U01ALICE".into(),
+                display_name: None,
+                title: None,
+                handle: None,
+            }
+            .to_markdown(),
+            "https://slack.com/team/U01ALICE"
+        );
+        assert_eq!(
+            CanvasBlock::DocEmbed {
+                kind: CanvasEmbedKind::List,
+                file_id: "F02LST".into(),
+                title: "Tasks".into(),
+                url: String::new(),
+            }
+            .to_markdown(),
+            "[Tasks](https://slack.com/lists/T0/F02LST)"
+        );
+    }
+
+    #[test]
+    fn html_parser_covers_media_profiles_docs_emoji_and_quirks() {
+        let emoji = |code: &str| match code {
+            "rocket" => Some("🚀".to_owned()),
+            "wave" => Some("👋".to_owned()),
+            _ => None,
+        };
+
+        let media_html = r#"
+            <audio src="https://files.slack.com/voice.m4a" data-title="Daily :rocket:" data-slack-file-id="sf:F01AUD" data-duration="1:05"></audio>
+            <video aria-label="Walkthrough"><source src="https://files.slack.com/demo.webm" type="video/webm"/></video>
+            <audio><a href="https://files.slack.com/fallback.mp3"></a></audio>
+            <div class="embedded-file"><lnk href="https://files.slack.com/clip.mov" data-slack-file-id="sf:F02VID" data-duration="0:42" data-filetype="mov">Clip</lnk></div>
+            <div class="media-embed" data-url="https://files.slack.com/note.opus" data-mime="audio/opus"></div>
+        "#;
+        let doc = CanvasDoc::from_html_with_emoji("Media".into(), media_html, &emoji);
+        assert_eq!(
+            doc.blocks,
+            vec![
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "Daily 🚀".into(),
+                    url: "https://files.slack.com/voice.m4a".into(),
+                    file_id: Some("F01AUD".into()),
+                    duration: Some("1:05".into()),
+                    mime: Some("audio/mp4".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "Walkthrough".into(),
+                    url: "https://files.slack.com/demo.webm".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/webm".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "fallback.mp3".into(),
+                    url: "https://files.slack.com/fallback.mp3".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("audio/mpeg".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "Clip".into(),
+                    url: "https://files.slack.com/clip.mov".into(),
+                    file_id: Some("F02VID".into()),
+                    duration: Some("0:42".into()),
+                    mime: Some("video/quicktime".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "note.opus".into(),
+                    url: "https://files.slack.com/note.opus".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("audio/opus".into()),
+                },
+            ]
+        );
+
+        // Profile cards, doc unfurls, sole-link embeds, custom/known emoji guards, linked images
+        let embeds_html = r#"
+            <div class="user_unfurl" data-user-id="U01ALICE" data-handle="@alice"><a href="https://acme.slack.com/team/U01ALICE">Alice</a><span class="user-role">Staff</span></div>
+            <div class="canvas_unfurl" data-doc-kind="canvas" data-slack-file-id="sf:F01CAN" data-title="Arch Doc"></div>
+            <div class="list_unfurl" data-file-id="F02LST">Q1 Backlog</div>
+            <p><a href="https://acme.slack.com/lists/T1/F03LST">Sprint List</a></p>
+            <p><a href="https://acme.slack.com/team/U02BOB" data-title="PM" data-handle="bob">Bob</a></p>
+            <p><a href="https://files.slack.com/recording.mp3" data-duration="2:00"></a></p>
+            <p><img data-emoji=":rocket:" src="https://a.slack-edge.com/rocket.png" alt=":rocket:"></p>
+            <p><img class="emoji" alt="wave" src="https://a.slack-edge.com/wave.png"></p>
+            <p><img class="emoji" alt="partyparrot" src="https://emoji.slack-edge.com/pp.gif"></p>
+            <p><a href="https://example.com"><img class="emoji" alt="rocket" src="https://a.slack-edge.com/r.png"></a></p>
+            <p><a href="https://example.com"><img src="https://files.slack.com/icon.png">Caption</a></p>
+            <p><control><img alt="rocket" src="https://a.slack-edge.com/r.png"></control> <control><img alt="✨" src="https://a.slack-edge.com/s.png"></control></p>
+            <p><a href="https://example.com"><img src="https://files.slack.com/diagram.png" alt="Diagram" width="320px" height="200px"></a></p>
+            <control><a href="https://acme.slack.com/team/U03CAROL" data-title="SRE" data-handle="carol">Carol</a></control>
+        "#;
+        let doc = CanvasDoc::from_html_with_emoji("Embeds".into(), embeds_html, &emoji);
+        assert_eq!(
+            doc.blocks,
+            vec![
+                CanvasBlock::ProfileCard {
+                    user_id: "U01ALICE".into(),
+                    display_name: Some("Alice".into()),
+                    title: Some("Staff".into()),
+                    handle: Some("alice".into()),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    file_id: "F01CAN".into(),
+                    title: "Arch Doc".into(),
+                    url: "https://slack.com/docs/T0/F01CAN".into(),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::List,
+                    file_id: "F02LST".into(),
+                    title: "Q1 Backlog".into(),
+                    url: "https://slack.com/lists/T0/F02LST".into(),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::List,
+                    file_id: "F03LST".into(),
+                    title: "Sprint List".into(),
+                    url: "https://acme.slack.com/lists/T1/F03LST".into(),
+                },
+                CanvasBlock::ProfileCard {
+                    user_id: "U02BOB".into(),
+                    display_name: Some("Bob".into()),
+                    title: Some("PM".into()),
+                    handle: Some("bob".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "recording.mp3".into(),
+                    url: "https://files.slack.com/recording.mp3".into(),
+                    file_id: None,
+                    duration: Some("2:00".into()),
+                    mime: Some("audio/mpeg".into()),
+                },
+                CanvasBlock::Paragraph("🚀".into()),
+                CanvasBlock::Paragraph("👋".into()),
+                CanvasBlock::Paragraph(":partyparrot:".into()),
+                CanvasBlock::Paragraph("🚀".into()),
+                CanvasBlock::Paragraph("Caption".into()),
+                CanvasBlock::Paragraph("🚀 ✨".into()),
+                CanvasBlock::Image {
+                    url: "https://files.slack.com/diagram.png".into(),
+                    alt: "Diagram".into(),
+                    width: Some(320),
+                    height: Some(200),
+                },
+                CanvasBlock::ProfileCard {
+                    user_id: "U03CAROL".into(),
+                    display_name: Some("Carol".into()),
+                    title: Some("SRE".into()),
+                    handle: Some("carol".into()),
+                },
+            ]
+        );
+
+        let quirks_html = r#"
+            <h4>Subheading</h4>
+            <ul data-section-style="6"><li>One</li><li>Two</li></ul>
+            <ul><li><input type="checkbox" checked>Done</li><li class="checked">Also done</li><li>Todo</li></ul>
+            <p><table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td></tr></table></p>
+        "#;
+        let blocks = parse_canvas_html(quirks_html);
+        assert_eq!(
+            blocks,
+            vec![
+                CanvasBlock::Heading {
+                    level: 3,
+                    text: "Subheading".into(),
+                },
+                CanvasBlock::NumberedList(vec!["One".into(), "Two".into()]),
+                CanvasBlock::Checklist(vec![
+                    (true, "Done".into()),
+                    (true, "Also done".into()),
+                    (false, "Todo".into()),
+                ]),
+                CanvasBlock::Table {
+                    header: vec!["A".into(), "B".into(), "C".into()],
+                    rows: vec![vec!["1".into(), String::new(), String::new()]],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_and_inline_parser_cover_embeds_control_mentions_and_edge_cases() {
+        let md = "\
+### H3
+
+## H2
+
+***
+
+![Diagram](https://files.slack.com/d.png)
+
+![Bad](https://files.slack.com/a)b)
+
+<@U01ALICE|alice>
+
+[Canvas Link](https://acme.slack.com/docs/T1/F01DOC)
+
+https://example.com/docs/FAQS/intro
+
+https://acme.slack.com/lists/T1/F02LST
+
+[Bob](https://acme.slack.com/team/U02BOB)
+
+https://files.slack.com/clip.mp4
+
+* star bullet
+
+1) paren item
+
+a | b
+--- | ---
+x \\| y | z | extra
+
+```rust
+unclosed_code();";
+
+        let blocks = parse_canvas_markdown(md);
+        assert_eq!(
+            blocks,
+            vec![
+                CanvasBlock::Heading {
+                    level: 3,
+                    text: "H3".into(),
+                },
+                CanvasBlock::Heading {
+                    level: 2,
+                    text: "H2".into(),
+                },
+                CanvasBlock::Divider,
+                CanvasBlock::Image {
+                    url: "https://files.slack.com/d.png".into(),
+                    alt: "Diagram".into(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::Paragraph("![Bad](https://files.slack.com/a)b)".into()),
+                CanvasBlock::ProfileCard {
+                    user_id: "U01ALICE".into(),
+                    display_name: None,
+                    title: None,
+                    handle: Some("alice".into()),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    file_id: "F01DOC".into(),
+                    title: "Canvas Link".into(),
+                    url: "https://acme.slack.com/docs/T1/F01DOC".into(),
+                },
+                CanvasBlock::Paragraph("https://example.com/docs/FAQS/intro".into()),
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::List,
+                    file_id: "F02LST".into(),
+                    title: "List F02LST".into(),
+                    url: "https://acme.slack.com/lists/T1/F02LST".into(),
+                },
+                CanvasBlock::ProfileCard {
+                    user_id: "U02BOB".into(),
+                    display_name: Some("Bob".into()),
+                    title: None,
+                    handle: None,
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "clip.mp4".into(),
+                    url: "https://files.slack.com/clip.mp4".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::Bullets(vec!["star bullet".into()]),
+                CanvasBlock::NumberedList(vec!["paren item".into()]),
+                CanvasBlock::Table {
+                    header: vec!["a".into(), "b".into()],
+                    rows: vec![vec!["x | y".into(), "z".into()]],
+                },
+                CanvasBlock::CodeBlock("unclosed_code();".into()),
+            ]
+        );
+
+        assert!(parse_inline_canvas_segments("").is_empty());
+        let segs = parse_inline_canvas_segments(
+            r#"<control><a href="x">@U01A</a></control> <control><a href="x">#C01B</a></control> <control><a href="https://acme.slack.com/team/U02B">Bob</a></control> <control><a href="https://acme.slack.com/archives/C02C">#ops</a></control> <!subteam^S01ENG|@eng> <!subteam^S02QA> <!everyone> <not-a-mention>"#,
+        );
+        assert_eq!(
+            segs,
+            vec![
+                CanvasInlineSegment::UserMention {
+                    user_id: "U01A".into(),
+                    label: None,
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::ChannelMention {
+                    channel_id: "C01B".into(),
+                    name: None,
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::UserMention {
+                    user_id: "U02B".into(),
+                    label: Some("Bob".into()),
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::ChannelMention {
+                    channel_id: "C02C".into(),
+                    name: Some("ops".into()),
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::UsergroupMention {
+                    group_id: "S01ENG".into(),
+                    handle: "eng".into(),
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::UsergroupMention {
+                    group_id: "S02QA".into(),
+                    handle: "S02QA".into(),
+                },
+                CanvasInlineSegment::Text(" ".into()),
+                CanvasInlineSegment::BroadcastMention("everyone".into()),
+                CanvasInlineSegment::Text(" <not-a-mention>".into()),
+            ]
+        );
     }
 }
