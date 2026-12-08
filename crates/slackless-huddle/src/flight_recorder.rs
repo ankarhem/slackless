@@ -308,11 +308,11 @@ pub fn extract_av1_sequence_header_obu(unit: &[u8]) -> Option<&[u8]> {
 pub fn extract_h264_sps_pps(annex_b: &[u8]) -> Option<Vec<u8>> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
-    while i + 3 < annex_b.len() {
+    while i + 3 <= annex_b.len() {
         if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
             starts.push((i, i + 3));
             i += 3;
-        } else if i + 4 < annex_b.len()
+        } else if i + 4 <= annex_b.len()
             && annex_b[i] == 0
             && annex_b[i + 1] == 0
             && annex_b[i + 2] == 0
@@ -751,5 +751,25 @@ mod tests {
         }
         assert_eq!(rec.event_count(), MAX_TRACE_EVENTS);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_h264_sps_pps_ignores_trailing_start_codes() {
+        let sps_body = [0x67, 0x42, 0x00, 0x1e];
+        let mut annex_b_3 = vec![0, 0, 0, 1];
+        annex_b_3.extend_from_slice(&sps_body);
+        annex_b_3.extend_from_slice(&[0, 0, 1]);
+        assert_eq!(
+            extract_h264_sps_pps(&annex_b_3),
+            Some(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e])
+        );
+
+        let mut annex_b_4 = vec![0, 0, 1];
+        annex_b_4.extend_from_slice(&sps_body);
+        annex_b_4.extend_from_slice(&[0, 0, 0, 1]);
+        assert_eq!(
+            extract_h264_sps_pps(&annex_b_4),
+            Some(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e])
+        );
     }
 }

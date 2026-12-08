@@ -673,6 +673,10 @@ pub fn resize_rgb_even(
     (out, dst_w, dst_h)
 }
 
+fn checked_buf_len(w: usize, h: usize, bpp: usize) -> Option<usize> {
+    w.checked_mul(h)?.checked_mul(bpp)
+}
+
 /// Single-pass area-averaged downscale from RGBA8888 directly into even-dimension RGB888 + BGRA8888
 /// (used by screen clip recording to avoid intermediate full-resolution conversions).
 pub(crate) fn downscale_rgba_to_rgb_and_bgra_even(
@@ -683,7 +687,10 @@ pub(crate) fn downscale_rgba_to_rgb_and_bgra_even(
     max_h: u32,
 ) -> (Vec<u8>, Vec<u8>, u32, u32) {
     let (dst_w, dst_h) = compute_fit_dimensions(src_w, src_h, max_w, max_h, true);
-    if dst_w == 0 || dst_h == 0 || rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+    if dst_w == 0
+        || dst_h == 0
+        || checked_buf_len(src_w as usize, src_h as usize, 4).is_none_or(|need| rgba.len() < need)
+    {
         return (Vec::new(), Vec::new(), 0, 0);
     }
     let dw = dst_w as usize;
@@ -733,7 +740,10 @@ pub fn downscale_rgba_area_to_bgra_and_i420(
     max_h: u32,
     scratch: &mut ScreenScaleScratch,
 ) -> (u32, u32) {
-    if src_w == 0 || src_h == 0 || rgba.len() < (src_w as usize * src_h as usize * 4) {
+    if src_w == 0
+        || src_h == 0
+        || checked_buf_len(src_w as usize, src_h as usize, 4).is_none_or(|need| rgba.len() < need)
+    {
         return (0, 0);
     }
     let (dst_w, dst_h) = compute_fit_dimensions(src_w, src_h, max_w, max_h, true);
@@ -836,7 +846,7 @@ pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
 /// Fast software portrait background blur (`F-COLLAB-038`): computes a downsampled box-blurred copy
 /// and blends it radially outside a centered head-and-shoulders ellipse.
 pub fn apply_portrait_blur(rgb: &mut [u8], w: usize, h: usize) {
-    if w < 16 || h < 16 || rgb.len() < w * h * 3 {
+    if w < 16 || h < 16 || checked_buf_len(w, h, 3).is_none_or(|need| rgb.len() < need) {
         return;
     }
     let bw = (w / 8).max(4);
@@ -949,7 +959,10 @@ pub(crate) fn prepare_preview_frame_rgb(
     max_h: u32,
     blur: bool,
 ) -> Option<VideoFrame> {
-    if width == 0 || height == 0 || rgb.len() < (width as usize) * (height as usize) * 3 {
+    if width == 0
+        || height == 0
+        || checked_buf_len(width as usize, height as usize, 3).is_none_or(|need| rgb.len() < need)
+    {
         return None;
     }
     let (mut resized, w, h) = resize_rgb_even(rgb, width, height, max_w, max_h);
@@ -967,7 +980,10 @@ pub(crate) fn prepare_preview_frame_rgb(
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn fit_preview_frame(frame: &VideoFrame, max_w: u32, max_h: u32) -> Option<VideoFrame> {
     let (w, h, bgra) = frame.to_bgra_fit(max_w, max_h)?;
-    if w < 2 || h < 2 || bgra.len() < (w as usize) * (h as usize) * 4 {
+    if w < 2
+        || h < 2
+        || checked_buf_len(w as usize, h as usize, 4).is_none_or(|need| bgra.len() < need)
+    {
         return None;
     }
     if max_w > 0 && max_h > 0 && (w > max_w || h > max_h) {

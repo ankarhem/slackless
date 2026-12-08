@@ -188,7 +188,7 @@ pub fn mux_h264_aac_mp4(
 ) -> Result<Vec<u8>> {
     let fps = fps.max(1);
     let timescale: u32 = 90_000;
-    let sample_delta: u32 = timescale / fps;
+    let sample_delta: u32 = (timescale / fps).max(1);
     mux_h264_aac_mp4_inner(width, height, timescale, sample_delta, frames, audio)
 }
 
@@ -431,7 +431,7 @@ fn build_aac_mp4_trak(
     mp4a_body.extend_from_slice(&audio.channels.to_be_bytes());
     mp4a_body.extend_from_slice(&16u16.to_be_bytes());
     mp4a_body.extend_from_slice(&0u32.to_be_bytes());
-    mp4a_body.extend_from_slice(&(audio_timescale << 16).to_be_bytes());
+    mp4a_body.extend_from_slice(&(audio_timescale.min(u32::from(u16::MAX)) << 16).to_be_bytes());
     mp4a_body.extend_from_slice(&esds);
 
     build_mp4_trak(&TrakSpec {
@@ -452,4 +452,37 @@ fn build_aac_mp4_trak(
         chunk_offset,
         sync_samples: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mux_h264_aac_mp4_clamps_high_sample_rate_and_high_fps() {
+        let frame = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // SPS
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, // IDR slice
+        ];
+        let audio = AacAudioTrack {
+            sample_rate: 96_000,
+            channels: 2,
+            audio_specific_config: [0x10, 0x10],
+            frames: vec![vec![0xAA, 0xBB, 0xCC]],
+        };
+        // High fps (> 90_000) must not produce 0 sample_delta, and 96 kHz must not wrap u16 in mp4a.
+        let mp4 = mux_h264_aac_mp4(320, 240, 120_000, &[frame], Some(&audio)).expect("mux");
+        assert_eq!(&mp4[4..8], b"ftyp");
+        let mp4a_pos = mp4
+            .windows(4)
+            .position(|w| w == b"mp4a")
+            .expect("mp4a box present");
+        let samplerate_fixed = u32::from_be_bytes(
+            mp4[mp4a_pos + 28..mp4a_pos + 32]
+                .try_into()
+                .expect("4 bytes"),
+        );
+        assert_eq!(samplerate_fixed >> 16, u32::from(u16::MAX));
+    }
 }

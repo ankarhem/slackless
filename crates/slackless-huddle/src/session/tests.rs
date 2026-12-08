@@ -2476,6 +2476,60 @@ mod state_machine {
     }
 
     #[tokio::test]
+    async fn set_audio_only_with_active_camera_does_not_resubscribe_remote_video() {
+        let creds = test_creds();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+        let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx, FakeMedia::default());
+        let mut sig = FakeSignal::default();
+        let rtc = FakeRtc::default();
+        let mut snap = HuddleSessionSnapshot {
+            video: true,
+            ..Default::default()
+        };
+        let mut cfg = HuddleAudioConfig::default();
+
+        rt.remote_sources.push((
+            "2".into(),
+            crate::signaling::RemoteVideoSource {
+                stream_id: 7,
+                group_id: 7,
+                attendee_id: "att-peer".into(),
+                user_id: "U0PEER".into(),
+                is_content: false,
+                max_bitrate_kbps: 600,
+            },
+        ));
+
+        handle_control(
+            Some(HuddleControl::SetAudioOnly(true)),
+            &mut cfg,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+
+        assert!(rt.remote_sources.is_empty());
+        assert_eq!(
+            sig.sent.len(),
+            2,
+            "expected camera-off SUBSCRIBE + REMOTE_VIDEO_UPDATE"
+        );
+        let sub = sig.sent[0].sub.as_ref().expect("SdkSubscribeFrame");
+        assert!(
+            sub.receive_stream_ids.is_empty(),
+            "audio_only SUBSCRIBE must not re-subscribe remote video streams: {:?}",
+            sub.receive_stream_ids
+        );
+        let upd = sig.sent[1]
+            .remote_video_update
+            .as_ref()
+            .expect("RemoteVideoUpdate");
+        assert_eq!(upd.removed_video_subscription_mids, vec!["2".to_owned()]);
+    }
+
+    #[tokio::test]
     async fn video_rx_empty_mime_does_not_blacklist_and_idle_worker_evicts_while_other_ssrc_streams()
      {
         use crate::session::video_rx::{VideoDecoderThreadArgs, spawn_video_decoder_thread};

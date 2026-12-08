@@ -257,6 +257,15 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             self.state.camera_gen += 1;
             tokio::spawn(self.state.media.stop_camera());
             self.close_local_camera_tile();
+            let removed_mids: Vec<String> = self
+                .state
+                .remote_sources
+                .drain(..)
+                .map(|(m, _)| m)
+                .collect();
+            if let Ok(mut rt) = self.state.vdec_routing.lock() {
+                rt.remote_sources.clear();
+            }
             if had_video {
                 if !self.snap.sharing {
                     self.state.perf.clear_tx();
@@ -264,22 +273,12 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
                 send_camera_subscription(self.config, self.peer, self.signal, self.state, false)
                     .await;
             }
-            let removed_mids: Vec<String> = self
-                .state
-                .remote_sources
-                .iter()
-                .map(|(m, _)| m.clone())
-                .collect();
             if !removed_mids.is_empty() {
                 crate::flight_recorder::record_remote_video_update(&removed_mids);
                 let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
                 if let Err(err) = self.signal.send_frame(&upd).await {
                     tracing::warn!(%err, "failed to send audio-only REMOTE_VIDEO_UPDATE");
                 }
-            }
-            self.state.remote_sources.clear();
-            if let Ok(mut rt) = self.state.vdec_routing.lock() {
-                rt.remote_sources.clear();
             }
             self.state.vdec_clear.store(true, Ordering::Relaxed);
             for tile in self.state.active_remote_tiles.drain() {

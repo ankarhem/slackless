@@ -388,10 +388,17 @@ pub fn parse_adts_frames(data: &[u8]) -> Option<AacAudioTrack> {
             | ((data[pos + 4] as usize) << 3)
             | (((data[pos + 5] >> 5) & 0x07) as usize);
         if frame_len <= header_len || pos + frame_len > data.len() {
+            if header_meta.is_none() {
+                pos += 1;
+                continue;
+            }
             break;
         }
         if header_meta.is_none() {
-            let sr = *ADTS_SAMPLE_RATES.get(sr_idx)?;
+            let Some(&sr) = ADTS_SAMPLE_RATES.get(sr_idx) else {
+                pos += 1;
+                continue;
+            };
             let channels = (ch_cfg as u16).max(1);
             let asc0 = (profile_object_type << 3) | ((sr_idx as u8) >> 1);
             let asc1 = (((sr_idx as u8) & 0x01) << 7) | ((ch_cfg & 0x0F) << 3);
@@ -411,4 +418,54 @@ pub fn parse_adts_frames(data: &[u8]) -> Option<AacAudioTrack> {
         audio_specific_config,
         frames,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_adts_frame(sr_idx: u8, channels: u8, payload: &[u8]) -> Vec<u8> {
+        let frame_len = 7 + payload.len();
+        let mut frame = Vec::with_capacity(frame_len);
+        frame.push(0xFF);
+        frame.push(0xF1); // MPEG-4, Layer 0, protection_absent=1
+        frame.push((1 << 6) | ((sr_idx & 0x0F) << 2) | ((channels >> 2) & 0x01));
+        frame.push(((channels & 0x03) << 6) | (((frame_len >> 11) & 0x03) as u8));
+        frame.push(((frame_len >> 3) & 0xFF) as u8);
+        frame.push((((frame_len & 0x07) << 5) as u8) | 0x1F);
+        frame.push(0xFC);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn parse_adts_frames_resyncs_past_false_syncwords_and_parses_valid_frames() {
+        let valid1 = make_adts_frame(3, 1, &[0xDE, 0xAD, 0xBE, 0xEF]); // 48 kHz mono
+        let valid2 = make_adts_frame(3, 1, &[0xCA, 0xFE]);
+
+        // Leading garbage with false syncword (invalid frame_len = 0 and invalid sr_idx = 15).
+        let mut stream = vec![0x00, 0xFF, 0xF1, 0x7C, 0x00, 0x00, 0x00, 0x00];
+        stream.extend_from_slice(&valid1);
+        stream.extend_from_slice(&valid2);
+
+        let track = parse_adts_frames(&stream).expect("resynced ADTS track");
+        assert_eq!(track.sample_rate, 48_000);
+        assert_eq!(track.channels, 1);
+        assert_eq!(track.frames.len(), 2);
+        assert_eq!(track.frames[0], vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(track.frames[1], vec![0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn downsample_waveform_and_encode_wav_handle_empty_and_normal_pcm() {
+        assert!(downsample_waveform(&[], 16).is_empty());
+        assert!(downsample_waveform(&[1000, -1000], 0).is_empty());
+        let bars = downsample_waveform(&[0, 16_000, -16_000, 32_000], 4);
+        assert_eq!(bars.len(), 4);
+        assert!(bars.iter().all(|&b| (0.08..=1.0).contains(&b)));
+
+        let wav = encode_wav_pcm16(&[0, 1000, -1000, 2000], 48_000, 1);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+    }
 }

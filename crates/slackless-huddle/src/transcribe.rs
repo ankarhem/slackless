@@ -1060,13 +1060,14 @@ impl LiveCaptionFilter {
                     }
                 }
             }
-            if cut_idx >= tokens.len() {
-                return None;
-            }
-            // Only strip a 1-word overlap when the previous utterance did NOT end a sentence
-            // (avoids stripping natural new-sentence starts like `"Yeah."` -> `"Yeah, let's go"`).
+            // Only strip a 1-word overlap when the previous utterance was long enough to be a
+            // sliding-window boundary (avoids stripping or dropping short replies like
+            // `"Sure thing."` -> `"Thing!"` or `"Yeah."` -> `"Yeah, let's go"`).
             let strip = overlap >= 2 || prev.words.len() >= 4;
             if strip {
+                if cut_idx >= tokens.len() {
+                    return None;
+                }
                 cleaned = tokens[cut_idx..].join(" ");
                 cur_words = cleaned
                     .split_whitespace()
@@ -3006,6 +3007,16 @@ mod tests {
         assert_eq!(
             filter.filter(false, &speaker, "- we should ship today", 2_000),
             Some("ship today".to_owned())
+        );
+
+        // 1-word overlap after a short (<4-word) utterance must NOT be dropped.
+        assert_eq!(
+            filter.filter(true, &speaker, "Sure thing.", 10_000),
+            Some("Sure thing.".to_owned())
+        );
+        assert_eq!(
+            filter.filter(true, &speaker, "Thing!", 11_000),
+            Some("Thing!".to_owned())
         );
     }
 }
