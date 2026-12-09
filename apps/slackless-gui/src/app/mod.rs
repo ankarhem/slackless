@@ -906,6 +906,10 @@ pub struct App {
     sound_choice: Option<usize>,
     /// Root focus target, so Cmd+K / Cmd+, reach the root with nothing else focused.
     focus: FocusHandle,
+    /// Separate window text-selection panes for the main column and right-hand side panel so
+    /// dragging in one column never selects paragraphs in the other.
+    main_selection_pane: crate::messages::SelectionPaneId,
+    side_selection_pane: crate::messages::SelectionPaneId,
     /// In-app GitHub Releases auto-updater state (`F-SHELL-163`).
     update_state: crate::updater::UpdateState,
     /// Latest detected update kept available for the menu bar (`Download Update (<ver>)…`) even

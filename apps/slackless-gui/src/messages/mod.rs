@@ -70,6 +70,7 @@ use rows::transcript_row;
 pub(crate) use rows::{AuthorBadge, classify_author_badge, external_file_sharing_label};
 pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
 pub use rows::{message_row, message_row_linked};
+pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
 pub use shell::Jump;
 pub(crate) use shell::{DeletedRow, date_divider, deleted_hide, deleted_row, new_messages_divider};
 pub use time::set_timezone_override;

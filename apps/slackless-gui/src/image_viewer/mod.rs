@@ -107,6 +107,7 @@ pub struct ImageViewer {
     show_pdf_minimap: bool,
     /// The shown video's transcript drawer while it is open.
     transcript: Option<(Entity<ViewerTranscript>, Subscription)>,
+    selection_pane: crate::messages::SelectionPaneId,
 }
 
 impl Drop for ImageViewer {
@@ -157,6 +158,7 @@ impl ImageViewer {
                 show_transcript: false,
                 show_pdf_minimap: true,
                 transcript: None,
+                selection_pane: crate::messages::SelectionPaneId::new(),
             }
         });
         viewer.update(cx, |v, cx| v.sync_current_media(window, cx));

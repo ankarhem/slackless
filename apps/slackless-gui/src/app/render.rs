@@ -948,12 +948,16 @@ impl App {
         outline: Hsla,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let side_pane = self.side_selection_pane;
         let wrap = |pane: AnyElement| {
-            div()
-                .size_full()
-                .when(dark, |pane| pane.border_l_1().border_color(outline))
-                .child(pane)
-                .into_any_element()
+            crate::messages::with_selection_pane(
+                side_pane,
+                div()
+                    .size_full()
+                    .when(dark, |pane| pane.border_l_1().border_color(outline))
+                    .child(pane),
+            )
+            .into_any_element()
         };
         match self.right_pane {
             RightPane::None => None,
@@ -1934,7 +1938,8 @@ impl Render for App {
             );
         }
         let mut panels = panels.child(
-            resizable_panel().child(
+            resizable_panel().child(crate::messages::with_selection_pane(
+                self.main_selection_pane,
                 div()
                     .relative()
                     .size_full()
@@ -1969,7 +1974,7 @@ impl Render for App {
                                 .bg(crate::theme::panel_shadow_edge()),
                         )
                     }),
-            ),
+            )),
         );
         if let Some(pane) = side_panel_el {
             panels = panels.child(

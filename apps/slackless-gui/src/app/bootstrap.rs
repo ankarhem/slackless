@@ -2176,6 +2176,8 @@ impl App {
                 sound_fetch: gpui::Task::ready(()),
                 sound_choice: None,
                 focus,
+                main_selection_pane: crate::messages::SelectionPaneId::default(),
+                side_selection_pane: crate::messages::SelectionPaneId::new(),
                 update_state: crate::updater::UpdateState::Idle,
                 available_update: None,
                 update_dismissed: None,

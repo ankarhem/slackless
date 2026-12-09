@@ -25,7 +25,7 @@ impl Render for ImageViewer {
         }
         let chrome = theme::viewer_chrome();
         let video = self.video_state();
-        div()
+        let content = div()
             .id("image-viewer")
             .occlude()
             .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _, cx| {
@@ -79,7 +79,8 @@ impl Render for ImageViewer {
             .child(self.render_body(chrome, &video, window, cx))
             // Controls: zoom slider bottom-left (images/PDFs), PDF pager centered, or centered
             // video transport bar (videos), Download bottom-right.
-            .child(self.render_footer(chrome, &video, cx))
+            .child(self.render_footer(chrome, &video, cx));
+        crate::messages::with_selection_pane(self.selection_pane, content)
     }
 }
 

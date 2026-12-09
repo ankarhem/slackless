@@ -1911,3 +1911,139 @@ fn channel_media_stays_warm_across_recent_switches_and_evicts_past_lru_cap(
         });
     });
 }
+
+#[gpui::test]
+fn scoped_panes_keep_thread_selection_out_of_main_chat(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    const MAIN_TOP: &str = "Main chat earlier item one";
+    const MAIN_ALIGNED: &str = "Main chat item aligned with thread tail";
+    const THREAD_BODY: &str =
+        "Thread reply line one that wraps onto a second line for gap hit test";
+    const THREAD_FOOTER: &str = "Thread reply footer line";
+
+    struct TwoPaneHost {
+        main_pane: SelectionPaneId,
+        side_pane: SelectionPaneId,
+    }
+
+    impl Render for TwoPaneHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let main_order = message_order(&Ts::new("1700000100.000000"));
+            let thread_order = message_order(&Ts::new("1700000200.000000"));
+            let left = with_selection_pane(
+                self.main_pane,
+                v_flex()
+                    .w(px(220.))
+                    .h_full()
+                    .gap(px(28.))
+                    .child(selectable_text(
+                        "main-top",
+                        0,
+                        MAIN_TOP.to_owned(),
+                        None,
+                        main_order,
+                        cx,
+                    ))
+                    .child(selectable_text(
+                        "main-aligned",
+                        1,
+                        MAIN_ALIGNED.to_owned(),
+                        None,
+                        main_order + 1,
+                        cx,
+                    )),
+            );
+            let right = with_selection_pane(
+                self.side_pane,
+                v_flex()
+                    .w(px(220.))
+                    .h_full()
+                    .child(selectable_text(
+                        "thread-body",
+                        0,
+                        THREAD_BODY.to_owned(),
+                        None,
+                        thread_order,
+                        cx,
+                    ))
+                    .child(div().h(px(16.)))
+                    .child(selectable_text(
+                        "thread-footer",
+                        1,
+                        THREAD_FOOTER.to_owned(),
+                        None,
+                        thread_order + 1,
+                        cx,
+                    )),
+            );
+            h_flex().size_full().gap(px(16.)).child(left).child(right)
+        }
+    }
+
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|_| TwoPaneHost {
+            main_pane: SelectionPaneId::default(),
+            side_pane: SelectionPaneId::new(),
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 1. Drag from the middle of the thread body down into the blank 16px gap below it.
+    //    Without per-pane isolation, `endpoint()` falls back by Y to `MAIN_ALIGNED` in the left pane.
+    let start_ix = THREAD_BODY.find("wraps").unwrap();
+    press_at(THREAD_BODY, start_ix, 1, cx);
+    let gap_pos = cx.update(|_window, _cx| {
+        let body_bounds = PAINTED.with(|painted| {
+            painted
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(t, _)| t.as_ref() == THREAD_BODY)
+                .map(|(_, layout)| layout.bounds())
+                .unwrap()
+        });
+        point(body_bounds.right() - px(4.), body_bounds.bottom() + px(8.))
+    });
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: gap_pos,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    release_at(gap_pos, 1, cx);
+
+    let thread_selected = selected_text(cx);
+    assert!(
+        thread_selected.contains("wraps"),
+        "expected thread text to be selected, got {thread_selected:?}"
+    );
+    assert!(
+        !thread_selected.contains("Main chat"),
+        "thread drag into gap must not select main-chat text, got {thread_selected:?}"
+    );
+
+    // 2. Dragging in the main pane switches back to the main pane and selects only main-chat text.
+    let main_start = MAIN_ALIGNED.find("aligned").unwrap();
+    let main_end = MAIN_ALIGNED.len() - 1;
+    press_at(MAIN_ALIGNED, main_start, 1, cx);
+    let end = drag_to(MAIN_ALIGNED, main_end, cx);
+    release_at(end, 1, cx);
+
+    let main_selected = selected_text(cx);
+    assert!(
+        main_selected.contains("aligned"),
+        "expected main-chat text to be selected, got {main_selected:?}"
+    );
+    assert!(
+        !main_selected.contains("Thread reply"),
+        "main-chat drag must not include thread text, got {main_selected:?}"
+    );
+}

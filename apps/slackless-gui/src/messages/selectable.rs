@@ -1,25 +1,297 @@
 //! Selectable message paragraphs participating in the window text-selection layer.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
-    GlobalState, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+    GlobalState, TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+    TextSelectionScopeId,
 };
 use gpui_kit::gpui::{
     App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    SharedString, StyledText, Subscription, TextLayout, TextRun, TransformationMatrix, Window, px,
-    size, transparent_black,
+    EntityId, Global, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, StyledText, Subscription,
+    TextLayout, TextRun, TransformationMatrix, Window, WindowId, px, size, transparent_black,
 };
 
 use super::render::RunTheme;
 use super::{APP_ICON, APP_ICON_SLOT, LinkHandler, LinkTarget, route_link};
 use crate::hover_card::{self, LinkTrigger, Trigger};
 use unicode_segmentation::UnicodeSegmentation as _;
+
+/// Stable identifier for a window pane whose text selection stays isolated from sibling panes
+/// (e.g. the main chat column vs the right-hand thread panel).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SelectionPaneId(u64);
+
+impl SelectionPaneId {
+    /// Allocates a process-unique pane identifier.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+struct PaneParagraphEntry {
+    pane: SelectionPaneId,
+    handle: TextSelectionHandle,
+    hitbox: Hitbox,
+    bounds: Bounds<Pixels>,
+    document_order: u64,
+    alive: Weak<()>,
+}
+
+struct WindowPaneSelection {
+    active_pane: SelectionPaneId,
+    inactive_scope: TextSelectionScopeId,
+    entries: HashMap<EntityId, PaneParagraphEntry>,
+}
+
+impl WindowPaneSelection {
+    fn new() -> Self {
+        Self {
+            active_pane: SelectionPaneId::default(),
+            inactive_scope: TextSelectionScopeId::new(),
+            entries: HashMap::new(),
+        }
+    }
+}
+
+/// Tracks which pane owns the window's active default selection scope.
+///
+/// `gpui-component`'s `RootPlugin::prepare` unconditionally activates `TextSelectionScopeId::default()`
+/// on every draw whenever no modal dialog or sheet is open, so custom scopes cannot stay active
+/// across frames. Instead, only the active pane's paragraphs register in `default()`; sibling panes
+/// register in `inactive_scope`, and left-clicking in another pane swaps their registrations during
+/// mouse-down capture (before `TextSelectionLayer` starts selecting on bubble).
+#[derive(Default)]
+struct PaneSelectionRegistry {
+    stacks: HashMap<WindowId, Vec<SelectionPaneId>>,
+    windows: HashMap<WindowId, WindowPaneSelection>,
+}
+
+impl Global for PaneSelectionRegistry {}
+
+fn push_selection_pane(window_id: WindowId, pane: SelectionPaneId, cx: &mut App) {
+    if !cx.has_global::<PaneSelectionRegistry>() {
+        cx.set_global(PaneSelectionRegistry::default());
+    }
+    cx.global_mut::<PaneSelectionRegistry>()
+        .stacks
+        .entry(window_id)
+        .or_default()
+        .push(pane);
+}
+
+fn pop_selection_pane(window_id: WindowId, cx: &mut App) {
+    let stacks = &mut cx.global_mut::<PaneSelectionRegistry>().stacks;
+    if stacks.get_mut(&window_id).is_some_and(|stack| {
+        stack.pop();
+        stack.is_empty()
+    }) {
+        stacks.remove(&window_id);
+    }
+}
+
+fn with_pane_stack<T>(
+    window_id: WindowId,
+    pane: SelectionPaneId,
+    cx: &mut App,
+    f: impl FnOnce(&mut App) -> T,
+) -> T {
+    push_selection_pane(window_id, pane, cx);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
+    pop_selection_pane(window_id, cx);
+    match result {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn register_pane_paragraph(
+    handle: &TextSelectionHandle,
+    hitbox: &Hitbox,
+    bounds: Bounds<Pixels>,
+    document_order: u64,
+    alive: &Rc<()>,
+    window: &Window,
+    cx: &mut App,
+) -> Option<TextSelectionScopeId> {
+    if !cx.has_global::<PaneSelectionRegistry>() {
+        return None;
+    }
+    let window_id = window.window_handle().window_id();
+    let registry = cx.global_mut::<PaneSelectionRegistry>();
+    let pane = registry
+        .stacks
+        .get(&window_id)
+        .and_then(|stack| stack.last().copied())?;
+    let win = registry
+        .windows
+        .entry(window_id)
+        .or_insert_with(WindowPaneSelection::new);
+    if win.entries.len() > 256 {
+        win.entries
+            .retain(|_, entry| entry.alive.upgrade().is_some());
+    }
+    win.entries.insert(
+        handle.entity_id(),
+        PaneParagraphEntry {
+            pane,
+            handle: handle.clone(),
+            hitbox: hitbox.clone(),
+            bounds,
+            document_order,
+            alive: Rc::downgrade(alive),
+        },
+    );
+    Some(if pane == win.active_pane {
+        TextSelectionScopeId::default()
+    } else {
+        win.inactive_scope
+    })
+}
+
+fn activate_selection_pane(pane: SelectionPaneId, window: &mut Window, cx: &mut App) {
+    if !cx.has_global::<PaneSelectionRegistry>() {
+        cx.set_global(PaneSelectionRegistry::default());
+    }
+    let window_id = window.window_handle().window_id();
+    let updates = {
+        let registry = cx.global_mut::<PaneSelectionRegistry>();
+        let win = registry
+            .windows
+            .entry(window_id)
+            .or_insert_with(WindowPaneSelection::new);
+        if win.active_pane == pane {
+            return;
+        }
+        let previous = win.active_pane;
+        win.active_pane = pane;
+        win.entries
+            .retain(|_, entry| entry.alive.upgrade().is_some());
+        let inactive = win.inactive_scope;
+        win.entries
+            .values()
+            .filter(|entry| entry.pane == pane || entry.pane == previous)
+            .map(|entry| {
+                let scope = if entry.pane == pane {
+                    TextSelectionScopeId::default()
+                } else {
+                    inactive
+                };
+                (
+                    entry.handle.clone(),
+                    entry.hitbox.clone(),
+                    entry.bounds,
+                    entry.document_order,
+                    scope,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    TextSelection::clear(window, cx);
+    for (handle, hitbox, bounds, document_order, scope) in updates {
+        let registration = TextSelectionRegistration::new(hitbox, bounds)
+            .with_document_order(document_order)
+            .with_text_bounds(vec![bounds])
+            .with_scope(scope);
+        handle.register(registration, window, cx);
+    }
+    window.refresh();
+}
+
+struct SelectionPaneMarker<E> {
+    pane: SelectionPaneId,
+    element: E,
+}
+
+impl<E: Element> Element for SelectionPaneMarker<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.element.id()
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.element.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let window_id = window.window_handle().window_id();
+        with_pane_stack(window_id, self.pane, cx, |cx| {
+            self.element.request_layout(id, inspector_id, window, cx)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let window_id = window.window_handle().window_id();
+        with_pane_stack(window_id, self.pane, cx, |cx| {
+            self.element
+                .prepaint(id, inspector_id, bounds, request_layout, window, cx)
+        })
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let window_id = window.window_handle().window_id();
+        with_pane_stack(window_id, self.pane, cx, |cx| {
+            self.element.paint(
+                id,
+                inspector_id,
+                bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
+        });
+    }
+}
+
+/// Isolates window text selection inside `el` to `pane`, activating `pane` on left mouse-down
+/// inside its bounds (capture phase, before `TextSelectionLayer` begins selection on bubble).
+pub(crate) fn with_selection_pane<E>(pane: SelectionPaneId, el: E) -> impl IntoElement
+where
+    E: InteractiveElement + IntoElement,
+{
+    let element = el
+        .capture_any_mouse_down(move |event, window, cx| {
+            if event.button == MouseButton::Left {
+                activate_selection_pane(pane, window, cx);
+            }
+        })
+        .into_element();
+    SelectionPaneMarker { pane, element }
+}
 
 /// One paragraph of message-body text that participates in the window text selection: a
 /// [`StyledText`] with styled runs whose link ranges stay clickable (see
@@ -63,6 +335,8 @@ pub(super) struct ParagraphState {
     pub(super) mouse_down: Rc<Cell<Option<usize>>>,
     /// This paragraph's key in hover-card trigger reports (stable across frames).
     pub(super) hover_key: SharedString,
+    /// Liveness token weakly observed by `PaneSelectionRegistry` so dropped paragraphs are pruned.
+    pub(super) alive: Rc<()>,
     pub(super) _refresh: Subscription,
 }
 
@@ -610,7 +884,7 @@ fn word_range_bounded(text: &str, bounds: Range<usize>, offset: usize) -> Option
 }
 
 impl Element for SelectableParagraph {
-    type RequestLayoutState = TextSelectionHandle;
+    type RequestLayoutState = (TextSelectionHandle, Rc<()>);
     type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
@@ -670,10 +944,11 @@ impl Element for SelectableParagraph {
                         hovered_link: Rc::new(Cell::new(None)),
                         mouse_down: Rc::new(Cell::new(None)),
                         hover_key: format!("{:?}", self.id).into(),
+                        alive: Rc::new(()),
                         _refresh: refresh,
                     }
                 });
-                (retained.handle.clone(), retained)
+                ((retained.handle.clone(), retained.alive.clone()), retained)
             },
         );
         let (layout_id, ()) = self
@@ -687,17 +962,29 @@ impl Element for SelectableParagraph {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut Self::RequestLayoutState,
+        (handle, alive): &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.styled
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+        let pane_scope = register_pane_paragraph(
+            handle,
+            &hitbox,
+            bounds,
+            self.document_order,
+            alive,
+            window,
+            cx,
+        );
+        let mut registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_document_order(self.document_order)
             .with_text_bounds(vec![bounds])
             .with_rendered_element(handle, window, cx);
+        if let Some(scope) = pane_scope {
+            registration = registration.with_scope(scope);
+        }
         handle.register(registration, window, cx);
         hitbox
     }
@@ -707,7 +994,7 @@ impl Element for SelectableParagraph {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut Self::RequestLayoutState,
+        (handle, _): &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
