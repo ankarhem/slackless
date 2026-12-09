@@ -20,6 +20,20 @@ pub fn mrkdwn_to_rich_text(text: &str, names: &dyn Directory) -> RichTextBlock {
     super::spans::from_mrkdwn(text, names).to_rich_text()
 }
 
+/// Build a [`crate::api::MessageContent`] from Slack `mrkdwn`: structured `rich_text` blocks
+/// matching the web client's wire format, paired with the serialized `mrkdwn` fallback `text`.
+pub fn message_content_from_mrkdwn(
+    text: &str,
+    names: &dyn Directory,
+) -> crate::api::MessageContent {
+    let doc = super::spans::from_mrkdwn(text, names);
+    crate::api::MessageContent {
+        text: doc.to_mrkdwn(),
+        blocks: vec![doc.to_rich_text().into()],
+        attachments: Vec::new(),
+    }
+}
+
 /// Convert Slack [`Block`]s containing `rich_text` directly into Slack `mrkdwn` (tests only).
 #[cfg(any(test, feature = "test-support"))]
 pub fn rich_text_to_mrkdwn(blocks: &[Block], names: &dyn Directory) -> Option<String> {

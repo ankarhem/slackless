@@ -34,10 +34,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use slackless_core::api::{MessageContent, SlackApi};
+use slackless_core::api::SlackApi;
 use slackless_core::auth::Session;
 use slackless_core::catchup::{CatchUpWindow, format_catchup_human};
-use slackless_core::domain::mrkdwn::mrkdwn_to_plain;
+use slackless_core::domain::mrkdwn::{
+    PlainDirectory, message_content_from_mrkdwn, mrkdwn_to_plain,
+};
 use slackless_core::export::format_utc_timestamp;
 use slackless_core::export::{ChannelWindow, ExportFormat, ExportOptions, ExportRequest};
 use slackless_core::search::truncate_chars;
@@ -786,10 +788,6 @@ impl<'de> Deserialize<'de> for NonEmpty {
 impl NonEmpty {
     fn as_str(&self) -> &str {
         &self.0
-    }
-
-    fn into_string(self) -> String {
-        self.0
     }
 }
 
@@ -1609,7 +1607,7 @@ impl McpServer {
         let posted = match api
             .chat_post_message(
                 &channel_id,
-                &MessageContent::plain(text.into_string()),
+                &message_content_from_mrkdwn(text.as_str(), &PlainDirectory),
                 None,
                 false,
             )
@@ -1667,7 +1665,7 @@ impl McpServer {
         let posted = match api
             .chat_post_message(
                 &channel_id,
-                &MessageContent::plain(text.into_string()),
+                &message_content_from_mrkdwn(text.as_str(), &PlainDirectory),
                 Some(&thread_ts),
                 reply_broadcast.unwrap_or(false),
             )

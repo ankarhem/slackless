@@ -18,7 +18,7 @@ use slackless_core::types::{ChannelId, Ts, UserId};
 
 use crate::archive::Archive;
 use crate::output;
-use crate::write::{check_outgoing_text, resolve_text_arg};
+use crate::write::{check_outgoing_text, mrkdwn_content, resolve_text_arg};
 use crate::{CanvasAccessArg, Ctx, fail};
 
 use super::session::{api_for, classify_api_error, resolve_channel, resolve_channel_with};
@@ -799,7 +799,12 @@ pub async fn run_canvas_comment(
     let comment_channel = canvas_comment_channel_id(canvas_id);
     match session
         .api
-        .canvas_comment_post(canvas_id, &text, thread_ts.as_ref())
+        .chat_post_message(
+            &comment_channel,
+            &mrkdwn_content(&text),
+            thread_ts.as_ref(),
+            false,
+        )
         .await
     {
         Ok(posted) => {

@@ -11,7 +11,7 @@ pub use parse::{
     InlineConstruct, InlineKind, ParsedDoc, ParsedLine, Piece, StyledRun, delimiter_ranges,
     empty_pair_at,
 };
-pub use rich_text::from_rich_text;
+pub use rich_text::{from_rich_text, message_content_from_mrkdwn};
 #[cfg(any(test, feature = "test-support"))]
 pub use rich_text::{mrkdwn_to_rich_text, rich_text_to_mrkdwn};
 #[cfg(any(test, feature = "test-support"))]

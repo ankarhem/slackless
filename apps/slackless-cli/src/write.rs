@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use slackless_core::api::{MessageContent, UploadFile};
+use slackless_core::domain::mrkdwn::{PlainDirectory, message_content_from_mrkdwn};
 use slackless_core::types::time::now_epoch_secs;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
 
@@ -21,6 +22,12 @@ use crate::live::session::{
 };
 use crate::output::{self, emit_payload};
 use crate::{Ctx, fail};
+
+/// Build a [`MessageContent`] from Slack `mrkdwn` so CLI/MCP sends carry styled `rich_text`
+/// blocks instead of a literal unstyled text run.
+pub(crate) fn mrkdwn_content(text: &str) -> MessageContent {
+    message_content_from_mrkdwn(text, &PlainDirectory)
+}
 
 /// Resolve a message text argument: when `text == "-"`, read the body from stdin.
 pub fn resolve_text_arg(text: String) -> Result<String> {
@@ -102,7 +109,7 @@ pub async fn run_send(
     let (channel, label) = resolve_channel(&session.workspace, channel_arg);
     let posted = match session
         .api
-        .chat_post_message(&channel, &MessageContent::plain(text), None, false)
+        .chat_post_message(&channel, &mrkdwn_content(&text), None, false)
         .await
     {
         Ok(posted) => posted,
@@ -142,12 +149,7 @@ pub async fn run_reply(
     let thread_ts = Ts::from(thread_ts.to_owned());
     let posted = match session
         .api
-        .chat_post_message(
-            &channel,
-            &MessageContent::plain(text),
-            Some(&thread_ts),
-            false,
-        )
+        .chat_post_message(&channel, &mrkdwn_content(&text), Some(&thread_ts), false)
         .await
     {
         Ok(posted) => posted,
@@ -268,7 +270,7 @@ pub async fn run_edit(
     let ts = Ts::from(ts.to_owned());
     let updated = match session
         .api
-        .chat_update(&channel, &ts, &MessageContent::plain(text))
+        .chat_update(&channel, &ts, &mrkdwn_content(&text))
         .await
     {
         Ok(msg) => msg,
@@ -379,7 +381,7 @@ pub async fn run_upload(
         });
     }
     let thread_ts = thread_ts.map(|t| Ts::from(t.to_owned()));
-    let content = comment.map(MessageContent::plain);
+    let content = comment.as_deref().map(mrkdwn_content);
     let files = match session
         .api
         .upload_files(&channel, thread_ts.as_ref(), content.as_ref(), &uploads)
@@ -735,7 +737,7 @@ pub async fn run_schedule(
         .chat_schedule_message(
             &channel,
             post_at,
-            &MessageContent::plain(text),
+            &mrkdwn_content(&text),
             thread_ts.as_ref(),
         )
         .await
@@ -1013,5 +1015,33 @@ mod tests {
         assert!(detect_secret_hits(&secret).is_some());
         assert!(check_outgoing_text(&ctx, &secret, false).is_some());
         assert!(check_outgoing_text(&ctx, &secret, true).is_none());
+    }
+
+    #[test]
+    fn mrkdwn_content_builds_styled_rich_text_blocks() {
+        let content = mrkdwn_content(
+            "Klart! *order* satt till `completed`.\n\n_Skrivet av Jakobs AI-assistent 🤖_",
+        );
+        let json = serde_json::to_string(&content.blocks).expect("serialize blocks");
+        assert!(
+            json.contains(r#""text":"Skrivet av Jakobs AI-assistent 🤖""#),
+            "italic markers must be parsed rather than kept literal: {json}"
+        );
+        assert!(
+            json.contains(r#""italic":true"#),
+            "expected italic style run in rich_text block: {json}"
+        );
+        assert!(
+            json.contains(r#""bold":true"#),
+            "expected bold style run in rich_text block: {json}"
+        );
+        assert!(
+            json.contains(r#""code":true"#),
+            "expected code style run in rich_text block: {json}"
+        );
+        assert_eq!(
+            content.text,
+            "Klart! *order* satt till `completed`.\n\n_Skrivet av Jakobs AI-assistent 🤖_"
+        );
     }
 }
