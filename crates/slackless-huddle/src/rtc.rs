@@ -1882,6 +1882,8 @@ mod tests {
     async fn chime_rtc_peer_gathers_relay_offer_and_renegotiates_receive_transceivers() {
         use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM};
         use rtc::stun::error_code::CODE_UNAUTHORIZED;
+        use rtc::stun::fingerprint::FINGERPRINT;
+        use rtc::stun::integrity::MessageIntegrity;
         use rtc::stun::message::{
             CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter as _, METHOD_ALLOCATE,
             METHOD_REFRESH, Message as StunMessage, MessageType,
@@ -1897,9 +1899,19 @@ mod tests {
         let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234);
         let allocations = Arc::new(AtomicUsize::new(0));
         let alloc_srv = Arc::clone(&allocations);
+        let crypto = rtc::crypto::default_provider().expect("built-in crypto provider");
 
         let server = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
+            let integrity = || {
+                MessageIntegrity::new_long_term_integrity_with_provider(
+                    "chime-user".to_owned(),
+                    "chime.test".to_owned(),
+                    "chime-pass".to_owned(),
+                    crypto.crypto(),
+                )
+                .expect("build mock TURN long-term integrity")
+            };
             loop {
                 let Ok((n, peer_addr)) = turn_sock.recv_from(&mut buf).await else {
                     break;
@@ -1928,6 +1940,8 @@ mod tests {
                                 port: relay_addr.port(),
                             }),
                             Box::new(Lifetime(Duration::from_secs(600))),
+                            Box::new(integrity()),
+                            Box::new(FINGERPRINT),
                         ])
                     }
                     METHOD_REFRESH => {
@@ -1941,6 +1955,8 @@ mod tests {
                             } else {
                                 Duration::from_secs(600)
                             })),
+                            Box::new(integrity()),
+                            Box::new(FINGERPRINT),
                         ])
                     }
                     _ => continue,
@@ -2543,5 +2559,376 @@ mod tests {
 
         let _ = rx_pc.close().await;
         let _ = tx_pc.close().await;
+    }
+
+    /// Pins upstream `rtc-turn 0.21.3+` recovery from TURN `438 Stale Nonce` across `ChannelBind`,
+    /// `Refresh`, and `CreatePermission` so future `rtc`/`webrtc` upgrades cannot regress the
+    /// 10-minute Chime huddle disconnect bug.
+    #[test]
+    fn turn_stale_nonce_retries_preserve_channel_binding_refresh_and_permissions() {
+        use bytes::BytesMut;
+        use rtc::sansio::Protocol as _;
+        use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+        use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM};
+        use rtc::stun::error_code::{CODE_STALE_NONCE, CODE_UNAUTHORIZED};
+        use rtc::stun::fingerprint::FINGERPRINT;
+        use rtc::stun::integrity::MessageIntegrity;
+        use rtc::stun::message::{
+            CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter as _, METHOD_ALLOCATE,
+            METHOD_CHANNEL_BIND, METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage,
+            MessageType, Setter,
+        };
+        use rtc::stun::textattrs::{Nonce, Realm};
+        use rtc::turn::client::{Client, ClientConfig, Event};
+        use rtc::turn::proto::chandata::ChannelData;
+        use rtc::turn::proto::channum::ChannelNumber;
+        use rtc::turn::proto::lifetime::Lifetime;
+        use rtc::turn::proto::relayaddr::RelayedAddress;
+
+        let local_addr: SocketAddr = "127.0.0.1:40000".parse().expect("valid local addr");
+        let turn_addr: SocketAddr = "127.0.0.1:3478".parse().expect("valid turn addr");
+        let relay_addr: SocketAddr = "10.3.32.223:59003".parse().expect("valid relay addr");
+        let peer_addr: SocketAddr = "10.3.52.73:16609".parse().expect("valid peer addr");
+        let username = "chime-user";
+        let password = "chime-pass";
+        let realm = "chime.test";
+
+        let crypto = rtc::crypto::default_provider().expect("built-in crypto provider");
+        let integrity = || {
+            MessageIntegrity::new_long_term_integrity_with_provider(
+                username.to_owned(),
+                realm.to_owned(),
+                password.to_owned(),
+                crypto.crypto(),
+            )
+            .expect("build long-term integrity")
+        };
+
+        let mut client = Client::new(
+            ClientConfig {
+                stun_serv_addr: turn_addr.to_string(),
+                turn_serv_addr: turn_addr.to_string(),
+                local_addr,
+                transport_protocol: TransportProtocol::UDP,
+                username: username.to_owned(),
+                password: password.to_owned(),
+                realm: String::new(),
+                software: String::new(),
+                rto_in_ms: 0,
+                allocation_refresh_interval_cap: None,
+            },
+            Arc::clone(&crypto),
+        )
+        .expect("construct TURN client");
+
+        let feed_from_turn = |client: &mut Client, now: Instant, raw: Vec<u8>| {
+            client.handle_read(TaggedBytesMut {
+                now,
+                transport: TransportContext {
+                    local_addr,
+                    peer_addr: turn_addr,
+                    ecn: None,
+                    transport_protocol: TransportProtocol::UDP,
+                },
+                message: BytesMut::from(raw.as_slice()),
+            })
+        };
+
+        let decode_stun = |raw: &[u8]| -> StunMessage {
+            let mut m = StunMessage::new();
+            m.raw = raw.to_vec();
+            m.decode().expect("decode STUN message");
+            m
+        };
+
+        let build_signed = |setters: &[Box<dyn Setter>]| -> Vec<u8> {
+            let mut m = StunMessage::new();
+            m.build(setters).expect("build STUN response");
+            m.raw
+        };
+
+        // 1. Allocate with 401 -> authenticated 200 OK (600s lifetime, nonce-1).
+        let t0 = Instant::now();
+        let _alloc_tid = client.allocate(t0).expect("start allocate");
+        let req1 = decode_stun(&client.poll_write().expect("initial allocate").message);
+        assert_eq!(req1.typ.method, METHOD_ALLOCATE);
+
+        let resp_401 = build_signed(&[
+            Box::new(req1.transaction_id),
+            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+            Box::new(CODE_UNAUTHORIZED),
+            Box::new(Realm::new(ATTR_REALM, realm.to_owned())),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce-1".to_owned())),
+        ]);
+        feed_from_turn(&mut client, t0, resp_401).expect("handle 401");
+
+        let req2 = decode_stun(&client.poll_write().expect("auth allocate").message);
+        assert_eq!(req2.typ.method, METHOD_ALLOCATE);
+        let resp_alloc = build_signed(&[
+            Box::new(req2.transaction_id),
+            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
+            Box::new(RelayedAddress {
+                ip: relay_addr.ip(),
+                port: relay_addr.port(),
+            }),
+            Box::new(Lifetime(Duration::from_secs(600))),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t0, resp_alloc).expect("handle allocate 200");
+        assert!(matches!(
+            client.poll_event(),
+            Some(Event::AllocateResponse(_, addr)) if addr == relay_addr
+        ));
+
+        // 2. CreatePermission for the Chime media peer.
+        client
+            .relay(relay_addr)
+            .expect("relay exists")
+            .create_permission(t0, peer_addr)
+            .expect("create permission");
+        let perm_req = decode_stun(&client.poll_write().expect("create_permission").message);
+        assert_eq!(perm_req.typ.method, METHOD_CREATE_PERMISSION);
+        let perm_ok = build_signed(&[
+            Box::new(perm_req.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CREATE_PERMISSION,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t0, perm_ok).expect("handle permission 200");
+        assert!(matches!(
+            client.poll_event(),
+            Some(Event::CreatePermissionResponse(_, addr)) if addr == peer_addr
+        ));
+
+        // 3. Initial send_to triggers ChannelBind(peer, ch0) + SendIndication.
+        client
+            .relay(relay_addr)
+            .expect("relay exists")
+            .send_to(t0, b"pkt-0", peer_addr)
+            .expect("initial send_to");
+        let bind_req0 = decode_stun(&client.poll_write().expect("initial ChannelBind").message);
+        assert_eq!(bind_req0.typ.method, METHOD_CHANNEL_BIND);
+        let mut ch0 = ChannelNumber::default();
+        ch0.get_from(&bind_req0).expect("ChannelNumber attr");
+        // Drain accompanying SendIndication.
+        let _send_ind = client.poll_write().expect("SendIndication");
+        assert!(client.poll_write().is_none());
+
+        let bind_ok0 = build_signed(&[
+            Box::new(bind_req0.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CHANNEL_BIND,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t0, bind_ok0).expect("handle initial bind 200");
+
+        // 4. First refresh at +5m (past PERM_LIFETIME = 300s) succeeds with nonce-1.
+        let t1 = t0 + Duration::from_secs(301);
+        client
+            .relay(relay_addr)
+            .expect("relay exists")
+            .send_to(t1, b"pkt-5m", peer_addr)
+            .expect("5m send_to");
+        let bind_req1 = decode_stun(&client.poll_write().expect("5m ChannelBind").message);
+        assert_eq!(bind_req1.typ.method, METHOD_CHANNEL_BIND);
+        let mut ch1 = ChannelNumber::default();
+        ch1.get_from(&bind_req1).expect("ChannelNumber attr");
+        assert_eq!(ch1, ch0, "5m refresh must keep original channel number");
+        let _ch_data1 = client.poll_write().expect("5m ChannelData");
+        let bind_ok1 = build_signed(&[
+            Box::new(bind_req1.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CHANNEL_BIND,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t1, bind_ok1).expect("handle 5m bind 200");
+
+        // 5. Second refresh at +10m hits 438 Stale Nonce (carrying nonce-2) while the server
+        //    still holds `ch0` bound to `peer_addr`.
+        let t2 = t1 + Duration::from_secs(301);
+        client
+            .relay(relay_addr)
+            .expect("relay exists")
+            .send_to(t2, b"pkt-10m", peer_addr)
+            .expect("10m send_to");
+        let bind_req2 = decode_stun(&client.poll_write().expect("10m ChannelBind").message);
+        assert_eq!(bind_req2.typ.method, METHOD_CHANNEL_BIND);
+        let _ch_data2 = client.poll_write().expect("10m ChannelData");
+
+        let bind_438 = build_signed(&[
+            Box::new(bind_req2.transaction_id),
+            Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_ERROR_RESPONSE)),
+            Box::new(CODE_STALE_NONCE),
+            Box::new(Realm::new(ATTR_REALM, realm.to_owned())),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce-2".to_owned())),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t2, bind_438).expect("handle 10m bind 438");
+
+        // Inbound ChannelData on `ch0` must keep flowing (must NOT drop with
+        // "no binding found for channel").
+        let mut inbound = ChannelData {
+            number: ch0,
+            data: b"rtp-from-chime".to_vec(),
+            ..Default::default()
+        };
+        inbound.encode();
+        feed_from_turn(&mut client, t2, inbound.raw.clone())
+            .expect("inbound ChannelData on original channel must survive 438 Stale Nonce");
+        assert!(matches!(
+            client.poll_event(),
+            Some(Event::DataIndicationOrChannelData(Some(num), addr, payload))
+                if num == ch0 && addr == peer_addr && payload.as_ref() == b"rtp-from-chime"
+        ));
+
+        // Client must automatically retry ChannelBind with the SAME channel number `ch0` and the
+        // fresh `nonce-2`; RFC 8656 §12.2 requires the TURN server to reject any other channel
+        // number for `peer_addr` with 400 Bad Request.
+        let retry_msg = client
+            .poll_write()
+            .expect("438 Stale Nonce must immediately queue a ChannelBind retry");
+        assert!(
+            client.poll_write().is_none(),
+            "438 must queue exactly one ChannelBind retry"
+        );
+        let retry_req = decode_stun(&retry_msg.message);
+        assert_eq!(retry_req.typ.method, METHOD_CHANNEL_BIND);
+        let mut retry_ch = ChannelNumber::default();
+        retry_ch.get_from(&retry_req).expect("retry ChannelNumber");
+        let retry_nonce = Nonce::get_from_as(&retry_req, ATTR_NONCE).expect("retry Nonce attr");
+        assert_eq!(
+            retry_ch, ch0,
+            "ChannelBind retry after 438 must reuse channel {ch0}, not allocate a new number"
+        );
+        assert_eq!(
+            retry_nonce.text, "nonce-2",
+            "ChannelBind retry must use the fresh nonce from the 438 response"
+        );
+
+        let retry_resp = build_signed(&[
+            Box::new(retry_req.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CHANNEL_BIND,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t2, retry_resp).expect("handle ChannelBind retry 200");
+        assert!(
+            client.poll_write().is_none(),
+            "successful ChannelBind retry must not queue further binds"
+        );
+
+        // 6. Allocation Refresh and CreatePermission refreshes must also retry automatically on
+        //    438 Stale Nonce without dropping the allocation or peer permissions.
+        let t3 = t2 + Duration::from_secs(1);
+        client.handle_timeout(t3).expect("trigger refresh timers");
+        let refresh_req = decode_stun(&client.poll_write().expect("allocation Refresh").message);
+        assert_eq!(refresh_req.typ.method, METHOD_REFRESH);
+        let perm_refresh_req =
+            decode_stun(&client.poll_write().expect("permission refresh").message);
+        assert_eq!(perm_refresh_req.typ.method, METHOD_CREATE_PERMISSION);
+        assert!(client.poll_write().is_none());
+
+        let refresh_438 = build_signed(&[
+            Box::new(refresh_req.transaction_id),
+            Box::new(MessageType::new(METHOD_REFRESH, CLASS_ERROR_RESPONSE)),
+            Box::new(CODE_STALE_NONCE),
+            Box::new(Realm::new(ATTR_REALM, realm.to_owned())),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce-3".to_owned())),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t3, refresh_438).expect("handle Refresh 438");
+        let refresh_retry = decode_stun(&client.poll_write().expect("Refresh 438 retry").message);
+        assert!(client.poll_write().is_none());
+        assert_eq!(refresh_retry.typ.method, METHOD_REFRESH);
+        assert_eq!(
+            Nonce::get_from_as(&refresh_retry, ATTR_NONCE)
+                .expect("Refresh retry nonce")
+                .text,
+            "nonce-3"
+        );
+        let mut retry_lifetime = Lifetime::default();
+        retry_lifetime
+            .get_from(&refresh_retry)
+            .expect("Refresh retry lifetime");
+        assert_eq!(retry_lifetime.0, Duration::from_secs(600));
+        let refresh_ok = build_signed(&[
+            Box::new(refresh_retry.transaction_id),
+            Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
+            Box::new(Lifetime(Duration::from_secs(600))),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t3, refresh_ok).expect("handle Refresh retry 200");
+        assert!(client.poll_write().is_none());
+
+        let perm_438 = build_signed(&[
+            Box::new(perm_refresh_req.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CREATE_PERMISSION,
+                CLASS_ERROR_RESPONSE,
+            )),
+            Box::new(CODE_STALE_NONCE),
+            Box::new(Realm::new(ATTR_REALM, realm.to_owned())),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce-4".to_owned())),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t3, perm_438).expect("handle CreatePermission 438");
+        let perm_retry = decode_stun(
+            &client
+                .poll_write()
+                .expect("CreatePermission 438 retry")
+                .message,
+        );
+        assert!(client.poll_write().is_none());
+        assert_eq!(perm_retry.typ.method, METHOD_CREATE_PERMISSION);
+        assert_eq!(
+            Nonce::get_from_as(&perm_retry, ATTR_NONCE)
+                .expect("CreatePermission retry nonce")
+                .text,
+            "nonce-4"
+        );
+        let perm_retry_ok = build_signed(&[
+            Box::new(perm_retry.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CREATE_PERMISSION,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+            Box::new(integrity()),
+            Box::new(FINGERPRINT),
+        ]);
+        feed_from_turn(&mut client, t3, perm_retry_ok).expect("handle CreatePermission retry 200");
+        assert!(client.poll_write().is_none());
+
+        // 7. Subsequent outbound and inbound packets continue using `ch0` cleanly.
+        client
+            .relay(relay_addr)
+            .expect("relay exists")
+            .send_to(t3, b"pkt-after-retry", peer_addr)
+            .expect("send_to after 438 recovery");
+        let out = client.poll_write().expect("ChannelData after retry");
+        assert!(ChannelData::is_channel_data(&out.message));
+        let mut decoded_out = ChannelData {
+            raw: out.message.to_vec(),
+            ..Default::default()
+        };
+        decoded_out.decode().expect("decode outbound ChannelData");
+        assert_eq!(decoded_out.number, ch0);
+        assert_eq!(decoded_out.data, b"pkt-after-retry");
     }
 }

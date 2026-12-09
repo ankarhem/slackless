@@ -23,8 +23,10 @@ flate2 = "1.1"
 bytes = "1"
 rand = "0.10"
 async-trait = "0.1"
-rtc = { version = "0.21", default-features = false }
-webrtc = "0.21"
+# 0.21.3+ fixes TURN 438 Stale Nonce retries on ChannelBind/Refresh/CreatePermission without
+# dropping active channel bindings (which broke Chime huddles every 10 minutes).
+rtc = { version = "0.21.3", default-features = false }
+webrtc = "0.21.3"
 cpal = "0.18"
 opus = "0.4"
 # WebRTC NetEq port (jitter buffer, concealment, time stretching). No default features: they pull
