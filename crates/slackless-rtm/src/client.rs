@@ -86,6 +86,27 @@ impl RtmClient {
         self.send(Outgoing::Tickle(reason))
     }
 
+    /// Interrupts any backoff wait or stalled connection, resets backoff, and dials immediately.
+    pub fn reconnect_now(&self) -> Result<(), RtmError> {
+        self.commands
+            .try_send(Command::ReconnectNow)
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => RtmError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => RtmError::Closed,
+            })
+    }
+
+    /// Signals that the host just woke from sleep: wakes any backoff wait immediately with reset
+    /// backoff, cancels a pre-sleep dial, or sends an immediate liveness probe on an open socket.
+    pub fn on_system_wake(&self) -> Result<(), RtmError> {
+        self.commands
+            .try_send(Command::Wake)
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => RtmError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => RtmError::Closed,
+            })
+    }
+
     /// Closes the socket and stops reconnecting; the stream ends with `Disconnected`.
     pub fn close(&self) {
         let _ = self.close.send(true);

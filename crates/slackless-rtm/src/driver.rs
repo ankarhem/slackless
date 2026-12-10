@@ -1,8 +1,11 @@
 //! Background websocket driver: dial, read/write loop, keepalive, and reconnect backoff.
 
 use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use slackless_types::endpoints::WEB_ORIGIN;
 use slackless_types::{SlackEvent, UserId};
@@ -23,15 +26,25 @@ use crate::url::connect_url_on;
 const ERROR_URL_EXPIRED: i64 = 1;
 /// Socket error code meaning invalid auth (do not reconnect).
 const ERROR_INVALID_AUTH: i64 = 401;
+/// RFC 8305 Happy Eyeballs stagger delay before launching the next resolved IP in parallel.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// Maximum time to wait for a post-wake liveness pong before declaring the socket dead.
+const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) enum Command {
     Send(Outgoing),
+    /// Explicit reconnect request: interrupt backoff/dial/session and redial with reset backoff.
+    ReconnectNow,
+    /// Host woke from sleep: interrupt backoff/dial with reset backoff, or probe an open session.
+    Wake,
 }
 
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Send(o) => f.debug_tuple("Send").field(o).finish(),
+            Self::ReconnectNow => f.write_str("ReconnectNow"),
+            Self::Wake => f.write_str("Wake"),
         }
     }
 }
@@ -42,8 +55,15 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 enum End {
     /// Retry after backoff.
     Lost(String),
+    /// Retry immediately with backoff reset (explicit reconnect or wake).
+    RetryNow,
     /// Stop for good.
     Stop(String),
+}
+
+enum WaitOutcome {
+    Elapsed,
+    ResetBackoff,
 }
 
 pub(crate) struct Driver {
@@ -106,7 +126,12 @@ impl Driver {
             };
             let reason = match reason {
                 End::Lost(reason) => reason,
+                End::RetryNow => {
+                    attempt = 0;
+                    continue;
+                }
                 End::Stop(reason) => {
+                    tracing::warn!(reason = %reason, "rtm connection stopped");
                     self.emit_terminal(reason).await;
                     return;
                 }
@@ -116,6 +141,12 @@ impl Driver {
             }
             let delay = self.config.backoff.delay(attempt, &mut rand::rng());
             attempt = attempt.saturating_add(1);
+            tracing::warn!(
+                attempt,
+                delay_ms = delay.as_millis() as u64,
+                reason = %reason,
+                "rtm disconnected; scheduling reconnect"
+            );
             let state = ConnectionState::Reconnecting {
                 attempt,
                 delay,
@@ -127,20 +158,27 @@ impl Driver {
                 }
                 return;
             }
-            if let Err(End::Stop(reason)) = self.wait(delay).await {
-                self.emit_terminal(reason).await;
-                return;
+            match self.wait(delay).await {
+                Ok(WaitOutcome::Elapsed) => {}
+                Ok(WaitOutcome::ResetBackoff) => attempt = 0,
+                Err(End::Stop(reason)) => {
+                    self.emit_terminal(reason).await;
+                    return;
+                }
+                Err(End::RetryNow) => attempt = 0,
+                Err(End::Lost(_)) => {}
             }
         }
     }
 
-    /// Sleeps for the backoff delay while still honoring `close` and dropped receivers. Sends are dropped.
-    async fn wait(&mut self, delay: Duration) -> Result<(), End> {
+    /// Sleeps for the backoff delay while still honoring `close`, immediate reconnect/wake, and
+    /// dropped receivers. Outgoing sends are dropped (`presence_sub` is remembered for next hello).
+    async fn wait(&mut self, delay: Duration) -> Result<WaitOutcome, End> {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
-                () = &mut sleep => return Ok(()),
+                () = &mut sleep => return Ok(WaitOutcome::Elapsed),
                 () = wait_for_close(&mut self.close) => {
                     return Err(End::Stop("closed by client".into()));
                 }
@@ -150,6 +188,11 @@ impl Driver {
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed by client".into())),
                     Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
+                    Some(Command::ReconnectNow | Command::Wake) => {
+                        tracing::info!("rtm backoff interrupted for immediate reconnect");
+                        self.reconnect_url = None;
+                        return Ok(WaitOutcome::ResetBackoff);
+                    }
                 },
             }
         }
@@ -184,14 +227,10 @@ impl Driver {
             }
             Err(e) => return Err(End::Stop(format!("invalid handshake request: {e}"))),
         };
+        let tls = self.tls.clone();
         let mut dial_fut = Box::pin(tokio::time::timeout(
             self.config.dial_timeout,
-            tokio_tungstenite::connect_async_tls_with_config(
-                request,
-                None,
-                false,
-                Some(self.tls.clone()),
-            ),
+            connect_ws_happy_eyeballs(request, tls),
         ));
         let result = loop {
             tokio::select! {
@@ -208,6 +247,11 @@ impl Driver {
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed during dial".into())),
                     Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
+                    Some(Command::ReconnectNow | Command::Wake) => {
+                        tracing::info!("rtm in-flight dial cancelled for immediate reconnect");
+                        self.reconnect_url = None;
+                        return Err(End::RetryNow);
+                    }
                 },
             }
         };
@@ -266,6 +310,7 @@ impl Driver {
         let mut unanswered: u32 = 0;
         let mut hello_at: Option<Instant> = None;
         let mut last_rx: Option<Instant> = None;
+        let mut wake_probing = false;
 
         let is_healthy = |hello_at: Option<Instant>, last_rx: Option<Instant>, unanswered: u32| {
             hello_at.is_some_and(|h| {
@@ -314,6 +359,11 @@ impl Driver {
                             let now = Instant::now();
                             hello_at = Some(now);
                             last_rx = Some(now);
+                            tracing::info!(
+                                fast_reconnect = hello.fast_reconnect,
+                                used_reconnect_url,
+                                "rtm connected"
+                            );
                             let state = ConnectionState::Connected { fast_reconnect: hello.fast_reconnect };
                             self.pending.push_back(RtmEvent::State(state));
                             resubscribe = self.presence_sub.clone().map(Outgoing::PresenceSub);
@@ -321,6 +371,11 @@ impl Driver {
                         SlackEvent::Pong(_) => {
                             unanswered = 0;
                             last_rx = Some(Instant::now());
+                            if wake_probing {
+                                wake_probing = false;
+                                ping = tokio::time::interval_at(Instant::now() + period, period);
+                                ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                            }
                         }
                         SlackEvent::ReconnectUrl(r) => {
                             if is_trusted_cookie_host(&self.config.base_url, &r.url) {
@@ -375,9 +430,14 @@ impl Driver {
                 }
                 _ = ping.tick() => {
                     if unanswered >= max_missed_pongs {
+                        let reason = if wake_probing {
+                            "no pong after system wake".into()
+                        } else {
+                            format!("{unanswered} pings unanswered")
+                        };
                         return (
-                            End::Lost(format!("{unanswered} pings unanswered")),
-                            is_healthy(hello_at, last_rx, unanswered),
+                            End::Lost(reason),
+                            wake_probing || is_healthy(hello_at, last_rx, unanswered),
                         );
                     }
                     unanswered += 1;
@@ -400,6 +460,27 @@ impl Driver {
                             continue;
                         }
                         frame
+                    }
+                    Some(Command::ReconnectNow) => {
+                        tracing::info!("rtm dropping active session for immediate reconnect");
+                        self.reconnect_url = None;
+                        let close_timeout = self.config.write_timeout.min(Duration::from_secs(1));
+                        let _ = tokio::time::timeout(close_timeout, sink.send(Message::Close(None))).await;
+                        return (End::RetryNow, true);
+                    }
+                    Some(Command::Wake) => {
+                        if hello_at.is_none() {
+                            tracing::info!("rtm woke before hello; reconnecting immediately");
+                            self.reconnect_url = None;
+                            return (End::RetryNow, true);
+                        }
+                        tracing::info!("rtm woke while connected; sending liveness probe");
+                        wake_probing = true;
+                        unanswered = max_missed_pongs;
+                        let probe_timeout = period.min(WAKE_PROBE_TIMEOUT);
+                        ping = tokio::time::interval_at(Instant::now() + probe_timeout, probe_timeout);
+                        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                        Outgoing::Ping
                     }
                 },
             };
@@ -507,4 +588,122 @@ pub(crate) fn is_trusted_cookie_host(base_url: &str, target_url: &str) -> bool {
     };
     let scheme_ok = target_scheme == "wss" || base.scheme() == target_scheme;
     scheme_ok && target_host.eq_ignore_ascii_case(base_host)
+}
+
+/// Interleaves IPv6 and IPv4 addresses (RFC 8305 Happy Eyeballs), preserving relative order within
+/// each address family and starting with the family of the first resolved address.
+pub(crate) fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut primary, mut secondary): (VecDeque<_>, VecDeque<_>) = addrs
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == first_is_v6);
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    while !primary.is_empty() || !secondary.is_empty() {
+        if let Some(addr) = primary.pop_front() {
+            out.push(addr);
+        }
+        if let Some(addr) = secondary.pop_front() {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Races TCP connects across `addrs` with a `stagger` delay between launches so a single stalled
+/// or blackholed IP never burns the full dial timeout before remaining IPs are tried.
+pub(crate) async fn connect_tcp_happy_eyeballs(
+    addrs: Vec<SocketAddr>,
+    stagger: Duration,
+) -> io::Result<TcpStream> {
+    let mut remaining = VecDeque::from(interleave_addrs(addrs));
+    let Some(first) = remaining.pop_front() else {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "DNS lookup returned no addresses",
+        ));
+    };
+    let mut pending = FuturesUnordered::new();
+    pending.push(Box::pin(TcpStream::connect(first)));
+    let mut last_err = None;
+
+    loop {
+        if remaining.is_empty() {
+            match pending.next().await {
+                Some(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Some(Err(err)) => last_err = Some(err),
+                None => {
+                    return Err(last_err
+                        .unwrap_or_else(|| io::Error::other("all TCP connect attempts failed")));
+                }
+            }
+            continue;
+        }
+        if pending.is_empty() {
+            if let Some(next_addr) = remaining.pop_front() {
+                pending.push(Box::pin(TcpStream::connect(next_addr)));
+            }
+            continue;
+        }
+        let timer = tokio::time::sleep(stagger);
+        tokio::pin!(timer);
+        tokio::select! {
+            res = pending.next() => match res {
+                Some(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Some(Err(err)) => {
+                    last_err = Some(err);
+                    // Launch the next candidate immediately instead of waiting out the stagger.
+                    if let Some(next_addr) = remaining.pop_front() {
+                        pending.push(Box::pin(TcpStream::connect(next_addr)));
+                    }
+                }
+                None => {}
+            },
+            () = &mut timer => {
+                if let Some(next_addr) = remaining.pop_front() {
+                    pending.push(Box::pin(TcpStream::connect(next_addr)));
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the WebSocket target, connects TCP via Happy Eyeballs across all resolved IPs, and
+/// upgrades to TLS + WebSocket.
+async fn connect_ws_happy_eyeballs(
+    request: Request<()>,
+    tls: Connector,
+) -> Result<(Socket, tungstenite::handshake::client::Response), tungstenite::Error> {
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .ok_or(tungstenite::Error::Url(
+            tungstenite::error::UrlError::NoHostName,
+        ))?
+        // Strip IPv6 brackets if present (`[::1]` -> `::1`) for `lookup_host`.
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = uri
+        .port_u16()
+        .or_else(|| match uri.scheme_str() {
+            Some("wss") => Some(443),
+            Some("ws") => Some(80),
+            _ => None,
+        })
+        .ok_or(tungstenite::Error::Url(
+            tungstenite::error::UrlError::UnsupportedUrlScheme,
+        ))?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(tungstenite::Error::Io)?
+        .collect();
+    let stream = connect_tcp_happy_eyeballs(addrs, HAPPY_EYEBALLS_DELAY)
+        .await
+        .map_err(tungstenite::Error::Io)?;
+    tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(tls)).await
 }

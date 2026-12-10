@@ -329,26 +329,49 @@ impl App {
         } else {
             String::new()
         };
-        let text = match self.ws.connection.as_ref() {
-            Some(ConnectionState::Reconnecting { attempt, delay, .. }) => {
+        let (text, show_retry) = match self.ws.connection.as_ref() {
+            Some(ConnectionState::Reconnecting {
+                attempt,
+                delay,
+                reason,
+            }) => {
                 let secs = delay.as_secs();
-                if secs > 0 {
+                let reason = reason.trim();
+                let reason_suffix = if reason.is_empty() {
+                    String::new()
+                } else {
+                    let short: String = reason.chars().take(80).collect();
+                    let ellipsis = if reason.chars().count() > 80 {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    format!(" — {short}{ellipsis}")
+                };
+                let label = if secs > 0 {
                     format!(
-                        "Offline — reconnecting to Slack in {secs}s (attempt {attempt})…{queue_suffix}"
+                        "Offline — reconnecting to Slack in {secs}s (attempt {attempt}){reason_suffix}{queue_suffix}"
                     )
                 } else {
-                    format!("Offline — reconnecting to Slack (attempt {attempt})…{queue_suffix}")
-                }
+                    format!(
+                        "Offline — reconnecting to Slack (attempt {attempt}){reason_suffix}{queue_suffix}"
+                    )
+                };
+                (label, true)
             }
-            Some(ConnectionState::Disconnected { reason }) => {
-                format!("Disconnected from Slack ({reason}){queue_suffix}")
-            }
+            Some(ConnectionState::Disconnected { reason }) => (
+                format!("Disconnected from Slack ({reason}){queue_suffix}"),
+                false,
+            ),
             Some(ConnectionState::Connected { .. } | ConnectionState::Connecting) | None => {
                 if queued == 0 {
                     return None;
                 }
                 let word = if queued == 1 { "change" } else { "changes" };
-                format!("Reconnected — sending {queued} queued {word}…")
+                (
+                    format!("Reconnected — sending {queued} queued {word}…"),
+                    false,
+                )
             }
         };
         let theme = cx.theme();
@@ -368,7 +391,25 @@ impl App {
                         .size(px(14.))
                         .text_color(theme.warning),
                 )
-                .child(div().text_xs().text_color(theme.foreground).child(text)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(text),
+                )
+                .when(show_retry, |row| {
+                    row.child(
+                        Button::new("connection-banner-retry")
+                            .outline()
+                            .with_size(Size::XSmall)
+                            .label("Reconnect now")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.bridge.send(WorkspaceCommand::Reconnect);
+                            })),
+                    )
+                }),
         )
     }
 

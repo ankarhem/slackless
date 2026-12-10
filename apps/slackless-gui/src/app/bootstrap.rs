@@ -1688,6 +1688,27 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
             }
         })
         .detach();
+
+        // Wake RTM connections immediately when macOS wakes from system or display sleep so
+        // high backoff waits or half-open sockets recover promptly after opening the lid.
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        platform::install_system_wake_monitor(move || {
+            let _ = wake_tx.unbounded_send(());
+        });
+        let wake_app = app.downgrade();
+        cx.spawn(async move |cx| {
+            while wake_rx.next().await.is_some() {
+                let _ = wake_app.update(cx, |app, _cx| {
+                    app.bridge.send(WorkspaceCommand::SystemWake);
+                    for slot in &app.slots {
+                        if let Some(bridge) = &slot.bridge {
+                            bridge.send(WorkspaceCommand::SystemWake);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
     }
 }
 

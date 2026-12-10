@@ -1526,3 +1526,177 @@ fn is_trusted_cookie_host_rejects_leading_dot_and_scheme_downgrades() {
         "ws://localhost:9001/reconnect"
     ));
 }
+
+#[test]
+fn interleave_addrs_alternates_families_preserving_order() {
+    use crate::driver::interleave_addrs;
+    use std::net::SocketAddr;
+
+    let v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+    let v4_1: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let v4_2: SocketAddr = "1.1.1.2:443".parse().unwrap();
+    let v4_3: SocketAddr = "1.1.1.3:443".parse().unwrap();
+
+    assert_eq!(
+        interleave_addrs(vec![v6_1, v6_2, v4_1, v4_2, v4_3]),
+        vec![v6_1, v4_1, v6_2, v4_2, v4_3]
+    );
+    assert_eq!(interleave_addrs(vec![v4_1, v4_2]), vec![v4_1, v4_2]);
+    assert!(interleave_addrs(Vec::new()).is_empty());
+}
+
+#[tokio::test]
+async fn happy_eyeballs_connects_around_unreachable_address() {
+    use crate::driver::connect_tcp_happy_eyeballs;
+
+    // Bind a closed ephemeral port (immediately refuses connections) and a live listener.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+
+    let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live.local_addr().unwrap();
+    let accept = tokio::spawn(async move { live.accept().await.unwrap() });
+
+    let stream = connect_tcp_happy_eyeballs(vec![dead_addr, live_addr], Duration::from_millis(200))
+        .await
+        .expect("should fall through to the healthy listener");
+    assert_eq!(stream.peer_addr().unwrap(), live_addr);
+    assert!(stream.nodelay().unwrap());
+    let _ = accept.await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_now_interrupts_backoff_wait_and_resets_attempt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Session 1: accept and drop immediately so the driver enters a long backoff wait.
+        let (s1, _) = listener.accept().await.unwrap();
+        let ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        drop(ws1);
+
+        // Session 2: accept after reconnect_now wakes the 30s backoff wait.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws2.next().await;
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-reconn-now"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.backoff = Backoff {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(60),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    // Wait until the driver enters the 30s backoff wait on attempt 1.
+    loop {
+        if let RtmEvent::State(ConnectionState::Reconnecting { attempt, .. }) =
+            next_event(&mut rx).await
+        {
+            assert_eq!(attempt, 1);
+            break;
+        }
+    }
+
+    // Trigger immediate reconnect: must connect well before the 30s backoff.
+    client.reconnect_now().unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                next_event(&mut rx).await,
+                RtmEvent::State(ConnectionState::Connected { .. })
+            ) {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("reconnect_now must interrupt 30s backoff wait");
+    assert!(connected);
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn system_wake_probes_live_session_and_drops_silent_socket_fast() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Session 1: send hello, then ignore the wake probe ping (simulating a half-open post-sleep socket).
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let probe = ws1.next().await.expect("wake probe ping").unwrap();
+        assert!(probe.to_text().unwrap().contains(r#""type":"ping""#));
+        // Hold ws1 open without answering pong until session 2 connects.
+
+        // Session 2: fresh connection after wake probe times out.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws2.next().await;
+        drop(ws1);
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-probe"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    // Normal missed-pong timeout would take 3 * 120ms = 360ms; wake probe drops on a single miss.
+    cfg.ping_interval = Duration::from_millis(120);
+    cfg.max_missed_pongs = 3;
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            break;
+        }
+    }
+
+    client.on_system_wake().unwrap();
+    let mut saw_wake_reason = false;
+    let mut reconnected = false;
+    for _ in 0..10 {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Reconnecting {
+                attempt, reason, ..
+            }) => {
+                assert_eq!(attempt, 1, "wake probe drop must reset backoff attempt");
+                assert!(reason.contains("wake"), "unexpected reason: {reason}");
+                saw_wake_reason = true;
+            }
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                reconnected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_wake_reason);
+    assert!(reconnected);
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
+}

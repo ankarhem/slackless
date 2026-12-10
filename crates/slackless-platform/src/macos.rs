@@ -18,7 +18,8 @@ use objc2::{AnyThread as _, MainThreadMarker, MainThreadOnly as _, define_class,
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSApplication, NSEvent, NSEventMask, NSEventPhase,
     NSEventType, NSImage, NSMenu, NSMenuItem, NSRequestUserAttentionType, NSSound, NSSpellChecker,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
     NSBundle, NSData, NSDictionary, NSDistributedNotificationCenter, NSInteger, NSNotFound,
@@ -576,6 +577,37 @@ pub(crate) fn install_screen_lock_monitor(on_lock: impl Fn() + Send + Sync + 'st
             center.addObserverForName_object_queue_usingBlock(Some(&name), None, None, &block)
         };
         std::mem::forget(observer);
+    });
+}
+
+static SYSTEM_WAKE_MONITOR: Once = Once::new();
+
+pub(crate) fn install_system_wake_monitor(on_wake: impl Fn() + Send + Sync + 'static) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    SYSTEM_WAKE_MONITOR.call_once(|| {
+        let on_wake = Arc::new(on_wake);
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: `NSWorkspaceDidWakeNotification` and `NSWorkspaceScreensDidWakeNotification` are
+        // AppKit-exported static notification name constants; both observer tokens are leaked
+        // intentionally so they remain registered for the process lifetime.
+        let names = unsafe {
+            [
+                NSWorkspaceDidWakeNotification,
+                NSWorkspaceScreensDidWakeNotification,
+            ]
+        };
+        for name in names {
+            let cb = Arc::clone(&on_wake);
+            let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+                cb();
+            });
+            let observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+            };
+            std::mem::forget(observer);
+        }
     });
 }
 

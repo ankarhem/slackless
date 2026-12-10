@@ -513,6 +513,16 @@ impl<B: Backend> Core<B> {
             WorkspaceCommand::PauseBackfill => self.pause_backfill(),
             WorkspaceCommand::ResumeBackfill => self.resume_backfill(),
             WorkspaceCommand::QueryBackfillProgress => self.query_backfill_progress(),
+            WorkspaceCommand::Reconnect => {
+                if let Some(rtm) = &self.rtm {
+                    let _ = rtm.reconnect_now();
+                }
+            }
+            WorkspaceCommand::SystemWake => {
+                if let Some(rtm) = &self.rtm {
+                    let _ = rtm.on_system_wake();
+                }
+            }
             WorkspaceCommand::SignOut => self.sign_out(),
         }
     }

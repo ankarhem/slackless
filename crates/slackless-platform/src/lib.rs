@@ -62,6 +62,17 @@ pub fn install_screen_lock_monitor(on_lock: impl Fn() + Send + Sync + 'static) {
     fallback::install_screen_lock_monitor(on_lock);
 }
 
+/// Install a macOS `NSWorkspace` notification observer for system and display wake
+/// (`NSWorkspaceDidWakeNotification` / `NSWorkspaceScreensDidWakeNotification`) so realtime
+/// connections can reset backoff or probe liveness as soon as the laptop lid opens. Safe to call
+/// once at app startup; no-op on non-macOS platforms.
+pub fn install_system_wake_monitor(on_wake: impl Fn() + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    macos::install_system_wake_monitor(on_wake);
+    #[cfg(not(target_os = "macos"))]
+    fallback::install_system_wake_monitor(on_wake);
+}
+
 /// Install an event-driven listener for clicks on the OS menu-bar / tray status item so the GUI
 /// never needs a background polling timer. Safe to call once at app startup.
 pub fn install_status_bar_action_monitor(

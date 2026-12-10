@@ -755,6 +755,10 @@ pub enum WorkspaceCommand {
     ResumeBackfill,
     /// Request a fresh [`crate::Event::BackfillProgress`] snapshot from SQLite & running workers.
     QueryBackfillProgress,
+    /// Interrupt any RTM backoff wait or stalled socket and reconnect immediately.
+    Reconnect,
+    /// Host woke from sleep: wake any RTM backoff wait or probe a live socket for liveness.
+    SystemWake,
     /// Revoke the workspace token server-side (`auth.revoke`, `F-CORE-009`).
     SignOut,
 }

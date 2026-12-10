@@ -103,7 +103,26 @@ impl<B: Backend> Core<B> {
                         self.outbox_retry.reset();
                         self.flush_outbox();
                     }
-                    ConnectionState::Reconnecting { .. } | ConnectionState::Disconnected { .. } => {
+                    ConnectionState::Reconnecting {
+                        attempt,
+                        delay,
+                        reason,
+                    } => {
+                        tracing::warn!(
+                            workspace = %self.workspace,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            %reason,
+                            "workspace RTM reconnecting"
+                        );
+                        self.is_offline = true;
+                    }
+                    ConnectionState::Disconnected { reason } => {
+                        tracing::warn!(
+                            workspace = %self.workspace,
+                            %reason,
+                            "workspace RTM disconnected"
+                        );
                         self.is_offline = true;
                     }
                     ConnectionState::Connecting => {}
