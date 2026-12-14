@@ -66,7 +66,7 @@ pub fn list_screen_sources() -> Vec<ScreenSource> {
     let can_list_windows = crate::has_screen_capture_permission();
     if can_list_windows && let Ok(windows) = xcap::Window::all() {
         for w in windows {
-            if w.is_minimized().unwrap_or(false) {
+            if w.is_minimized().unwrap_or(false) || is_own_window(&w) {
                 continue;
             }
             let Ok(id) = w.id() else { continue };
@@ -100,6 +100,12 @@ pub fn list_screen_sources() -> Vec<ScreenSource> {
         }
     }
     out
+}
+
+/// On Windows, xcap lists this process's own windows (it skipped them before 0.10), and reading
+/// their titles sends a message to our own UI thread, so they stay out of the picker.
+fn is_own_window(window: &xcap::Window) -> bool {
+    cfg!(target_os = "windows") && window.pid().ok() == Some(std::process::id())
 }
 
 pub(crate) fn is_system_chrome_window(app: &str, title: &str) -> bool {
@@ -160,7 +166,7 @@ pub(crate) fn capture_screen_thumbnails_xcap(
         windows
             .into_iter()
             .filter_map(|w| {
-                if w.is_minimized().unwrap_or(false) {
+                if w.is_minimized().unwrap_or(false) || is_own_window(&w) {
                     return None;
                 }
                 let id = w.id().ok()?;
