@@ -36,14 +36,14 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
     params_from_iter,
 };
 
@@ -54,6 +54,28 @@ use crate::types::{
     MessageSubtype, Team, TeamId, Ts, User, UserId,
 };
 use crate::{Result, StoreError, schema};
+
+/// How long a connection waits on another connection's lock before failing with `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Switches `conn` to WAL mode. Switching a rollback-journal file (e.g. a brand-new one) reads the
+/// header and then takes a write lock; if another connection already holds RESERVED, SQLite
+/// answers `SQLITE_BUSY` at once (deadlock avoidance) instead of calling the busy handler, so
+/// retry until [`BUSY_TIMEOUT`] runs out.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())) {
+            Err(err)
+                if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
 
 /// A message as the store currently renders it.
 #[derive(Debug, Clone, PartialEq)]
@@ -187,9 +209,10 @@ impl Store {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         // Configure busy_timeout BEFORE any PRAGMA that requires a database lock (such as
-        // `journal_mode = WAL`) so concurrent CLI/GUI opens wait instead of failing with SQLITE_BUSY.
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        // `journal_mode = WAL`) so concurrent CLI/GUI opens wait instead of failing with SQLITE_BUSY;
+        // `enable_wal` retries the one switch the busy handler cannot cover.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        enable_wal(&conn)?;
         let _ = conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
@@ -217,7 +240,7 @@ impl Store {
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let _ = conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
@@ -258,7 +281,7 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut store = Self {
             conn,
             read_only: false,
