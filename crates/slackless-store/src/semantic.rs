@@ -7,7 +7,6 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
@@ -15,6 +14,7 @@ use slackless_types::TeamId;
 use slackless_types::time::now_epoch_secs;
 
 use crate::Result;
+use crate::store::{BUSY_TIMEOUT, enable_wal};
 
 /// Local search ranking strategy.
 #[derive(
@@ -367,8 +367,8 @@ impl SemanticIndex {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        enable_wal(&conn)?;
         let _ = conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
@@ -382,7 +382,7 @@ impl SemanticIndex {
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let _ = conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
@@ -771,6 +771,27 @@ impl SemanticIndex {
 mod tests {
     use super::*;
 
+    /// A unique, not-yet-created temp dir that is removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "slackless-semantic-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            )))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn cosine_similarity_and_blob_roundtrip() {
         let mut a = vec![3.0_f32, 4.0, 0.0];
@@ -1016,21 +1037,8 @@ mod tests {
 
     #[test]
     fn file_backed_open_read_only_clear_model_change_and_search_edge_cases() {
-        let dir = std::env::temp_dir().join(format!(
-            "slackless-semantic-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let path = dir.join("nested").join("semantic.sqlite");
+        let dir = TempDir::new("test");
+        let path = dir.0.join("nested").join("semantic.sqlite");
 
         // Read-only open on missing path fails cleanly.
         assert!(SemanticIndex::open_read_only(&path).is_err());
@@ -1112,6 +1120,37 @@ mod tests {
         let mut nan_vec = [f32::NAN, 1.0];
         l2_normalize(&mut nan_vec);
         assert!(nan_vec.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn open_waits_out_a_rollback_writer_and_returns_in_wal_mode() {
+        let dir = TempDir::new("rollback-writer");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("semantic.sqlite");
+        // An existing rollback-journal index (as a raw connection leaves it) mid-write.
+        let mut writer = Connection::open(&path).unwrap();
+        writer.execute_batch(SEMANTIC_SCHEMA).unwrap();
+        let tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let started = std::sync::Barrier::new(2);
+        let mode = std::thread::scope(|s| {
+            let opener = s.spawn(|| {
+                started.wait();
+                let idx = SemanticIndex::open(&path).expect("open beside a writer");
+                opened_tx.send(()).unwrap();
+                idx.conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                    .unwrap()
+            });
+            // The writer commits once `open` returns, or after 200 ms while `open` waits on it.
+            started.wait();
+            let _ = opened_rx.recv_timeout(std::time::Duration::from_millis(200));
+            tx.commit().unwrap();
+            opener.join().unwrap()
+        });
+        assert_eq!(mode, "wal");
     }
 
     #[test]

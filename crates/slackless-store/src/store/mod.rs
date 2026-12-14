@@ -56,13 +56,13 @@ use crate::types::{
 use crate::{Result, StoreError, schema};
 
 /// How long a connection waits on another connection's lock before failing with `SQLITE_BUSY`.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Switches `conn` to WAL mode. Switching a rollback-journal file (e.g. a brand-new one) reads the
 /// header and then takes a write lock; if another connection already holds RESERVED, SQLite
 /// answers `SQLITE_BUSY` at once (deadlock avoidance) instead of calling the busy handler, so
 /// retry until [`BUSY_TIMEOUT`] runs out.
-fn enable_wal(conn: &Connection) -> Result<()> {
+pub(crate) fn enable_wal(conn: &Connection) -> Result<()> {
     let deadline = Instant::now() + BUSY_TIMEOUT;
     loop {
         match conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())) {
