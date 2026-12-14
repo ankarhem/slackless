@@ -12,6 +12,7 @@ use slackless_core::api::{
     ConversationCounts, HuddleCanvasRef, RoomJoinResponse, SavedItem, SavedItemState,
     SlackListCellValue, SlackListColumn, SlackListData, SlackListRow, ThreadCounts,
 };
+use slackless_core::backfill::SweepStats;
 use slackless_core::domain::canvas::CanvasCommentFilter;
 use slackless_core::domain::lists::{cell_to_text, list_to_csv, list_to_json_value, list_to_tsv};
 use slackless_core::huddle::{
@@ -1613,6 +1614,12 @@ fn backfill_stuck_cursor_guard_status_spacing_and_huddle_helpers() {
 #[test]
 fn format_backfill_output_aggregates_channels_and_threads() {
     let ws = TeamId::from("T1");
+    let report = |include_threads, channels| BackfillReport {
+        workspace: &ws,
+        include_threads,
+        channels,
+        reply_sweep: None,
+    };
     let channels = vec![
         BackfillChannelSummary {
             channel: "C1".into(),
@@ -1633,7 +1640,7 @@ fn format_backfill_output_aggregates_channels_and_threads() {
             reached_end: false,
         },
     ];
-    let (json, human) = format_backfill_output(&ws, true, &channels);
+    let (json, human) = format_backfill_output(&report(true, &channels));
     assert_eq!(json["ok"], true);
     assert_eq!(json["channels_count"], 2);
     assert_eq!(json["completed_channels"], 1);
@@ -1646,13 +1653,49 @@ fn format_backfill_output_aggregates_channels_and_threads() {
     assert!(human.contains("total (T1): 1/2 channels complete, 60 messages, 11 thread replies"));
 
     // One channel: no total line; none: a note instead of a silent success.
-    let (_, human) = format_backfill_output(&ws, false, &channels[..1]);
+    let (_, human) = format_backfill_output(&report(false, &channels[..1]));
     assert_eq!(
         human,
         "backfilled #general: 50 messages across 2 page(s) (complete=true)\n"
     );
-    let (_, human) = format_backfill_output(&ws, false, &[]);
+    let (_, human) = format_backfill_output(&report(false, &[]));
     assert_eq!(human, "no channels found to backfill in workspace T1\n");
+
+    // A thread backfill reports its reply sweep, dated from where the search reached back to,
+    // and its counts even when no conversation was swept whole.
+    for (since, reach) in [
+        (Some(1_795_046_400), "since 2026-11-19"),
+        (None, "(no conversation swept whole)"),
+    ] {
+        let swept = BackfillReport {
+            reply_sweep: Some(Ok(SweepStats {
+                since,
+                threads: 1,
+                replies: 2,
+            })),
+            ..report(true, &channels[..1])
+        };
+        let (json, human) = format_backfill_output(&swept);
+        assert_eq!(json["reply_sweep"]["threads"], 1);
+        assert_eq!(json["reply_sweep"]["since"], serde_json::json!(since));
+        assert!(
+            human.ends_with(&format!(
+                "reply sweep {reach}: 2 replies across 1 thread(s)\n"
+            )),
+            "{human}"
+        );
+    }
+    assert!(format_backfill_output(&report(true, &channels[..1])).0["reply_sweep"].is_null());
+    let refused = BackfillReport {
+        reply_sweep: Some(Err("team_is_restricted".to_owned())),
+        ..report(true, &channels[..1])
+    };
+    let (json, human) = format_backfill_output(&refused);
+    assert_eq!(json["reply_sweep"]["skipped"], "team_is_restricted");
+    assert!(
+        human.ends_with("reply sweep skipped: team_is_restricted\n"),
+        "{human}"
+    );
 }
 
 #[test]

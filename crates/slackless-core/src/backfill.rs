@@ -18,9 +18,16 @@ use crate::backend::Backend;
 use crate::client::{CoreError, Emitter, SharedStore, with_store};
 use crate::outbox::is_transient_send_error;
 use crate::store::Store;
-use crate::types::time::{civil_from_days, now_epoch_secs};
+use crate::types::time::now_epoch_secs;
 use crate::types::{ChannelId, Message, TeamId, Ts};
 use crate::unfurl::Unfurls;
+
+mod sweep;
+
+pub use sweep::{
+    ReplySweepSink, SEARCH_DELAY, SWEEP_EPOCH_SECS, SweepPlan, SweepStats, Swept, sweep_replies,
+    utc_day,
+};
 
 /// Pause between history pages. `conversations.history` is Tier 3 (~50 requests/minute).
 pub const PAGE_DELAY: Duration = Duration::from_millis(1200);
@@ -37,16 +44,9 @@ pub const BACKFILL_SYNCED_KEY: &str = "backfill_synced_spans";
 /// `local_state` key holding `"true"` while the user has the archive backfill paused, so a
 /// launch starts it paused.
 pub const BACKFILL_PAUSED_KEY: &str = "backfill_paused";
-/// `local_state` key holding when the last reply sweep started (unix seconds).
-pub const BACKFILL_REPLIES_SWEPT_KEY: &str = "backfill_replies_swept_at";
-/// How far back the first reply sweep looks.
-const FIRST_SWEEP_LOOKBACK_SECS: i64 = 30 * DAY_SECS;
-/// How long Slack search may take to index a reply: a sweep also covers this much of the time
-/// before the last one began.
-const SEARCH_INDEX_LAG_SECS: i64 = 6 * 60 * 60;
-/// Slack answers at most this many pages of one search.
-const SEARCH_PAGE_CAP: usize = 100;
-const DAY_SECS: i64 = 24 * 60 * 60;
+
+/// Where [`HistorySpan::empty`] sits.
+const EMPTY_HISTORY_TS: &str = "0";
 
 /// A contiguous stretch of a conversation's history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +58,17 @@ pub struct HistorySpan {
 }
 
 impl HistorySpan {
+    /// The stretch of a history that held nothing: at the lowest timestamp, below every message
+    /// Slack could ever show, so for a conversation that never held anything no later page
+    /// joins it before reaching the beginning.
+    fn empty() -> Self {
+        Self {
+            newest: Ts::from(EMPTY_HISTORY_TS),
+            oldest: Ts::from(EMPTY_HISTORY_TS),
+            complete: true,
+        }
+    }
+
     fn contains(&self, ts: &Ts) -> bool {
         self.oldest <= *ts && *ts <= self.newest
     }
@@ -163,6 +174,13 @@ pub struct Synced {
     /// The stretches whose thread roots have all had their replies walked.
     #[serde(skip_serializing_if = "Coverage::is_empty")]
     pub threads: Coverage,
+    /// Every reply posted before this instant (unix seconds) to a thread walked so far is stored:
+    /// the start of the last reply sweep (which searched every thread of the conversation), or of
+    /// a thread walk that walked every root from scratch. `None` until either has happened, as
+    /// for threads a build without the sweep walked. A claim about the whole conversation, so two
+    /// accounts merge to the later one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swept: Option<i64>,
 }
 
 impl Synced {
@@ -176,12 +194,22 @@ impl Synced {
         self.threads.complete() && self.threads.newest() >= self.history.newest()
     }
 
+    /// The newest message the store holds; none for a history that held nothing.
     pub fn newest(&self) -> Option<&Ts> {
-        self.history.newest()
+        self.history
+            .newest()
+            .filter(|ts| ts.as_str() != EMPTY_HISTORY_TS)
     }
 
+    /// The oldest message the store holds; none for a history that held nothing.
     pub fn oldest(&self) -> Option<&Ts> {
-        self.history.oldest()
+        self.history
+            .spans()
+            .iter()
+            .rev()
+            .find(|s| s.newest.as_str() != EMPTY_HISTORY_TS)
+            .map(|s| &s.oldest)
+            .filter(|ts| ts.as_str() != EMPTY_HISTORY_TS)
     }
 
     fn is_empty(&self) -> bool {
@@ -193,6 +221,7 @@ impl Synced {
     fn absorb(&mut self, other: &Self) {
         self.history.absorb(&other.history);
         self.threads.absorb(&other.threads);
+        self.swept = self.swept.max(other.swept);
     }
 }
 
@@ -201,6 +230,7 @@ impl From<HistorySpan> for Synced {
         Self {
             history: Coverage(vec![span]),
             threads: Coverage::default(),
+            swept: None,
         }
     }
 }
@@ -214,6 +244,8 @@ enum StoredSynced {
         history: Coverage,
         #[serde(default)]
         threads: Coverage,
+        #[serde(default)]
+        swept: Option<i64>,
     },
     Span {
         newest: Ts,
@@ -227,7 +259,15 @@ enum StoredSynced {
 impl From<StoredSynced> for Synced {
     fn from(stored: StoredSynced) -> Self {
         match stored {
-            StoredSynced::Coverage { history, threads } => Self { history, threads },
+            StoredSynced::Coverage {
+                history,
+                threads,
+                swept,
+            } => Self {
+                history,
+                threads,
+                swept,
+            },
             StoredSynced::Span {
                 newest,
                 oldest,
@@ -338,6 +378,9 @@ pub async fn walk_history<S: HistorySink>(
     sink: &mut S,
 ) -> Result<WalkStats, CoreError> {
     let mut synced = prior.unwrap_or_default();
+    // A thread walk starting on unwalked threads walks every root it meets: once it reaches the
+    // beginning, every reply posted before it began is stored.
+    let fresh_threads = (opts.include_threads && synced.threads.is_empty()).then(now_epoch_secs);
     // What earlier walks covered: its threads are walked already, and the walk jumps past it.
     let resume = if opts.include_threads {
         synced.threads.clone()
@@ -370,6 +413,7 @@ pub async fn walk_history<S: HistorySink>(
             sink.pace().await?;
             sink.await_resume().await?;
         }
+        let from_top = latest.is_none() && cursor.is_none();
         let fetched_at = now_epoch_secs();
         let page = sink.fetch(latest.clone(), cursor.clone()).await?;
         let next = match page.next_cursor.clone() {
@@ -409,8 +453,17 @@ pub async fn walk_history<S: HistorySink>(
             sink.await_resume().await?;
             sink.pace().await?;
             sink.await_resume().await?;
-            replies += walk_thread(&thread_ts, sink).await?;
-            threads += 1;
+            match walk_thread(&thread_ts, sink).await {
+                Ok(stored) => {
+                    replies += stored;
+                    threads += 1;
+                }
+                // One thread can't keep the conversation's archive from ever completing.
+                Err(e) if refused_for_good(&e) => {
+                    tracing::warn!(%thread_ts, %e, "skipped a thread Slack refused");
+                }
+                Err(e) => return Err(e),
+            }
         }
         stats.threads_fetched += threads;
         stats.replies_stored += replies;
@@ -429,31 +482,37 @@ pub async fn walk_history<S: HistorySink>(
             }
         }
         if ended {
-            // Nothing older exists: whatever lay below is gone from Slack.
+            // Nothing older exists: whatever lay below is gone from Slack, and a history that
+            // held nothing is covered all the same.
             below = &[];
-            if let Some(w) = &mut walked {
-                w.complete = true;
-            }
+            walked.get_or_insert_with(HistorySpan::empty).complete = true;
         }
-        let recorded = match &walked {
-            Some(w) => {
-                let before = synced.clone();
-                let mut covered = Coverage(below.to_vec());
-                covered.insert(w.clone());
-                if opts.include_threads {
-                    synced.threads = covered;
-                    synced.history.insert(w.clone());
-                } else {
-                    synced.history = covered;
-                }
-                synced != before
-            }
-            None => false,
-        };
-        if recorded {
-            sink.record_span(&synced).await?;
+        // Nothing newer than the top of history exists: stretches stored above it hold messages
+        // deleted since.
+        if from_top
+            && let Some(w) = &mut walked
+            && let Some(top) = synced.history.newest().filter(|top| **top > w.newest)
+        {
+            w.newest = top.clone();
         }
         let finished = ended || walked.as_ref().is_some_and(|w| w.complete);
+        let before = synced.clone();
+        if let Some(w) = &walked {
+            let mut covered = Coverage(below.to_vec());
+            covered.insert(w.clone());
+            if opts.include_threads {
+                synced.threads = covered;
+                synced.history.insert(w.clone());
+            } else {
+                synced.history = covered;
+            }
+        }
+        if finished {
+            synced.swept = synced.swept.max(fresh_threads);
+        }
+        if synced != before {
+            sink.record_span(&synced).await?;
+        }
         sink.on_page(&WalkPage {
             messages,
             threads,
@@ -1220,18 +1279,35 @@ pub fn read_synced_spans(
     ))
 }
 
+/// Slack refuses a thread for good (gone since, or out of reach): a retry would only fail
+/// again. A transient answer is not: whoever got it fails, unrecorded, so a later run retries.
+fn refused_for_good(err: &CoreError) -> bool {
+    matches!(err, CoreError::Api(api @ ApiError::Slack(_)) if !is_transient_send_error(api))
+}
+
+/// Takes `other` into `map`, losing nothing either holds.
+fn absorb_all(map: &mut HashMap<ChannelId, Synced>, other: HashMap<ChannelId, Synced>) {
+    for (channel, span) in other {
+        map.entry(channel)
+            .and_modify(|held| held.absorb(&span))
+            .or_insert(span);
+    }
+}
+
 /// Persist [`Synced`] backfill spans for `workspace` into SQLite `local_state`, layered over the
 /// spans already stored there: a map that a failed load left without some channels must never
-/// erase them. Fails without writing when the stored value cannot be read.
+/// erase them. Fails without writing when the stored value cannot be read. Returns the merged
+/// map: everything any writer (another process included) has recorded.
 pub fn write_synced_spans(
     store: &mut Store,
     workspace: &TeamId,
     spans: &HashMap<ChannelId, Synced>,
-) -> crate::store::Result<()> {
+) -> crate::store::Result<HashMap<ChannelId, Synced>> {
     // One write transaction: the CLI and the app can both be writing, and neither may overwrite
     // what the other recorded between its read and its write.
+    let mut merged = HashMap::new();
     store.update_local(workspace, BACKFILL_SYNCED_KEY, |stored| {
-        let mut merged = decode_synced_spans(stored);
+        merged = decode_synced_spans(stored);
         for (channel, span) in spans {
             merged
                 .entry(channel.clone())
@@ -1239,7 +1315,8 @@ pub fn write_synced_spans(
                 .or_insert_with(|| span.clone());
         }
         Ok(serde_json::to_string(&merged)?)
-    })
+    })?;
+    Ok(merged)
 }
 
 /// One backfill worker configuration; [`Backfill::run`] walks one conversation, and
@@ -1300,10 +1377,16 @@ impl<B: Backend> Backfill<B> {
             finished: false,
         };
 
-        match self
+        let walked = self
             .walk(&channel, channel_name.as_deref(), include_threads, true)
-            .await
-        {
+            .await;
+        let result = match walked {
+            Ok(()) if include_threads => {
+                self.sweep_replies(&HashSet::from([channel.clone()])).await
+            }
+            other => other,
+        };
+        match result {
             Ok(()) => {
                 guard.finished = true;
                 if let Some(done) = self.control.finish_run(run_id, false) {
@@ -1353,10 +1436,23 @@ impl<B: Backend> Backfill<B> {
             finished: false,
         };
 
-        let ws = self.workspace.clone();
-        let msg_counts = with_store(&self.store, move |s| s.channel_message_counts(&ws))
-            .await
-            .unwrap_or_default();
+        let (ws, synced) = (self.workspace.clone(), Arc::clone(&self.synced));
+        let msg_counts = with_store(&self.store, move |s| {
+            // What another process (the CLI) recorded since this one last read joins its view
+            // before the run orders its queue.
+            match read_synced_spans(s, &ws) {
+                Ok(stored) => {
+                    absorb_all(
+                        &mut synced.lock().unwrap_or_else(PoisonError::into_inner),
+                        stored,
+                    );
+                }
+                Err(err) => tracing::warn!(%err, "could not read the stored backfill progress"),
+            }
+            s.channel_message_counts(&ws)
+        })
+        .await
+        .unwrap_or_default();
         let spans = self.lock().clone();
         let initial =
             self.control
@@ -1365,7 +1461,6 @@ impl<B: Backend> Backfill<B> {
 
         // Unfinished conversations first: a restarted walk resumes where it stopped before it
         // catches up the finished ones (one page each).
-        let targets: HashSet<ChannelId> = channels.iter().map(|(id, _)| id.clone()).collect();
         let mut queue = channels;
         queue.sort_by_key(|(id, _)| {
             spans.get(id).is_some_and(|s| {
@@ -1377,6 +1472,8 @@ impl<B: Backend> Backfill<B> {
             })
         });
         let mut had_error = false;
+        // Conversations whose walk finished this run: their thread coverage is current.
+        let mut walked = HashSet::new();
         for (channel, name) in queue {
             // Spaced from whatever request came before, a previous run's included.
             tokio::time::sleep(self.archive_delay()).await;
@@ -1387,30 +1484,27 @@ impl<B: Backend> Backfill<B> {
             let started = self.control.begin_channel(&channel, name.as_deref());
             self.events.emit(Event::BackfillProgress(started));
 
-            if let Err(e) = self
+            match self
                 .walk(&channel, name.as_deref(), include_threads, true)
                 .await
             {
-                had_error = true;
-                if self
-                    .step_failed(&mut guard, e, Some((&channel, name.as_deref())))
-                    .is_break()
-                {
-                    return;
+                Ok(()) => {
+                    walked.insert(channel);
+                }
+                Err(e) => {
+                    had_error = true;
+                    if self
+                        .step_failed(&mut guard, e, Some((&channel, name.as_deref())))
+                        .is_break()
+                    {
+                        return;
+                    }
                 }
             }
         }
-        if include_threads {
-            match self.sweep_replies(&targets).await {
-                Ok(()) => {}
-                Err(e @ (CoreError::Api(ApiError::AuthExpired(_)) | CoreError::Cancelled)) => {
-                    let _ = self.step_failed(&mut guard, e, None);
-                    return;
-                }
-                // A search Slack refuses (a restricted team, say) leaves the conversations as
-                // walked; the next run sweeps again.
-                Err(e) => tracing::warn!(%e, "reply sweep failed"),
-            }
+        if include_threads && let Err(e) = self.sweep_replies(&walked).await {
+            let _ = self.step_failed(&mut guard, e, None);
+            return;
         }
 
         guard.finished = true;
@@ -1465,224 +1559,29 @@ impl<B: Backend> Backfill<B> {
         }
     }
 
-    /// Walks the threads with replies since the last sweep that the store lacks. New replies to
-    /// old threads otherwise reach the archive only live, so those posted while slackless was
-    /// closed would never land. The sweep's start is recorded once every thread is walked.
+    /// Sweeps the replies posted to the walked threads of `targets` since each one's last sweep
+    /// (see [`sweep_replies`]), then records the sweep's start for every conversation it
+    /// searched. Only an expired session or a cancel fails it: a search Slack refuses (a
+    /// restricted team, say) is logged, and the next run sweeps again.
     async fn sweep_replies(&self, targets: &HashSet<ChannelId>) -> Result<(), CoreError> {
-        // No conversations (or a store that could not list them): leave the window to a run that
-        // can search it.
-        if targets.is_empty() {
-            return Ok(());
-        }
         let started = now_epoch_secs();
-        let ws = self.workspace.clone();
-        let swept = with_store(&self.store, move |s| {
-            s.local(&ws, BACKFILL_REPLIES_SWEPT_KEY)
-        })
-        .await?
-        .and_then(|at| at.parse::<i64>().ok());
-        let since = swept.unwrap_or(started - FIRST_SWEEP_LOOKBACK_SECS);
+        let Some(plan) = SweepPlan::new(&self.lock(), targets.iter().cloned(), started) else {
+            return Ok(());
+        };
         let snap = self.control.set_active_channel(None);
         self.events.emit(Event::BackfillProgress(snap));
-        for (channel, thread_ts) in self.threads_missing_replies(since, targets).await? {
-            tokio::time::sleep(self.archive_delay()).await;
-            let mut sink = BackfillSink {
-                backfill: self,
-                channel: &channel,
-                channel_name: None,
-                explicit: true,
-            };
-            match walk_thread(&thread_ts, &mut sink).await {
-                Ok(replies) => {
-                    let snap = self.control.update_channel(&channel, None, |c| {
-                        c.threads_fetched += 1;
-                        c.replies_stored += replies;
-                    });
-                    self.events.emit(Event::BackfillProgress(snap));
-                }
-                // Slack answered for that thread (deleted since, or out of reach): the rest of
-                // the sweep still counts.
-                Err(CoreError::Api(ApiError::Slack(code))) => {
-                    tracing::warn!(%channel, %thread_ts, %code, "reply sweep skipped a thread");
-                }
-                Err(e) => return Err(e),
+        match sweep::sweep_replies(&mut BackfillSweep(self), &self.workspace, &plan).await {
+            Ok(swept) => {
+                swept.mark(&mut self.lock(), started);
+                self.persist_synced().await;
+                Ok(())
+            }
+            Err(e @ (CoreError::Api(ApiError::AuthExpired(_)) | CoreError::Cancelled)) => Err(e),
+            Err(e) => {
+                tracing::warn!(%e, "reply sweep failed");
+                Ok(())
             }
         }
-        let ws = self.workspace.clone();
-        with_store(&self.store, move |s| {
-            s.set_local(&ws, BACKFILL_REPLIES_SWEPT_KEY, &started.to_string())
-        })
-        .await
-    }
-
-    /// The threads in `targets` with replies since `since` (unix seconds) that the store lacks.
-    /// One search covers every conversation the user is in; when Slack's page cap leaves days it
-    /// can't narrow down to, each conversation is searched on its own.
-    async fn threads_missing_replies(
-        &self,
-        since: i64,
-        targets: &HashSet<ChannelId>,
-    ) -> Result<Vec<(ChannelId, Ts)>, CoreError> {
-        let mut finds = SweepFinds {
-            until: since - SEARCH_INDEX_LAG_SECS,
-            missing: Vec::new(),
-            noted: HashSet::new(),
-        };
-        if !self.search_threads(None, targets, &mut finds).await? {
-            let (ws, ids) = (self.workspace.clone(), targets.clone());
-            let scopes = with_store(&self.store, move |s| {
-                let mut scopes = Vec::new();
-                for id in ids {
-                    match s.conversation(&ws, &id)? {
-                        Some(dm) if dm.is_im => match dm.user {
-                            Some(peer) => scopes.push(format!("in:<@{peer}>")),
-                            // Search names a DM only by its peer; the shared search covered it
-                            // as far as it got.
-                            None => tracing::warn!(channel = %id, "reply sweep can't search a DM with no known peer"),
-                        },
-                        _ => scopes.push(format!("in:<#{id}>")),
-                    }
-                }
-                Ok(scopes)
-            })
-            .await?;
-            for scope in scopes {
-                // One too dense even alone is logged; the rest are still searched.
-                self.search_threads(Some(&scope), targets, &mut finds)
-                    .await?;
-            }
-        }
-        Ok(finds.missing)
-    }
-
-    /// Searches `is:thread` (within `scope`, when given) newest first back to `finds.until`,
-    /// narrowing by day while Slack's page cap cuts a search short. False when a few days hold
-    /// more than Slack pages through.
-    async fn search_threads(
-        &self,
-        scope: Option<&str>,
-        targets: &HashSet<ChannelId>,
-        finds: &mut SweepFinds,
-    ) -> Result<bool, CoreError> {
-        let after = search_after_day(finds.until);
-        let mut before: Option<String> = None;
-        loop {
-            let mut query = match scope {
-                Some(scope) => format!("is:thread {scope} after:{after}"),
-                None => format!("is:thread after:{after}"),
-            };
-            if let Some(day) = &before {
-                query.push_str(" before:");
-                query.push_str(day);
-            }
-            let Searched::Capped { newest, oldest } =
-                self.search_pages(&query, targets, finds).await?
-            else {
-                return Ok(true);
-            };
-            // Narrow to end on the oldest hit's day. A window sure to reach past every hit this
-            // search saw would only repeat it; one ending no earlier than the last never finishes.
-            let (below, ends_from) = search_before_day(oldest);
-            if newest < ends_from || before.as_ref().is_some_and(|day| below >= *day) {
-                let before = before.as_deref().unwrap_or("now");
-                match scope {
-                    Some(scope) => tracing::warn!(
-                        scope,
-                        %after,
-                        before,
-                        "reply sweep could not page through a conversation's search window"
-                    ),
-                    // Each conversation is searched next: nothing is lost yet.
-                    None => tracing::debug!(%after, before, "reply sweep shared search too dense"),
-                }
-                return Ok(false);
-            }
-            before = Some(below);
-        }
-    }
-
-    /// Pages one search newest first, noting the threads with a reply the store lacks, until its
-    /// hits reach `finds.until` or run out, or Slack's page cap cuts it off.
-    async fn search_pages(
-        &self,
-        query: &str,
-        targets: &HashSet<ChannelId>,
-        finds: &mut SweepFinds,
-    ) -> Result<Searched, CoreError> {
-        let who = Background::Archive { row: None };
-        let (mut fetched, mut newest) = (0, None);
-        let mut page = 1;
-        loop {
-            if self.events.is_closed() {
-                return Err(CoreError::Cancelled);
-            }
-            tokio::time::sleep(self.archive_delay()).await;
-            self.hold(who).await;
-            let hits = self
-                .settle(who, || {
-                    self.backend.search_remote_messages(
-                        query.to_owned(),
-                        SearchSort::Timestamp,
-                        page,
-                        true,
-                    )
-                })
-                .await?;
-            fetched += hits.hits.len();
-            // Slack may count no more pages than it pages through: at the cap, the total tells.
-            let more = page < hits.page_count || (page >= SEARCH_PAGE_CAP && fetched < hits.total);
-            let stamps = || hits.hits.iter().filter_map(|hit| hit.message.ts.secs());
-            newest = newest.max(stamps().max());
-            let oldest = stamps().min();
-            self.note_missing(hits.hits, targets, finds).await?;
-            match (oldest, newest) {
-                (Some(oldest), Some(newest)) if oldest >= finds.until && more => {
-                    if page >= SEARCH_PAGE_CAP {
-                        return Ok(Searched::Capped { newest, oldest });
-                    }
-                }
-                _ => return Ok(Searched::Done),
-            }
-            page += 1;
-        }
-    }
-
-    /// Notes the threads of `hits` (in `targets`, not noted yet) that hold a reply the store
-    /// lacks; live updates stored most of them.
-    async fn note_missing(
-        &self,
-        hits: Vec<crate::api::RemoteMessageHit>,
-        targets: &HashSet<ChannelId>,
-        finds: &mut SweepFinds,
-    ) -> Result<(), CoreError> {
-        let candidates: Vec<(ChannelId, Ts, Ts)> = hits
-            .into_iter()
-            .filter(|hit| targets.contains(&hit.channel))
-            .map(|hit| (hit.channel, hit_thread(&hit.message), hit.message.ts))
-            .filter(|(channel, thread, _)| {
-                !finds.noted.contains(&(channel.clone(), thread.clone()))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let ws = self.workspace.clone();
-        let missing = with_store(&self.store, move |s| {
-            let mut missing = Vec::new();
-            for (channel, thread, reply) in candidates {
-                if !s.has_message(&ws, &channel, &reply)? {
-                    missing.push((channel, thread));
-                }
-            }
-            Ok(missing)
-        })
-        .await?;
-        for thread in missing {
-            if finds.noted.insert(thread.clone()) {
-                finds.missing.push(thread);
-            }
-        }
-        Ok(())
     }
 
     /// Walks `channel`'s history through a [`BackfillSink`]: the headless walk over this
@@ -1722,7 +1621,13 @@ impl<B: Backend> Backfill<B> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            write_synced_spans(s, &ws, &spans)
+            let merged = write_synced_spans(s, &ws, &spans)?;
+            // What another process (the CLI) recorded joins this one's view.
+            absorb_all(
+                &mut synced.lock().unwrap_or_else(PoisonError::into_inner),
+                merged,
+            );
+            Ok(())
         })
         .await
         {
@@ -1855,61 +1760,78 @@ impl<B: Backend> Backfill<B> {
     }
 }
 
-/// The UTC day `secs` (unix seconds) falls on, as Slack's search dates write it.
-fn utc_day(secs: i64) -> String {
-    let (year, month, day) = civil_from_days(secs.div_euclid(DAY_SECS));
-    format!("{year:04}-{month:02}-{day:02}")
-}
+/// The app's side of a reply sweep: searches and thread walks paced like the archive walk,
+/// holding for the user's pause and channel opens, and ending once nobody listens.
+struct BackfillSweep<'a, B: Backend>(&'a Backfill<B>);
 
-// Slack reads search dates in the user's time zone (UTC-12 to UTC+14) and leaves the named day
-// out: two days' margin keeps the instant asked for inside, wherever the user is.
+impl<B: Backend> ReplySweepSink for BackfillSweep<'_, B> {
+    async fn search(
+        &mut self,
+        query: String,
+        page: usize,
+    ) -> Result<crate::api::RemoteMessagePage, CoreError> {
+        let bf = self.0;
+        if bf.events.is_closed() {
+            return Err(CoreError::Cancelled);
+        }
+        tokio::time::sleep(bf.archive_delay()).await;
+        let who = Background::Archive { row: None };
+        bf.hold(who).await;
+        Ok(bf
+            .settle(who, || {
+                bf.backend
+                    .search_remote_messages(query.clone(), SearchSort::Timestamp, page, true)
+            })
+            .await?)
+    }
 
-/// The `after:` day of a search for everything since `secs` (unix seconds).
-fn search_after_day(secs: i64) -> String {
-    utc_day(secs - 2 * DAY_SECS)
-}
+    async fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(&Store) -> crate::store::Result<T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        with_store(&self.0.store, move |s| read(s)).await
+    }
 
-/// The `before:` day of a search for everything up to `secs` (unix seconds), that instant
-/// included, and the earliest instant that search may end (for a user at UTC+14).
-fn search_before_day(secs: i64) -> (String, i64) {
-    let day = secs + 2 * DAY_SECS;
-    (
-        utc_day(day),
-        day.div_euclid(DAY_SECS) * DAY_SECS - 14 * 60 * 60,
-    )
-}
+    async fn walk_thread(&mut self, channel: &ChannelId, thread_ts: &Ts) -> Result<u64, CoreError> {
+        let bf = self.0;
+        if bf.events.is_closed() {
+            return Err(CoreError::Cancelled);
+        }
+        tokio::time::sleep(bf.archive_delay()).await;
+        let mut sink = BackfillSink {
+            backfill: bf,
+            channel,
+            channel_name: None,
+            explicit: true,
+        };
+        let replies = walk_thread(thread_ts, &mut sink).await?;
+        let snap = bf.control.update_channel(channel, None, |c| {
+            c.threads_fetched += 1;
+            c.replies_stored += replies;
+        });
+        bf.events.emit(Event::BackfillProgress(snap));
+        Ok(replies)
+    }
 
-/// The thread a search hit belongs to: its `thread_ts`, the one its permalink names, or itself.
-fn hit_thread(message: &Message) -> Ts {
-    message
-        .thread_ts
-        .clone()
-        .or_else(|| {
-            let permalink = message.permalink.as_deref()?;
-            permalink
-                .split(['?', '&', '#'])
-                .find_map(|pair| pair.strip_prefix("thread_ts="))
-                .filter(|ts| !ts.is_empty())
-                .map(Ts::from)
-        })
-        .unwrap_or_else(|| message.ts.clone())
-}
-
-/// What a reply sweep's searches found so far.
-struct SweepFinds {
-    /// Searches reach back to this instant (unix seconds): the last sweep found what is older.
-    until: i64,
-    /// Threads holding a reply the store lacks, in the order found, each once.
-    missing: Vec<(ChannelId, Ts)>,
-    noted: HashSet<(ChannelId, Ts)>,
-}
-
-/// How one search ended.
-enum Searched {
-    /// Its hits reached what the last sweep covered, or ran out.
-    Done,
-    /// Slack's page cap cut it off: the newest and oldest hits it reached (unix seconds).
-    Capped { newest: i64, oldest: i64 },
+    async fn history(
+        &mut self,
+        channel: &ChannelId,
+        cursor: Option<String>,
+    ) -> Result<Page<Message>, CoreError> {
+        let bf = self.0;
+        if bf.events.is_closed() {
+            return Err(CoreError::Cancelled);
+        }
+        tokio::time::sleep(bf.archive_delay()).await;
+        let mut sink = BackfillSink {
+            backfill: bf,
+            channel,
+            channel_name: None,
+            explicit: true,
+        };
+        sink.await_resume().await?;
+        Ok(sink.fetch(None, cursor).await?)
+    }
 }
 
 /// Runs `fetch` until it stops hitting a rate limit, waiting Slack's `retry_after` each time
@@ -1933,6 +1855,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::sweep::{self, DAY_SECS, SEARCH_PAGE_CAP, search_before_day};
     use super::*;
     use crate::client::tests::{FakeBackend, fake_core_parts};
     use crate::store::Store;
@@ -2304,10 +2227,8 @@ mod tests {
             channel: ChannelId::from("C1")
         }));
         assert!(
-            !bf.synced
-                .lock()
-                .unwrap()
-                .contains_key(&ChannelId::from("C1"))
+            bf.synced.lock().unwrap()[&ChannelId::from("C1")].complete(),
+            "an empty history is covered"
         );
     }
 
@@ -3010,7 +2931,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sliced_walks_resume_where_they_stopped() {
         for include_threads in [false, true] {
-            for prior in ["fresh", "history", "gapped"] {
+            for prior in ["fresh", "history", "gapped", "legacy"] {
                 for slice in 2..=4 {
                     let fake = FakeBackend::default();
                     for i in 1..=12u32 {
@@ -3044,8 +2965,17 @@ mod tests {
                                 Synced {
                                     history: held,
                                     threads: Coverage::default(),
+                                    swept: None,
                                 },
                             );
+                        }
+                        "legacy" => {
+                            // A build without the sweep walked it all, threads too.
+                            bf.clone().run(ch.clone()).await;
+                            fake.clear_calls();
+                            let mut synced = bf.synced.lock().unwrap();
+                            let walked = synced.get_mut(&ch).unwrap();
+                            walked.threads = walked.history.clone();
                         }
                         _ => {}
                     }
@@ -3076,8 +3006,11 @@ mod tests {
                     }
 
                     let span = bf.synced.lock().unwrap()[&ch].clone();
+                    let legacy = prior == "legacy";
                     assert!(span.complete(), "{case}");
-                    assert_eq!(span.threads_complete(), include_threads, "{case}");
+                    assert_eq!(span.threads_complete(), include_threads || legacy, "{case}");
+                    // A walk cut short vouches for nothing: other threads may predate it.
+                    assert_eq!(span.swept, None, "{case}");
                     let stored = stored_ts(&bf.store);
                     assert!(
                         (1..=12).all(|i| stored.contains(&format!("{i}.0"))),
@@ -3091,10 +3024,11 @@ mod tests {
                         roots.len(),
                         "{case}: a thread refetched"
                     );
-                    assert_eq!(roots.len(), if include_threads { 4 } else { 0 }, "{case}");
+                    let walked_roots = if include_threads && !legacy { 4 } else { 0 };
+                    assert_eq!(roots.len(), walked_roots, "{case}");
                     let calls = fake.calls().len();
                     match (prior, include_threads) {
-                        ("history", false) => assert_eq!(calls, walks, "{case}"),
+                        ("history", false) | ("legacy", _) => assert_eq!(calls, walks, "{case}"),
                         // Jumping past the stretches it reaches: the four pages they leave
                         // uncovered, plus a page per resume.
                         ("gapped", false) => assert_eq!(calls, 4 + walks, "{case}"),
@@ -3212,10 +3146,23 @@ mod tests {
             let as_synced = |spans: &[HistorySpan]| Synced {
                 history: Coverage(spans.to_vec()),
                 threads: Coverage(spans.to_vec()),
+                swept: None,
             };
             let mut merged = as_synced(&stored);
             merged.absorb(&as_synced(&incoming));
             assert_eq!(merged, as_synced(&result), "{stored:?} + {incoming:?}");
+        }
+        // The later sweep wins, whichever account carries it.
+        for (stored, incoming) in [(Some(5), None), (None, Some(5)), (Some(3), Some(5))] {
+            let mut merged = Synced {
+                swept: stored,
+                ..Synced::default()
+            };
+            merged.absorb(&Synced {
+                swept: incoming,
+                ..Synced::default()
+            });
+            assert_eq!(merged.swept, Some(5), "{stored:?} + {incoming:?}");
         }
     }
 
@@ -3274,14 +3221,7 @@ mod tests {
         let (bf, _rx) = backfill(&fake);
         let ch = ChannelId::from("C1");
         let targets = vec![(ch.clone(), Some("general".to_owned()))];
-        let swept_at = || {
-            bf.store
-                .lock()
-                .unwrap()
-                .local(&bf.workspace, BACKFILL_REPLIES_SWEPT_KEY)
-                .unwrap()
-                .and_then(|at| at.parse::<i64>().ok())
-        };
+        let swept_at = || bf.synced.lock().unwrap().get(&ch).and_then(|s| s.swept);
 
         // 1. The first run walks every thread; its sweep looks back and finds nothing.
         bf.clone().run_workspace(targets.clone(), true).await;
@@ -3289,9 +3229,11 @@ mod tests {
         let searches = fake.search_calls();
         assert_eq!(searches.len(), 1);
         assert!(
-            searches[0].0.starts_with("is:thread after:"),
+            searches[0].0.starts_with("is:thread in:<#C1> after:"),
             "{searches:?}"
         );
+        // Every thread was walked from scratch in this run: the sweep reaches back to the walk.
+        assert!(!searches[0].0.contains("after:2026-11-16"), "{searches:?}");
         let replies_before = fake.reply_calls().len();
 
         // 2. While slackless was closed, a reply landed in thread 2.0. Search also finds a reply
@@ -3330,7 +3272,7 @@ mod tests {
             ]],
             5,
         );
-        bf.clone().run_workspace(targets, true).await;
+        bf.clone().run_workspace(targets.clone(), true).await;
         assert_eq!(fake.search_calls().len(), searches.len() + 1);
 
         let walked: HashSet<Ts> = fake.reply_calls()[replies_before..]
@@ -3346,21 +3288,188 @@ mod tests {
             .unwrap();
         assert!(thread.iter().any(|m| m.message.ts == Ts::from("2.0.2")));
         assert!(swept_at().is_some_and(|at| at >= first));
+
+        // 3. Threads a build without the sweep walked carry no mark: the next sweep reaches back to
+        // slackless's first day (less the index lag and the time-zone margin), then marks them.
+        let legacy = {
+            let mut synced = bf.synced.lock().unwrap();
+            synced.get_mut(&ch).unwrap().swept = None;
+            serde_json::to_string(&*synced).unwrap()
+        };
+        bf.store
+            .lock()
+            .unwrap()
+            .set_local(&bf.workspace, BACKFILL_SYNCED_KEY, &legacy)
+            .unwrap();
+        bf.clone().run_workspace(targets, true).await;
+        let window = fake.search_calls().last().unwrap().0.clone();
+        assert!(window.contains("after:2026-11-16"), "{window}");
+        assert!(swept_at().is_some(), "the sweep marks what it covered");
+
+        // 4. A thread backfill of just this conversation sweeps it too.
+        let searched = fake.search_calls().len();
+        bf.clone().run_with_options(ch.clone(), None, true).await;
+        assert_eq!(fake.search_calls().len(), searched + 1);
+    }
+
+    /// A conversation far behind the rest is searched alone over the rest of its window instead
+    /// of widening the shared search; one search can't name (a DM whose peer is unknown) has its
+    /// history walked instead, and one whose history Slack refuses is never counted as swept.
+    #[tokio::test(start_paused = true)]
+    async fn an_outlier_is_searched_alone_and_only_covered_conversations_count() {
+        let fake = FakeBackend::default();
+        let (bf, _rx) = backfill(&fake);
+        fake.set_search(vec![vec![]], 1);
+        fake.set_history_slack_error(ChannelId::from("D_GONE"), "channel_not_found");
+        let recent = 1_800_000_000; // 2027-01-15T08:00Z
+        let plan = SweepPlan {
+            targets: HashMap::from([
+                (ChannelId::from("C1"), recent),
+                (ChannelId::from("C2"), recent),
+                (ChannelId::from("C3"), recent),
+                (ChannelId::from("C4"), recent),
+                (ChannelId::from("C5"), recent),
+                (ChannelId::from("C_OLD"), SWEEP_EPOCH_SECS),
+                (ChannelId::from("D_UNKNOWN"), SWEEP_EPOCH_SECS - DAY_SECS),
+                // Reaching furthest back, but never covered: the sweep doesn't report it.
+                (ChannelId::from("D_GONE"), SWEEP_EPOCH_SECS - 2 * DAY_SECS),
+            ]),
+        };
+
+        let swept = sweep::sweep_replies(&mut BackfillSweep(&bf), &bf.workspace, &plan)
+            .await
+            .unwrap();
+        let queries: Vec<String> = fake.search_calls().into_iter().map(|(q, _)| q).collect();
+        // Shared from the median reach (less the index lag and the time-zone margin), then the
+        // outlier alone, up to where the shared search began.
+        assert_eq!(
+            queries,
+            [
+                "is:thread after:2027-01-13",
+                "is:thread in:<#C_OLD> after:2026-11-16 before:2027-01-17",
+            ]
+        );
+        assert_eq!(
+            swept.covered,
+            HashSet::from(
+                ["C1", "C2", "C3", "C4", "C5", "C_OLD", "D_UNKNOWN"].map(ChannelId::from)
+            )
+        );
+        // The two DMs search can't name were walked instead, one history pass each.
+        assert_eq!(fake.calls().len(), 2);
+        assert_eq!(swept.stats.since, Some(SWEEP_EPOCH_SECS - DAY_SECS));
+    }
+
+    /// A thread Slack refuses for good (deleted since, or out of reach) is skipped: the walk still
+    /// reaches the beginning and covers the conversation's threads. A transient answer fails the
+    /// walk instead, so nothing claims the thread was walked.
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_slack_refuses_for_good_does_not_stop_the_walk() {
+        // (Slack's answer for the thread, whether the walk carries on past it)
+        for (code, carries_on) in [("thread_not_found", true), ("internal_error", false)] {
+            let fake = FakeBackend::with_history(1..=3);
+            fake.push_message(Message {
+                ts: Ts::from("4.0"),
+                reply_count: Some(2),
+                ..Default::default()
+            });
+            fake.refuse_replies(code);
+            let (bf, _rx) = backfill(&fake);
+            let ch = ChannelId::from("C1");
+            let mut sink = BackfillSink {
+                backfill: &bf,
+                channel: &ch,
+                channel_name: None,
+                explicit: false,
+            };
+            let opts = HistoryWalk {
+                include_threads: true,
+                max_pages: 0,
+            };
+            let walked = walk_history(None, opts, &mut sink).await;
+            assert_eq!(walked.is_ok(), carries_on, "{code}");
+            let Ok(stats) = walked else { continue };
+            assert!(stats.span.is_some_and(|s| s.threads_complete()), "{code}");
+
+            // A sweep finding a new reply there skips the thread too, and still counts the
+            // conversation searched.
+            let reply = Message {
+                ts: Ts::from("4.9"),
+                thread_ts: Some(Ts::from("4.0")),
+                ..Default::default()
+            };
+            let hit = crate::api::RemoteMessageHit {
+                channel: ch.clone(),
+                channel_name: None,
+                message: reply,
+            };
+            fake.set_search(vec![vec![hit]], 1);
+            let plan = SweepPlan {
+                targets: HashMap::from([(ch.clone(), SWEEP_EPOCH_SECS)]),
+            };
+            let swept = sweep::sweep_replies(&mut BackfillSweep(&bf), &bf.workspace, &plan)
+                .await
+                .unwrap();
+            assert_eq!(swept.covered, HashSet::from([ch.clone()]), "{code}");
+        }
+    }
+
+    /// What another process (the CLI) records joins the app's view: a launch run fetches nothing
+    /// the CLI archived, and the app's next write takes in what it recorded meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn the_app_takes_in_coverage_another_process_recorded() {
+        let fake = FakeBackend::with_history(1..=6);
+        let (bf, _rx) = backfill(&fake);
+        let cli_archives = |ch: &str| {
+            write_synced_spans(
+                &mut bf.store.lock().unwrap(),
+                &bf.workspace,
+                &HashMap::from([(ChannelId::from(ch), Synced::from(stretch(6, 1, true)))]),
+            )
+            .unwrap();
+        };
+
+        // Archived before the run: only the newest page, which reaches what the CLI stored.
+        cli_archives("C1");
+        bf.clone()
+            .run_workspace(vec![(ChannelId::from("C1"), None)], false)
+            .await;
+        assert_eq!(fake.calls().len(), 1);
+
+        cli_archives("C_CLI");
+        bf.clone().run(ChannelId::from("C2")).await;
+        let synced = bf.synced.lock().unwrap();
+        assert!(
+            synced
+                .get(&ChannelId::from("C_CLI"))
+                .is_some_and(Synced::complete)
+        );
     }
 
     /// Days too dense for Slack to page through: the shared search narrows once, can't narrow
     /// further, so each conversation is searched on its own, and that ends too.
     #[tokio::test(start_paused = true)]
     async fn capped_reply_search_narrows_by_day_then_searches_each_conversation() {
-        // (seconds between hits, passes: (scoped to C1, narrowed)). Hits days apart narrow once;
-        // Slack answers the same again, so the search ends. Hits too close to narrow go straight
-        // to the conversations.
-        let cases: [(i64, &[(bool, bool)]); 2] = [
+        // (seconds between hits, passes as (conversation searched alone, narrowed)). Hits an
+        // hour apart narrow once; Slack answers the same again, so the search ends. Hits too close
+        // to narrow go straight to the conversations, searched in order.
+        type Passes = &'static [(Option<&'static str>, bool)];
+        let cases: [(i64, Passes); 2] = [
             (
                 3600,
-                &[(false, false), (false, true), (true, false), (true, true)],
+                &[
+                    (None, false),
+                    (None, true),
+                    (Some("C1"), false),
+                    (Some("C1"), true),
+                    (Some("C2"), false),
+                    (Some("C2"), true),
+                ],
             ),
-            (0, &[(false, false), (true, false)]),
+            (
+                0,
+                &[(None, false), (Some("C1"), false), (Some("C2"), false)],
+            ),
         ];
         for (spread, shape) in cases {
             let fake = FakeBackend::default();
@@ -3380,66 +3489,73 @@ mod tests {
                 })
                 .collect();
             fake.set_search(pages, 2 * SEARCH_PAGE_CAP);
-            let targets = HashSet::from([ChannelId::from("C1")]);
+            // Threads with a reply since the reach (…00), quiet since (…01), of unknown activity
+            // (…02), with a reply an hour before it, inside the index lag (…04), and a message
+            // no one replied to (…03).
+            let parent = |ts: &str, replies: u32, latest: Option<&str>| Message {
+                ts: Ts::from(ts),
+                reply_count: Some(replies),
+                latest_reply: latest.map(Ts::from),
+                ..Default::default()
+            };
+            for m in [
+                parent("1698000000.000100", 2, Some("1699500000.000100")),
+                parent("1698000001.000100", 2, Some("1698500000.000100")),
+                parent("1698000002.000100", 2, None),
+                parent("1698000003.000100", 0, None),
+                parent("1698000004.000100", 2, Some("1698996400.000100")),
+            ] {
+                fake.push_message(m);
+            }
+            let plan = SweepPlan {
+                targets: HashMap::from([
+                    (ChannelId::from("C2"), 1_699_000_000),
+                    (ChannelId::from("C1"), 1_699_000_000),
+                ]),
+            };
 
             // A stop rule that never fires fails here instead of hanging.
-            let sweep = bf.threads_missing_replies(1_699_000_000, &targets);
-            let missing = tokio::time::timeout(Duration::from_secs(DAY_SECS as u64), sweep)
-                .await
-                .expect("the search never ends")
-                .unwrap();
-            assert!(missing.is_empty());
+            let mut sink = BackfillSweep(&bf);
+            let sweep = sweep::threads_missing_replies(&mut sink, &bf.workspace, &plan);
+            let (missing, covered) =
+                tokio::time::timeout(Duration::from_secs(DAY_SECS as u64), sweep)
+                    .await
+                    .expect("the search never ends")
+                    .unwrap();
+            // Too busy for search even alone: each walks every thread active in its window.
+            let missing: HashSet<(ChannelId, Ts)> = missing.into_iter().collect();
+            let expected: HashSet<(ChannelId, Ts)> = ["C1", "C2"]
+                .into_iter()
+                .flat_map(|c| {
+                    [
+                        "1698000000.000100",
+                        "1698000002.000100",
+                        "1698000004.000100",
+                    ]
+                    .map(|ts| (ChannelId::from(c), Ts::from(ts)))
+                })
+                .collect();
+            assert_eq!(missing, expected, "spread={spread}");
+            assert_eq!(
+                fake.calls().len(),
+                6,
+                "spread={spread}: the whole history of each"
+            );
+            assert_eq!(covered.len(), 2, "spread={spread}: both were checked whole");
             let searches = fake.search_calls();
             let passes: Vec<&[(String, usize)]> = searches.chunks(SEARCH_PAGE_CAP).collect();
             assert_eq!(passes.len(), shape.len(), "spread={spread}");
             let oldest = newest - (SEARCH_PAGE_CAP as i64 - 1) * spread;
             let below = format!("before:{}", search_before_day(oldest).0);
-            for (pass, &(scoped, narrowed)) in passes.iter().zip(shape) {
-                assert!(
-                    pass.iter()
-                        .all(|(query, _)| query.contains("in:<#C1>") == scoped),
-                    "spread={spread}"
-                );
-                assert!(
-                    pass.iter()
-                        .all(|(query, _)| query.contains(&below) == narrowed),
-                    "spread={spread}"
-                );
-            }
-        }
-    }
-
-    /// Slack reads search dates in the user's time zone and leaves the named day out: for any
-    /// zone from UTC-12 to UTC+14, `after:` must start no later, and `before:` end no earlier,
-    /// than the instant asked for.
-    #[test]
-    fn search_days_keep_the_instant_inside_in_every_time_zone() {
-        let day_start = |day: &str| {
-            let mut parts = day.split('-').map(|p| p.parse::<i64>().unwrap());
-            let (y, m, d) = (
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-            );
-            crate::types::time::days_from_civil(y, m as u32, d as u32) * DAY_SECS
-        };
-        let midnight = 1_765_670_400; // 2025-12-14T00:00Z
-        for instant in [midnight + 30 * 60, midnight + 23 * 3600 + 30 * 60] {
-            for zone_hours in [-12i64, -8, 0, 2, 9, 14] {
-                let zone = zone_hours * 3600;
-                // `after:D` keeps local day D+1 on; `before:D` ends where local day D begins.
-                let after_from = day_start(&search_after_day(instant)) + DAY_SECS - zone;
-                let (before_day, ends_from) = search_before_day(instant);
-                let before_until = day_start(&before_day) - zone;
-                assert!(after_from <= instant, "after: {instant} UTC{zone_hours:+}");
-                assert!(
-                    before_until > instant,
-                    "before: {instant} UTC{zone_hours:+}"
-                );
-                assert!(
-                    ends_from <= before_until,
-                    "earliest end: {instant} UTC{zone_hours:+}"
-                );
+            for (pass, &(alone, narrowed)) in passes.iter().zip(shape) {
+                for (query, _) in pass.iter() {
+                    let scoped = match alone {
+                        Some(c) => query.contains(&format!("in:<#{c}>")),
+                        None => !query.contains("in:<"),
+                    };
+                    assert!(scoped, "spread={spread} {alone:?}: {query}");
+                    assert_eq!(query.contains(&below), narrowed, "spread={spread}: {query}");
+                }
             }
         }
     }
@@ -3455,6 +3571,7 @@ mod tests {
             Synced {
                 history: threads.clone(),
                 threads: threads.clone(),
+                swept: None,
             },
         );
 
@@ -3495,19 +3612,62 @@ mod tests {
             channel_name: None,
             explicit: false,
         };
-        let stats = walk_history(
-            None,
-            HistoryWalk {
-                include_threads: true,
-                max_pages: 0,
-            },
-            &mut sink,
-        )
-        .await
-        .unwrap();
-        assert!(stats.reached_end, "empty channel must report reached_end");
-        assert_eq!(stats.span, None);
-        assert_eq!(stats.pages_fetched, 1);
+        // Never held anything, or emptied on Slack since a walk left a stretch: either way the
+        // whole (empty) history is covered.
+        let mut nothing = None;
+        for prior in [None, Some(Synced::from(stretch(9, 5, false)))] {
+            let stats = walk_history(
+                prior.clone(),
+                HistoryWalk {
+                    include_threads: true,
+                    max_pages: 0,
+                },
+                &mut sink,
+            )
+            .await
+            .unwrap();
+            assert!(stats.reached_end, "{prior:?}");
+            assert_eq!(stats.pages_fetched, 1, "{prior:?}");
+            let span = stats.span.expect("an empty history is covered");
+            assert!(
+                span.complete() && span.threads_complete(),
+                "{prior:?}: {span:?}"
+            );
+            if prior.is_none() {
+                assert_eq!(span.newest(), None, "no message to show");
+                nothing = Some(span);
+            }
+        }
+
+        // Messages that turn up later in a conversation that held nothing (a clock ahead of
+        // Slack's, say) may be older than that walk: the next one still pages to the beginning.
+        for i in 1..=4u32 {
+            fake.push_message(Message {
+                ts: Ts::from(format!("{i}.0")),
+                ..Default::default()
+            });
+        }
+        fake.clear_calls();
+        let opts = HistoryWalk {
+            include_threads: false,
+            max_pages: 0,
+        };
+        let stats = walk_history(nothing, opts, &mut sink).await.unwrap();
+        assert_eq!(fake.calls().len(), 2, "both pages");
+        let stored = bf
+            .store
+            .lock()
+            .unwrap()
+            .channel_message_count(&bf.workspace, &ch);
+        assert_eq!(stored.unwrap(), 4);
+        assert!(stats.span.is_some_and(|s| s.complete()));
+
+        // A stretch above the marker (messages since, a walk cut short) shows its oldest.
+        let above = Synced {
+            history: Coverage(vec![stretch(9, 5, false), HistorySpan::empty()]),
+            ..Synced::default()
+        };
+        assert_eq!(above.oldest(), Some(&Ts::from("5.0")));
     }
 
     #[test]

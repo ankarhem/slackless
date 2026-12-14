@@ -3,13 +3,17 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use slackless_core::api::{
-    ApiError, ClientCounts, ConversationCounts, HistoryOpts, ListOpts, Page, SlackApi,
+    ApiError, ClientCounts, ConversationCounts, HistoryOpts, ListOpts, Page, RemoteMessagePage,
+    SearchSort, SlackApi,
 };
 use slackless_core::backfill::{
-    HistorySink, HistoryWalk, PAGE_DELAY, WalkPage, wait_out_rate_limits, walk_history,
+    HistorySink, HistoryWalk, PAGE_DELAY, ReplySweepSink, SEARCH_DELAY, SweepPlan, SweepStats,
+    WalkPage, sweep_replies, utc_day, wait_out_rate_limits, walk_history, walk_thread,
 };
+use slackless_core::store::{self, Store};
+use slackless_core::types::time::now_epoch_secs;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
 use slackless_core::{CoreError, NotifyLevel, Synced, read_synced_spans, write_synced_spans};
 
@@ -154,11 +158,24 @@ pub(crate) struct BackfillChannelSummary {
     pub reached_end: bool,
 }
 
-pub(crate) fn format_backfill_output(
-    workspace: &TeamId,
-    include_threads: bool,
-    channels: &[BackfillChannelSummary],
-) -> (serde_json::Value, String) {
+/// What one `backfill` run did.
+#[derive(Debug, Clone)]
+pub(crate) struct BackfillReport<'a> {
+    pub workspace: &'a TeamId,
+    pub include_threads: bool,
+    pub channels: &'a [BackfillChannelSummary],
+    /// The reply sweep after a thread backfill: what it did, or why it was skipped. `None` when
+    /// no conversation needed one.
+    pub reply_sweep: Option<Result<SweepStats, String>>,
+}
+
+pub(crate) fn format_backfill_output(report: &BackfillReport<'_>) -> (serde_json::Value, String) {
+    let BackfillReport {
+        workspace,
+        include_threads,
+        channels,
+        ref reply_sweep,
+    } = *report;
     let total_pages: u64 = channels.iter().map(|c| c.pages).sum();
     let total_messages: u64 = channels.iter().map(|c| c.messages).sum();
     let total_threads: u64 = channels.iter().map(|c| c.threads).sum();
@@ -190,6 +207,26 @@ pub(crate) fn format_backfill_output(
         ));
     }
 
+    match reply_sweep {
+        Some(Ok(sweep)) => {
+            let reach = match sweep.since {
+                Some(since) => format!("since {}", utc_day(since)),
+                None => "(no conversation swept whole)".to_owned(),
+            };
+            human.push_str(&format!(
+                "reply sweep {reach}: {} replies across {} thread(s)\n",
+                sweep.replies, sweep.threads
+            ));
+        }
+        Some(Err(reason)) => human.push_str(&format!("reply sweep skipped: {reason}\n")),
+        None => {}
+    }
+    let reply_sweep = match reply_sweep {
+        Some(Ok(sweep)) => serde_json::json!(sweep),
+        Some(Err(reason)) => serde_json::json!({ "skipped": reason }),
+        None => serde_json::Value::Null,
+    };
+
     let json = serde_json::json!({
         "ok": true,
         "workspace": workspace.as_str(),
@@ -201,6 +238,7 @@ pub(crate) fn format_backfill_output(
         "threads": total_threads,
         "replies": total_replies,
         "channels": channels,
+        "reply_sweep": reply_sweep,
     });
     (json, human)
 }
@@ -272,7 +310,8 @@ impl HistorySink for CliSink<'_> {
 
     async fn record_span(&mut self, span: &Synced) -> Result<(), CoreError> {
         self.spans.insert(self.channel.clone(), span.clone());
-        write_synced_spans(self.archive.store_mut(), self.workspace, self.spans)?;
+        // The merged map carries what the app recorded meanwhile too.
+        *self.spans = write_synced_spans(self.archive.store_mut(), self.workspace, self.spans)?;
         Ok(())
     }
 
@@ -287,6 +326,64 @@ impl HistorySink for CliSink<'_> {
     async fn pace(&mut self) -> Result<(), CoreError> {
         tokio::time::sleep(PAGE_DELAY).await;
         Ok(())
+    }
+}
+
+/// The CLI's side of a reply sweep: Slack's search and thread walks over `api`, paced like the
+/// history walk, into one archive.
+struct CliSweep<'a> {
+    api: &'a SlackApi,
+    archive: &'a mut Archive,
+    workspace: &'a TeamId,
+    spans: &'a mut HashMap<ChannelId, Synced>,
+    history_opts: HistoryOpts,
+}
+
+impl ReplySweepSink for CliSweep<'_> {
+    async fn search(&mut self, query: String, page: usize) -> Result<RemoteMessagePage, CoreError> {
+        tokio::time::sleep(SEARCH_DELAY).await;
+        Ok(wait_out_rate_limits(|| {
+            self.api
+                .search_modules_messages(&query, SearchSort::Timestamp, page, true)
+        })
+        .await?)
+    }
+
+    async fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(&Store) -> store::Result<T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        Ok(read(self.archive.store())?)
+    }
+
+    async fn walk_thread(&mut self, channel: &ChannelId, thread_ts: &Ts) -> Result<u64, CoreError> {
+        tokio::time::sleep(PAGE_DELAY).await;
+        let mut sink = CliSink {
+            api: self.api,
+            archive: &mut *self.archive,
+            workspace: self.workspace,
+            channel,
+            spans: &mut *self.spans,
+            history_opts: self.history_opts.clone(),
+        };
+        walk_thread(thread_ts, &mut sink).await
+    }
+
+    async fn history(
+        &mut self,
+        channel: &ChannelId,
+        cursor: Option<String>,
+    ) -> Result<Page<Message>, CoreError> {
+        tokio::time::sleep(PAGE_DELAY).await;
+        let mut sink = CliSink {
+            api: self.api,
+            archive: &mut *self.archive,
+            workspace: self.workspace,
+            channel,
+            spans: &mut *self.spans,
+            history_opts: self.history_opts.clone(),
+        };
+        Ok(sink.fetch(None, cursor).await?)
     }
 }
 
@@ -408,6 +505,9 @@ pub async fn run_backfill(
         max_pages,
     };
     let multi_target = targets.len() > 1;
+    // Conversations walked to the beginning this run: a walk cut short (`--pages`, an error)
+    // leaves the sweep alone.
+    let mut walked_through = Vec::new();
     let mut summaries = Vec::with_capacity(targets.len());
     for (channel, label) in targets {
         let prior = spans.get(&channel).cloned();
@@ -438,6 +538,9 @@ pub async fn run_backfill(
             }
             Err(CoreError::Cancelled) => return Err(anyhow::anyhow!("the backfill was cancelled")),
         };
+        if stats.reached_end {
+            walked_through.push(channel.clone());
+        }
         summaries.push(BackfillChannelSummary {
             channel: channel.as_str().to_owned(),
             label: display_channel(&channel, label.as_deref()),
@@ -449,7 +552,53 @@ pub async fn run_backfill(
         });
     }
 
-    let (json, human) = format_backfill_output(&workspace, include_threads, &summaries);
+    // New replies to threads walked earlier reach the archive only through the sweep.
+    let started = now_epoch_secs();
+    let plan = include_threads
+        .then(|| SweepPlan::new(&spans, walked_through, started))
+        .flatten();
+    let reply_sweep = match plan {
+        None => None,
+        Some(plan) => {
+            let mut sink = CliSweep {
+                api: &session.api,
+                archive: &mut archive,
+                workspace: &workspace,
+                spans: &mut spans,
+                history_opts: history_opts.clone(),
+            };
+            match sweep_replies(&mut sink, &workspace, &plan).await {
+                Ok(swept) => {
+                    swept.mark(&mut spans, started);
+                    write_synced_spans(archive.store_mut(), &workspace, &spans)
+                        .context("recording the reply sweep")?;
+                    Some(Ok(swept.stats))
+                }
+                Err(CoreError::Api(err)) if err.is_auth_expired() => {
+                    return Ok(api_fail(ctx, &err));
+                }
+                // A search Slack refuses (a restricted team, say) leaves the history as walked;
+                // the next run sweeps again.
+                Err(CoreError::Api(err)) => {
+                    eprintln!("slackless: skipped the reply sweep: {err}");
+                    Some(Err(err.to_string()))
+                }
+                Err(CoreError::Store(err)) => {
+                    return Err(anyhow::Error::new(err).context("storing swept thread replies"));
+                }
+                Err(CoreError::Cancelled) => {
+                    return Err(anyhow::anyhow!("the reply sweep was cancelled"));
+                }
+            }
+        }
+    };
+
+    let (json, human) = format_backfill_output(&BackfillReport {
+        workspace: &workspace,
+        include_threads,
+        channels: &summaries,
+        reply_sweep,
+    });
     output::emit(ctx.json, &json, &human);
     Ok(ExitCode::SUCCESS)
 }

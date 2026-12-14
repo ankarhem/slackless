@@ -52,8 +52,8 @@ pub(crate) use canvas::{
 };
 #[cfg(test)]
 pub(crate) use channels::{
-    BackfillChannelSummary, format_backfill_output, format_unread_json, next_backfill_cursor,
-    summarize_unread,
+    BackfillChannelSummary, BackfillReport, format_backfill_output, format_unread_json,
+    next_backfill_cursor, summarize_unread,
 };
 #[cfg(test)]
 pub(crate) use files::{

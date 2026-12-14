@@ -82,6 +82,8 @@ struct FakeState {
     managers: Vec<UserId>,
     rate_limited: u32,
     fail_replies: bool,
+    /// Every `replies_page` call fails with this Slack error.
+    refuse_replies: Option<String>,
     /// `conversations.info` answer; the default echoes the id with `is_archived` set.
     info: Option<Conversation>,
     /// `conversations.info` asks, in order.
@@ -414,6 +416,11 @@ impl FakeBackend {
     /// Make every `replies_page` call fail with `invalid_auth`.
     pub fn fail_replies(&self) {
         self.state.lock().unwrap().fail_replies = true;
+    }
+
+    /// Make every `replies_page` call fail with the Slack error `code`.
+    pub fn refuse_replies(&self, code: &str) {
+        self.state.lock().unwrap().refuse_replies = Some(code.to_owned());
     }
 
     /// The `conversations.info` answer for every channel.
@@ -809,6 +816,9 @@ impl crate::backend::MessagingBackend for FakeBackend {
         state.reply_calls.push((thread_ts, cursor.clone()));
         if state.fail_replies {
             return Err(ApiError::AuthExpired("invalid_auth".into()));
+        }
+        if let Some(code) = &state.refuse_replies {
+            return Err(ApiError::Slack(code.clone()));
         }
         if state.stuck_cursor {
             let end = PAGE.min(state.thread.len());

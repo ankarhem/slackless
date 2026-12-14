@@ -883,6 +883,14 @@ async fn backfill_all_walks_channels_with_threads_marks_empty_complete_and_skips
         })))
         .mount(&server)
         .await;
+    // A team whose search Slack refuses: the backfill stands, the sweep is skipped.
+    Mock::given(path("/api/search.modules.messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": false,
+            "error": "team_is_restricted"
+        })))
+        .mount(&server)
+        .await;
     sign_in(&dir, "T0BFALL", &server);
 
     let (code, json) = run_json(&dir, &["backfill", "--all", "--threads", "--pages", "0"]);
@@ -924,5 +932,141 @@ async fn backfill_all_walks_channels_with_threads_marks_empty_complete_and_skips
     assert!(
         spans[&ChannelId::from("C0ENG")].threads_complete(),
         "backfill --threads must persist threads_complete=true"
+    );
+    assert!(
+        spans[&ChannelId::from("C0EMPTY")].threads_complete(),
+        "an empty conversation is archived completely"
+    );
+    let skipped = json["reply_sweep"]["skipped"].as_str().unwrap_or_default();
+    assert!(skipped.contains("team_is_restricted"), "{json}");
+}
+
+/// `backfill --threads --pages N` stopping before the beginning leaves the reply sweep alone: the
+/// walk it cut short vouches for nothing, and a sweep would reach past what it was asked to fetch.
+#[tokio::test]
+async fn backfill_threads_with_a_page_limit_does_not_sweep_a_walk_it_cut_short() {
+    let dir = TempArchiveDir::new("backfill-cut");
+    dir.seed_workspace("T0CUT");
+    let server = MockServer::start().await;
+    Mock::given(path("/api/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": true,
+            "response_metadata": { "next_cursor": "page-2" },
+            "messages": [{ "type": "message", "user": "U0BOB", "text": "newest", "ts": "1700000400.000100" }]
+        })))
+        .mount(&server)
+        .await;
+    sign_in(&dir, "T0CUT", &server);
+
+    let (code, json) = run_json(&dir, &["backfill", "C0LONG", "--threads", "--pages", "1"]);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(json["channels"][0]["reached_end"], false, "{json}");
+    assert!(json["reply_sweep"].is_null(), "{json}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().all(|r| !r.url.path().contains("search")),
+        "a cut-short walk is not swept"
+    );
+}
+
+/// `backfill <channel> --threads` sweeps a reply posted to a thread an earlier run walked: the
+/// history and its threads are complete, so only Slack's search can find the reply.
+#[tokio::test]
+async fn backfill_threads_sweeps_a_reply_posted_to_an_old_thread() {
+    let dir = TempArchiveDir::new("backfill-sweep");
+    dir.seed_workspace("T0SWEEP");
+    let ws = TeamId::from("T0SWEEP");
+    let ch = ChannelId::from("C0ENG");
+    let root = Ts::from("1700000300.000100");
+    let late = Ts::from("1700000302.000100");
+    let message = |ts: &str, thread: bool, reply_count: Option<u32>| Message {
+        ts: Ts::from(ts),
+        thread_ts: thread.then(|| root.clone()),
+        reply_count,
+        text: format!("message {ts}"),
+        ..Default::default()
+    };
+    {
+        let mut store = Store::open(dir.data().join("T0SWEEP.sqlite")).unwrap();
+        store
+            .upsert_conversations(
+                &ws,
+                &[Conversation {
+                    id: ch.clone(),
+                    name: Some("eng".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        for m in [
+            message("1700000300.000100", true, Some(1)),
+            message("1700000301.000100", true, None),
+        ] {
+            store.upsert_message(&ws, &ch, &m).unwrap();
+        }
+        let mut walked = slackless_core::Synced::from(slackless_core::HistorySpan {
+            newest: root.clone(),
+            oldest: root.clone(),
+            complete: true,
+        });
+        walked.threads = walked.history.clone();
+        walked.swept = Some(1_700_000_000);
+        slackless_core::write_synced_spans(&mut store, &ws, &HashMap::from([(ch.clone(), walked)]))
+            .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let wire = |m: &Message| serde_json::to_value(m).unwrap();
+    Mock::given(path("/api/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": false,
+            "messages": [wire(&message("1700000300.000100", true, Some(2)))]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/search.modules.messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "pagination": { "total_count": 1, "page": 1, "page_count": 1 },
+            "items": [{
+                "channel": { "id": "C0ENG", "name": "eng" },
+                "messages": [wire(&message("1700000302.000100", true, None))]
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/conversations.replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "has_more": false,
+            "messages": [
+                wire(&message("1700000300.000100", true, Some(2))),
+                wire(&message("1700000301.000100", true, None)),
+                wire(&message("1700000302.000100", true, None)),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    sign_in(&dir, "T0SWEEP", &server);
+
+    let (code, json) = run_json(&dir, &["backfill", "C0ENG", "--threads", "--pages", "0"]);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(json["reply_sweep"]["threads"], 1, "{json}");
+    assert_eq!(json["reply_sweep"]["since"], 1_700_000_000, "{json}");
+
+    let store = Store::open(dir.data().join("T0SWEEP.sqlite")).unwrap();
+    assert!(
+        store.has_message(&ws, &ch, &late).unwrap(),
+        "the late reply is archived"
+    );
+    let spans = slackless_core::read_synced_spans(&store, &ws).unwrap();
+    assert!(
+        spans[&ch].swept.is_some_and(|at| at > 1_700_000_000),
+        "the sweep records itself: {:?}",
+        spans[&ch]
     );
 }

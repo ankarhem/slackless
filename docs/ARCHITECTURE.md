@@ -127,8 +127,12 @@ with **zero AppKit linkage**:
 
 Owns the tokio runtime thread. Starts `api`+`rtm`, feeds every inbound event into `store`,
 runs background history **backfill** (`MessageScrollerState::prepend` semantics; on every launch
-a paced archive walk of the whole workspace that resumes from the stored spans, keeps a user's
-pause, yields to channel opens, and waits out rate limits and outages), and exposes a
+a paced archive walk of the whole workspace that resumes from each conversation's stored
+coverage, keeps a user's pause, yields to channel opens, and waits out rate limits and outages,
+then searches Slack for replies posted to threads it walked earlier: the same `backfill::sweep`
+the CLI's `backfill --threads` runs; a conversation too busy for search to page through, even
+alone, has its whole history paged instead and every thread active since its last sweep
+walked, one full history pass per run while it stays that busy), and exposes a
 front-end-agnostic API: a `Command` sender (send message, open channel, react, search, …) and
 an `Event` receiver (store changed, connection state, …) over `futures::mpsc`. `Client::start()`
 returns those handles; the GUI drains them via `cx.spawn`, the CLI via its own tokio loop.
