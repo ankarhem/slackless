@@ -25,7 +25,8 @@ linkify = "0.12"
 unicode-segmentation = "1.13"
 # Model downloads report progress to the UI over a channel instead of a poll.
 async-channel = "2"
-# Word-level diffs between message revisions (revision history dialog).
+# Word-level diffs between message revisions (revision history dialog). Same major as
+# gpui-component (similar ^2.7, still in gpui-kit 1.0): keep in lockstep or cargo links a second copy.
 similar = "2"
 # Named (IANA) time zones for the display clock's manual time zone preference.
 jiff = "1"
