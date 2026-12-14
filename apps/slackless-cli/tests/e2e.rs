@@ -740,12 +740,11 @@ async fn backfill_skips_pages_inside_a_synced_span() {
             &TeamId::from("T0BF"),
             &HashMap::from([(
                 ChannelId::from("C0ENG"),
-                slackless_core::Synced {
+                slackless_core::Synced::from(slackless_core::HistorySpan {
                     newest: Ts::from("1700000200.000100"),
                     oldest: Ts::from("1700000100.000100"),
                     complete: true,
-                    threads_complete: false,
-                },
+                }),
             )]),
         )
         .unwrap();
@@ -923,7 +922,7 @@ async fn backfill_all_walks_channels_with_threads_marks_empty_complete_and_skips
     assert_eq!(replies.len(), 3, "root + 2 replies stored in SQLite");
     let spans = slackless_core::read_synced_spans(&store, &TeamId::from("T0BFALL")).unwrap();
     assert!(
-        spans[&ChannelId::from("C0ENG")].threads_complete,
+        spans[&ChannelId::from("C0ENG")].threads_complete(),
         "backfill --threads must persist threads_complete=true"
     );
 }

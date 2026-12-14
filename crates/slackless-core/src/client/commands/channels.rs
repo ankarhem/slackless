@@ -903,93 +903,131 @@ impl<B: Backend> Core<B> {
         });
     }
 
-    pub(super) fn backfill_channel(&mut self, channel: ChannelId, include_threads: bool) {
+    pub(super) async fn backfill_channel(&mut self, channel: ChannelId, include_threads: bool) {
         if let Some(prev) = self.backfills.remove(&channel) {
             prev.abort();
         }
-        if let Some(prev) = self.explicit_backfill.take() {
+        // The channel goes ahead of a running workspace backfill, which continues after it.
+        let then_workspace = self.explicit_backfill.take().and_then(|prev| {
+            let running = !prev.handle.is_finished();
             prev.handle.abort();
-        }
-        // Clear any stale paused state when explicitly starting a single-channel backfill.
-        if self.backfill.control.is_paused() {
-            let _ = self.backfill.control.resume();
-        }
+            prev.workspace.filter(|_| running)
+        });
+        self.resume_for_explicit_start(false).await;
         let backfill = self.backfill.clone();
         let store = Arc::clone(&self.store);
         let ws = self.workspace.clone();
-        let ch_lookup = channel.clone();
-        let ch_run = channel.clone();
         if let Some(handle) = self.tasks.spawn(async move {
+            let (lookup_ws, lookup_ch) = (ws.clone(), channel.clone());
             let name = with_store(&store, move |s| {
-                Ok(s.conversation_summary(&ws, &ch_lookup)?
+                Ok(s.conversation_summary(&lookup_ws, &lookup_ch)?
                     .and_then(|c| c.name))
             })
             .await
             .ok()
             .flatten();
-            backfill
-                .run_with_options(ch_run, name, include_threads)
+            let goes_on = backfill
+                .clone()
+                .run_with_options(channel, name, include_threads)
                 .await;
+            if goes_on && let Some(threads) = then_workspace {
+                let channels = archive_targets(&store, ws).await;
+                backfill.run_workspace(channels, threads).await;
+            }
         }) {
             self.explicit_backfill = Some(ExplicitBackfill {
-                is_workspace: false,
+                workspace: then_workspace,
                 handle,
             });
         }
     }
 
-    pub(super) fn backfill_workspace(&mut self, include_threads: bool) {
-        if self
-            .explicit_backfill
-            .as_ref()
-            .is_some_and(|e| e.is_workspace && !e.handle.is_finished())
-        {
-            if self.backfill.control.is_paused() {
-                let snap = self.backfill.control.resume();
-                self.events.emit(Event::BackfillProgress(snap));
-            }
+    pub(super) async fn backfill_workspace(&mut self, include_threads: bool) {
+        // A running one that already covers what is asked (threads, if they are) stands.
+        let running = self.explicit_backfill.as_ref().is_some_and(|e| {
+            e.workspace
+                .is_some_and(|threads| threads || !include_threads)
+                && !e.handle.is_finished()
+        });
+        // A running workspace backfill only needs un-pausing; its progress event says so.
+        self.resume_for_explicit_start(running).await;
+        if running {
             return;
         }
         if let Some(prev) = self.explicit_backfill.take() {
             prev.handle.abort();
         }
-        // Clear any stale paused state when explicitly starting a new workspace backfill.
-        if self.backfill.control.is_paused() {
-            let _ = self.backfill.control.resume();
-        }
+        self.spawn_workspace_backfill(include_threads, std::future::ready(()));
+    }
+
+    /// Starts the workspace archive backfill once `ready` resolves, keeping whatever pause is in
+    /// effect: at launch `ready` is hydration, so the walk sees the boot conversation list.
+    pub(in crate::client) fn spawn_workspace_backfill(
+        &mut self,
+        include_threads: bool,
+        ready: impl Future<Output = ()> + Send + 'static,
+    ) {
         let backfill = self.backfill.clone();
         let store = Arc::clone(&self.store);
         let ws = self.workspace.clone();
         self.explicit_backfill = self
             .tasks
             .spawn(async move {
-                let channels = with_store(&store, move |s| {
-                    let mut convs = s.conversations(&ws)?;
-                    convs.retain(|c| c.is_member || c.is_im || c.is_mpim);
-                    convs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-                    Ok(convs
-                        .into_iter()
-                        .map(|c| (c.id, c.name))
-                        .collect::<Vec<_>>())
-                })
-                .await
-                .unwrap_or_default();
+                ready.await;
+                let channels = archive_targets(&store, ws).await;
                 backfill.run_workspace(channels, include_threads).await;
             })
             .map(|handle| ExplicitBackfill {
-                is_workspace: true,
+                workspace: Some(include_threads),
                 handle,
             });
     }
 
-    pub(super) fn pause_backfill(&mut self) {
-        let snap = self.backfill.control.pause();
-        self.events.emit(Event::BackfillProgress(snap));
+    /// An explicit start overrides a pause, the stored one included; `announce` emits the
+    /// resumed progress (a fresh run announces its own).
+    async fn resume_for_explicit_start(&self, announce: bool) {
+        if !self.backfill.control.is_paused() {
+            return;
+        }
+        let snap = self.backfill.control.resume();
+        if announce {
+            self.events.emit(Event::BackfillProgress(snap));
+        }
+        self.store_backfill_paused(false).await;
     }
 
-    pub(super) fn resume_backfill(&mut self) {
+    pub(super) async fn pause_backfill(&mut self) {
+        let snap = self.backfill.control.pause();
+        self.events.emit(Event::BackfillProgress(snap));
+        self.store_backfill_paused(true).await;
+    }
+
+    pub(super) async fn resume_backfill(&mut self) {
         let snap = self.backfill.control.resume();
         self.events.emit(Event::BackfillProgress(snap));
+        self.store_backfill_paused(false).await;
+        // A pause can outlive the run it held: resuming then starts one.
+        if self
+            .explicit_backfill
+            .as_ref()
+            .is_none_or(|e| e.handle.is_finished())
+        {
+            self.spawn_workspace_backfill(true, std::future::ready(()));
+        }
+    }
+
+    /// Stores whether the user has the archive backfill paused, so the next launch starts it the
+    /// same way. Written in command order, so the last pause or resume wins.
+    async fn store_backfill_paused(&self, paused: bool) {
+        let ws = self.workspace.clone();
+        let value = if paused { "true" } else { "false" };
+        if let Err(err) = with_store(&self.store, move |s| {
+            s.set_local(&ws, BACKFILL_PAUSED_KEY, value)
+        })
+        .await
+        {
+            self.events.report("backfill pause", err);
+        }
     }
 
     pub(super) fn query_backfill_progress(&self) {
@@ -998,15 +1036,15 @@ impl<B: Backend> Core<B> {
         let control = self.backfill.control.clone();
         let synced = Arc::clone(&self.backfill.synced);
         let events = self.events.clone();
+        // Judged like the run in flight, else like the launch run (threads included).
+        let threads = self
+            .explicit_backfill
+            .as_ref()
+            .and_then(|e| e.workspace)
+            .unwrap_or(true);
         self.tasks.spawn(async move {
             let (channels, msg_counts) = with_store(&store, move |s| {
-                let mut convs = s.conversations(&ws)?;
-                convs.retain(|c| c.is_member || c.is_im || c.is_mpim);
-                convs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-                let list: Vec<(ChannelId, Option<String>)> =
-                    convs.into_iter().map(|c| (c.id, c.name)).collect();
-                let counts = s.channel_message_counts(&ws)?;
-                Ok((list, counts))
+                Ok((archive_targets_in(s, &ws)?, s.channel_message_counts(&ws)?))
             })
             .await
             .unwrap_or_default();
@@ -1014,10 +1052,31 @@ impl<B: Backend> Core<B> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let snap = control.sync_inventory(&channels, &spans, &msg_counts, false);
+            let snap = control.sync_inventory(&channels, &spans, &msg_counts, false, threads);
             events.emit(Event::BackfillProgress(snap));
         });
     }
+}
+
+/// The conversations an archive backfill walks: every member channel, DM and group DM, by name.
+fn archive_targets_in(
+    store: &Store,
+    ws: &TeamId,
+) -> crate::store::Result<Vec<(ChannelId, Option<String>)>> {
+    let mut convs = store.conversations(ws)?;
+    convs.retain(|c| c.is_member || c.is_im || c.is_mpim);
+    convs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(convs.into_iter().map(|c| (c.id, c.name)).collect())
+}
+
+/// [`archive_targets_in`] off the async runtime; an unreadable store walks nothing.
+async fn archive_targets(store: &SharedStore, ws: TeamId) -> Vec<(ChannelId, Option<String>)> {
+    with_store(store, move |s| archive_targets_in(s, &ws))
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, "could not list the conversations to back up");
+            Vec::new()
+        })
 }
 
 async fn refresh_usergroups<B: Backend>(backend: &B, events: &Emitter) -> Result<(), CoreError> {

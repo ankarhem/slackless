@@ -3,41 +3,249 @@
 //! conversation's history stays available locally even after Slack stops serving it, with
 //! structured per-channel / per-workspace progress reporting and pause/resume controls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
 use crate::Event;
+use crate::api::SearchSort;
 use crate::api::{ApiError, Page};
 use crate::backend::Backend;
 use crate::client::{CoreError, Emitter, SharedStore, with_store};
+use crate::outbox::is_transient_send_error;
 use crate::store::Store;
-use crate::types::time::now_epoch_secs;
+use crate::types::time::{civil_from_days, now_epoch_secs};
 use crate::types::{ChannelId, Message, TeamId, Ts};
 use crate::unfurl::Unfurls;
 
 /// Pause between history pages. `conversations.history` is Tier 3 (~50 requests/minute).
 pub const PAGE_DELAY: Duration = Duration::from_millis(1200);
-/// How many times one page waits out a rate limit (on top of the API client's own retries).
+/// How many times a foreground fetch waits out a rate limit (on top of the API client's own
+/// retries); background walks wait as long as Slack asks.
 const MAX_RATE_LIMIT_WAITS: u32 = 5;
+/// First wait after a network or Slack-side failure in a background walk; every further failure
+/// doubles it, up to [`RETRY_BACKOFF_MAX`].
+const RETRY_BACKOFF_MIN: Duration = Duration::from_secs(2);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// `local_state` key persisting known backfill spans per workspace so restarts skip completed
 /// history walks.
 pub const BACKFILL_SYNCED_KEY: &str = "backfill_synced_spans";
+/// `local_state` key holding `"true"` while the user has the archive backfill paused, so a
+/// launch starts it paused.
+pub const BACKFILL_PAUSED_KEY: &str = "backfill_paused";
+/// `local_state` key holding when the last reply sweep started (unix seconds).
+pub const BACKFILL_REPLIES_SWEPT_KEY: &str = "backfill_replies_swept_at";
+/// How far back the first reply sweep looks.
+const FIRST_SWEEP_LOOKBACK_SECS: i64 = 30 * DAY_SECS;
+/// How long Slack search may take to index a reply: a sweep also covers this much of the time
+/// before the last one began.
+const SEARCH_INDEX_LAG_SECS: i64 = 6 * 60 * 60;
+/// Slack answers at most this many pages of one search.
+const SEARCH_PAGE_CAP: usize = 100;
+const DAY_SECS: i64 = 24 * 60 * 60;
 
-/// The contiguous span of a conversation's channel-level history known to be in the store.
+/// A contiguous stretch of a conversation's history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Synced {
+pub struct HistorySpan {
     pub newest: Ts,
     pub oldest: Ts,
     /// `oldest` is the beginning of the conversation.
     pub complete: bool,
-    /// Every thread root inside this span has also had its replies walked.
-    #[serde(default)]
-    pub threads_complete: bool,
+}
+
+impl HistorySpan {
+    fn contains(&self, ts: &Ts) -> bool {
+        self.oldest <= *ts && *ts <= self.newest
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.oldest <= other.newest && other.oldest <= self.newest
+    }
+
+    /// Widens `self` by `other`, which overlaps or adjoins it.
+    fn join(&mut self, other: &Self) {
+        if other.newest > self.newest {
+            self.newest = other.newest.clone();
+        }
+        if other.oldest < self.oldest {
+            self.oldest = other.oldest.clone();
+        }
+        self.complete |= other.complete;
+    }
+}
+
+/// Stretches of a conversation's history, newest first, none overlapping another. A walk cut
+/// short before it reaches what earlier walks covered keeps its own stretch on top, so nothing it
+/// fetched is fetched again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct Coverage(Vec<HistorySpan>);
+
+/// Read back through [`Coverage::insert`], so a stored list out of order or overlapping (edited
+/// by hand, say) still makes a sound one.
+impl<'de> serde::Deserialize<'de> for Coverage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut coverage = Self::default();
+        for span in Vec::<HistorySpan>::deserialize(deserializer)? {
+            coverage.insert(span);
+        }
+        Ok(coverage)
+    }
+}
+
+impl Coverage {
+    pub fn spans(&self) -> &[HistorySpan] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// One stretch from the newest message known to the beginning of the conversation.
+    pub fn complete(&self) -> bool {
+        matches!(self.0.as_slice(), [only] if only.complete)
+    }
+
+    pub fn newest(&self) -> Option<&Ts> {
+        self.0.first().map(|s| &s.newest)
+    }
+
+    pub fn oldest(&self) -> Option<&Ts> {
+        self.0.last().map(|s| &s.oldest)
+    }
+
+    fn contains(&self, ts: &Ts) -> bool {
+        self.0.iter().any(|s| s.contains(ts))
+    }
+
+    /// Adds `span`, joining every stretch it overlaps. A stretch reaching the beginning of
+    /// history drops whatever lies below it: those messages are gone from Slack.
+    fn insert(&mut self, mut span: HistorySpan) {
+        // Newest first and disjoint: joining a stretch may raise `span.newest`, but never up to
+        // one it already passed, so one pass is enough.
+        self.0.retain(|s| {
+            let overlaps = s.overlaps(&span);
+            if overlaps {
+                span.join(s);
+            }
+            !overlaps
+        });
+        let at = self
+            .0
+            .iter()
+            .position(|s| s.newest < span.newest)
+            .unwrap_or(self.0.len());
+        self.0.insert(at, span);
+        if let Some(beginning) = self.0.iter().position(|s| s.complete) {
+            self.0.truncate(beginning + 1);
+        }
+    }
+
+    /// Takes in `other`, another account of the same conversation, losing nothing either holds.
+    fn absorb(&mut self, other: &Self) {
+        for span in &other.0 {
+            self.insert(span.clone());
+        }
+    }
+}
+
+/// What the store holds of one conversation, for walks to resume from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredSynced")]
+pub struct Synced {
+    /// Its history in the store.
+    pub history: Coverage,
+    /// The stretches whose thread roots have all had their replies walked.
+    #[serde(skip_serializing_if = "Coverage::is_empty")]
+    pub threads: Coverage,
+}
+
+impl Synced {
+    /// The whole history is in the store.
+    pub fn complete(&self) -> bool {
+        self.history.complete()
+    }
+
+    /// Every thread root in the history has had its replies walked.
+    pub fn threads_complete(&self) -> bool {
+        self.threads.complete() && self.threads.newest() >= self.history.newest()
+    }
+
+    pub fn newest(&self) -> Option<&Ts> {
+        self.history.newest()
+    }
+
+    pub fn oldest(&self) -> Option<&Ts> {
+        self.history.oldest()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.history.is_empty() && self.threads.is_empty()
+    }
+
+    /// Takes in `other`, another account of the same conversation (a concurrent walk's, or the
+    /// stored one), losing nothing either holds.
+    fn absorb(&mut self, other: &Self) {
+        self.history.absorb(&other.history);
+        self.threads.absorb(&other.threads);
+    }
+}
+
+impl From<HistorySpan> for Synced {
+    fn from(span: HistorySpan) -> Self {
+        Self {
+            history: Coverage(vec![span]),
+            threads: Coverage::default(),
+        }
+    }
+}
+
+/// [`Synced`] as stored: coverage, or the single span (with its `threads_complete` flag) that
+/// earlier builds kept.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredSynced {
+    Coverage {
+        history: Coverage,
+        #[serde(default)]
+        threads: Coverage,
+    },
+    Span {
+        newest: Ts,
+        oldest: Ts,
+        complete: bool,
+        #[serde(default)]
+        threads_complete: bool,
+    },
+}
+
+impl From<StoredSynced> for Synced {
+    fn from(stored: StoredSynced) -> Self {
+        match stored {
+            StoredSynced::Coverage { history, threads } => Self { history, threads },
+            StoredSynced::Span {
+                newest,
+                oldest,
+                complete,
+                threads_complete,
+            } => {
+                let mut synced = Self::from(HistorySpan {
+                    newest,
+                    oldest,
+                    complete,
+                });
+                if threads_complete {
+                    synced.threads = synced.history.clone();
+                }
+                synced
+            }
+        }
+    }
 }
 
 pub(crate) type SyncedMap = Arc<Mutex<HashMap<ChannelId, Synced>>>;
@@ -51,7 +259,8 @@ pub struct HistoryWalk {
     pub max_pages: usize,
 }
 
-/// Totals of a finished [`walk_history`], with the channel's synced span as the walk left it.
+/// Totals of a finished [`walk_history`], with what the store holds of the channel as the walk
+/// left it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkStats {
     pub pages_fetched: u64,
@@ -69,10 +278,8 @@ pub struct WalkPage<'a> {
     pub messages: u64,
     pub threads: u64,
     pub replies: u64,
-    /// The channel's synced span as this page left it, once it has one.
+    /// What the store holds of the channel as this page left it, once it holds anything.
     pub span: Option<&'a Synced>,
-    /// The newest message stored above a prior span while catching up, before it merges.
-    pub newest: Option<Ts>,
     /// The walk returns after this page: the history is complete or ran out.
     pub finished: bool,
 }
@@ -107,7 +314,7 @@ pub trait HistorySink {
         items: Vec<Message>,
         fetched_at: i64,
     ) -> impl Future<Output = Result<(), CoreError>> + Send;
-    /// Records the channel's synced span so a later run skips it.
+    /// Records what the store now holds of the channel, so a later run skips it.
     fn record_span(&mut self, span: &Synced) -> impl Future<Output = Result<(), CoreError>> + Send;
     /// Reports a stored page (and the walk ending) to whoever tracks progress.
     fn on_page(
@@ -120,41 +327,42 @@ pub trait HistorySink {
     fn pace(&mut self) -> impl Future<Output = Result<(), CoreError>> + Send;
 }
 
-/// Walks one conversation's `conversations.history` newest-first through `sink`, starting from
-/// the span `prior` an earlier walk stored: only the gap above it is fetched, then the walk jumps
-/// below that span and continues to the beginning. Every page is stored before the next is
-/// fetched, so an aborted walk resumes where it stopped on the next run.
+/// Walks one conversation's `conversations.history` newest-first through `sink`, resuming from
+/// what `prior` records: a history walk from the stored history, a thread walk from the stretches
+/// whose threads are walked. It fetches from the top until it reaches a covered stretch, jumps
+/// below it, and so on to the beginning. Every page is stored, and its progress recorded, before
+/// the next is fetched, so a walk cut short anywhere resumes where it stopped.
 pub async fn walk_history<S: HistorySink>(
     prior: Option<Synced>,
     opts: HistoryWalk,
     sink: &mut S,
 ) -> Result<WalkStats, CoreError> {
-    // If the caller wants thread replies too, a prior span walked without threads cannot be
-    // skipped; walk from newest to oldest while preserving the prior channel-level coverage.
-    let needs_thread_rewalk =
-        opts.include_threads && prior.as_ref().is_some_and(|p| !p.threads_complete);
-    let prior_coverage = if needs_thread_rewalk {
-        prior.clone()
+    let mut synced = prior.unwrap_or_default();
+    // What earlier walks covered: its threads are walked already, and the walk jumps past it.
+    let resume = if opts.include_threads {
+        synced.threads.clone()
     } else {
-        None
+        synced.history.clone()
     };
+    let mut below = resume.spans();
     let mut stats = WalkStats {
         pages_fetched: 0,
         messages_stored: 0,
         threads_fetched: 0,
         replies_stored: 0,
-        span: prior.clone(),
+        span: None,
         reached_end: false,
     };
-    let mut catching_up = if needs_thread_rewalk { None } else { prior };
-    let mut catch_up_newest: Option<Ts> = None;
-    let mut saw_unfetched_threads = false;
+    // The contiguous stretch this walk covered from the top, joined with every covered stretch
+    // it reached.
+    let mut walked: Option<HistorySpan> = None;
     let mut latest: Option<Ts> = None;
     let mut cursor: Option<String> = None;
-    let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_cursors = HashSet::new();
     let mut first = true;
     loop {
         if opts.max_pages > 0 && stats.pages_fetched >= opts.max_pages as u64 {
+            stats.span = (!synced.is_empty()).then_some(synced);
             return Ok(stats);
         }
         sink.await_resume().await?;
@@ -164,160 +372,108 @@ pub async fn walk_history<S: HistorySink>(
         }
         let fetched_at = now_epoch_secs();
         let page = sink.fetch(latest.clone(), cursor.clone()).await?;
-        let next = page
-            .next_cursor
-            .clone()
-            .filter(|c| seen_cursors.insert(c.clone()));
-        let newest = page.items.iter().map(|m| &m.ts).max().cloned();
-        let oldest = page.items.iter().map(|m| &m.ts).min().cloned();
-        let overlaps = catching_up
-            .as_ref()
-            .is_some_and(|prior| page.items.iter().any(|m| m.ts <= prior.newest));
-        if !opts.include_threads
-            && let Some(prior) = &catching_up
-            && page
-                .items
-                .iter()
-                .any(|m| m.ts > prior.newest && m.reply_count.unwrap_or(0) > 0)
-        {
-            saw_unfetched_threads = true;
-        }
-        let page_messages = page.items.len() as u64;
+        let next = match page.next_cursor.clone() {
+            // Paging on would loop, and stopping must not pass for the end of history.
+            Some(c) if !seen_cursors.insert(c.clone()) => {
+                return Err(ApiError::Slack("repeated_cursor".to_owned()).into());
+            }
+            next => next,
+        };
+        let tss = || page.items.iter().map(|m| &m.ts);
+        let page_span = tss()
+            .max()
+            .zip(tss().min())
+            .map(|(newest, oldest)| HistorySpan {
+                newest: newest.clone(),
+                oldest: oldest.clone(),
+                complete: false,
+            });
+        let ended = next.is_none();
         let thread_roots: Vec<Ts> = if opts.include_threads {
             page.items
                 .iter()
-                .filter(|m| m.reply_count.unwrap_or(0) > 0)
+                .filter(|m| m.reply_count.unwrap_or(0) > 0 && !resume.contains(&m.ts))
                 .map(|m| m.ts.clone())
                 .collect()
         } else {
             Vec::new()
         };
+        let messages = page.items.len() as u64;
         sink.store(page.items, fetched_at).await?;
         stats.pages_fetched += 1;
-        stats.messages_stored += page_messages;
+        stats.messages_stored += messages;
 
-        let mut page_threads = 0u64;
-        let mut page_replies = 0u64;
+        let mut threads = 0u64;
+        let mut replies = 0u64;
         for thread_ts in thread_roots {
             sink.await_resume().await?;
             sink.pace().await?;
             sink.await_resume().await?;
-            page_replies += walk_thread(&thread_ts, sink).await?;
-            page_threads += 1;
+            replies += walk_thread(&thread_ts, sink).await?;
+            threads += 1;
         }
-        stats.threads_fetched += page_threads;
-        stats.replies_stored += page_replies;
-        let counts = (page_messages, page_threads, page_replies);
+        stats.threads_fetched += threads;
+        stats.replies_stored += replies;
 
-        if let Some(prior) = &catching_up {
-            catch_up_newest = catch_up_newest.or(newest);
-            if !overlaps && next.is_some() {
-                let (messages, threads, replies) = counts;
-                sink.on_page(&WalkPage {
-                    messages,
-                    threads,
-                    replies,
-                    span: None,
-                    newest: catch_up_newest.clone(),
-                    finished: false,
-                })
-                .await?;
-                cursor = next;
-                continue;
-            }
-            // Contiguous with the earlier span now (or history ended above it).
-            let mut span = prior.clone();
-            if let Some(n) = catch_up_newest.take().filter(|n| *n > span.newest) {
-                span.newest = n;
-            }
-            if saw_unfetched_threads {
-                span.threads_complete = false;
-            }
-            span.complete |= next.is_none() && !overlaps;
-            catching_up = None;
-            sink.record_span(&span).await?;
-            let (messages, threads, replies) = counts;
-            sink.on_page(&WalkPage {
-                messages,
-                threads,
-                replies,
-                span: Some(&span),
-                newest: None,
-                finished: span.complete,
-            })
-            .await?;
-            stats.span = Some(span.clone());
-            if span.complete {
-                stats.reached_end = true;
-                return Ok(stats);
-            }
-            latest = Some(span.oldest);
-            cursor = None;
-            seen_cursors.clear();
-            continue;
-        }
-
-        match (&mut stats.span, newest, oldest) {
-            (Some(span), newest, oldest) => {
-                if let Some(newest) = newest
-                    && newest > span.newest
-                {
-                    span.newest = newest;
-                }
-                if let Some(oldest) = oldest
-                    && oldest < span.oldest
-                {
-                    span.oldest = oldest;
-                }
-            }
-            (None, Some(newest), Some(oldest)) => {
-                stats.span = Some(Synced {
-                    newest,
-                    oldest,
-                    complete: false,
-                    threads_complete: false,
-                })
-            }
-            _ => {}
-        }
-        if let Some(prior) = &prior_coverage {
-            if let Some(span) = &mut stats.span {
-                if prior.newest > span.newest {
-                    span.newest = prior.newest.clone();
-                }
-                if prior.oldest < span.oldest {
-                    span.oldest = prior.oldest.clone();
-                }
-                span.complete |= prior.complete;
-            } else {
-                stats.span = Some(prior.clone());
+        let mut jumped = false;
+        if let Some(page_span) = &page_span {
+            let w = walked.get_or_insert_with(|| page_span.clone());
+            w.join(page_span);
+            // Join every covered stretch the walk reached; it continues below them.
+            while let [reached, rest @ ..] = below
+                && w.oldest <= reached.newest
+            {
+                w.join(reached);
+                below = rest;
+                jumped = true;
             }
         }
-        if next.is_none() {
-            stats.reached_end = true;
-            if let Some(span) = &mut stats.span {
-                span.complete = true;
+        if ended {
+            // Nothing older exists: whatever lay below is gone from Slack.
+            below = &[];
+            if let Some(w) = &mut walked {
+                w.complete = true;
+            }
+        }
+        let recorded = match &walked {
+            Some(w) => {
+                let before = synced.clone();
+                let mut covered = Coverage(below.to_vec());
+                covered.insert(w.clone());
                 if opts.include_threads {
-                    span.threads_complete = true;
+                    synced.threads = covered;
+                    synced.history.insert(w.clone());
+                } else {
+                    synced.history = covered;
                 }
+                synced != before
             }
+            None => false,
+        };
+        if recorded {
+            sink.record_span(&synced).await?;
         }
-        if let Some(span) = &stats.span {
-            sink.record_span(span).await?;
-        }
-        let (messages, threads, replies) = counts;
+        let finished = ended || walked.as_ref().is_some_and(|w| w.complete);
         sink.on_page(&WalkPage {
             messages,
             threads,
             replies,
-            span: stats.span.as_ref(),
-            newest: None,
-            finished: next.is_none(),
+            span: (!synced.is_empty()).then_some(&synced),
+            finished,
         })
         .await?;
-        match next {
-            Some(next) => cursor = Some(next),
-            None => return Ok(stats),
+        if finished {
+            stats.reached_end = true;
+            stats.span = (!synced.is_empty()).then_some(synced);
+            return Ok(stats);
+        }
+        if jumped {
+            // Everything from the top down to `walked.oldest` is covered: continue below it.
+            latest = walked.as_ref().map(|w| w.oldest.clone());
+            cursor = None;
+            seen_cursors.clear();
+        } else {
+            cursor = next;
         }
     }
 }
@@ -327,7 +483,7 @@ pub async fn walk_history<S: HistorySink>(
 /// replies stored. Read-only on Slack: it never moves the user's read cursor.
 pub async fn walk_thread<S: HistorySink>(thread_ts: &Ts, sink: &mut S) -> Result<u64, CoreError> {
     let mut cursor: Option<String> = None;
-    let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_cursors = HashSet::new();
     let mut first = true;
     let mut stored = 0u64;
     loop {
@@ -372,6 +528,26 @@ impl<B: Backend> BackfillSink<'_, B> {
             Err(CoreError::Cancelled)
         }
     }
+
+    fn background(&self) -> Background<'_> {
+        if self.explicit {
+            Background::Archive {
+                row: Some(self.channel),
+            }
+        } else {
+            Background::ChannelOpen
+        }
+    }
+}
+
+/// Who a background request works for, which decides what holds it back.
+#[derive(Clone, Copy)]
+enum Background<'a> {
+    /// The archive backfill: it yields to channel opens and to the user's pause, which marks
+    /// `row` (the conversation it works on, if one) paused.
+    Archive { row: Option<&'a ChannelId> },
+    /// A walk of a conversation the user opened: nothing holds it.
+    ChannelOpen,
 }
 
 impl<B: Backend> HistorySink for BackfillSink<'_, B> {
@@ -380,7 +556,15 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         latest: Option<Ts>,
         cursor: Option<String>,
     ) -> Result<Page<Message>, ApiError> {
-        self.backfill.fetch(self.channel, &latest, &cursor).await
+        self.backfill
+            .settle(self.background(), || {
+                self.backfill.backend.history_page(
+                    self.channel.clone(),
+                    latest.clone(),
+                    cursor.clone(),
+                )
+            })
+            .await
     }
 
     async fn fetch_replies(
@@ -388,14 +572,19 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         thread_ts: Ts,
         cursor: Option<String>,
     ) -> Result<Page<Message>, ApiError> {
-        wait_out_rate_limits(|| {
+        let fetch = || {
             self.backfill.backend.replies_page(
                 self.channel.clone(),
                 thread_ts.clone(),
                 cursor.clone(),
             )
-        })
-        .await
+        };
+        // An archive walk waits failures out; a thread opened on demand reports them.
+        if self.explicit {
+            self.backfill.settle(self.background(), fetch).await
+        } else {
+            wait_out_rate_limits(fetch).await
+        }
     }
 
     async fn store(&mut self, items: Vec<Message>, fetched_at: i64) -> Result<(), CoreError> {
@@ -419,7 +608,9 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
     async fn record_span(&mut self, span: &Synced) -> Result<(), CoreError> {
         self.backfill
             .lock()
-            .insert(self.channel.clone(), span.clone());
+            .entry(self.channel.clone())
+            .and_modify(|stored| stored.absorb(span))
+            .or_insert_with(|| span.clone());
         self.backfill.persist_synced().await;
         Ok(())
     }
@@ -447,15 +638,9 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
                 }
                 c.threads_fetched += page.threads;
                 c.replies_stored += page.replies;
-                if let Some(n) = &page.newest
-                    && c.newest_ts.as_ref().is_none_or(|cur| n > cur)
-                {
-                    c.newest_ts = Some(n.clone());
-                }
                 if let Some(span) = page.span {
-                    c.newest_ts = Some(span.newest.clone());
-                    c.oldest_ts = Some(span.oldest.clone());
-                    c.complete = span.complete;
+                    c.newest_ts = span.newest().cloned();
+                    c.oldest_ts = span.oldest().cloned();
                 }
                 if page.finished {
                     c.complete = true;
@@ -467,17 +652,17 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
     }
 
     async fn await_resume(&mut self) -> Result<(), CoreError> {
-        if self.explicit {
-            self.backfill
-                .control
-                .wait_if_paused(&self.backfill.events, Some(self.channel), true)
-                .await;
-        }
+        self.backfill.hold(self.background()).await;
         Ok(())
     }
 
     async fn pace(&mut self) -> Result<(), CoreError> {
-        tokio::time::sleep(self.backfill.page_delay).await;
+        tokio::time::sleep(if self.explicit {
+            self.backfill.archive_delay()
+        } else {
+            self.backfill.page_delay
+        })
+        .await;
         Ok(())
     }
 }
@@ -502,6 +687,17 @@ impl BackfillStatus {
             Self::Paused => "Paused",
             Self::Complete => "Complete",
             Self::Error => "Error",
+        }
+    }
+}
+
+impl WorkspaceBackfillProgress {
+    /// The status to show: a pause can outlive the run it held (it is kept across launches).
+    pub fn shown_status(&self) -> BackfillStatus {
+        if self.paused {
+            BackfillStatus::Paused
+        } else {
+            self.status
         }
     }
 }
@@ -545,6 +741,21 @@ pub(crate) struct BackfillControl {
     notify: Arc<Notify>,
     run_id: Arc<AtomicU64>,
     progress: Arc<Mutex<WorkspaceBackfillProgress>>,
+    /// Channel-open walks running now ([`Self::channel_walk`]); archive walks yield to them.
+    channel_walks: Arc<AtomicUsize>,
+    /// Woken when the websocket (re)connects, ending outage backoffs early.
+    reconnected: Arc<Notify>,
+}
+
+/// A running channel-open walk, counted until dropped ([`BackfillControl::channel_walk`]).
+pub(crate) struct ChannelWalk(BackfillControl);
+
+impl Drop for ChannelWalk {
+    fn drop(&mut self) {
+        if self.0.channel_walks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify.notify_waiters();
+        }
+    }
 }
 
 impl BackfillControl {
@@ -557,7 +768,39 @@ impl BackfillControl {
                 workspace,
                 ..Default::default()
             })),
+            channel_walks: Arc::new(AtomicUsize::new(0)),
+            reconnected: Arc::new(Notify::new()),
         }
+    }
+
+    /// Counts a channel-open walk as running until the returned guard drops.
+    pub(crate) fn channel_walk(&self) -> ChannelWalk {
+        self.channel_walks.fetch_add(1, Ordering::AcqRel);
+        ChannelWalk(self.clone())
+    }
+
+    fn has_channel_walks(&self) -> bool {
+        self.channel_walks.load(Ordering::Acquire) > 0
+    }
+
+    /// Parks an archive walk while a channel-open walk runs: that one loads what the user is
+    /// looking at, and both draw on one Tier-3 budget.
+    pub(crate) async fn yield_to_channel_walks(&self) {
+        while self.has_channel_walks() {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Registered before the re-check, so a walk ending in between still wakes us.
+            notified.as_mut().enable();
+            if !self.has_channel_walks() {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    /// Slack is reachable again: retries backing off from an outage go at once.
+    pub(crate) fn connection_restored(&self) {
+        self.reconnected.notify_waiters();
     }
 
     /// Claim ownership of the active explicit backfill run so stale abort/finish guards from a
@@ -687,7 +930,16 @@ impl BackfillControl {
         synced: &HashMap<ChannelId, Synced>,
         msg_counts: &HashMap<ChannelId, u64>,
         mark_running: bool,
+        threads: bool,
     ) -> WorkspaceBackfillProgress {
+        // An archive that includes threads is done with a conversation once its threads are.
+        let done = |s: &Synced| {
+            if threads {
+                s.threads_complete()
+            } else {
+                s.complete()
+            }
+        };
         let mut p = self.lock();
         let existing: HashMap<ChannelId, ChannelBackfillProgress> = p
             .channels
@@ -696,6 +948,7 @@ impl BackfillControl {
             .collect();
         for (id, name) in channels {
             let span = synced.get(id);
+            let complete = span.is_some_and(done);
             let stored_count = msg_counts.get(id).copied().unwrap_or(0);
             let mut entry = existing
                 .get(id)
@@ -703,7 +956,7 @@ impl BackfillControl {
                 .unwrap_or_else(|| ChannelBackfillProgress {
                     channel: id.clone(),
                     channel_name: name.clone(),
-                    status: if span.is_some_and(|s| s.complete) {
+                    status: if complete {
                         BackfillStatus::Complete
                     } else {
                         BackfillStatus::Idle
@@ -712,19 +965,20 @@ impl BackfillControl {
                     messages_stored: stored_count,
                     threads_fetched: 0,
                     replies_stored: 0,
-                    oldest_ts: span.map(|s| s.oldest.clone()),
-                    newest_ts: span.map(|s| s.newest.clone()),
-                    complete: span.is_some_and(|s| s.complete),
+                    oldest_ts: span.and_then(Synced::oldest).cloned(),
+                    newest_ts: span.and_then(Synced::newest).cloned(),
+                    complete,
                     last_error: None,
                 });
             if entry.channel_name.is_none() {
                 entry.channel_name = name.clone();
             }
             if let Some(span) = span {
-                entry.oldest_ts = Some(span.oldest.clone());
-                entry.newest_ts = Some(span.newest.clone());
-                entry.complete |= span.complete;
+                entry.oldest_ts = span.oldest().cloned();
+                entry.newest_ts = span.newest().cloned();
             }
+            // A fresh run judges from the stored spans alone.
+            entry.complete = complete || (!mark_running && entry.complete);
             entry.messages_stored = stored_count;
             if mark_running {
                 entry.pages_fetched = 0;
@@ -844,7 +1098,6 @@ impl BackfillControl {
         p.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn set_active_channel(
         &self,
         channel: Option<ChannelId>,
@@ -870,8 +1123,6 @@ impl BackfillControl {
         if self.run_id.load(Ordering::Acquire) != run_id {
             return None;
         }
-        self.paused.store(false, Ordering::Release);
-        p.paused = false;
         p.active_channel = None;
         Self::recompute_totals(&mut p);
         p.status = if had_error {
@@ -885,44 +1136,39 @@ impl BackfillControl {
     }
 
     /// Clean up `Running` / `Paused` state when an explicit backfill run is aborted or cancelled,
-    /// without clobbering any newer run that has already claimed `run_id`.
+    /// without clobbering any newer run that has already claimed `run_id`. The user's pause
+    /// outlives runs: only they lift it.
     pub(crate) fn abort_run(
         &self,
         run_id: u64,
         channel: Option<&ChannelId>,
     ) -> Option<WorkspaceBackfillProgress> {
-        let snap = {
-            let mut p = self.lock();
-            if self.run_id.load(Ordering::Acquire) != run_id {
-                return None;
+        let mut p = self.lock();
+        if self.run_id.load(Ordering::Acquire) != run_id {
+            return None;
+        }
+        for entry in &mut p.channels {
+            if channel.is_none_or(|target| entry.channel == *target)
+                && matches!(
+                    entry.status,
+                    BackfillStatus::Running | BackfillStatus::Paused
+                )
+            {
+                entry.status = if entry.complete {
+                    BackfillStatus::Complete
+                } else {
+                    BackfillStatus::Idle
+                };
             }
-            for entry in &mut p.channels {
-                if channel.is_none_or(|target| entry.channel == *target)
-                    && matches!(
-                        entry.status,
-                        BackfillStatus::Running | BackfillStatus::Paused
-                    )
-                {
-                    entry.status = if entry.complete {
-                        BackfillStatus::Complete
-                    } else {
-                        BackfillStatus::Idle
-                    };
-                }
-            }
-            self.paused.store(false, Ordering::Release);
-            p.paused = false;
-            p.active_channel = None;
-            Self::recompute_totals(&mut p);
-            p.status = if p.total_channels > 0 && p.completed_channels == p.total_channels {
-                BackfillStatus::Complete
-            } else {
-                BackfillStatus::Idle
-            };
-            p.clone()
+        }
+        p.active_channel = None;
+        Self::recompute_totals(&mut p);
+        p.status = if p.total_channels > 0 && p.completed_channels == p.total_channels {
+            BackfillStatus::Complete
+        } else {
+            BackfillStatus::Idle
         };
-        self.notify.notify_waiters();
-        Some(snap)
+        Some(p.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkspaceBackfillProgress> {
@@ -983,11 +1229,12 @@ pub fn write_synced_spans(
     spans: &HashMap<ChannelId, Synced>,
 ) -> crate::store::Result<()> {
     let mut merged = decode_synced_spans(store.local(workspace, BACKFILL_SYNCED_KEY)?);
-    merged.extend(
-        spans
-            .iter()
-            .map(|(channel, span)| (channel.clone(), span.clone())),
-    );
+    for (channel, span) in spans {
+        merged
+            .entry(channel.clone())
+            .and_modify(|stored| stored.absorb(span))
+            .or_insert_with(|| span.clone());
+    }
     let payload = serde_json::to_string(&merged)?;
     store.set_local(workspace, BACKFILL_SYNCED_KEY, &payload)
 }
@@ -1020,6 +1267,7 @@ impl<B: Backend> Backfill<B> {
     /// state and run status so pausing a workspace backfill never freezes normal sidebar channel
     /// loading, and opening a channel never clobbers an active workspace backfill's status.
     pub async fn run(self, channel: ChannelId) {
+        let _walking = self.control.channel_walk();
         if let Err(e) = self.walk(&channel, None, false, false).await {
             self.events.report(&format!("backfill {channel}"), e);
         }
@@ -1027,13 +1275,14 @@ impl<B: Backend> Backfill<B> {
 
     /// Explicit archive backfill for a single channel, optionally walking `conversations.replies`
     /// for every thread root encountered (`include_threads`) and emitting live
-    /// [`Event::BackfillProgress`] updates.
+    /// [`Event::BackfillProgress`] updates. Returns whether other walks may follow: not once the
+    /// front-end stopped listening or the session expired.
     pub async fn run_with_options(
         self,
         channel: ChannelId,
         channel_name: Option<String>,
         include_threads: bool,
-    ) {
+    ) -> bool {
         let run_id = self.control.begin_run();
         let snap = self
             .control
@@ -1057,12 +1306,14 @@ impl<B: Backend> Backfill<B> {
                 if let Some(done) = self.control.finish_run(run_id, false) {
                     self.events.emit(Event::BackfillProgress(done));
                 }
+                true
             }
             Err(CoreError::Cancelled) => {
                 guard.finished = true;
                 if let Some(done) = self.control.abort_run(run_id, Some(&channel)) {
                     self.events.emit(Event::BackfillProgress(done));
                 }
+                false
             }
             Err(e) => {
                 guard.finished = true;
@@ -1076,7 +1327,9 @@ impl<B: Backend> Backfill<B> {
                 if let Some(done) = self.control.finish_run(run_id, true) {
                     self.events.emit(Event::BackfillProgress(done));
                 }
+                let goes_on = !matches!(e, CoreError::Api(ApiError::AuthExpired(_)));
                 self.events.report(&format!("backfill {channel}"), e);
+                goes_on
             }
         }
     }
@@ -1102,53 +1355,58 @@ impl<B: Backend> Backfill<B> {
             .await
             .unwrap_or_default();
         let spans = self.lock().clone();
-        let initial = self
-            .control
-            .sync_inventory(&channels, &spans, &msg_counts, true);
+        let initial =
+            self.control
+                .sync_inventory(&channels, &spans, &msg_counts, true, include_threads);
         self.events.emit(Event::BackfillProgress(initial));
 
+        // Unfinished conversations first: a restarted walk resumes where it stopped before it
+        // catches up the finished ones (one page each).
+        let targets: HashSet<ChannelId> = channels.iter().map(|(id, _)| id.clone()).collect();
+        let mut queue = channels;
+        queue.sort_by_key(|(id, _)| {
+            spans.get(id).is_some_and(|s| {
+                if include_threads {
+                    s.threads_complete()
+                } else {
+                    s.complete()
+                }
+            })
+        });
         let mut had_error = false;
-        for (channel, name) in channels {
-            self.control
-                .wait_if_paused(&self.events, Some(&channel), true)
-                .await;
+        for (channel, name) in queue {
+            // Spaced from whatever request came before, a previous run's included.
+            tokio::time::sleep(self.archive_delay()).await;
+            self.hold(Background::Archive {
+                row: Some(&channel),
+            })
+            .await;
             let started = self.control.begin_channel(&channel, name.as_deref());
             self.events.emit(Event::BackfillProgress(started));
 
-            match self
+            if let Err(e) = self
                 .walk(&channel, name.as_deref(), include_threads, true)
                 .await
             {
+                had_error = true;
+                if self
+                    .step_failed(&mut guard, e, Some((&channel, name.as_deref())))
+                    .is_break()
+                {
+                    return;
+                }
+            }
+        }
+        if include_threads {
+            match self.sweep_replies(&targets).await {
                 Ok(()) => {}
-                Err(CoreError::Api(ApiError::AuthExpired(code))) => {
-                    let _ = self.control.update_channel(&channel, name.as_deref(), |c| {
-                        c.status = BackfillStatus::Error;
-                        c.last_error = Some(code.clone());
-                    });
-                    guard.finished = true;
-                    if let Some(done) = self.control.finish_run(run_id, true) {
-                        self.events.emit(Event::BackfillProgress(done));
-                    }
-                    self.events.emit(Event::AuthExpired(code));
+                Err(e @ (CoreError::Api(ApiError::AuthExpired(_)) | CoreError::Cancelled)) => {
+                    let _ = self.step_failed(&mut guard, e, None);
                     return;
                 }
-                Err(CoreError::Cancelled) => {
-                    guard.finished = true;
-                    if let Some(done) = self.control.abort_run(run_id, Some(&channel)) {
-                        self.events.emit(Event::BackfillProgress(done));
-                    }
-                    return;
-                }
-                Err(e) => {
-                    had_error = true;
-                    let msg = e.to_string();
-                    let err_snap = self.control.update_channel(&channel, name.as_deref(), |c| {
-                        c.status = BackfillStatus::Error;
-                        c.last_error = Some(msg);
-                    });
-                    self.events.emit(Event::BackfillProgress(err_snap));
-                    self.events.report(&format!("backfill {channel}"), e);
-                }
+                // A search Slack refuses (a restricted team, say) leaves the conversations as
+                // walked; the next run sweeps again.
+                Err(e) => tracing::warn!(%e, "reply sweep failed"),
             }
         }
 
@@ -1156,6 +1414,272 @@ impl<B: Backend> Backfill<B> {
         if let Some(done) = self.control.finish_run(run_id, had_error) {
             self.events.emit(Event::BackfillProgress(done));
         }
+    }
+
+    /// Settles a failed step of a workspace run (one conversation's walk, `row`, or the reply
+    /// sweep): an expired session or a front-end that stopped listening ends the run (`Break`);
+    /// anything else marks the row failed, and the run goes on. The progress rows show it, and the
+    /// run repeats every launch, so nothing is toasted.
+    fn step_failed(
+        &self,
+        guard: &mut BackfillRunGuard,
+        err: CoreError,
+        row: Option<(&ChannelId, Option<&str>)>,
+    ) -> std::ops::ControlFlow<()> {
+        let mark_failed = |error: String| {
+            row.map(|(channel, name)| {
+                self.control.update_channel(channel, name, |c| {
+                    c.status = BackfillStatus::Error;
+                    c.last_error = Some(error);
+                })
+            })
+        };
+        match err {
+            CoreError::Api(ApiError::AuthExpired(code)) => {
+                mark_failed(code.clone());
+                guard.finished = true;
+                if let Some(done) = self.control.finish_run(guard.run_id, true) {
+                    self.events.emit(Event::BackfillProgress(done));
+                }
+                self.events.emit(Event::AuthExpired(code));
+                std::ops::ControlFlow::Break(())
+            }
+            CoreError::Cancelled => {
+                guard.finished = true;
+                if let Some(done) = self.control.abort_run(guard.run_id, row.map(|(c, _)| c)) {
+                    self.events.emit(Event::BackfillProgress(done));
+                }
+                std::ops::ControlFlow::Break(())
+            }
+            e => {
+                if let Some(snap) = mark_failed(e.to_string()) {
+                    self.events.emit(Event::BackfillProgress(snap));
+                }
+                let channel = row.map(|(c, _)| c.as_str());
+                tracing::warn!(?channel, %e, "archive backfill step failed");
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+    }
+
+    /// Walks the threads with replies since the last sweep that the store lacks. New replies to
+    /// old threads otherwise reach the archive only live, so those posted while slackless was
+    /// closed would never land. The sweep's start is recorded once every thread is walked.
+    async fn sweep_replies(&self, targets: &HashSet<ChannelId>) -> Result<(), CoreError> {
+        // No conversations (or a store that could not list them): leave the window to a run that
+        // can search it.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let started = now_epoch_secs();
+        let ws = self.workspace.clone();
+        let swept = with_store(&self.store, move |s| {
+            s.local(&ws, BACKFILL_REPLIES_SWEPT_KEY)
+        })
+        .await?
+        .and_then(|at| at.parse::<i64>().ok());
+        let since = swept.unwrap_or(started - FIRST_SWEEP_LOOKBACK_SECS);
+        let snap = self.control.set_active_channel(None);
+        self.events.emit(Event::BackfillProgress(snap));
+        for (channel, thread_ts) in self.threads_missing_replies(since, targets).await? {
+            tokio::time::sleep(self.archive_delay()).await;
+            let mut sink = BackfillSink {
+                backfill: self,
+                channel: &channel,
+                channel_name: None,
+                explicit: true,
+            };
+            match walk_thread(&thread_ts, &mut sink).await {
+                Ok(replies) => {
+                    let snap = self.control.update_channel(&channel, None, |c| {
+                        c.threads_fetched += 1;
+                        c.replies_stored += replies;
+                    });
+                    self.events.emit(Event::BackfillProgress(snap));
+                }
+                // Slack answered for that thread (deleted since, or out of reach): the rest of
+                // the sweep still counts.
+                Err(CoreError::Api(ApiError::Slack(code))) => {
+                    tracing::warn!(%channel, %thread_ts, %code, "reply sweep skipped a thread");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let ws = self.workspace.clone();
+        with_store(&self.store, move |s| {
+            s.set_local(&ws, BACKFILL_REPLIES_SWEPT_KEY, &started.to_string())
+        })
+        .await
+    }
+
+    /// The threads in `targets` with replies since `since` (unix seconds) that the store lacks.
+    /// One search covers every conversation the user is in; when Slack's page cap leaves days it
+    /// can't narrow down to, each conversation is searched on its own.
+    async fn threads_missing_replies(
+        &self,
+        since: i64,
+        targets: &HashSet<ChannelId>,
+    ) -> Result<Vec<(ChannelId, Ts)>, CoreError> {
+        let mut finds = SweepFinds {
+            until: since - SEARCH_INDEX_LAG_SECS,
+            missing: Vec::new(),
+            noted: HashSet::new(),
+        };
+        if !self.search_threads(None, targets, &mut finds).await? {
+            let (ws, ids) = (self.workspace.clone(), targets.clone());
+            let scopes = with_store(&self.store, move |s| {
+                let mut scopes = Vec::new();
+                for id in ids {
+                    match s.conversation(&ws, &id)? {
+                        Some(dm) if dm.is_im => match dm.user {
+                            Some(peer) => scopes.push(format!("in:<@{peer}>")),
+                            // Search names a DM only by its peer; the shared search covered it
+                            // as far as it got.
+                            None => tracing::warn!(channel = %id, "reply sweep can't search a DM with no known peer"),
+                        },
+                        _ => scopes.push(format!("in:<#{id}>")),
+                    }
+                }
+                Ok(scopes)
+            })
+            .await?;
+            for scope in scopes {
+                // One too dense even alone is logged; the rest are still searched.
+                self.search_threads(Some(&scope), targets, &mut finds)
+                    .await?;
+            }
+        }
+        Ok(finds.missing)
+    }
+
+    /// Searches `is:thread` (within `scope`, when given) newest first back to `finds.until`,
+    /// narrowing by day while Slack's page cap cuts a search short. False when a few days hold
+    /// more than Slack pages through.
+    async fn search_threads(
+        &self,
+        scope: Option<&str>,
+        targets: &HashSet<ChannelId>,
+        finds: &mut SweepFinds,
+    ) -> Result<bool, CoreError> {
+        let after = search_after_day(finds.until);
+        let mut before: Option<String> = None;
+        loop {
+            let mut query = match scope {
+                Some(scope) => format!("is:thread {scope} after:{after}"),
+                None => format!("is:thread after:{after}"),
+            };
+            if let Some(day) = &before {
+                query.push_str(" before:");
+                query.push_str(day);
+            }
+            let Searched::Capped { newest, oldest } =
+                self.search_pages(&query, targets, finds).await?
+            else {
+                return Ok(true);
+            };
+            // Narrow to end on the oldest hit's day. A window sure to reach past every hit this
+            // search saw would only repeat it; one ending no earlier than the last never finishes.
+            let (below, ends_from) = search_before_day(oldest);
+            if newest < ends_from || before.as_ref().is_some_and(|day| below >= *day) {
+                let before = before.as_deref().unwrap_or("now");
+                match scope {
+                    Some(scope) => tracing::warn!(
+                        scope,
+                        %after,
+                        before,
+                        "reply sweep could not page through a conversation's search window"
+                    ),
+                    // Each conversation is searched next: nothing is lost yet.
+                    None => tracing::debug!(%after, before, "reply sweep shared search too dense"),
+                }
+                return Ok(false);
+            }
+            before = Some(below);
+        }
+    }
+
+    /// Pages one search newest first, noting the threads with a reply the store lacks, until its
+    /// hits reach `finds.until` or run out, or Slack's page cap cuts it off.
+    async fn search_pages(
+        &self,
+        query: &str,
+        targets: &HashSet<ChannelId>,
+        finds: &mut SweepFinds,
+    ) -> Result<Searched, CoreError> {
+        let who = Background::Archive { row: None };
+        let (mut fetched, mut newest) = (0, None);
+        let mut page = 1;
+        loop {
+            if self.events.is_closed() {
+                return Err(CoreError::Cancelled);
+            }
+            tokio::time::sleep(self.archive_delay()).await;
+            self.hold(who).await;
+            let hits = self
+                .settle(who, || {
+                    self.backend.search_remote_messages(
+                        query.to_owned(),
+                        SearchSort::Timestamp,
+                        page,
+                        true,
+                    )
+                })
+                .await?;
+            fetched += hits.hits.len();
+            // Slack may count no more pages than it pages through: at the cap, the total tells.
+            let more = page < hits.page_count || (page >= SEARCH_PAGE_CAP && fetched < hits.total);
+            let stamps = || hits.hits.iter().filter_map(|hit| hit.message.ts.secs());
+            newest = newest.max(stamps().max());
+            let oldest = stamps().min();
+            self.note_missing(hits.hits, targets, finds).await?;
+            match (oldest, newest) {
+                (Some(oldest), Some(newest)) if oldest >= finds.until && more => {
+                    if page >= SEARCH_PAGE_CAP {
+                        return Ok(Searched::Capped { newest, oldest });
+                    }
+                }
+                _ => return Ok(Searched::Done),
+            }
+            page += 1;
+        }
+    }
+
+    /// Notes the threads of `hits` (in `targets`, not noted yet) that hold a reply the store
+    /// lacks; live updates stored most of them.
+    async fn note_missing(
+        &self,
+        hits: Vec<crate::api::RemoteMessageHit>,
+        targets: &HashSet<ChannelId>,
+        finds: &mut SweepFinds,
+    ) -> Result<(), CoreError> {
+        let candidates: Vec<(ChannelId, Ts, Ts)> = hits
+            .into_iter()
+            .filter(|hit| targets.contains(&hit.channel))
+            .map(|hit| (hit.channel, hit_thread(&hit.message), hit.message.ts))
+            .filter(|(channel, thread, _)| {
+                !finds.noted.contains(&(channel.clone(), thread.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let ws = self.workspace.clone();
+        let missing = with_store(&self.store, move |s| {
+            let mut missing = Vec::new();
+            for (channel, thread, reply) in candidates {
+                if !s.has_message(&ws, &channel, &reply)? {
+                    missing.push((channel, thread));
+                }
+            }
+            Ok(missing)
+        })
+        .await?;
+        for thread in missing {
+            if finds.noted.insert(thread.clone()) {
+                finds.missing.push(thread);
+            }
+        }
+        Ok(())
     }
 
     /// Walks `channel`'s history through a [`BackfillSink`]: the headless walk over this
@@ -1187,25 +1711,76 @@ impl<B: Backend> Backfill<B> {
     }
 
     async fn persist_synced(&self) {
-        let spans = self.lock().clone();
-        let ws = self.workspace.clone();
-        if let Err(err) = with_store(&self.store, move |s| write_synced_spans(s, &ws, &spans)).await
+        let (synced, ws) = (Arc::clone(&self.synced), self.workspace.clone());
+        // Snapshot under the store lock: concurrent walks' writes land in order, the last one
+        // with the newest map.
+        if let Err(err) = with_store(&self.store, move |s| {
+            let spans = synced
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            write_synced_spans(s, &ws, &spans)
+        })
+        .await
         {
             tracing::warn!(%err, "failed to persist backfill synced spans");
         }
     }
 
-    async fn fetch(
+    /// Pause between the requests of an archive backfill: 2.5 page delays, so the walk spends at
+    /// most 40% of each Tier-3 budget and opening channels keeps the rest.
+    fn archive_delay(&self) -> Duration {
+        self.page_delay * 5 / 2
+    }
+
+    /// Holds archive work back while a channel-open walk runs or the user has it paused.
+    async fn hold(&self, who: Background<'_>) {
+        let Background::Archive { row } = who else {
+            return;
+        };
+        loop {
+            self.control.yield_to_channel_walks().await;
+            self.control.wait_if_paused(&self.events, row, true).await;
+            // A channel open may have started during the pause.
+            if !self.control.has_channel_walks() {
+                return;
+            }
+        }
+    }
+
+    /// Runs `fetch` until it succeeds or fails for good. A background request has nobody waiting
+    /// on it and ends when its task is aborted, so a rate limit waits Slack's `retry_after` (at
+    /// least [`RETRY_BACKOFF_MIN`]) however often it recurs, and a network or Slack-side failure
+    /// ([`is_transient_send_error`]) backs off from [`RETRY_BACKOFF_MIN`] to
+    /// [`RETRY_BACKOFF_MAX`], or until the websocket reconnects. Between attempts archive work
+    /// [holds](Self::hold), so a pause stops retries too.
+    async fn settle<T, Fut>(
         &self,
-        channel: &ChannelId,
-        latest: &Option<Ts>,
-        cursor: &Option<String>,
-    ) -> Result<Page<Message>, ApiError> {
-        wait_out_rate_limits(|| {
-            self.backend
-                .history_page(channel.clone(), latest.clone(), cursor.clone())
-        })
-        .await
+        who: Background<'_>,
+        mut fetch: impl FnMut() -> Fut,
+    ) -> Result<T, ApiError>
+    where
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        let mut backoff = RETRY_BACKOFF_MIN;
+        loop {
+            match fetch().await {
+                // `Retry-After: 0` must not turn an endless retry into a busy loop.
+                Err(ApiError::RateLimited { retry_after }) => {
+                    tokio::time::sleep(retry_after.max(RETRY_BACKOFF_MIN)).await;
+                }
+                Err(err) if is_transient_send_error(&err) => {
+                    tracing::debug!(%err, ?backoff, "backfill request failed; retrying");
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff) => {}
+                        () = self.control.reconnected.notified() => {}
+                    }
+                    backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
+                }
+                other => return other,
+            }
+            self.hold(who).await;
+        }
     }
 
     /// Fetches one thread's full history (`conversations.replies`) into the store: the root
@@ -1277,6 +1852,63 @@ impl<B: Backend> Backfill<B> {
     }
 }
 
+/// The UTC day `secs` (unix seconds) falls on, as Slack's search dates write it.
+fn utc_day(secs: i64) -> String {
+    let (year, month, day) = civil_from_days(secs.div_euclid(DAY_SECS));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+// Slack reads search dates in the user's time zone (UTC-12 to UTC+14) and leaves the named day
+// out: two days' margin keeps the instant asked for inside, wherever the user is.
+
+/// The `after:` day of a search for everything since `secs` (unix seconds).
+fn search_after_day(secs: i64) -> String {
+    utc_day(secs - 2 * DAY_SECS)
+}
+
+/// The `before:` day of a search for everything up to `secs` (unix seconds), that instant
+/// included, and the earliest instant that search may end (for a user at UTC+14).
+fn search_before_day(secs: i64) -> (String, i64) {
+    let day = secs + 2 * DAY_SECS;
+    (
+        utc_day(day),
+        day.div_euclid(DAY_SECS) * DAY_SECS - 14 * 60 * 60,
+    )
+}
+
+/// The thread a search hit belongs to: its `thread_ts`, the one its permalink names, or itself.
+fn hit_thread(message: &Message) -> Ts {
+    message
+        .thread_ts
+        .clone()
+        .or_else(|| {
+            let permalink = message.permalink.as_deref()?;
+            permalink
+                .split(['?', '&', '#'])
+                .find_map(|pair| pair.strip_prefix("thread_ts="))
+                .filter(|ts| !ts.is_empty())
+                .map(Ts::from)
+        })
+        .unwrap_or_else(|| message.ts.clone())
+}
+
+/// What a reply sweep's searches found so far.
+struct SweepFinds {
+    /// Searches reach back to this instant (unix seconds): the last sweep found what is older.
+    until: i64,
+    /// Threads holding a reply the store lacks, in the order found, each once.
+    missing: Vec<(ChannelId, Ts)>,
+    noted: HashSet<(ChannelId, Ts)>,
+}
+
+/// How one search ended.
+enum Searched {
+    /// Its hits reached what the last sweep covered, or ran out.
+    Done,
+    /// Slack's page cap cut it off: the newest and oldest hits it reached (unix seconds).
+    Capped { newest: i64, oldest: i64 },
+}
+
 /// Runs `fetch` until it stops hitting a rate limit, waiting Slack's `retry_after` each time
 /// (on top of the API client's own retries; at most [`MAX_RATE_LIMIT_WAITS`] waits).
 pub async fn wait_out_rate_limits<T, F, Fut>(mut fetch: F) -> Result<T, ApiError>
@@ -1339,6 +1971,15 @@ mod tests {
             .collect()
     }
 
+    /// Messages `newest.0` down to `oldest.0`.
+    fn stretch(newest: u32, oldest: u32, complete: bool) -> HistorySpan {
+        HistorySpan {
+            newest: Ts::from(format!("{newest}.0")),
+            oldest: Ts::from(format!("{oldest}.0")),
+            complete,
+        }
+    }
+
     fn drain(rx: &mut futures::channel::mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
@@ -1364,12 +2005,11 @@ mod tests {
         let span = bf.synced.lock().unwrap()[&ChannelId::from("C1")].clone();
         assert_eq!(
             span,
-            Synced {
+            Synced::from(HistorySpan {
                 newest: Ts::from("7.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
-                threads_complete: false,
-            }
+            })
         );
     }
 
@@ -1396,8 +2036,8 @@ mod tests {
         // Page 1: 10, 9. Page 2: 8, 7 -> overlaps the stored span, stop.
         assert_eq!(fake.calls().len(), 2);
         assert_eq!(
-            bf.synced.lock().unwrap()[&ChannelId::from("C1")].newest,
-            Ts::from("10.0")
+            bf.synced.lock().unwrap()[&ChannelId::from("C1")].newest(),
+            Some(&Ts::from("10.0"))
         );
     }
 
@@ -1416,12 +2056,11 @@ mod tests {
         }
         bf.synced.lock().unwrap().insert(
             ChannelId::from("C1"),
-            Synced {
+            Synced::from(HistorySpan {
                 newest: Ts::from("9.0"),
                 oldest: Ts::from("6.0"),
                 complete: false,
-                threads_complete: false,
-            },
+            }),
         );
 
         bf.clone().run(ChannelId::from("C1")).await;
@@ -1430,7 +2069,7 @@ mod tests {
         // Newest page overlaps immediately, then the walk jumps below 6.0.
         assert_eq!(calls[0].0, None);
         assert_eq!(calls[1], (Some(Ts::from("6.0")), None));
-        assert!(bf.synced.lock().unwrap()[&ChannelId::from("C1")].complete);
+        assert!(bf.synced.lock().unwrap()[&ChannelId::from("C1")].complete());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1505,11 +2144,17 @@ mod tests {
         let fake = FakeBackend::with_history(1..=6);
         fake.push_thread("6.0", 1..=6);
         fake.set_stuck_cursor(true);
-        let (bf, _rx) = backfill(&fake);
+        let (bf, mut rx) = backfill(&fake);
 
         bf.clone().run(ChannelId::from("C1")).await;
         assert_eq!(fake.calls().len(), 2);
-        assert!(bf.synced.lock().unwrap()[&ChannelId::from("C1")].complete);
+        // A repeated cursor stops the walk without passing for the end of history.
+        assert!(!bf.synced.lock().unwrap()[&ChannelId::from("C1")].complete());
+        assert!(
+            drain(&mut rx)
+                .iter()
+                .any(|e| matches!(e, Event::Error(msg) if msg.contains("repeated_cursor")))
+        );
 
         bf.fetch_thread(ChannelId::from("C1"), Ts::from("6.0"))
             .await
@@ -1518,19 +2163,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rate_limit_exhaustion_after_five_waits_reports_error() {
+    async fn walk_outlasts_more_rate_limits_than_a_foreground_fetch() {
         let fake = FakeBackend::with_history(1..=3);
-        fake.rate_limit_next(6);
+        fake.rate_limit_next(MAX_RATE_LIMIT_WAITS * 2);
         let (bf, mut rx) = backfill(&fake);
 
         bf.clone().run(ChannelId::from("C1")).await;
-        assert_eq!(fake.calls().len(), 6, "initial try + 5 waits");
-        assert!(stored_ts(&bf.store).is_empty());
-        assert!(
-            drain(&mut rx)
-                .iter()
-                .any(|e| matches!(e, Event::Error(msg) if msg.contains("backfill C1")))
-        );
+        assert_eq!(stored_ts(&bf.store).len(), 3);
+        assert_eq!(fake.calls().len(), MAX_RATE_LIMIT_WAITS as usize * 2 + 2);
+        assert!(drain(&mut rx).iter().all(|e| !matches!(e, Event::Error(_))));
+    }
+
+    /// Eight failures, then success: a rate limit waits its `retry_after`, an outage backs off
+    /// 2s, 4s, ... capped at 60s, and a permanent error returns at once.
+    #[tokio::test(start_paused = true)]
+    async fn background_retry_outlasts_throttling_and_outages_but_not_permanent_errors() {
+        /// The failure, and how long it was retried for (`None`: returned at once).
+        type Case = (fn() -> ApiError, Option<u64>);
+        const OUTAGE: u64 = 2 + 4 + 8 + 16 + 32 + 60 + 60 + 60;
+        let cases: [Case; 7] = [
+            (
+                || ApiError::RateLimited {
+                    retry_after: Duration::from_secs(30),
+                },
+                Some(8 * 30),
+            ),
+            (
+                || ApiError::RateLimited {
+                    retry_after: Duration::ZERO,
+                },
+                Some(8 * 2),
+            ),
+            (
+                || ApiError::Status {
+                    status: 503,
+                    body: String::new(),
+                },
+                Some(OUTAGE),
+            ),
+            (|| ApiError::Slack("internal_error".into()), Some(OUTAGE)),
+            (|| ApiError::Slack("channel_not_found".into()), None),
+            (|| ApiError::AuthExpired("invalid_auth".into()), None),
+            (
+                || ApiError::Status {
+                    status: 400,
+                    body: String::new(),
+                },
+                None,
+            ),
+        ];
+        let (bf, _rx) = backfill(&FakeBackend::default());
+        for (error, retried_for_secs) in cases {
+            let started = tokio::time::Instant::now();
+            let mut attempts = 0u32;
+            let result = bf
+                .settle(Background::ChannelOpen, || {
+                    attempts += 1;
+                    let attempt = attempts;
+                    async move {
+                        if attempt > 8 {
+                            Ok(attempt)
+                        } else {
+                            Err(error())
+                        }
+                    }
+                })
+                .await;
+            let elapsed = started.elapsed().as_secs();
+            match retried_for_secs {
+                Some(secs) => {
+                    assert_eq!(result.ok(), Some(9), "{:?}", error());
+                    assert_eq!(elapsed, secs, "{:?}", error());
+                }
+                None => {
+                    assert!(result.is_err(), "{:?}", error());
+                    assert_eq!((attempts, elapsed), (1, 0), "{:?}", error());
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1552,12 +2262,11 @@ mod tests {
         }
         bf.synced.lock().unwrap().insert(
             ChannelId::from("C1"),
-            Synced {
+            Synced::from(HistorySpan {
                 newest: Ts::from("6.0"),
                 oldest: Ts::from("5.0"),
                 complete: false,
-                threads_complete: false,
-            },
+            }),
         );
 
         bf.clone().run(ChannelId::from("C1")).await;
@@ -1571,12 +2280,11 @@ mod tests {
         let span = bf.synced.lock().unwrap()[&ChannelId::from("C1")].clone();
         assert_eq!(
             span,
-            Synced {
+            Synced::from(HistorySpan {
                 newest: Ts::from("12.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
-                threads_complete: false,
-            }
+            })
         );
     }
 
@@ -1634,12 +2342,11 @@ mod tests {
         // A channel this session never walked, known only to the store: `bf` starts with an
         // empty map, as it does when the startup read of the stored spans fails.
         let c2 = ChannelId::from("C2");
-        let c2_span = Synced {
+        let c2_span = Synced::from(HistorySpan {
             newest: Ts::from("50.0"),
             oldest: Ts::from("40.0"),
             complete: true,
-            threads_complete: false,
-        };
+        });
         write_synced_spans(
             &mut bf.store.lock().unwrap(),
             &bf.workspace,
@@ -1658,12 +2365,11 @@ mod tests {
         let restored = decode_synced_spans(persisted_raw);
         assert_eq!(
             restored.get(&ChannelId::from("C1")),
-            Some(&Synced {
+            Some(&Synced::from(HistorySpan {
                 newest: Ts::from("7.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
-                threads_complete: false,
-            })
+            }))
         );
         assert_eq!(
             restored.get(&c2),
@@ -1827,7 +2533,7 @@ mod tests {
             BackfillStatus::Idle,
             "aborted paused channel backfill must reset BackfillControl to Idle"
         );
-        assert!(!snap.paused);
+        assert!(snap.paused, "the user's pause outlives the run");
         assert_eq!(snap.active_channel, None);
         assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
     }
@@ -1889,7 +2595,7 @@ mod tests {
         let _ = task.await;
         let snap = control.snapshot();
         assert_eq!(snap.status, BackfillStatus::Idle);
-        assert!(!snap.paused);
+        assert!(snap.paused, "the user's pause outlives the run");
         assert_eq!(snap.active_channel, None);
         assert_eq!(snap.channels[0].status, BackfillStatus::Idle);
     }
@@ -1957,9 +2663,8 @@ mod tests {
         );
         assert_eq!(snap.channels[2].status, BackfillStatus::Complete);
         assert!(
-            drain(&mut rx)
-                .iter()
-                .any(|e| matches!(e, Event::Error(msg) if msg.contains("backfill C2")))
+            drain(&mut rx).iter().all(|e| !matches!(e, Event::Error(_))),
+            "the progress rows carry the error; the every-launch run raises no toast"
         );
 
         // Fix C2 and re-run: error clears, C1/C3 are NOT double-counted, and workspace finishes Complete.
@@ -2110,18 +2815,18 @@ mod tests {
         let control = BackfillControl::new(TeamId::from("T1"));
         let c1 = ChannelId::from("C1");
         let c2 = ChannelId::from("C2");
-        let complete_span = Synced {
+        let complete_span = Synced::from(HistorySpan {
             newest: Ts::from("10.0"),
             oldest: Ts::from("1.0"),
             complete: true,
-            threads_complete: true,
-        };
+        });
 
         // 1. Initial QueryBackfillProgress must aggregate workspace `messages_stored` from channels.
         let snap = control.sync_inventory(
             &[(c1.clone(), Some("one".into()))],
             &HashMap::from([(c1.clone(), complete_span.clone())]),
             &HashMap::from([(c1.clone(), 42)]),
+            false,
             false,
         );
         assert_eq!(snap.status, BackfillStatus::Complete);
@@ -2137,6 +2842,7 @@ mod tests {
             ],
             &HashMap::from([(c1.clone(), complete_span.clone())]),
             &HashMap::from([(c1.clone(), 42), (c2.clone(), 5)]),
+            false,
             false,
         );
         assert_eq!(snap.status, BackfillStatus::Idle);
@@ -2159,6 +2865,7 @@ mod tests {
                 (c2.clone(), complete_span),
             ]),
             &HashMap::from([(c1, 42), (c2, 15)]),
+            false,
             false,
         );
         assert_eq!(snap.status, BackfillStatus::Complete);
@@ -2185,8 +2892,8 @@ mod tests {
         // 1. Implicit sidebar open walks all 3 pages WITHOUT threads.
         bf.clone().run(ch.clone()).await;
         let span = bf.synced.lock().unwrap()[&ch].clone();
-        assert!(span.complete);
-        assert!(!span.threads_complete);
+        assert!(span.complete());
+        assert!(!span.threads_complete());
         assert!(fake.reply_calls().is_empty());
 
         // 2. Explicit workspace backfill WITH threads must re-walk to fetch older thread 2.0.
@@ -2207,7 +2914,7 @@ mod tests {
             .thread_replies(&TeamId::from("T1"), &ch, &Ts::from("2.0"))
             .unwrap();
         assert_eq!(replies.len(), 3, "root + 2 replies");
-        assert!(bf.synced.lock().unwrap()[&ch].threads_complete);
+        assert!(bf.synced.lock().unwrap()[&ch].threads_complete());
 
         // 3. Running workspace backfill WITH threads again skips in 1 page (threads_complete == true).
         fake.clear_calls();
@@ -2226,9 +2933,9 @@ mod tests {
         });
         bf.clone().run(ch.clone()).await;
         let span = bf.synced.lock().unwrap()[&ch].clone();
-        assert_eq!(span.newest, Ts::from("7.0"));
-        assert!(span.complete);
-        assert!(!span.threads_complete);
+        assert_eq!(span.newest(), Some(&Ts::from("7.0")));
+        assert!(span.complete());
+        assert!(!span.threads_complete());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2237,13 +2944,9 @@ mod tests {
         let (bf, _rx) = backfill(&fake);
         let ch = ChannelId::from("C1");
 
-        // 1. Stopping mid-catchup (max_pages=1 above prior newest=4.0) must NOT create a hole in `prior`.
-        let prior = Synced {
-            newest: Ts::from("4.0"),
-            oldest: Ts::from("1.0"),
-            complete: true,
-            threads_complete: true,
-        };
+        // 1. Stopping mid-catchup (max_pages=1 above prior newest=4.0) keeps `prior` and the page
+        // it fetched, as its own stretch on top: no hole, and nothing to fetch again.
+        let prior = Synced::from(stretch(4, 1, true));
         let mut sink = BackfillSink {
             backfill: &bf,
             channel: &ch,
@@ -2262,17 +2965,16 @@ mod tests {
         .unwrap();
         assert_eq!(stats.pages_fetched, 1);
         assert!(!stats.reached_end);
-        assert_eq!(stats.span, Some(prior));
-        assert!(!bf.synced.lock().unwrap().contains_key(&ch));
-
-        // 2. Stopping mid-thread-rewalk (max_pages=1 over complete history-only span) preserves
-        // prior `oldest` and `complete: true` while leaving `threads_complete: false`.
-        let history_only = Synced {
-            newest: Ts::from("10.0"),
-            oldest: Ts::from("1.0"),
-            complete: true,
-            threads_complete: false,
+        let caught_up = Synced {
+            history: Coverage(vec![stretch(10, 9, false), stretch(4, 1, true)]),
+            ..prior
         };
+        assert_eq!(stats.span, Some(caught_up.clone()));
+        assert_eq!(bf.synced.lock().unwrap().get(&ch), Some(&caught_up));
+
+        // 2. Stopping mid-thread-walk (max_pages=1 over a complete history-only span) keeps the
+        // history span and records how far the thread walk got.
+        let history_only = Synced::from(stretch(10, 1, true));
         let mut sink = BackfillSink {
             backfill: &bf,
             channel: &ch,
@@ -2291,8 +2993,484 @@ mod tests {
         .unwrap();
         assert_eq!(stats.pages_fetched, 1);
         assert!(!stats.reached_end);
-        assert_eq!(stats.span, Some(history_only.clone()));
-        assert_eq!(bf.synced.lock().unwrap().get(&ch), Some(&history_only));
+        let walked = Synced {
+            threads: Coverage(vec![stretch(10, 9, false)]),
+            ..history_only
+        };
+        assert_eq!(stats.span, Some(walked.clone()));
+        assert_eq!(bf.synced.lock().unwrap().get(&ch), Some(&walked));
+    }
+
+    /// Restarts cut walks short at any page; each walk resumes from what the last one recorded.
+    /// Across history-only and thread walks, fresh or over a history-only span, every walk ends
+    /// complete, fetches each thread once, and spends exactly one extra page per resume.
+    #[tokio::test(start_paused = true)]
+    async fn sliced_walks_resume_where_they_stopped() {
+        for include_threads in [false, true] {
+            for prior in ["fresh", "history", "gapped"] {
+                for slice in 2..=4 {
+                    let fake = FakeBackend::default();
+                    for i in 1..=12u32 {
+                        fake.push_message(Message {
+                            ts: Ts::from(format!("{i}.0")),
+                            reply_count: (i % 3 == 0).then_some(1),
+                            ..Default::default()
+                        });
+                    }
+                    fake.push_thread("3.0", 1..=1);
+                    let (bf, _rx) = backfill(&fake);
+                    let ch = ChannelId::from("C1");
+                    match prior {
+                        "history" => {
+                            bf.clone().run(ch.clone()).await;
+                            fake.clear_calls();
+                        }
+                        "gapped" => {
+                            // Stretches earlier walks left, gaps between: 10..9, 5..4, 2..1.
+                            let held = Coverage(vec![
+                                stretch(10, 9, false),
+                                stretch(5, 4, false),
+                                stretch(2, 1, true),
+                            ]);
+                            let mut store = bf.store.lock().unwrap();
+                            for m in fake.messages().iter().filter(|m| held.contains(&m.ts)) {
+                                store.upsert_message(&bf.workspace, &ch, m).unwrap();
+                            }
+                            bf.synced.lock().unwrap().insert(
+                                ch.clone(),
+                                Synced {
+                                    history: held,
+                                    threads: Coverage::default(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                    let case = format!("threads={include_threads} prior={prior} slice={slice}");
+
+                    let mut walks = 0;
+                    loop {
+                        walks += 1;
+                        assert!(walks <= 12, "{case}: never finishes");
+                        let prior = bf.synced.lock().unwrap().get(&ch).cloned();
+                        let mut sink = BackfillSink {
+                            backfill: &bf,
+                            channel: &ch,
+                            channel_name: None,
+                            explicit: false,
+                        };
+                        let opts = HistoryWalk {
+                            include_threads,
+                            max_pages: slice,
+                        };
+                        if walk_history(prior, opts, &mut sink)
+                            .await
+                            .unwrap()
+                            .reached_end
+                        {
+                            break;
+                        }
+                    }
+
+                    let span = bf.synced.lock().unwrap()[&ch].clone();
+                    assert!(span.complete(), "{case}");
+                    assert_eq!(span.threads_complete(), include_threads, "{case}");
+                    let stored = stored_ts(&bf.store);
+                    assert!(
+                        (1..=12).all(|i| stored.contains(&format!("{i}.0"))),
+                        "{case}"
+                    );
+                    let mut roots: Vec<Ts> = fake.reply_calls().into_iter().map(|c| c.0).collect();
+                    roots.sort();
+                    roots.dedup();
+                    assert_eq!(
+                        fake.reply_calls().len(),
+                        roots.len(),
+                        "{case}: a thread refetched"
+                    );
+                    assert_eq!(roots.len(), if include_threads { 4 } else { 0 }, "{case}");
+                    let calls = fake.calls().len();
+                    match (prior, include_threads) {
+                        ("history", false) => assert_eq!(calls, walks, "{case}"),
+                        // Jumping past the stretches it reaches: the four pages they leave
+                        // uncovered, plus a page per resume.
+                        ("gapped", false) => assert_eq!(calls, 4 + walks, "{case}"),
+                        _ => assert_eq!(calls, 6 + walks - 1, "{case}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Outages back off until the websocket reconnects, and a pause holds retries too.
+    #[tokio::test(start_paused = true)]
+    async fn archive_retries_wake_on_reconnect_and_hold_while_paused() {
+        let (bf, mut rx) = backfill(&FakeBackend::default());
+        let ch = ChannelId::from("C1");
+        let attempts = std::cell::Cell::new(0u32);
+        let started = tokio::time::Instant::now();
+        let archive = Background::Archive { row: Some(&ch) };
+        let fetch = bf.settle(archive, || {
+            attempts.set(attempts.get() + 1);
+            let attempt = attempts.get();
+            async move {
+                if attempt > 1 {
+                    Ok(())
+                } else {
+                    Err(ApiError::Status {
+                        status: 503,
+                        body: String::new(),
+                    })
+                }
+            }
+        });
+        let drive = async {
+            bf.control.pause();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bf.control.connection_restored();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The backoff (2s) ended at the reconnect, and the walk now holds on the pause.
+            assert!(
+                drain(&mut rx)
+                    .iter()
+                    .any(|e| matches!(e, Event::BackfillProgress(p) if p.paused))
+            );
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert_eq!(attempts.get(), 1, "no retry while paused");
+            bf.control.resume();
+        };
+        let (result, ()) = tokio::join!(fetch, drive);
+        assert!(result.is_ok());
+        assert_eq!(attempts.get(), 2);
+        assert!(started.elapsed() < Duration::from_secs(601));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_walk_waits_for_channel_open_walks() {
+        let fake = FakeBackend::with_history(1..=3);
+        let (bf, _rx) = backfill(&fake);
+        let channel_open = bf.control.channel_walk();
+        let task = tokio::spawn(
+            bf.clone()
+                .run_workspace(vec![(ChannelId::from("C1"), None)], false),
+        );
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(fake.calls().is_empty(), "the open channel has the budget");
+        drop(channel_open);
+        task.await.unwrap();
+        assert_eq!(stored_ts(&bf.store).len(), 3);
+    }
+
+    #[test]
+    fn absorb_joins_overlaps_keeps_disjoint_stretches_and_drops_what_history_ended_above() {
+        // (stored, incoming, result)
+        let cases = [
+            (
+                vec![stretch(10, 5, false)],
+                vec![stretch(12, 8, false)],
+                vec![stretch(12, 5, false)],
+            ),
+            (
+                vec![stretch(10, 5, false)],
+                vec![stretch(6, 1, true)],
+                vec![stretch(10, 1, true)],
+            ),
+            (
+                vec![stretch(10, 1, true)],
+                vec![stretch(12, 11, false)],
+                vec![stretch(12, 11, false), stretch(10, 1, true)],
+            ),
+            (
+                vec![stretch(10, 5, false)],
+                vec![stretch(12, 11, true)],
+                vec![stretch(12, 11, true)],
+            ),
+            (
+                vec![
+                    stretch(20, 18, false),
+                    stretch(9, 7, false),
+                    stretch(3, 1, true),
+                ],
+                vec![stretch(19, 8, false)],
+                vec![stretch(20, 7, false), stretch(3, 1, true)],
+            ),
+            (
+                vec![stretch(12, 11, true)],
+                vec![stretch(10, 5, false)],
+                vec![stretch(12, 11, true)],
+            ),
+            (
+                vec![stretch(20, 18, false), stretch(9, 7, false)],
+                vec![stretch(8, 5, false)],
+                vec![stretch(20, 18, false), stretch(9, 5, false)],
+            ),
+        ];
+        for (stored, incoming, result) in cases {
+            let as_synced = |spans: &[HistorySpan]| Synced {
+                history: Coverage(spans.to_vec()),
+                threads: Coverage(spans.to_vec()),
+            };
+            let mut merged = as_synced(&stored);
+            merged.absorb(&as_synced(&incoming));
+            assert_eq!(merged, as_synced(&result), "{stored:?} + {incoming:?}");
+        }
+    }
+
+    /// A long absence leaves a multi-page gap above the stored history. A catch-up cut short
+    /// keeps what it fetched, so the next walk skips those pages: 5 requests here, where starting
+    /// the catch-up over would take 6.
+    #[tokio::test(start_paused = true)]
+    async fn catch_up_cut_short_keeps_what_it_fetched() {
+        let fake = FakeBackend::with_history(1..=6);
+        let (bf, _rx) = backfill(&fake);
+        let ch = ChannelId::from("C1");
+        bf.clone().run(ch.clone()).await;
+        fake.push_history(7..=14);
+        let walk = |max_pages| {
+            let bf = &bf;
+            let ch = &ch;
+            async move {
+                let prior = bf.synced.lock().unwrap().get(ch).cloned();
+                let mut sink = BackfillSink {
+                    backfill: bf,
+                    channel: ch,
+                    channel_name: None,
+                    explicit: false,
+                };
+                let opts = HistoryWalk {
+                    include_threads: false,
+                    max_pages,
+                };
+                walk_history(prior, opts, &mut sink).await.unwrap()
+            }
+        };
+
+        assert!(!walk(2).await.reached_end);
+        assert_eq!(
+            bf.synced.lock().unwrap()[&ch].history,
+            Coverage(vec![stretch(14, 11, false), stretch(6, 1, true)])
+        );
+
+        fake.push_history(15..=16);
+        fake.clear_calls();
+        assert!(walk(0).await.reached_end);
+        assert_eq!(fake.calls().len(), 5);
+        assert!(bf.synced.lock().unwrap()[&ch].complete());
+        assert_eq!(stored_ts(&bf.store).len(), 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_sweep_walks_only_threads_missing_new_replies() {
+        let fake = FakeBackend::with_history(1..=1);
+        fake.push_message(Message {
+            ts: Ts::from("2.0"),
+            reply_count: Some(1),
+            ..Default::default()
+        });
+        fake.push_thread("2.0", 1..=1);
+        let (bf, _rx) = backfill(&fake);
+        let ch = ChannelId::from("C1");
+        let targets = vec![(ch.clone(), Some("general".to_owned()))];
+        let swept_at = || {
+            bf.store
+                .lock()
+                .unwrap()
+                .local(&bf.workspace, BACKFILL_REPLIES_SWEPT_KEY)
+                .unwrap()
+                .and_then(|at| at.parse::<i64>().ok())
+        };
+
+        // 1. The first run walks every thread; its sweep looks back and finds nothing.
+        bf.clone().run_workspace(targets.clone(), true).await;
+        let first = swept_at().expect("the sweep records when it ran");
+        let searches = fake.search_calls();
+        assert_eq!(searches.len(), 1);
+        assert!(
+            searches[0].0.starts_with("is:thread after:"),
+            "{searches:?}"
+        );
+        let replies_before = fake.reply_calls().len();
+
+        // 2. While slackless was closed, a reply landed in thread 2.0. Search also finds a reply
+        // the store already holds, and one in a conversation the archive leaves out.
+        fake.push_thread("2.0", 2..=2);
+        let held = Message {
+            ts: Ts::from("9.0.1"),
+            thread_ts: Some(Ts::from("9.0")),
+            ..Default::default()
+        };
+        bf.store
+            .lock()
+            .unwrap()
+            .upsert_message(&bf.workspace, &ch, &held)
+            .unwrap();
+        let hit = |channel: &str, ts: &str, thread: &str| crate::api::RemoteMessageHit {
+            channel: ChannelId::from(channel),
+            channel_name: None,
+            message: Message {
+                ts: Ts::from(ts),
+                thread_ts: Some(Ts::from(thread)),
+                ..Default::default()
+            },
+        };
+        // Search may name a reply's thread only in its permalink.
+        let mut new_reply = hit("C1", "2.0.2", "2.0");
+        new_reply.message.thread_ts = None;
+        new_reply.message.permalink =
+            Some("https://acme.slack.com/archives/C1/p2000002?thread_ts=2.0&cid=C1".to_owned());
+        // Its hits are older than the last sweep: one page is enough, whatever else Slack has.
+        fake.set_search(
+            vec![vec![
+                new_reply,
+                hit("C1", "9.0.1", "9.0"),
+                hit("C_ELSEWHERE", "5.0.1", "5.0"),
+            ]],
+            5,
+        );
+        bf.clone().run_workspace(targets, true).await;
+        assert_eq!(fake.search_calls().len(), searches.len() + 1);
+
+        let walked: HashSet<Ts> = fake.reply_calls()[replies_before..]
+            .iter()
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        assert_eq!(walked, HashSet::from([Ts::from("2.0")]));
+        let thread = bf
+            .store
+            .lock()
+            .unwrap()
+            .thread_replies(&bf.workspace, &ch, &Ts::from("2.0"))
+            .unwrap();
+        assert!(thread.iter().any(|m| m.message.ts == Ts::from("2.0.2")));
+        assert!(swept_at().is_some_and(|at| at >= first));
+    }
+
+    /// Days too dense for Slack to page through: the shared search narrows once, can't narrow
+    /// further, so each conversation is searched on its own, and that ends too.
+    #[tokio::test(start_paused = true)]
+    async fn capped_reply_search_narrows_by_day_then_searches_each_conversation() {
+        // (seconds between hits, passes: (scoped to C1, narrowed)). Hits days apart narrow once;
+        // Slack answers the same again, so the search ends. Hits too close to narrow go straight
+        // to the conversations.
+        let cases: [(i64, &[(bool, bool)]); 2] = [
+            (
+                3600,
+                &[(false, false), (false, true), (true, false), (true, true)],
+            ),
+            (0, &[(false, false), (true, false)]),
+        ];
+        for (spread, shape) in cases {
+            let fake = FakeBackend::default();
+            let (bf, _rx) = backfill(&fake);
+            // One hit a page, and Slack claims more pages than it pages through.
+            let newest = 1_700_000_000;
+            let pages = (0..SEARCH_PAGE_CAP as i64)
+                .map(|p| {
+                    vec![crate::api::RemoteMessageHit {
+                        channel: ChannelId::from("C_ELSEWHERE"),
+                        channel_name: None,
+                        message: Message {
+                            ts: Ts::from(format!("{}.000100", newest - p * spread)),
+                            ..Default::default()
+                        },
+                    }]
+                })
+                .collect();
+            fake.set_search(pages, 2 * SEARCH_PAGE_CAP);
+            let targets = HashSet::from([ChannelId::from("C1")]);
+
+            // A stop rule that never fires fails here instead of hanging.
+            let sweep = bf.threads_missing_replies(1_699_000_000, &targets);
+            let missing = tokio::time::timeout(Duration::from_secs(DAY_SECS as u64), sweep)
+                .await
+                .expect("the search never ends")
+                .unwrap();
+            assert!(missing.is_empty());
+            let searches = fake.search_calls();
+            let passes: Vec<&[(String, usize)]> = searches.chunks(SEARCH_PAGE_CAP).collect();
+            assert_eq!(passes.len(), shape.len(), "spread={spread}");
+            let oldest = newest - (SEARCH_PAGE_CAP as i64 - 1) * spread;
+            let below = format!("before:{}", search_before_day(oldest).0);
+            for (pass, &(scoped, narrowed)) in passes.iter().zip(shape) {
+                assert!(
+                    pass.iter()
+                        .all(|(query, _)| query.contains("in:<#C1>") == scoped),
+                    "spread={spread}"
+                );
+                assert!(
+                    pass.iter()
+                        .all(|(query, _)| query.contains(&below) == narrowed),
+                    "spread={spread}"
+                );
+            }
+        }
+    }
+
+    /// Slack reads search dates in the user's time zone and leaves the named day out: for any
+    /// zone from UTC-12 to UTC+14, `after:` must start no later, and `before:` end no earlier,
+    /// than the instant asked for.
+    #[test]
+    fn search_days_keep_the_instant_inside_in_every_time_zone() {
+        let day_start = |day: &str| {
+            let mut parts = day.split('-').map(|p| p.parse::<i64>().unwrap());
+            let (y, m, d) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            );
+            crate::types::time::days_from_civil(y, m as u32, d as u32) * DAY_SECS
+        };
+        let midnight = 1_765_670_400; // 2025-12-14T00:00Z
+        for instant in [midnight + 30 * 60, midnight + 23 * 3600 + 30 * 60] {
+            for zone_hours in [-12i64, -8, 0, 2, 9, 14] {
+                let zone = zone_hours * 3600;
+                // `after:D` keeps local day D+1 on; `before:D` ends where local day D begins.
+                let after_from = day_start(&search_after_day(instant)) + DAY_SECS - zone;
+                let (before_day, ends_from) = search_before_day(instant);
+                let before_until = day_start(&before_day) - zone;
+                assert!(after_from <= instant, "after: {instant} UTC{zone_hours:+}");
+                assert!(
+                    before_until > instant,
+                    "before: {instant} UTC{zone_hours:+}"
+                );
+                assert!(
+                    ends_from <= before_until,
+                    "earliest end: {instant} UTC{zone_hours:+}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_walk_keeps_the_recorded_thread_progress() {
+        let fake = FakeBackend::with_history(1..=6);
+        let (bf, _rx) = backfill(&fake);
+        let ch = ChannelId::from("C1");
+        let threads = Coverage(vec![stretch(6, 3, false)]);
+        bf.synced.lock().unwrap().insert(
+            ch.clone(),
+            Synced {
+                history: threads.clone(),
+                threads: threads.clone(),
+            },
+        );
+
+        // A channel open that read its prior before the archive walk recorded anything.
+        let mut sink = BackfillSink {
+            backfill: &bf,
+            channel: &ch,
+            channel_name: None,
+            explicit: false,
+        };
+        let opts = HistoryWalk {
+            include_threads: false,
+            max_pages: 0,
+        };
+        walk_history(None, opts, &mut sink).await.unwrap();
+
+        let span = bf.synced.lock().unwrap()[&ch].clone();
+        assert_eq!(span.history, Coverage(vec![stretch(6, 1, true)]));
+        assert_eq!(span.threads, threads);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2305,6 +3483,7 @@ mod tests {
         assert_eq!(snap.status, BackfillStatus::Idle);
         assert_eq!(snap.total_channels, 0);
         assert_eq!(snap.active_channel, None);
+        assert!(fake.search_calls().is_empty(), "no conversations, no sweep");
 
         let ch = ChannelId::from("C_EMPTY");
         let mut sink = BackfillSink {
@@ -2335,12 +3514,22 @@ mod tests {
         let decoded = decode_synced_spans(Some(legacy.to_owned()));
         assert_eq!(
             decoded.get(&ChannelId::from("C1")),
-            Some(&Synced {
+            Some(&Synced::from(HistorySpan {
                 newest: Ts::from("10.0"),
                 oldest: Ts::from("1.0"),
                 complete: true,
-                threads_complete: false,
-            })
+            }))
+        );
+        // `threads_complete` from before thread spans reads as every thread in the span walked.
+        let flagged =
+            r#"{"C1":{"newest":"10.0","oldest":"1.0","complete":true,"threads_complete":true}}"#;
+        let span = decode_synced_spans(Some(flagged.to_owned()))[&ChannelId::from("C1")].clone();
+        assert!(span.threads_complete());
+        let encoded =
+            serde_json::to_string(&HashMap::from([(ChannelId::from("C1"), &span)])).unwrap();
+        assert_eq!(
+            decode_synced_spans(Some(encoded))[&ChannelId::from("C1")],
+            span
         );
         // Malformed JSON falls back to an empty map cleanly.
         assert!(decode_synced_spans(Some("{not valid json".to_owned())).is_empty());

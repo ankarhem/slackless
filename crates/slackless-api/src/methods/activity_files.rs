@@ -771,12 +771,18 @@ impl SlackApi {
     }
 
     /// `search.modules.messages`: private web-client message search (`docs/research/api-search.md`).
+    /// `only_my_channels` keeps to the conversations the user is in (`search_only_my_channels`).
     pub async fn search_modules_messages(
         &self,
         query: &str,
         sort: SearchSort,
         page: usize,
+        only_my_channels: bool,
     ) -> Result<RemoteMessagePage> {
+        let mut extra = vec![("max_extract_len", "200"), ("no_user_profile", "1")];
+        if only_my_channels {
+            extra.push(("search_only_my_channels", "true"));
+        }
         let params = Self::search_module_params(
             "messages",
             query,
@@ -784,7 +790,7 @@ impl SlackApi {
             page,
             "desktop_messages_tab",
             "search-modules-messages",
-            &[("max_extract_len", "200"), ("no_user_profile", "1")],
+            &extra,
         );
         let wire: SearchModulesMessagesWire = self
             .call(method::SEARCH_MODULES_MESSAGES, params)

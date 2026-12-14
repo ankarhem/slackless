@@ -1155,7 +1155,7 @@ fn cmd_search_all_workspaces_and_export_and_archive_status_end_to_end() {
     use slackless_core::types::{
         ChannelId, Conversation, File, FileId, FileMode, Message, Team, TeamId, Ts, User, UserId,
     };
-    use slackless_core::{Synced, write_synced_spans};
+    use slackless_core::{HistorySpan, Synced, write_synced_spans};
 
     use crate::archive::Archive;
     use crate::commands::maintenance::build_archive_status_report;
@@ -1252,12 +1252,11 @@ fn cmd_search_all_workspaces_and_export_and_archive_status_end_to_end() {
         let mut spans = HashMap::new();
         spans.insert(
             ChannelId::from("C1"),
-            Synced {
+            Synced::from(HistorySpan {
                 newest: Ts::from("1700000105.000000"),
                 oldest: Ts::from("1700000100.000000"),
                 complete: true,
-                threads_complete: false,
-            },
+            }),
         );
         write_synced_spans(&mut s1, &ws1, &spans).unwrap();
     }
@@ -2544,7 +2543,7 @@ fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
     use slackless_core::maintenance::{MediaCachePolicy, PruneReport};
     use slackless_core::store::{IntegrityMode, Store};
     use slackless_core::types::{ChannelId, Conversation, Message, TeamId, Ts};
-    use slackless_core::{Synced, write_synced_spans};
+    use slackless_core::{HistorySpan, Synced, write_synced_spans};
     use std::collections::HashMap;
 
     let tmp_dir =
@@ -2620,21 +2619,19 @@ fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
         let mut spans = HashMap::new();
         spans.insert(
             c_done.clone(),
-            Synced {
+            Synced::from(HistorySpan {
                 oldest: Ts::from("1700000100.000100"),
                 newest: Ts::from("1700000102.000100"),
                 complete: true,
-                threads_complete: false,
-            },
+            }),
         );
         spans.insert(
             c_part.clone(),
-            Synced {
+            Synced::from(HistorySpan {
                 oldest: Ts::from("1700000050.000100"),
                 newest: Ts::from("1700000060.000100"),
                 complete: false,
-                threads_complete: false,
-            },
+            }),
         );
         write_synced_spans(&mut store, &ws, &spans).unwrap();
     }

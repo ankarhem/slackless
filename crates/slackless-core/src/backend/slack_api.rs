@@ -656,8 +656,9 @@ impl CollabBackend for SlackApi {
         query: String,
         sort: api::SearchSort,
         page: usize,
+        only_my_channels: bool,
     ) -> api::Result<api::RemoteMessagePage> {
-        SlackApi::search_modules_messages(self, &query, sort, page).await
+        SlackApi::search_modules_messages(self, &query, sort, page, only_my_channels).await
     }
     async fn search_remote_files(
         &self,

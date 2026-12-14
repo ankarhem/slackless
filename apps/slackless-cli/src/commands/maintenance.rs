@@ -521,9 +521,13 @@ pub(crate) fn build_archive_status_report(
                 label,
                 kind,
                 messages,
-                complete: span.is_some_and(|s| s.complete),
-                oldest_ts: span.map(|s| s.oldest.as_str().to_owned()),
-                newest_ts: span.map(|s| s.newest.as_str().to_owned()),
+                complete: span.is_some_and(|s| s.complete()),
+                oldest_ts: span
+                    .and_then(|s| s.oldest())
+                    .map(|ts| ts.as_str().to_owned()),
+                newest_ts: span
+                    .and_then(|s| s.newest())
+                    .map(|ts| ts.as_str().to_owned()),
             }
         })
         .collect();

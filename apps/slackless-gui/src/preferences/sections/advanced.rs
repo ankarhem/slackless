@@ -104,16 +104,9 @@ impl Preferences {
             let status = self
                 .backfill_progress
                 .as_ref()
-                .map(|p| p.status)
+                .map(slackless_core::WorkspaceBackfillProgress::shown_status)
                 .unwrap_or_default();
             match status {
-                slackless_core::BackfillStatus::Running => self
-                    .btn(
-                        Button::new("adv-backfill-pause")
-                            .outline()
-                            .label("Pause backfill"),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PreferencesEvent::PauseBackfill))),
                 slackless_core::BackfillStatus::Paused => self
                     .btn(
                         Button::new("adv-backfill-resume")
@@ -121,6 +114,13 @@ impl Preferences {
                             .label("Resume backfill"),
                     )
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PreferencesEvent::ResumeBackfill))),
+                slackless_core::BackfillStatus::Running => self
+                    .btn(
+                        Button::new("adv-backfill-pause")
+                            .outline()
+                            .label("Pause backfill"),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PreferencesEvent::PauseBackfill))),
                 _ => self
                     .btn(
                         Button::new("adv-backfill-start")
@@ -135,7 +135,7 @@ impl Preferences {
         let backfill_note = self.backfill_progress.as_ref().map(|p| {
             format!(
                 "Backfill: {} · {}/{} channels complete · {} messages ({} thread replies)",
-                p.status.label(),
+                p.shown_status().label(),
                 p.completed_channels,
                 p.total_channels,
                 p.messages_stored,

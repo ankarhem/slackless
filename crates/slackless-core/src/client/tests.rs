@@ -70,6 +70,12 @@ struct FakeState {
     /// Sidebar sections served by `channel_sections`; `create_section` appends here.
     sections: Vec<ChannelSection>,
     reply_calls: Vec<(Ts, Option<String>)>,
+    /// `search.modules.messages` answers by page (page 1 first), and how many pages Slack says
+    /// there are (at least the answers').
+    search_pages: Vec<Vec<api::RemoteMessageHit>>,
+    search_page_count: usize,
+    /// `search.modules.messages` asks: (query, page).
+    search_calls: Vec<(String, usize)>,
     /// `subscriptions.thread.add` / `.remove` asks: thread, read cursor, follow.
     subscription_calls: Vec<(Ts, Ts, bool)>,
     /// `admin.roles.entity.listAssignments` answer: the channel's managers.
@@ -609,6 +615,18 @@ impl FakeBackend {
 
     pub fn clear_calls(&self) {
         self.state.lock().unwrap().calls.clear();
+    }
+
+    /// `search.modules.messages` answers by page; Slack claims `page_count` pages in all.
+    pub fn set_search(&self, pages: Vec<Vec<api::RemoteMessageHit>>, page_count: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.search_page_count = page_count.max(pages.len());
+        state.search_pages = pages;
+    }
+
+    /// `(query, page)` of every `search.modules.messages` request.
+    pub fn search_calls(&self) -> Vec<(String, usize)> {
+        self.state.lock().unwrap().search_calls.clone()
     }
 
     pub fn rate_limit_next(&self, n: u32) {
@@ -1769,15 +1787,24 @@ impl crate::backend::CollabBackend for FakeBackend {
 
     async fn search_remote_messages(
         &self,
-        _query: String,
+        query: String,
         _sort: api::SearchSort,
         page: usize,
+        _only_my_channels: bool,
     ) -> api::Result<api::RemoteMessagePage> {
-        if self.state.lock().unwrap().auth_expired_collab {
+        let mut state = self.state.lock().unwrap();
+        if state.auth_expired_collab {
             return Err(ApiError::AuthExpired("token_revoked".into()));
         }
+        state.search_calls.push((query, page));
         Ok(api::RemoteMessagePage {
+            hits: state
+                .search_pages
+                .get(page.saturating_sub(1))
+                .cloned()
+                .unwrap_or_default(),
             page,
+            page_count: state.search_page_count,
             ..Default::default()
         })
     }
@@ -7880,6 +7907,90 @@ async fn workspace_backfill_commands_report_progress_and_honor_pause_resume() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn launch_backfill_waits_for_hydration_and_keeps_the_stored_pause() {
+    use crate::backfill::BACKFILL_PAUSED_KEY;
+    use crate::{BackfillStatus, WorkspaceCommand};
+
+    let fake = FakeBackend::with_history(1..=3);
+    let ws = TeamId::from("T1");
+    let (store, events, mut rx) = fake_core_parts();
+    {
+        let mut s = store.lock().unwrap();
+        s.upsert_conversations(
+            &ws,
+            &[Conversation {
+                id: c1(),
+                name: Some("general".into()),
+                is_channel: true,
+                is_member: true,
+                ..Conversation::default()
+            }],
+        )
+        .unwrap();
+        s.set_local(&ws, BACKFILL_PAUSED_KEY, "true").unwrap();
+    }
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    let paused_flag = |store: &SharedStore| {
+        store
+            .lock()
+            .unwrap()
+            .local(&ws, BACKFILL_PAUSED_KEY)
+            .unwrap()
+    };
+
+    // 1. Nothing is fetched before hydration has listed the conversations.
+    let (hydrated, hydration) = tokio::sync::oneshot::channel::<()>();
+    core.spawn_workspace_backfill(true, async move {
+        let _ = hydration.await;
+    });
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(fake.calls().is_empty());
+
+    // 2. The pause stored by the last session holds the walk once it starts.
+    hydrated.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    while !matches!(next(&mut rx).await, Event::BackfillProgress(p) if p.status == BackfillStatus::Paused)
+    {
+    }
+    assert!(fake.calls().is_empty());
+
+    // 3. A channel backfill lifts the pause (stored for the next launch too), goes ahead of the
+    // held workspace walk, and the workspace walk continues after it.
+    core.handle(Command::Workspace(WorkspaceCommand::BackfillChannel {
+        channel: c1(),
+        include_threads: true,
+    }))
+    .await;
+    assert_eq!(paused_flag(&store).as_deref(), Some("false"));
+    while !matches!(next(&mut rx).await, Event::BackfillProgress(p) if p.status == BackfillStatus::Complete)
+    {
+    }
+    assert_eq!(fake.calls().len(), 2);
+    while !matches!(next(&mut rx).await, Event::BackfillProgress(p) if p.status == BackfillStatus::Running)
+    {
+    }
+    while !matches!(next(&mut rx).await, Event::BackfillProgress(p) if p.status == BackfillStatus::Complete)
+    {
+    }
+    assert_eq!(
+        fake.calls().len(),
+        3,
+        "the continuation catches up with one page"
+    );
+
+    core.handle(Command::Workspace(WorkspaceCommand::PauseBackfill))
+        .await;
+    assert_eq!(paused_flag(&store).as_deref(), Some("true"));
+}
+
 #[tokio::test]
 async fn workspace_backfill_filters_channels_isolates_close_and_aborts_cleanly_on_shutdown() {
     use crate::{BackfillStatus, WorkspaceCommand};
@@ -10022,7 +10133,7 @@ async fn hydrate_persists_membership_channels_missing_from_boot_and_skips_previe
     )
     .await;
 
-    core.spawn_hydrate();
+    core.spawn_hydrate().await;
     wait_until("unread DM prefetched and membership channel stored", || {
         let s = store.lock().unwrap();
         let has_ch = s

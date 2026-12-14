@@ -535,8 +535,11 @@ impl App {
                 self.preferences.update(cx, |prefs, cx| {
                     prefs.set_backfill_progress(Some(snap), cx);
                 });
-                window.refresh();
-                cx.notify();
+                // This window shows it only in the Archive & Storage dialog, and the always-on
+                // backfill reports every page: redraw only while a dialog is up.
+                if window.has_active_dialog(cx) {
+                    window.refresh();
+                }
             }
             Event::WorkflowTripped {
                 is_slow_workflow,

@@ -1523,8 +1523,8 @@ fn wired_storage_dialog_backfill_commands_and_progress_events(cx: &mut gpui::Tes
         app.update(cx, |app, cx| {
             app.open_storage_dialog(window, cx);
             app.start_workspace_backfill(window, cx);
-            app.pause_backfill(window, cx);
-            app.resume_backfill(window, cx);
+            app.pause_backfill();
+            app.resume_backfill();
         });
         let _ = window.draw(cx);
     });

@@ -23,8 +23,8 @@ use crate::api::{ApiError, SlackApi};
 use crate::auth::Session;
 use crate::backend::Backend;
 use crate::backfill::{
-    BACKFILL_SYNCED_KEY, Backfill, BackfillControl, PAGE_DELAY, SyncedMap, decode_synced_spans,
-    wait_out_rate_limits,
+    BACKFILL_PAUSED_KEY, BACKFILL_SYNCED_KEY, Backfill, BackfillControl, PAGE_DELAY, SyncedMap,
+    decode_synced_spans, wait_out_rate_limits,
 };
 use crate::fetcher::Fetcher;
 use crate::rtm::ConnectionState;
@@ -266,6 +266,11 @@ impl Emitter {
         self.0.unbounded_send(event).is_ok()
     }
 
+    /// Whether the front-end dropped its receiver.
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     pub fn report(&self, context: &str, err: CoreError) {
         match err {
             CoreError::Cancelled => {
@@ -444,7 +449,10 @@ async fn run_session(
             None
         }
     };
-    core.spawn_hydrate();
+    let hydrated = core.spawn_hydrate();
+    // Every launch resumes the archive backfill from the stored spans, once hydration has
+    // listed the conversations.
+    core.spawn_workspace_backfill(true, hydrated);
     run(core, commands, rtm).await;
 }
 
@@ -489,7 +497,8 @@ pub(super) struct HuddleSlot {
 }
 
 struct ExplicitBackfill {
-    is_workspace: bool,
+    /// `Some(include_threads)` when a workspace backfill runs (or follows a channel's).
+    workspace: Option<bool>,
     handle: AbortHandle,
 }
 
@@ -582,35 +591,43 @@ impl<B: Backend> Core<B> {
     ) -> Self {
         let ws_init = workspace.clone();
         let init_events = events.clone();
-        let (raw_offline, outbox_items, cached_bots, raw_synced) = with_store(&store, move |s| {
-            // A failed read is logged instead of silently becoming an empty queue, outbox, bot
-            // cache or span map.
-            fn load<T: Default>(what: &str, read: crate::store::Result<T>) -> T {
-                match read {
-                    Ok(value) => value,
-                    Err(err) => {
-                        tracing::warn!(what, %err, "failed to read from the store");
-                        T::default()
+        let (raw_offline, outbox_items, cached_bots, raw_synced, backfill_paused) =
+            with_store(&store, move |s| {
+                // A failed read is logged instead of silently becoming an empty queue, outbox, bot
+                // cache or span map.
+                fn load<T: Default>(what: &str, read: crate::store::Result<T>) -> T {
+                    match read {
+                        Ok(value) => value,
+                        Err(err) => {
+                            tracing::warn!(what, %err, "failed to read from the store");
+                            T::default()
+                        }
                     }
                 }
-            }
-            load(
-                "legacy offline sends",
-                commands::migrate_legacy_offline_sends(s, &ws_init).map(|_| ()),
-            );
-            let offline = load("offline_queue", s.list_offline(&ws_init));
-            // Rows left `sending` by an unclean exit stay invisible to every flush until recovered.
-            if let Err(err) = s.reset_outbox_sending_to_pending(&ws_init) {
-                tracing::warn!(%err, "failed to recover outbox rows left in sending");
-                init_events.report("outbox recovery", err.into());
-            }
-            let outbox = load("outbox", s.list_outbox(&ws_init));
-            let bots = load("bot_profiles", s.bot_profiles(&ws_init));
-            let synced = load(BACKFILL_SYNCED_KEY, s.local(&ws_init, BACKFILL_SYNCED_KEY));
-            Ok((offline, outbox, bots, synced))
-        })
-        .await
-        .unwrap_or_default();
+                load(
+                    "legacy offline sends",
+                    commands::migrate_legacy_offline_sends(s, &ws_init).map(|_| ()),
+                );
+                let offline = load("offline_queue", s.list_offline(&ws_init));
+                // Rows left `sending` by an unclean exit stay invisible to every flush until recovered.
+                if let Err(err) = s.reset_outbox_sending_to_pending(&ws_init) {
+                    tracing::warn!(%err, "failed to recover outbox rows left in sending");
+                    init_events.report("outbox recovery", err.into());
+                }
+                let outbox = load("outbox", s.list_outbox(&ws_init));
+                let bots = load("bot_profiles", s.bot_profiles(&ws_init));
+                let synced = load(BACKFILL_SYNCED_KEY, s.local(&ws_init, BACKFILL_SYNCED_KEY));
+                let paused = load(BACKFILL_PAUSED_KEY, s.local(&ws_init, BACKFILL_PAUSED_KEY));
+                Ok((
+                    offline,
+                    outbox,
+                    bots,
+                    synced,
+                    paused.as_deref() == Some("true"),
+                ))
+            })
+            .await
+            .unwrap_or_default();
 
         let persisted: VecDeque<(i64, QueuedMutation)> = raw_offline
             .into_iter()
@@ -636,6 +653,10 @@ impl<B: Backend> Core<B> {
             tasks.clone(),
         );
         let synced: SyncedMap = Arc::new(Mutex::new(decode_synced_spans(raw_synced)));
+        let control = BackfillControl::new(workspace.clone());
+        if backfill_paused {
+            control.pause();
+        }
         let backfill = Backfill {
             backend: backend.clone(),
             store: Arc::clone(&store),
@@ -644,7 +665,7 @@ impl<B: Backend> Core<B> {
             synced,
             page_delay: PAGE_DELAY,
             unfurls: unfurls.clone(),
-            control: BackfillControl::new(workspace.clone()),
+            control,
         };
         Self {
             backend,

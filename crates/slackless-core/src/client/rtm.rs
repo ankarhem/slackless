@@ -29,6 +29,7 @@ impl<B: Backend> Core<B> {
                         let reconnected = self.has_connected_once;
                         self.has_connected_once = true;
                         self.is_offline = false;
+                        self.backfill.control.connection_restored();
                         self.subscribe_dm_presence();
                         if reconnected {
                             let ctx = self.ctx();

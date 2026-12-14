@@ -1468,43 +1468,27 @@ impl App {
             );
             return;
         }
+        // No toast: the backfill controls show the new state, and from Preferences a toast
+        // would land in this window, behind it.
         self.bridge.send(WorkspaceCommand::BackfillWorkspace {
             include_threads: true,
         });
-        notify(
-            "Workspace backfill started",
-            "Walking channel history and threads in the background.",
-            window,
-            cx,
-        );
     }
 
     /// Pause any running background archive backfill cleanly between pages.
-    pub(in crate::app) fn pause_backfill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn pause_backfill(&mut self) {
         if self.fixtures.sample || self.bridge.store().is_none() {
             return;
         }
         self.bridge.send(WorkspaceCommand::PauseBackfill);
-        notify(
-            "Backfill paused",
-            "Archive sync paused; click Resume to continue where it left off.",
-            window,
-            cx,
-        );
     }
 
     /// Resume a paused background archive backfill.
-    pub(in crate::app) fn resume_backfill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn resume_backfill(&mut self) {
         if self.fixtures.sample || self.bridge.store().is_none() {
             return;
         }
         self.bridge.send(WorkspaceCommand::ResumeBackfill);
-        notify(
-            "Backfill resumed",
-            "Continuing background archive sync into local SQLite.",
-            window,
-            cx,
-        );
     }
 
     /// Download the local ONNX semantic search model in the background with in-flight guard & toast.
@@ -1697,7 +1681,7 @@ impl App {
 
             let status = progress
                 .as_ref()
-                .map(|p| p.status)
+                .map(|p| p.shown_status())
                 .unwrap_or(slackless_core::BackfillStatus::Idle);
             let status_color = match status {
                 slackless_core::BackfillStatus::Running => accent,
@@ -1908,19 +1892,6 @@ impl App {
 
             let mut controls = h_flex().items_center().flex_wrap().gap_2();
             match status {
-                slackless_core::BackfillStatus::Running => {
-                    controls = controls.child(
-                        preferences::form_button(
-                            Button::new("storage-bf-pause")
-                                .outline()
-                                .label("Pause backfill"),
-                            cx,
-                        )
-                        .on_click(move |_, window, cx| {
-                            let _ = this_pause.update(cx, |app, cx| app.pause_backfill(window, cx));
-                        }),
-                    );
-                }
                 slackless_core::BackfillStatus::Paused => {
                     controls = controls.child(
                         preferences::form_button(
@@ -1929,9 +1900,21 @@ impl App {
                                 .label("Resume backfill"),
                             cx,
                         )
-                        .on_click(move |_, window, cx| {
-                            let _ =
-                                this_resume.update(cx, |app, cx| app.resume_backfill(window, cx));
+                        .on_click(move |_, _, cx| {
+                            let _ = this_resume.update(cx, |app, _| app.resume_backfill());
+                        }),
+                    );
+                }
+                slackless_core::BackfillStatus::Running => {
+                    controls = controls.child(
+                        preferences::form_button(
+                            Button::new("storage-bf-pause")
+                                .outline()
+                                .label("Pause backfill"),
+                            cx,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let _ = this_pause.update(cx, |app, _| app.pause_backfill());
                         }),
                     );
                 }

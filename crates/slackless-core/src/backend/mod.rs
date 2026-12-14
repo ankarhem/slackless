@@ -812,12 +812,14 @@ pub trait CollabBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = api::Result<api::EdgeSearchResults>> + Send {
         async { Ok(api::EdgeSearchResults::default()) }
     }
-    /// Opt-in remote Slack message search (`search.modules.messages`).
+    /// Opt-in remote Slack message search (`search.modules.messages`); `only_my_channels` keeps
+    /// to the conversations the user is in.
     fn search_remote_messages(
         &self,
         _query: String,
         _sort: api::SearchSort,
         page: usize,
+        _only_my_channels: bool,
     ) -> impl Future<Output = api::Result<api::RemoteMessagePage>> + Send {
         async move {
             Ok(api::RemoteMessagePage {

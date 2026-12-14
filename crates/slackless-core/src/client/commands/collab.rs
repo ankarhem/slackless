@@ -43,7 +43,7 @@ impl<B: Backend> Core<B> {
         self.spawn("search.modules.messages", async move {
             let res = ctx
                 .backend
-                .search_remote_messages(query.clone(), sort, page)
+                .search_remote_messages(query.clone(), sort, page, false)
                 .await;
             answer_load(&ctx.events, res.map(Box::new), |result| {
                 Event::RemoteMessagesPage {

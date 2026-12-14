@@ -22,16 +22,22 @@ impl<B: Backend> Core<B> {
     }
 
     /// Launch [`Self::hydrate`] concurrently on this core's tracked task set so RTM and command
-    /// handling start immediately without waiting for full workspace hydration.
-    pub(super) fn spawn_hydrate(&self) {
+    /// handling start immediately without waiting for full workspace hydration. The returned
+    /// future resolves once hydration has finished (or was aborted).
+    pub(super) fn spawn_hydrate(&self) -> impl Future<Output = ()> + Send + 'static {
         let ctx = self.ctx();
         let self_user_id = Arc::clone(&self.self_user_id);
         let teams_asked = Arc::clone(&self.teams_asked);
         let conversations_asked = Arc::clone(&self.conversations_asked);
         let tasks = self.tasks.clone();
+        let (done, hydrated) = tokio::sync::oneshot::channel::<()>();
         self.tasks.spawn(async move {
             run_hydrate(ctx, self_user_id, teams_asked, conversations_asked, tasks).await;
+            let _ = done.send(());
         });
+        async move {
+            let _ = hydrated.await;
+        }
     }
 
     /// Later / Saved items (`saved.list` across active, completed, and archived tabs), hydrated

@@ -40,7 +40,7 @@ impl<B: Backend> Core<B> {
             Command::Channel(cmd) => self.handle_channel(cmd),
             Command::Collab(cmd) => self.handle_collab(cmd),
             Command::Huddle(cmd) => self.handle_huddle(cmd),
-            Command::Workspace(cmd) => self.handle_workspace(cmd),
+            Command::Workspace(cmd) => self.handle_workspace(cmd).await,
             Command::Shutdown => {}
         }
     }
@@ -455,7 +455,7 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    fn handle_workspace(&mut self, command: WorkspaceCommand) {
+    async fn handle_workspace(&mut self, command: WorkspaceCommand) {
         match command {
             WorkspaceCommand::ResolveUsers(ids) => self.resolve_users(ids),
             WorkspaceCommand::ResolveBots(ids) => self.resolve_bots(ids),
@@ -506,12 +506,12 @@ impl<B: Backend> Core<B> {
             WorkspaceCommand::BackfillChannel {
                 channel,
                 include_threads,
-            } => self.backfill_channel(channel, include_threads),
+            } => self.backfill_channel(channel, include_threads).await,
             WorkspaceCommand::BackfillWorkspace { include_threads } => {
-                self.backfill_workspace(include_threads);
+                self.backfill_workspace(include_threads).await;
             }
-            WorkspaceCommand::PauseBackfill => self.pause_backfill(),
-            WorkspaceCommand::ResumeBackfill => self.resume_backfill(),
+            WorkspaceCommand::PauseBackfill => self.pause_backfill().await,
+            WorkspaceCommand::ResumeBackfill => self.resume_backfill().await,
             WorkspaceCommand::QueryBackfillProgress => self.query_backfill_progress(),
             WorkspaceCommand::Reconnect => {
                 if let Some(rtm) = &self.rtm {

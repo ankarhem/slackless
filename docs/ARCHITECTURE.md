@@ -126,7 +126,9 @@ with **zero AppKit linkage**:
 ### slackless-core
 
 Owns the tokio runtime thread. Starts `api`+`rtm`, feeds every inbound event into `store`,
-runs background history **backfill** (`MessageScrollerState::prepend` semantics), and exposes a
+runs background history **backfill** (`MessageScrollerState::prepend` semantics; on every launch
+a paced archive walk of the whole workspace that resumes from the stored spans, keeps a user's
+pause, yields to channel opens, and waits out rate limits and outages), and exposes a
 front-end-agnostic API: a `Command` sender (send message, open channel, react, search, …) and
 an `Event` receiver (store changed, connection state, …) over `futures::mpsc`. `Client::start()`
 returns those handles; the GUI drains them via `cx.spawn`, the CLI via its own tokio loop.

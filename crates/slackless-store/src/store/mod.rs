@@ -501,6 +501,19 @@ impl Store {
         row.map(decode_stored_message).transpose()
     }
 
+    /// Whether the store holds the message `(workspace, channel, ts)`; an index probe that
+    /// decodes nothing.
+    pub fn has_message(&self, workspace: &TeamId, channel: &ChannelId, ts: &Ts) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2 AND ts = ?3)",
+        )?;
+        Ok(stmt.query_row(
+            params![workspace.as_str(), channel.as_str(), ts.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Every stored user of `workspace`, as last upserted. A row whose JSON no longer decodes
     /// (a field type tightened by an upgrade, say) is logged and skipped, so one stale row cannot
     /// fail the whole list.
