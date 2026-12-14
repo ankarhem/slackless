@@ -2563,13 +2563,14 @@ mod tests {
 
     /// Pins upstream `rtc-turn 0.21.3+` recovery from TURN `438 Stale Nonce` across `ChannelBind`,
     /// `Refresh`, and `CreatePermission` so future `rtc`/`webrtc` upgrades cannot regress the
-    /// 10-minute Chime huddle disconnect bug.
+    /// 10-minute Chime huddle disconnect bug. Since 0.21.4 the client expires a permission 300 s
+    /// after its last grant, so the test drives the refresh timers the way the ICE agent does.
     #[test]
     fn turn_stale_nonce_retries_preserve_channel_binding_refresh_and_permissions() {
         use bytes::BytesMut;
         use rtc::sansio::Protocol as _;
         use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
-        use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM};
+        use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM, ATTR_XOR_PEER_ADDRESS};
         use rtc::stun::error_code::{CODE_STALE_NONCE, CODE_UNAUTHORIZED};
         use rtc::stun::fingerprint::FINGERPRINT;
         use rtc::stun::integrity::MessageIntegrity;
@@ -2583,6 +2584,7 @@ mod tests {
         use rtc::turn::proto::chandata::ChannelData;
         use rtc::turn::proto::channum::ChannelNumber;
         use rtc::turn::proto::lifetime::Lifetime;
+        use rtc::turn::proto::peeraddr::PeerAddress;
         use rtc::turn::proto::relayaddr::RelayedAddress;
 
         let local_addr: SocketAddr = "127.0.0.1:40000".parse().expect("valid local addr");
@@ -2645,6 +2647,56 @@ mod tests {
             let mut m = StunMessage::new();
             m.build(setters).expect("build STUN response");
             m.raw
+        };
+
+        // Fire every client deadline before `before` and answer the permission and allocation
+        // refreshes it sends with 200 OK.
+        let run_refresh_timers = |client: &mut Client, before: Instant| {
+            for _ in 0..16 {
+                let Some(deadline) = client.poll_timeout().filter(|d| *d < before) else {
+                    return;
+                };
+                client.handle_timeout(deadline).expect("refresh timers");
+                while let Some(out) = client.poll_write() {
+                    let req = decode_stun(&out.message);
+                    assert!(
+                        req.typ.method == METHOD_CREATE_PERMISSION
+                            || req.typ.method == METHOD_REFRESH,
+                        "timers only refresh permissions and the allocation"
+                    );
+                    let mut answer: Vec<Box<dyn Setter>> = vec![
+                        Box::new(req.transaction_id),
+                        Box::new(MessageType::new(req.typ.method, CLASS_SUCCESS_RESPONSE)),
+                    ];
+                    if req.typ.method == METHOD_REFRESH {
+                        answer.push(Box::new(Lifetime(Duration::from_secs(600))));
+                    }
+                    answer.push(Box::new(integrity()));
+                    answer.push(Box::new(FINGERPRINT));
+                    feed_from_turn(client, deadline, build_signed(&answer)).expect("refresh 200");
+                }
+                assert!(
+                    client.poll_event().is_none(),
+                    "answered refreshes raise no events"
+                );
+            }
+            panic!("refresh timers still due before {before:?} after 16 rounds");
+        };
+
+        // A permission refresh names exactly the permitted peer, also when retried after a 438.
+        let assert_names_only_peer = |msg: &StunMessage| {
+            let named = msg
+                .attributes
+                .0
+                .iter()
+                .filter(|attr| attr.typ == ATTR_XOR_PEER_ADDRESS)
+                .count();
+            let mut peer = PeerAddress {
+                ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                port: 0,
+            };
+            peer.get_from(msg).expect("XOR-PEER-ADDRESS");
+            assert_eq!((named, SocketAddr::new(peer.ip, peer.port)), (1, peer_addr));
         };
 
         // 1. Allocate with 401 -> authenticated 200 OK (600s lifetime, nonce-1).
@@ -2731,6 +2783,7 @@ mod tests {
 
         // 4. First refresh at +5m (past PERM_LIFETIME = 300s) succeeds with nonce-1.
         let t1 = t0 + Duration::from_secs(301);
+        run_refresh_timers(&mut client, t1);
         client
             .relay(relay_addr)
             .expect("relay exists")
@@ -2756,6 +2809,8 @@ mod tests {
         // 5. Second refresh at +10m hits 438 Stale Nonce (carrying nonce-2) while the server
         //    still holds `ch0` bound to `peer_addr`.
         let t2 = t1 + Duration::from_secs(301);
+        // Stop short of the 600 s allocation and permission refreshes: step 6 fires those itself.
+        run_refresh_timers(&mut client, t0 + Duration::from_secs(600));
         client
             .relay(relay_addr)
             .expect("relay exists")
@@ -2840,6 +2895,7 @@ mod tests {
         let perm_refresh_req =
             decode_stun(&client.poll_write().expect("permission refresh").message);
         assert_eq!(perm_refresh_req.typ.method, METHOD_CREATE_PERMISSION);
+        assert_names_only_peer(&perm_refresh_req);
         assert!(client.poll_write().is_none());
 
         let refresh_438 = build_signed(&[
@@ -2897,6 +2953,7 @@ mod tests {
         );
         assert!(client.poll_write().is_none());
         assert_eq!(perm_retry.typ.method, METHOD_CREATE_PERMISSION);
+        assert_names_only_peer(&perm_retry);
         assert_eq!(
             Nonce::get_from_as(&perm_retry, ATTR_NONCE)
                 .expect("CreatePermission retry nonce")
