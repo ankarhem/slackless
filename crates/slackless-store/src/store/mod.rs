@@ -721,14 +721,7 @@ impl Store {
 
     /// A slackless-local value for `workspace` (state Slack does not keep for this client).
     pub fn local(&self, workspace: &TeamId, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT value FROM local_state WHERE workspace_id = ?1 AND key = ?2",
-                params![workspace.as_str(), key],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?)
+        read_local(&self.conn, workspace, key)
     }
 
     /// Reads every slackless-local key/value for `workspace` in one query (avoids N separate
@@ -751,11 +744,25 @@ impl Store {
     /// Sets a slackless-local value for `workspace`, replacing any previous one.
     pub fn set_local(&mut self, workspace: &TeamId, key: &str, value: &str) -> Result<()> {
         self.ensure_writable()?;
-        self.conn.execute(
-            "INSERT INTO local_state (workspace_id, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT (workspace_id, key) DO UPDATE SET value = excluded.value",
-            params![workspace.as_str(), key, value],
-        )?;
+        write_local(&self.conn, workspace, key, value)
+    }
+
+    /// Rewrites `key` from its stored value in one write transaction: a writer in another
+    /// process (the CLI beside the app, say) waits instead of landing between the read and the
+    /// write and being overwritten.
+    pub fn update_local(
+        &mut self,
+        workspace: &TeamId,
+        key: &str,
+        update: impl FnOnce(Option<String>) -> Result<String>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = update(read_local(&tx, workspace, key)?)?;
+        write_local(&tx, workspace, key, &value)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -815,6 +822,25 @@ const NEWEST_FILE_CARRIER_JOIN: &str = "LEFT JOIN message_current carrier ON car
         LIMIT 1)";
 
 use self::messages::*;
+
+fn read_local(conn: &Connection, workspace: &TeamId, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM local_state WHERE workspace_id = ?1 AND key = ?2",
+            params![workspace.as_str(), key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn write_local(conn: &Connection, workspace: &TeamId, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO local_state (workspace_id, key, value) VALUES (?1, ?2, ?3)
+         ON CONFLICT (workspace_id, key) DO UPDATE SET value = excluded.value",
+        params![workspace.as_str(), key, value],
+    )?;
+    Ok(())
+}
 
 /// The stored JSON of one conversation, decoded.
 fn load_conversation(

@@ -1228,15 +1228,18 @@ pub fn write_synced_spans(
     workspace: &TeamId,
     spans: &HashMap<ChannelId, Synced>,
 ) -> crate::store::Result<()> {
-    let mut merged = decode_synced_spans(store.local(workspace, BACKFILL_SYNCED_KEY)?);
-    for (channel, span) in spans {
-        merged
-            .entry(channel.clone())
-            .and_modify(|stored| stored.absorb(span))
-            .or_insert_with(|| span.clone());
-    }
-    let payload = serde_json::to_string(&merged)?;
-    store.set_local(workspace, BACKFILL_SYNCED_KEY, &payload)
+    // One write transaction: the CLI and the app can both be writing, and neither may overwrite
+    // what the other recorded between its read and its write.
+    store.update_local(workspace, BACKFILL_SYNCED_KEY, |stored| {
+        let mut merged = decode_synced_spans(stored);
+        for (channel, span) in spans {
+            merged
+                .entry(channel.clone())
+                .and_modify(|stored| stored.absorb(span))
+                .or_insert_with(|| span.clone());
+        }
+        Ok(serde_json::to_string(&merged)?)
+    })
 }
 
 /// One backfill worker configuration; [`Backfill::run`] walks one conversation, and

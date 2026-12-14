@@ -5639,3 +5639,32 @@ fn user_lookup_channel_message_count_and_digest_edge_cases() {
     assert_eq!(digest[0].label, "C_BLANK");
     assert_eq!(digest[0].author_count, 0);
 }
+
+/// Another connection (the CLI beside the app) cannot write between `update_local`'s read and
+/// its write, so neither side's update is lost.
+#[test]
+fn update_local_holds_off_other_writers_until_it_commits() {
+    let dir = MaintTempDir::new("update-local");
+    let path = dir.0.join("local.sqlite");
+    let mut app = Store::open(&path).unwrap();
+    let mut cli = Store::open(&path).unwrap();
+    cli.conn.busy_timeout(Duration::ZERO).unwrap();
+    app.set_local(&ws(), "spans", "a").unwrap();
+
+    app.update_local(&ws(), "spans", |stored| {
+        assert!(
+            cli.set_local(&ws(), "spans", "lost").is_err(),
+            "a write slipped in mid-update"
+        );
+        Ok(format!("{}+app", stored.unwrap_or_default()))
+    })
+    .unwrap();
+    cli.update_local(&ws(), "spans", |stored| {
+        Ok(format!("{}+cli", stored.unwrap_or_default()))
+    })
+    .unwrap();
+    assert_eq!(
+        app.local(&ws(), "spans").unwrap().as_deref(),
+        Some("a+app+cli")
+    );
+}
