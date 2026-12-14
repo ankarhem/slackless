@@ -12,7 +12,7 @@ tracing.workspace = true
 tokio.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
 webpki-roots = "1"
 url = "2.5"
 rand = "0.10"
