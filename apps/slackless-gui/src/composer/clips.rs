@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use gpui_kit::gpui::Context;
 use slackless_core::huddle::{
-    AudioClipRecorder, ClipVideoSource, VideoClipRecorder, finish_audio_clip,
+    AudioClipRecorder, ClipVideoSource, VideoClipRecorder, ensure_microphone_answered,
+    ensure_microphone_granted, finish_audio_clip,
 };
 
 use super::{ActiveClipRecorder, ClipReview, Composer, PendingAttachment};
@@ -27,31 +28,20 @@ impl Composer {
 
     /// Start recording a native microphone audio clip (`F-CORE-127`, `F-CORE-131`).
     pub fn start_audio_clip(&mut self, cx: &mut Context<Self>) {
-        if self.clip_stopping {
-            return;
-        }
-        if self.clip_recorder.is_some() {
-            self.stop_and_attach_clip(cx);
-            return;
-        }
-        self.upload_warning = None;
-        match AudioClipRecorder::start() {
-            Ok(recorder) => {
-                self.clip_recorder = Some(ActiveClipRecorder::Audio(recorder));
-                self.clear_clip_preview(cx);
-                self.spawn_clip_ticker(cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.upload_warning = Some(format!("Audio clip error: {err}"));
-                cx.notify();
-            }
-        }
+        self.start_clip(None, cx);
     }
 
     /// Start recording a native camera or screen video clip (`F-CORE-128`, `F-CORE-131`).
     pub fn start_video_clip(&mut self, source: ClipVideoSource, cx: &mut Context<Self>) {
-        if self.clip_stopping {
+        self.start_clip(Some(source), cx);
+    }
+
+    /// Start recording a clip: audio alone, or `video` with its audio. Every clip records the
+    /// microphone, and opening it while the permission prompt is up blocks until the user
+    /// answers, so the prompt is answered off the UI thread first. A start the user moved on
+    /// from (another draft, or another clip) is dropped.
+    fn start_clip(&mut self, video: Option<ClipVideoSource>, cx: &mut Context<Self>) {
+        if self.clip_stopping || self.clip_starting {
             return;
         }
         if self.clip_recorder.is_some() {
@@ -59,27 +49,63 @@ impl Composer {
             return;
         }
         self.upload_warning = None;
-        let is_screen = matches!(source, ClipVideoSource::Screen(_));
-        match VideoClipRecorder::start(source) {
-            Ok(recorder) => {
-                self.clip_recorder = Some(ActiveClipRecorder::Video {
-                    recorder,
-                    is_screen,
+        self.clip_starting = true;
+        cx.notify();
+        let draft_gen = self.draft_gen;
+        // An audio clip is useless silent; a video clip records without sound.
+        let audio_only = video.is_none();
+        cx.spawn(async move |this, cx| {
+            let answered = cx
+                .background_executor()
+                .spawn(async move {
+                    if audio_only {
+                        ensure_microphone_granted()
+                    } else {
+                        ensure_microphone_answered()
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |composer, cx| {
+                if composer.draft_gen != draft_gen {
+                    return;
+                }
+                composer.clip_starting = false;
+                if composer.edit_mode || composer.clip_stopping || composer.clip_recorder.is_some()
+                {
+                    cx.notify();
+                    return;
+                }
+                let kind = if video.is_some() { "Video" } else { "Audio" };
+                let started = answered.and_then(|()| match video {
+                    None => AudioClipRecorder::start().map(ActiveClipRecorder::Audio),
+                    Some(source) => {
+                        let is_screen = matches!(source, ClipVideoSource::Screen(_));
+                        VideoClipRecorder::start(source).map(|recorder| ActiveClipRecorder::Video {
+                            recorder,
+                            is_screen,
+                        })
+                    }
                 });
-                self.clear_clip_preview(cx);
-                self.spawn_clip_ticker(cx);
+                match started {
+                    Ok(recorder) => {
+                        composer.clip_recorder = Some(recorder);
+                        composer.clear_clip_preview(cx);
+                        composer.spawn_clip_ticker(cx);
+                    }
+                    Err(err) => {
+                        composer.upload_warning = Some(format!("{kind} clip error: {err}"));
+                    }
+                }
                 cx.notify();
-            }
-            Err(err) => {
-                self.upload_warning = Some(format!("Video clip error: {err}"));
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// Discard an active clip recording without attaching it.
     pub fn cancel_clip(&mut self, cx: &mut Context<Self>) {
         self.draft_gen = self.draft_gen.wrapping_add(1);
+        self.clip_starting = false;
         self.clip_ticker = None;
         self.clear_clip_preview(cx);
         self.clip_stopping = false;

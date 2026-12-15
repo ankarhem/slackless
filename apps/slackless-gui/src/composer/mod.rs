@@ -630,6 +630,8 @@ pub struct Composer {
     pub(super) clip_preview: Option<Arc<RenderImage>>,
     pub(super) clip_review: Option<ClipReview>,
     pub(super) clip_stopping: bool,
+    /// A clip is waiting for the microphone permission prompt before it starts.
+    clip_starting: bool,
     clip_ticker: Option<Task<()>>,
     /// Measured outer width of the composer frame in logical pixels, used to collapse
     /// overflowing toolbar and action-row controls into a `"More options"` menu.
@@ -742,6 +744,7 @@ impl Composer {
                 clip_preview: None,
                 clip_review: None,
                 clip_stopping: false,
+                clip_starting: false,
                 clip_ticker: None,
                 box_width: None,
                 _subscriptions: subscriptions,
@@ -881,6 +884,7 @@ impl Composer {
     /// switching channels or workspaces can never upload them to the wrong destination.
     pub fn load_draft(&mut self, draft: &str, cx: &mut Context<Self>) {
         self.draft_gen = self.draft_gen.wrapping_add(1);
+        self.clip_starting = false;
         self.editor.load(from_mrkdwn(draft, &*self.fixtures));
         self.is_stale = true;
         self.link_open = false;
