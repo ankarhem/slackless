@@ -52,18 +52,19 @@
             packages =
               with pkgs;
               [
-                toolchain
-                rust-analyzer-nightly
                 cargo
                 cargo-deny
                 cargo-edit
+                cargo-mutants
                 cargo-udeps
-                gdb
-                minicom
-                usbutils
                 cmake
+                gdb
                 just
+                minicom
                 pkg-config
+                rust-analyzer-nightly
+                toolchain
+                usbutils
               ]
               ++ config.pre-commit.settings.enabledPackages;
 
