@@ -917,6 +917,11 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
             json!({"ok": true, "dnd_enabled": true, "snooze_enabled": false}),
         ),
         (
+            "dnd.info",
+            &[],
+            json!({"ok": true, "dnd_enabled": false, "snooze_enabled": true}),
+        ),
+        (
             "dnd.setSnooze",
             &["num_minutes=30"],
             json!({"ok": true, "snooze_enabled": true, "snooze_remaining": 1800}),
@@ -1681,6 +1686,12 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
             .await
             .unwrap()
             .dnd_enabled
+    );
+    assert!(
+        UsersBackend::self_dnd_info(&api)
+            .await
+            .unwrap()
+            .snooze_enabled
     );
     assert!(
         UsersBackend::set_dnd_snooze(&api, 30)

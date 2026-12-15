@@ -665,3 +665,31 @@ async fn list_load_fallback_meta_pagination_threads_fallback_photo_mimes_and_dia
         }
     }
 }
+
+/// The signed-in user's do-not-disturb read asks `dnd.info` with no `user`, so Slack reports
+/// the caller (it works before the user is known), and returns Slack's snooze.
+#[tokio::test]
+async fn self_dnd_info_asks_for_the_caller_and_returns_the_snooze() {
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        "dnd.info",
+        serde_json::json!({
+            "ok": true,
+            "dnd_enabled": true,
+            "snooze_enabled": true,
+            "snooze_endtime": 1_900_000_000,
+            "snooze_remaining": 600
+        }),
+    )
+    .await;
+    let status = api.self_dnd_info().await.expect("dnd.info");
+    assert!(status.snooze_enabled);
+    assert_eq!(status.snooze_remaining, Some(600));
+    let requests = server.received_requests().await.expect("recorded requests");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        !body.split('&').any(|param| param.starts_with("user=")),
+        "no user, so Slack reports the caller: {body}"
+    );
+}
