@@ -115,6 +115,7 @@ impl TranscriptHarness {
                     MessageListEvent::Later(_) => "later",
                     MessageListEvent::PickReaction { .. } => "pick-reaction",
                     MessageListEvent::NeedOlder { .. } => "need-older",
+                    MessageListEvent::NeedHistorySince { .. } => "need-since",
                     _ => "event",
                 });
             })
@@ -257,6 +258,201 @@ fn scrolling_up_to_the_top_asks_once_for_older_history(cx: &mut TestAppContext) 
             "reaching the top must ask for older history once"
         );
     });
+}
+
+/// A jump past the loaded history asks for it once: the top of the list must not ask for the
+/// same older page while that request is on its way, and asks for the next page once it lands.
+#[gpui::test]
+fn a_jump_past_loaded_history_asks_for_it_once(cx: &mut TestAppContext) {
+    let message = |i: u32| Message {
+        ts: Ts::new(format!("1900000000.{:06}", 100 + i)),
+        user: Some(UserId::from("U0BOB")),
+        text: format!("Message {i}"),
+        ..Default::default()
+    };
+    type JumpPastHistory = fn(&mut MessageList, &mut Context<MessageList>);
+    let jumps: [(&str, JumpPastHistory); 2] = [
+        ("reveal an unloaded message", |list, cx| {
+            list.reveal(&Ts::new("1800000000.000100"), cx)
+        }),
+        ("jump to the beginning", |list, cx| {
+            list.jump(Jump::Beginning, cx)
+        }),
+    ];
+    // A channel the sample fixtures hold no messages for, so only the history below is loaded.
+    for (case, jump) in jumps {
+        with_transcript("C0JUMPS", cx, |harness, cx| {
+            harness.update(cx, |harness, cx| {
+                harness.list.update(cx, |list, cx| {
+                    list.set_history(
+                        ChannelId::from("C0JUMPS"),
+                        (60..120).map(message).collect(),
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            let asked = |kind: &str, cx: &mut VisualTestContext| {
+                harness.read_with(cx, |harness, _| {
+                    harness
+                        .events
+                        .borrow()
+                        .iter()
+                        .filter(|event| **event == kind)
+                        .count()
+                })
+            };
+            harness.update(cx, |harness, cx| harness.list.update(cx, jump));
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                asked("need-since", cx),
+                1,
+                "{case}: one history-since request"
+            );
+            assert_eq!(
+                asked("need-older", cx),
+                0,
+                "{case}: no second request for the same page"
+            );
+            // A refresh that changes nothing keeps the request.
+            harness.update(cx, |harness, cx| {
+                harness.list.update(cx, |list, cx| {
+                    list.set_history(
+                        ChannelId::from("C0JUMPS"),
+                        (60..120).map(message).collect(),
+                        cx,
+                    );
+                });
+            });
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                asked("need-older", cx),
+                0,
+                "{case}: an unchanged refresh keeps the request"
+            );
+
+            harness.update(cx, |harness, cx| {
+                harness.list.update(cx, |list, cx| {
+                    list.prepend_history(
+                        ChannelId::from("C0JUMPS"),
+                        (0..60).map(message).collect(),
+                        cx,
+                    );
+                });
+            });
+            let middle = cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                let size = window.viewport_size();
+                point(size.width / 2., size.height / 2.)
+            });
+            for _ in 0..40 {
+                cx.simulate_event(gpui_kit::gpui::ScrollEvent {
+                    position: middle,
+                    delta: gpui_kit::gpui::ScrollDelta::Pixels(point(px(0.), px(250.))),
+                    ..Default::default()
+                });
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                asked("need-older", cx),
+                1,
+                "{case}: the next page is asked for once it is due"
+            );
+        });
+    }
+}
+
+/// A jump or reveal replaces one still waiting for its history: that history landing finishes
+/// nothing, the waiting reveal's target is never highlighted later, and a replacement that
+/// needs no history leaves the top of the list free to ask for older history again.
+#[gpui::test]
+fn a_newer_jump_replaces_one_still_waiting_for_history(cx: &mut TestAppContext) {
+    /// Steps on the list; returns the jump whose history then lands.
+    type Steps = fn(&mut MessageList, &mut Context<MessageList>) -> u64;
+    let message = |i: u32| Message {
+        ts: Ts::new(format!("1900000000.{:06}", 100 + i)),
+        user: Some(UserId::from("U0BOB")),
+        text: format!("Message {i}"),
+        ..Default::default()
+    };
+    // (case, steps, highlighted after the history lands, a jump still waiting, the top of the
+    // list may ask for older history)
+    let cases: [(&str, Steps, Option<&str>, bool, bool); 3] = [
+        (
+            "an older jump's history lands while a newer one waits",
+            |list, cx| {
+                list.reveal(&Ts::new("1800000000.000100"), cx);
+                let older = list.jump_id;
+                list.jump(Jump::Beginning, cx);
+                older
+            },
+            None,
+            true,
+            false,
+        ),
+        (
+            "a reveal of a loaded message, then a jump that needs history",
+            |list, cx| {
+                list.reveal(&Ts::new("1800000000.000100"), cx);
+                list.reveal(&Ts::new("1900000000.000130"), cx);
+                list.jump(Jump::Beginning, cx);
+                list.jump_id
+            },
+            Some("1900000000.000130"),
+            false,
+            false,
+        ),
+        (
+            "a waiting reveal, then a jump to the most recent",
+            |list, cx| {
+                list.reveal(&Ts::new("1800000000.000100"), cx);
+                list.jump(Jump::Recent, cx);
+                list.jump_id
+            },
+            None,
+            false,
+            true,
+        ),
+    ];
+    for (case, steps, highlighted, waiting, asks_again) in cases {
+        with_transcript("C0JUMPS", cx, |harness, cx| {
+            harness.update(cx, |harness, cx| {
+                harness.list.update(cx, |list, cx| {
+                    list.set_history(
+                        ChannelId::from("C0JUMPS"),
+                        (0..60).map(message).collect(),
+                        cx,
+                    );
+                    let landing = steps(list, cx);
+                    list.finish_jump(landing, cx);
+                    assert_eq!(
+                        list.data.read(cx).highlighted,
+                        highlighted.map(Ts::new),
+                        "{case}: highlighted"
+                    );
+                    assert_eq!(list.pending_jump.is_some(), waiting, "{case}: waiting");
+                    assert_eq!(
+                        list.requested_older.is_none(),
+                        asks_again,
+                        "{case}: asks for older history again"
+                    );
+                });
+            });
+        });
+    }
 }
 
 /// A run of joins reads as its first line: the joins folded into it keep their rows (and
@@ -1871,7 +2067,7 @@ fn message_list_pin_refresh_edit_last_own_skips_ghost_and_jump_reveal_guards(
 
             // 4. finish_jump() when the target ts was deleted highlights the landed message ts.
             l.pending_highlight = Some(Ts::from("1700000150.000100"));
-            l.finish_jump(cx);
+            l.finish_jump(l.jump_id, cx);
             assert_eq!(l.data.read(cx).highlighted, Some(ghost_ts.clone()));
         });
     });

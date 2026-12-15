@@ -343,8 +343,12 @@ pub(super) fn subscribe_workspace(
                 MessageListEvent::AddToList { channel, ts } => {
                     this.open_add_to_list_dialog(channel.clone(), ts.clone(), window, cx)
                 }
-                MessageListEvent::NeedHistorySince { channel, since } => {
-                    this.load_since(channel, *since, cx);
+                MessageListEvent::NeedHistorySince {
+                    channel,
+                    since,
+                    jump,
+                } => {
+                    this.load_since(channel, *since, *jump, cx);
                 }
                 MessageListEvent::NeedOlder { channel, before } => {
                     this.load_older(channel, before.clone(), cx);

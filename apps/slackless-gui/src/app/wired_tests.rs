@@ -4135,3 +4135,62 @@ fn keybindings_have_no_collisions_or_unsupported_actions_across_platforms(
         });
     }
 }
+
+/// A reload of the open conversation drops the older-history read in flight (here a jump's),
+/// so the top of the list asks for that page again instead of never loading it.
+#[gpui::test]
+fn a_reload_during_an_older_history_read_lets_the_list_ask_again(cx: &mut gpui::TestAppContext) {
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, _core) = cx.update(|cx| {
+        make_wired_workspace("T0HIS", "History Co", &[("C0HIST", "history")], &people, cx)
+    });
+    let channel = ChannelId::from("C0HIST");
+    let messages: Vec<Message> = (0..150)
+        .map(|i| Message {
+            ts: Ts::new(format!("{}.000100", 1_700_000_000 + i * 60)),
+            channel: Some(channel.clone()),
+            user: Some(UserId::from("U0ALICE")),
+            text: format!("Message {i}"),
+            ..Default::default()
+        })
+        .collect();
+    let store = bridge.read_store_clone().expect("live store");
+    store
+        .lock()
+        .expect("store")
+        .upsert_messages(&TeamId::from("T0HIS"), &channel, &messages)
+        .expect("seed history");
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+    let oldest = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let list = app.read(cx).messages.clone();
+            list.read(cx).oldest_loaded(cx)
+        })
+    };
+    let before = oldest(cx);
+    assert!(before.is_some(), "the conversation's history is loaded");
+    cx.update(|_, cx| {
+        let list = app.read(cx).messages.clone();
+        list.update(cx, |list, cx| {
+            list.jump(crate::messages::Jump::Beginning, cx)
+        });
+    });
+    cx.update(|_, cx| app.update(cx, |app, cx| app.load_history(&channel, cx)));
+    draw(cx);
+    let asked_again = oldest(cx) != before
+        || app.read_with(cx, |app, _| app.ws.history_complete.contains(&channel));
+    assert!(
+        asked_again,
+        "the top of the list asks for the older page again"
+    );
+}

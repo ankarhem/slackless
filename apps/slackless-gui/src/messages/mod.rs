@@ -243,10 +243,11 @@ pub enum MessageListEvent {
         ts: Ts,
     },
     /// "Jump to…" needs history older than the loaded window: the root pages it in until it
-    /// reaches `since` (unix seconds), then calls [`MessageList::finish_jump`].
+    /// reaches `since` (unix seconds), then calls [`MessageList::finish_jump`] with `jump`.
     NeedHistorySince {
         channel: ChannelId,
         since: i64,
+        jump: u64,
     },
     /// An `external_select` / `multi_external_select` element requested live options via
     /// `blocks.suggestions` (`F-COLLAB-786`).
@@ -373,6 +374,8 @@ pub struct MessageList {
     /// Oldest message a [`MessageListEvent::NeedOlder`] covered (in flight or landed); a
     /// window refresh forgets it so the top of the list re-asks.
     requested_older: Option<Ts>,
+    /// The latest jump or reveal: a history load for an earlier one finishes nothing.
+    jump_id: u64,
     /// A "Jump to…" target (unix seconds) waiting for older history to land.
     pending_jump: Option<i64>,
     /// Target message to highlight once a pending jump finishes loading.
@@ -477,6 +480,7 @@ impl MessageList {
                 data,
                 scroller,
                 requested_older: None,
+                jump_id: 0,
                 pending_jump: None,
                 pending_highlight: None,
                 pending_initial_unread_jump: false,
@@ -730,9 +734,6 @@ impl MessageList {
         history: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
-        // A refresh may overtake an in-flight older-page read; forget the request so the top
-        // of the list re-asks.
-        self.requested_older = None;
         let merged = match self.messages.remove(&channel) {
             Some(mut stored) if !history.is_empty() => {
                 let oldest = &history[0].ts;
@@ -770,6 +771,9 @@ impl MessageList {
         if unchanged {
             return;
         }
+        // A refresh that changed the list may overtake an in-flight older-page read; forget the
+        // request so the top of the list re-asks.
+        self.requested_older = None;
         if !preserves_window {
             return self.sync(cx);
         }
@@ -915,6 +919,32 @@ impl MessageList {
             channel: self.channel.clone(),
             before,
         });
+    }
+
+    /// A history-since request covers every page older than the oldest loaded message, so the
+    /// top of the list does not ask for that page again while it is on its way.
+    fn mark_older_requested(&mut self, cx: &App) {
+        self.requested_older = self.oldest_loaded(cx);
+    }
+
+    /// A reload overtook the older-history read in flight: the top of the list asks again.
+    pub fn forget_older_request(&mut self) {
+        self.requested_older = None;
+    }
+
+    /// A jump or reveal replaces any still waiting for its history.
+    fn start_jump(&mut self) {
+        self.jump_id += 1;
+        // The history load a waiting jump asked for stops, so the top of the list asks again.
+        if self.pending_jump.take().is_some() {
+            self.requested_older = None;
+        }
+        self.pending_highlight = None;
+    }
+
+    /// Whether a history load for `jump` still serves the latest jump.
+    pub fn is_current_jump(&self, jump: u64) -> bool {
+        jump == self.jump_id
     }
 
     /// The open conversation's message `ts`.
@@ -1335,6 +1365,7 @@ impl MessageList {
     /// loaded window starts after it.
     pub fn jump(&mut self, jump: Jump, cx: &mut Context<Self>) {
         const DAY: i64 = 86_400;
+        self.start_jump();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -1357,9 +1388,11 @@ impl MessageList {
             .is_some_and(|oldest| oldest > since);
         if starts_after {
             self.pending_jump = Some(since);
+            self.mark_older_requested(cx);
             cx.emit(MessageListEvent::NeedHistorySince {
                 channel: self.channel.clone(),
                 since,
+                jump: self.jump_id,
             });
         }
         self.scroll_to_time(since, cx);
@@ -1369,6 +1402,7 @@ impl MessageList {
     /// when an unread message was found and scrolled into view.
     pub fn jump_to_unread(&mut self, cx: &mut Context<Self>) -> bool {
         self.pending_initial_unread_jump = false;
+        self.start_jump();
         self.scroll_to_first_unread(true, cx)
     }
 
@@ -1408,8 +1442,12 @@ impl MessageList {
         }
     }
 
-    /// The jump's older history landed (or ran out): scroll to its target and highlight it.
-    pub fn finish_jump(&mut self, cx: &mut Context<Self>) {
+    /// Jump `jump`'s older history landed (or ran out): scroll to its target and highlight it,
+    /// unless a later jump replaced it.
+    pub fn finish_jump(&mut self, jump: u64, cx: &mut Context<Self>) {
+        if !self.is_current_jump(jump) {
+            return;
+        }
         if let Some(ts) = self.pending_highlight.take() {
             self.pending_jump = None;
             let landed = {
@@ -1435,6 +1473,7 @@ impl MessageList {
     /// and briefly highlight the row, asking the root for older history first when the loaded
     /// window starts after it.
     pub fn reveal(&mut self, ts: &Ts, cx: &mut Context<Self>) {
+        self.start_jump();
         let since = ts.secs().unwrap_or(0);
         let (target, newest) = {
             let messages = &self.data.read(cx).messages;
@@ -1467,9 +1506,11 @@ impl MessageList {
             _ => {
                 self.pending_jump = Some(since);
                 self.pending_highlight = Some(ts.clone());
+                self.mark_older_requested(cx);
                 cx.emit(MessageListEvent::NeedHistorySince {
                     channel: self.channel.clone(),
                     since,
+                    jump: self.jump_id,
                 });
                 self.scroll_to_time(since, cx);
             }

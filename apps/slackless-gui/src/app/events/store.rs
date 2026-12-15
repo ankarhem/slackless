@@ -351,7 +351,11 @@ impl App {
         let Some(read) = self.bridge.history(channel.clone(), None) else {
             return;
         };
+        // The reload drops any older-history read in flight (see `load_older`), so the top of
+        // the list has to ask again.
         self.history_generation += 1;
+        self.messages
+            .update(cx, |list, _| list.forget_older_request());
         let generation = self.history_generation;
         let epoch = self.workspace_epoch;
         let channel = channel.clone();
@@ -397,8 +401,8 @@ impl App {
 
     /// Live mode: the transcript reached the top of `channel`; read the next older page from
     /// the store, off the UI thread, and prepend it. A page a newer reload overtook is
-    /// dropped (the reload's `set_history` forgets the request, so the top re-asks); an empty
-    /// page marks the channel fully loaded.
+    /// dropped (the reload forgets the request, so the top re-asks); an empty page marks the
+    /// channel fully loaded.
     pub(in crate::app) fn load_older(
         &mut self,
         channel: &ChannelId,
@@ -438,11 +442,12 @@ impl App {
 
     /// Live mode: page older stored history into `channel` until it reaches `since` (unix
     /// seconds), the beginning, or a page cap that bounds memory, for the date divider's
-    /// "Jump to…"; then the list scrolls to its target.
+    /// "Jump to…"; then the list scrolls to its target. A later jump stops it.
     pub(in crate::app) fn load_since(
         &mut self,
         channel: &ChannelId,
         since: i64,
+        jump: u64,
         cx: &mut Context<Self>,
     ) {
         /// Pages one jump may load; past it the list stops at the oldest page read.
@@ -457,6 +462,7 @@ impl App {
                         || app.history_generation != generation
                         || app.channel != channel
                         || app.ws.history_complete.contains(&channel)
+                        || !app.messages.read(cx).is_current_jump(jump)
                     {
                         return None;
                     }
@@ -481,6 +487,7 @@ impl App {
                     if older.is_empty() {
                         app.ws.history_complete.insert(channel.clone());
                     } else {
+                        app.resolve_named_users(&older);
                         app.messages.update(cx, |list, cx| {
                             list.prepend_history(channel.clone(), older, cx)
                         });
@@ -496,7 +503,8 @@ impl App {
                     && app.history_generation == generation
                     && app.channel == channel
                 {
-                    app.messages.update(cx, |list, cx| list.finish_jump(cx));
+                    app.messages
+                        .update(cx, |list, cx| list.finish_jump(jump, cx));
                 }
             });
         })
