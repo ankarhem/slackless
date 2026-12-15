@@ -193,18 +193,21 @@ pub struct PopoutRequest {
 }
 
 /// Open a new native GPUI window showing `req.kind`, centered (with cascade offset) on
-/// `req.display_id` (the main window's display) or the primary display if `None`.
-pub fn open_popout(req: PopoutRequest, cx: &mut App) -> Option<gpui_kit::gpui::AnyWindowHandle> {
+/// `req.display_id` (the main window's display) or the primary display if `None`. The window is
+/// built on a later tick; the task resolves to its handle.
+pub fn open_popout(
+    req: PopoutRequest,
+    cx: &mut App,
+) -> gpui_kit::gpui::Task<anyhow::Result<gpui_kit::gpui::AnyWindowHandle>> {
     let slot = CASCADE_STEP.fetch_add(1, Ordering::Relaxed);
     let is_huddle = matches!(req.kind, PopoutKind::Huddle { .. });
     let options = popout_window_options(&req.title, is_huddle, req.display_id, slot, cx);
-    open_window(options, cx, move |window, cx| {
+    let opening = open_window(options, cx, move |window, cx| {
         window.set_window_title(&format!("{} — slackless", req.title));
         window.activate_window();
         cx.new(|cx| PopoutWindow::new(req, window, cx))
-    })
-    .ok()
-    .map(|(handle, _)| handle)
+    });
+    cx.spawn(async move |_| Ok(opening.await?.0))
 }
 
 pub(super) enum PopoutPickerTarget {

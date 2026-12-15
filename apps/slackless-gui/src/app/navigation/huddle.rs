@@ -273,7 +273,9 @@ impl App {
     ) {
         // Clean up any previous huddle dock / floating panel / overlay / solo-music timer before
         // replacing `huddle_state`, e.g. when hopping directly from one channel's huddle to another.
+        // The previous huddle's pop-out stays open saying it ended, and Pop Out opens a new one.
         self.close_huddle_floating_panel(cx);
+        self.huddle_popout = WindowSlot::Closed;
         self.huddle_alone_music_task = None;
         if let Some(prev_state) = &self.huddle_state {
             prev_state.update(cx, |s, cx| s.clear_video_frames(cx));
@@ -462,32 +464,30 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = self.huddle_floating_panel {
-            if existing
-                .update(cx, |_, win, _| win.activate_window())
-                .is_ok()
-            {
-                return;
-            }
-            self.huddle_floating_panel = None;
-        }
-        let Some(state) = &self.huddle_state else {
-            return;
-        };
-        let display_id = window.display(cx).map(|d| d.id());
-        self.huddle_floating_panel =
-            crate::popout::open_huddle_floating_panel(state.downgrade(), display_id, cx);
+        self.show_window_slot(
+            "huddle floating controls",
+            |app| &mut app.huddle_floating_panel,
+            window,
+            cx,
+            |app, window, cx| {
+                let state = app.huddle_state.as_ref()?.downgrade();
+                let display_id = window.display(cx).map(|d| d.id());
+                Some(crate::popout::open_huddle_floating_panel(
+                    state, display_id, cx,
+                ))
+            },
+        );
     }
 
     pub(in crate::app) fn close_huddle_floating_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.huddle_floating_panel.take() {
+        if let WindowSlot::Open(handle) = mem::take(&mut self.huddle_floating_panel) {
             let _ = handle.update(cx, |_, win, _| win.remove_window());
         }
     }
 
     pub(in crate::app) fn clear_huddle_dock(&mut self, cx: &mut Context<Self>) {
         self.close_huddle_floating_panel(cx);
-        self.huddle_popout = None;
+        self.huddle_popout = WindowSlot::Closed;
         self.huddle_alone_music_task = None;
         if let Some(state) = &self.huddle_state {
             state.update(cx, |s, cx| s.clear_video_frames(cx));
@@ -622,18 +622,21 @@ impl App {
     }
 
     pub(in crate::app) fn pop_out_huddle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(existing) = self.huddle_popout {
-            if existing
-                .update(cx, |_, win, _| win.activate_window())
-                .is_ok()
-            {
-                return;
-            }
-            self.huddle_popout = None;
-        }
-        let Some(state) = &self.huddle_state else {
-            return;
-        };
+        self.show_window_slot(
+            "huddle pop-out",
+            |app| &mut app.huddle_popout,
+            window,
+            cx,
+            Self::open_huddle_popout,
+        );
+    }
+
+    fn open_huddle_popout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Task<anyhow::Result<gpui::AnyWindowHandle>>> {
+        let state = self.huddle_state.as_ref()?;
         let ch = state.read(cx).session().channel.clone();
         // The window talks to the workspace running the huddle, whichever one is shown.
         let owner = self.huddle_owner.unwrap_or(self.workspace);
@@ -654,7 +657,7 @@ impl App {
             });
         });
         let display_id = window.display(cx).map(|d| d.id());
-        self.huddle_popout = crate::popout::open_popout(
+        Some(crate::popout::open_popout(
             crate::popout::PopoutRequest {
                 kind: crate::popout::PopoutKind::Huddle {
                     source: state.downgrade(),
@@ -670,7 +673,7 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        ))
     }
 
     /// Ring for a huddle invite from the workspace in slot `from`: accepting joins there,

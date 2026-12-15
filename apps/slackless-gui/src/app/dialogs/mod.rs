@@ -560,21 +560,20 @@ impl App {
         } else {
             self.preferences.update(cx, |prefs, cx| prefs.on_reopen(cx));
         }
-        if let Some(handle) = self.prefs_window {
-            if handle
-                .update(cx, |_, win, _| {
-                    win.activate_window();
-                })
-                .is_ok()
-            {
-                self.refresh_storage_stats(cx);
-                return;
-            }
-            self.prefs_window = None;
-        }
-        let display_id = window.display(cx).map(|d| d.id());
-        self.prefs_window =
-            crate::preferences::open_preferences_window(self.preferences.clone(), display_id, cx);
+        self.show_window_slot(
+            "Preferences",
+            |app| &mut app.prefs_window,
+            window,
+            cx,
+            |app, window, cx| {
+                let display_id = window.display(cx).map(|d| d.id());
+                Some(crate::preferences::open_preferences_window(
+                    app.preferences.clone(),
+                    display_id,
+                    cx,
+                ))
+            },
+        );
         self.refresh_storage_stats(cx);
     }
 

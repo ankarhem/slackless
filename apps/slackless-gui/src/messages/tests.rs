@@ -114,6 +114,7 @@ impl TranscriptHarness {
                     },
                     MessageListEvent::Later(_) => "later",
                     MessageListEvent::PickReaction { .. } => "pick-reaction",
+                    MessageListEvent::NeedOlder { .. } => "need-older",
                     _ => "event",
                 });
             })
@@ -203,6 +204,59 @@ fn membership_runs_end_at_day_boundaries() {
         ),
         "joins and leaves are separate runs"
     );
+}
+
+/// Scrolling a long transcript up to its top asks for the next older page exactly once,
+/// however many scroll events it takes to get there.
+#[gpui::test]
+fn scrolling_up_to_the_top_asks_once_for_older_history(cx: &mut TestAppContext) {
+    let history = (0..120)
+        .map(|i| Message {
+            ts: Ts::new(format!("1900000000.{:06}", 100 + i)),
+            user: Some(UserId::from("U0BOB")),
+            text: format!("Message {i}"),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    with_transcript("C0RANDOM", cx, |harness, cx| {
+        harness.update(cx, |harness, cx| {
+            harness.list.update(cx, |list, cx| {
+                list.set_history(ChannelId::from("C0RANDOM"), history, cx);
+            });
+        });
+        cx.run_until_parked();
+        let asked = |cx: &mut VisualTestContext| {
+            harness.read_with(cx, |harness, _| {
+                let events = harness.events.borrow();
+                events
+                    .iter()
+                    .filter(|event| **event == "need-older")
+                    .count()
+            })
+        };
+        let middle = cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let size = window.viewport_size();
+            point(size.width / 2., size.height / 2.)
+        });
+        assert_eq!(asked(cx), 0, "the live tail must not ask for older history");
+        for _ in 0..40 {
+            cx.simulate_event(gpui_kit::gpui::ScrollEvent {
+                position: middle,
+                delta: gpui_kit::gpui::ScrollDelta::Pixels(point(px(0.), px(250.))),
+                ..Default::default()
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            asked(cx),
+            1,
+            "reaching the top must ask for older history once"
+        );
+    });
 }
 
 /// A run of joins reads as its first line: the joins folded into it keep their rows (and

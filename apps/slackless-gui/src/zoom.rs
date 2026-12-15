@@ -319,6 +319,12 @@ impl Platform for ZoomPlatform {
     fn set_window_appearance(&self, a0: Option<WindowAppearance>) {
         self.inner.set_window_appearance(a0)
     }
+    fn text_scale_factor(&self) -> f32 {
+        self.inner.text_scale_factor()
+    }
+    fn on_text_scale_factor_change(&self, a0: Box<dyn FnMut()>) {
+        self.inner.on_text_scale_factor_change(a0)
+    }
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         self.inner.button_layout()
     }
@@ -720,6 +726,12 @@ impl PlatformWindow for ZoomWindow {
     }
     fn set_document_path(&self, a0: Option<&std::path::Path>) {
         self.inner.set_document_path(a0)
+    }
+    fn can_preview_files(&self) -> bool {
+        self.inner.can_preview_files()
+    }
+    fn preview_file(&self, a0: &std::path::Path, a1: Vec<KeybindingKeystroke>) {
+        self.inner.preview_file(a0, a1)
     }
     fn toggle_simple_fullscreen(&self) {
         self.inner.toggle_simple_fullscreen()

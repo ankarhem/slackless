@@ -4110,3 +4110,185 @@ fn cmd_k_quick_switcher_keyboard_navigation_and_switch_channel(cx: &mut gpui::Te
 
     drop(root);
 }
+
+/// Hopping straight from one huddle to another must not leave Pop Out on the old huddle's
+/// window: the next Pop Out opens one for the new huddle.
+#[gpui::test]
+fn huddle_pop_out_follows_a_hop_to_another_huddle(cx: &mut gpui::TestAppContext) {
+    let (_root, app, cx) = mount_test_app(fixtures::load(), cx);
+    let pop_out = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| app.update(cx, |app, cx| app.pop_out_huddle(window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| match app.read(cx).huddle_popout {
+            WindowSlot::Open(handle) => Some(handle),
+            _ => None,
+        })
+    };
+    let channel = cx
+        .update(|_, cx| {
+            huddle_state::fixture_huddle(&app.read(cx).fixtures).map(|h| h.channel.clone())
+        })
+        .expect("the sample workspace has a huddle");
+    cx.update(|window, cx| app.update(cx, |app, cx| app.start_huddle_in(channel, window, cx)));
+    cx.run_until_parked();
+    let first = pop_out(cx).expect("Pop Out opens the huddle's window");
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let hop = slackless_core::huddle::HuddleSessionSnapshot {
+                phase: slackless_core::huddle::HuddlePhase::Connected,
+                channel: ChannelId::from("C0HOPPED"),
+                call_id: "R0HOPPED".to_owned(),
+                ..Default::default()
+            };
+            app.mount_huddle_dock(app.workspace, hop, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    let second = pop_out(cx).expect("Pop Out opens a window after the hop");
+    assert_ne!(
+        first, second,
+        "Pop Out after a hop must open the new huddle's window"
+    );
+}
+
+/// A window the slot test opens, named after its request.
+struct SlotMarker(&'static str);
+
+impl gpui::Render for SlotMarker {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
+/// Opens a [`SlotMarker`] the way the app's openers open their windows.
+fn open_slot_marker(
+    name: &'static str,
+    cx: &mut gpui::App,
+) -> gpui::Task<anyhow::Result<gpui::AnyWindowHandle>> {
+    let opening = cx.open_window(gpui::WindowOptions::default(), move |_, cx| {
+        cx.new(|_| SlotMarker(name))
+    });
+    cx.spawn(async move |_| Ok(opening.await?.into()))
+}
+
+/// The open marker windows, by name.
+fn slot_markers(cx: &gpui::App) -> Vec<(gpui::WindowHandle<SlotMarker>, &'static str)> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<SlotMarker>())
+        .filter_map(|window| Some((window, window.read(cx).ok()?.0)))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum SlotStep {
+    /// Ask for the window named this.
+    Request(&'static str),
+    /// Ask for a window that fails to open.
+    Refuse,
+    /// The owner forgets its window (the huddle ended).
+    Clear,
+    /// The user closes every open window.
+    UserCloses,
+    /// GPUI runs: pending windows are built and the slot's tasks finish.
+    Park,
+}
+
+/// A single-window slot keeps exactly the window of its latest live request, whatever order
+/// requests, failed opens, clears and the user closing the window come in.
+#[gpui::test]
+fn window_slot_keeps_only_the_latest_requests_window(cx: &mut gpui::TestAppContext) {
+    use SlotStep::*;
+    let (_root, app, cx) = mount_test_app(fixtures::load(), cx);
+    let cases: [(&str, &[SlotStep], Option<&str>); 7] = [
+        (
+            "a request while one is opening waits for it",
+            &[Request("a"), Request("b"), Park],
+            Some("a"),
+        ),
+        (
+            "a request while one is open reuses it",
+            &[Request("a"), Park, Request("b"), Park],
+            Some("a"),
+        ),
+        (
+            "a window built after its slot was cleared is closed",
+            &[Request("a"), Clear, Park],
+            None,
+        ),
+        (
+            "a request after a clear keeps only the newer window",
+            &[Request("a"), Clear, Request("b"), Park],
+            Some("b"),
+        ),
+        (
+            "an older request failing leaves the newer one",
+            &[Refuse, Clear, Request("b"), Park],
+            Some("b"),
+        ),
+        (
+            "a failed request frees the slot",
+            &[Refuse, Park, Request("b"), Park],
+            Some("b"),
+        ),
+        (
+            "a window the user closed opens again",
+            &[Request("a"), Park, UserCloses, Park, Request("b"), Park],
+            Some("b"),
+        ),
+    ];
+    for (case, steps, expected) in cases {
+        for step in steps {
+            match *step {
+                Request(name) => cx.update(|window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.show_window_slot(
+                            "test",
+                            |app| &mut app.prefs_window,
+                            window,
+                            cx,
+                            move |_, _, cx| Some(open_slot_marker(name, cx)),
+                        )
+                    })
+                }),
+                Refuse => cx.update(|window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.show_window_slot(
+                            "test",
+                            |app| &mut app.prefs_window,
+                            window,
+                            cx,
+                            |_, _, _| Some(gpui::Task::ready(Err(anyhow::anyhow!("refused")))),
+                        )
+                    })
+                }),
+                Clear => cx
+                    .update(|_, cx| app.update(cx, |app, _| app.prefs_window = WindowSlot::Closed)),
+                UserCloses => cx.update(|_, cx| {
+                    for (marker, _) in slot_markers(cx) {
+                        let _ = marker.update(cx, |_, window, _| window.remove_window());
+                    }
+                }),
+                Park => cx.run_until_parked(),
+            }
+        }
+        let open: Vec<&str> =
+            cx.update(|_, cx| slot_markers(cx).into_iter().map(|(_, name)| name).collect());
+        let kept = cx.update(|_, cx| match app.read(cx).prefs_window {
+            WindowSlot::Open(handle) => handle
+                .downcast::<SlotMarker>()
+                .and_then(|handle| Some(handle.read(cx).ok()?.0)),
+            WindowSlot::Opening(_) => Some("<still opening>"),
+            WindowSlot::Closed => None,
+        });
+        assert_eq!(open, Vec::from_iter(expected), "{case}: open windows");
+        assert_eq!(kept, expected, "{case}: the slot");
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| app.prefs_window = WindowSlot::Closed);
+            for (marker, _) in slot_markers(cx) {
+                let _ = marker.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.run_until_parked();
+    }
+}

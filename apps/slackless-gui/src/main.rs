@@ -236,7 +236,7 @@ fn main() {
         };
 
         let main_app_for_win = main_app.clone();
-        let handle = open_window(window_options, cx, move |window, cx| {
+        let opening = open_window(window_options, cx, move |window, cx| {
             if let Some(state) = saved_frame {
                 // Restore once the window is built, then re-read its size: AppKit's resize
                 // notification can miss GPUI (the viewport would keep the 1200x800 default and
@@ -250,9 +250,7 @@ fn main() {
             let entity = App::new_multi(fixtures.clone(), bridges, window, cx);
             *main_app_for_win.borrow_mut() = Some((entity.downgrade(), window.window_handle()));
             entity
-        })
-        .expect("Failed to open window");
-        let _ = handle;
+        });
         // Route POSIX SIGTERM / SIGINT (e.g. `pkill`, Ctrl-C) into GPUI's normal quit path so
         // `on_app_quit` cleanly leaves any active huddle before terminating.
         {
@@ -269,9 +267,11 @@ fn main() {
             .detach();
         }
         // Drain OS `on_open_urls` and startup CLI deep links (`slack://`, `app.slack.com/client/...`,
-        // `*.slack.com/archives/...`) via an async channel (zero idle polling).
+        // `*.slack.com/archives/...`) via an async channel (zero idle polling), once the main
+        // window exists to take them. GPUI builds it on a later tick; without it there is no app.
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
+            opening.await.expect("Failed to open window");
             while let Some(urls) = url_rx.next().await {
                 if urls.is_empty() {
                     continue;

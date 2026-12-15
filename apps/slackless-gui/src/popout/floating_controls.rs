@@ -14,7 +14,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, px, size,
 };
 
@@ -344,12 +344,13 @@ impl Render for HuddleFloatingPanel {
 }
 
 /// Open the always-on-top movable, closeable floating huddle control panel near the bottom center
-/// of `display_id` (or the primary display).
+/// of `display_id` (or the primary display). The window is built on a later tick; the task
+/// resolves to its handle.
 pub fn open_huddle_floating_panel(
     state: WeakEntity<HuddleState>,
     display_id: Option<DisplayId>,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Task<anyhow::Result<AnyWindowHandle>> {
     let pen_on = state.upgrade().is_some_and(|s| s.read(cx).draw_mode());
     let w = if pen_on {
         PANEL_WIDTH_PEN
@@ -379,24 +380,22 @@ pub fn open_huddle_floating_panel(
         ..Default::default()
     };
 
-    let handle = cx
-        .open_window(options, move |window, cx| {
-            window.set_window_title("Huddle Controls");
-            slackless_platform::configure_floating_panel(window);
-            let state_on_close = state.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                if let Some(s) = state_on_close.upgrade() {
-                    s.update(cx, |s, cx| {
-                        if s.session().sharing && s.draw_mode() {
-                            s.set_draw_mode(false, cx);
-                        }
-                    });
-                }
-                true
-            });
-            window.activate_window();
-            cx.new(|cx| HuddleFloatingPanel::new(state, window, cx))
-        })
-        .ok()?;
-    Some(handle.into())
+    let opening = cx.open_window(options, move |window, cx| {
+        window.set_window_title("Huddle Controls");
+        slackless_platform::configure_floating_panel(window);
+        let state_on_close = state.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            if let Some(s) = state_on_close.upgrade() {
+                s.update(cx, |s, cx| {
+                    if s.session().sharing && s.draw_mode() {
+                        s.set_draw_mode(false, cx);
+                    }
+                });
+            }
+            true
+        });
+        window.activate_window();
+        cx.new(|cx| HuddleFloatingPanel::new(state, window, cx))
+    });
+    cx.spawn(async move |_| Ok(opening.await?.into()))
 }

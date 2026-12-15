@@ -1,6 +1,7 @@
 //! Conversation header tabs, canvases, lists, bookmarks, and pop-out windows.
 
 use super::super::*;
+use gpui_kit::gpui::TaskExt as _;
 
 impl App {
     /// A tab row entry was clicked: switch the column, load the live channel canvas in the
@@ -286,7 +287,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Pop out a thread into a separate native GPUI window (`F-CORE-109`).
@@ -316,7 +318,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Pop out the live Activity feed into a separate native GPUI window (`F-SHELL-149`).
@@ -338,7 +341,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Pop out the live Saved / Later view into a separate native GPUI window (`F-SHELL-149`).
@@ -360,7 +364,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Pop out a Slack Canvas into its own native window (`F-COLLAB-128`, `F-SHELL-148`).
@@ -394,7 +399,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Pop out the live Files browser into a separate native GPUI window (`F-COLLAB-127`, `F-SHELL-150`).
@@ -416,7 +422,8 @@ impl App {
                 display_id,
             },
             cx,
-        );
+        )
+        .detach_and_log_err(cx);
     }
 
     /// Activate the `index`-th tab in the current conversation's header (`Ctrl+1..9`, `F-SHELL-280`).

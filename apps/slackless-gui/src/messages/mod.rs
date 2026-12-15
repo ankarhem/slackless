@@ -444,7 +444,6 @@ impl MessageList {
                     if !scroller.read(cx).is_following_tail() {
                         list.pending_initial_unread_jump = false;
                     }
-                    list.request_older_near_top(&scroller, cx)
                 }),
             ];
             let data = cx.new(|_| {
@@ -886,9 +885,10 @@ impl MessageList {
         cx.notify();
     }
 
-    /// The scroller moved: away from the live tail and near the top, ask the root for the
-    /// next older page, once per oldest message. A list still following its tail (freshly
-    /// reset, or shorter than the viewport) never asks.
+    /// Away from the live tail and near the top, ask the root for the next older page, once per
+    /// oldest message. Checked on every render, which every scroll causes: the scroller itself
+    /// only notifies when the list leaves or rejoins its tail. A list still following its tail
+    /// (freshly reset, or shorter than the viewport) never asks.
     fn request_older_near_top(
         &mut self,
         scroller: &Entity<MessageScrollerState>,
@@ -901,12 +901,15 @@ impl MessageList {
         if !near_top {
             return;
         }
-        let Some(before) = self.data.read(cx).messages.first().map(|m| m.ts.clone()) else {
-            return;
+        let before = {
+            let Some(oldest) = self.data.read(cx).messages.first() else {
+                return;
+            };
+            if self.requested_older.as_ref() == Some(&oldest.ts) {
+                return;
+            }
+            oldest.ts.clone()
         };
-        if self.requested_older.as_ref() == Some(&before) {
-            return;
-        }
         self.requested_older = Some(before.clone());
         cx.emit(MessageListEvent::NeedOlder {
             channel: self.channel.clone(),
@@ -1756,9 +1759,10 @@ impl Render for MessageList {
                 crate::emoji::evict_gif_asset(&url, window, cx);
             }
         }
+        let scroller = self.scroller.clone();
+        self.request_older_near_top(&scroller, cx);
         let data = self.data.clone();
         let this = cx.entity();
-        let scroller = self.scroller.clone();
         let now = CivilTime::now();
         let background = cx.theme().background;
 

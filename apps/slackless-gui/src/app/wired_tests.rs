@@ -3847,19 +3847,30 @@ fn wired_primary_keyboard_shortcuts_dispatch_all_shell_actions(cx: &mut gpui::Te
         });
         cx.run_until_parked();
     }
-    cx.simulate_keystrokes(&pri(","));
-    cx.run_until_parked();
+    // Preferences is one OS window. GPUI builds windows on a later tick, so a second request
+    // while it is building or open must not add another (every ordering: `window_slot_keeps_*`).
+    let windows_before = cx.update(|_, cx| cx.windows().len());
+    let comma = pri(",");
+    cx.simulate_keystrokes(&format!("{comma} {comma}"));
     assert!(
-        cx.update(|window, cx| {
-            app.read(cx).prefs_window.is_some() || window.has_active_dialog(cx)
-        }),
-        "secondary-, (OpenPreferences) must open Preferences"
+        cx.update(|_, cx| matches!(app.read(cx).prefs_window, WindowSlot::Open(_))),
+        "secondary-, (OpenPreferences) must open the Preferences window"
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.windows().len()),
+        windows_before + 1,
+        "two requests before the window is built must open one window"
+    );
+    cx.simulate_keystrokes(&comma);
+    assert_eq!(
+        cx.update(|_, cx| cx.windows().len()),
+        windows_before + 1,
+        "a request while Preferences is open must reuse its window"
     );
     cx.update(|window, cx| {
-        if let Some(handle) = app.update(cx, |a, _| a.prefs_window.take()) {
+        if let WindowSlot::Open(handle) = app.update(cx, |a, _| mem::take(&mut a.prefs_window)) {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
-        window.close_dialog(cx);
         app.read(cx).focus.clone().focus(window, cx);
     });
     cx.run_until_parked();

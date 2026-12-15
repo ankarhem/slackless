@@ -102,3 +102,57 @@ impl ConfirmDialog {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui_kit::gpui::{AppContext as _, Context, IntoElement, Render, TestAppContext, div};
+
+    use super::*;
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Enter runs the confirmation and Escape does not, and both close the dialog. The Kit
+    /// focuses a dialog's first control when it opens, which must not turn Enter into Cancel.
+    #[gpui::test]
+    fn enter_confirms_and_escape_dismisses(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let blank = cx.new(|_| Blank);
+            gpui_kit::base::Root::new(blank, window, cx)
+        });
+        for (key, confirmations) in [("enter", 1), ("escape", 0)] {
+            let confirmed = Rc::new(Cell::new(0));
+            cx.update(|window, cx| {
+                let confirmed = confirmed.clone();
+                ConfirmDialog::new("Delete message", "This can't be undone.", "Delete")
+                    .danger()
+                    .open(window, cx, move |_, _| confirmed.set(confirmed.get() + 1));
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.update(|window, cx| window.focused(cx).is_some()),
+                "the dialog must have focused a control before {key}"
+            );
+            cx.simulate_keystrokes(key);
+            assert_eq!(confirmed.get(), confirmations, "{key}: confirmations");
+            assert!(
+                !cx.update(|window, cx| window.has_active_dialog(cx)),
+                "{key} must close the dialog"
+            );
+        }
+    }
+}

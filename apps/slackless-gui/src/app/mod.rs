@@ -204,7 +204,10 @@ mod helpers;
 mod messaging;
 mod navigation;
 mod render;
+mod window_slot;
 mod workspace;
+
+use window_slot::WindowSlot;
 
 use workspace::{build_workspace, subscribe_workspace};
 #[cfg(test)]
@@ -724,8 +727,8 @@ pub struct App {
     huddle_dock: Option<Entity<HuddleDock>>,
     /// Tracked Pop-out Huddle Window so repeated pop-out actions focus the single window instead
     /// of spawning duplicates that leak sprite-atlas textures.
-    huddle_popout: Option<gpui::AnyWindowHandle>,
-    huddle_floating_panel: Option<gpui::AnyWindowHandle>,
+    huddle_popout: WindowSlot,
+    huddle_floating_panel: WindowSlot,
     /// `(workspace_slot, call_id)` of a huddle the user just clicked Leave on; suppresses
     /// trailing queued `Connected`/`Leaving` snapshots from resurrecting the dock or double-chiming.
     huddle_leaving_call: Option<(usize, String)>,
@@ -742,7 +745,7 @@ pub struct App {
     /// The Preferences window body, mounted in a dialog on demand; owns the settings.
     preferences: Entity<Preferences>,
     /// Standalone native Preferences OS window handle (`F-CORE-011`) so Cmd+, focuses it if open.
-    prefs_window: Option<gpui::AnyWindowHandle>,
+    prefs_window: WindowSlot,
     /// The theme last installed (mode, color theme, darker sidebars, window gradient, focus
     /// mode's grayscale), so unrelated preference edits do not repaint the theme.
     applied_theme: (SlackTheme, Palette, bool, bool, bool),

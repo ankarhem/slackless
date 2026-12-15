@@ -17,6 +17,11 @@ Everything below was verified against a compiling, running spike:
 
 All Rust snippets are copied verbatim from `spikes/gpui-kit-spike/src/main.rs`.
 
+Since gpui-kit 0.13, `open_window` returns a `Task` and builds the window on a later tick, and
+gpui-kit 1.0 runs on Zed's official `gpui` 0.3.0 instead of the `gpui-pre` snapshots. slackless
+(gpui-kit 1.0) awaits that task in `apps/slackless-gui/src/main.rs` and keeps its single-instance
+windows in `app/window_slot.rs`; the 0.10 snippets below are left as the spike ran them.
+
 ## 1. App initialization
 
 `Cargo.toml`:
