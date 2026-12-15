@@ -240,6 +240,7 @@ impl Render for StatusPicker {
             .child(
                 div()
                     .id("status-emoji")
+                    .debug_selector(|| "status-emoji".to_owned())
                     .size(px(if m.compact { 22. } else { 24. }))
                     .flex_none()
                     .rounded_sm()
@@ -273,6 +274,7 @@ impl Render for StatusPicker {
                 row.child(
                     div()
                         .id("status-clear")
+                        .debug_selector(|| "status-clear".to_owned())
                         .size(px(if m.compact { 22. } else { 24. }))
                         .flex_none()
                         .rounded_sm()
@@ -303,6 +305,7 @@ impl Render for StatusPicker {
                 .children(EMOJI_CHOICES.iter().enumerate().map(|(ix, &code)| {
                     div()
                         .id(("status-emoji-choice", ix))
+                        .debug_selector(|| format!("status-emoji-choice-{ix}"))
                         .size(px(32.))
                         .rounded_sm()
                         .flex()
@@ -342,6 +345,7 @@ impl Render for StatusPicker {
                             let (c_click, t_click) = (code.clone(), text.clone());
                             h_flex()
                                 .id(("status-recent", ix))
+                                .debug_selector(|| format!("status-recent-{ix}"))
                                 .items_center()
                                 .gap_2()
                                 .px_2()
@@ -384,6 +388,7 @@ impl Render for StatusPicker {
                         let (c_click, t_click) = (code.clone(), text.clone());
                         h_flex()
                             .id(("status-suggestion", ix))
+                            .debug_selector(|| format!("status-suggestion-{ix}"))
                             .items_center()
                             .gap_2()
                             .px_2()
@@ -435,6 +440,7 @@ impl Render for StatusPicker {
             .child(
                 h_flex()
                     .id("status-clear-after")
+                    .debug_selector(|| "status-clear-after".to_owned())
                     .w_full()
                     .h(m.height)
                     .items_center()
@@ -474,6 +480,7 @@ impl Render for StatusPicker {
                             let on = ix == self.clear_after;
                             div()
                                 .id(("status-clear-option", ix))
+                                .debug_selector(|| format!("status-clear-option-{ix}"))
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -497,7 +504,10 @@ impl Render for StatusPicker {
             .pt_2()
             .child(
                 crate::preferences::form_button(
-                    Button::new("status-cancel").outline().label("Cancel"),
+                    Button::new("status-cancel")
+                        .debug_selector(|| "status-cancel".to_owned())
+                        .outline()
+                        .label("Cancel"),
                     cx,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(StatusEvent::Cancel))),
@@ -505,6 +515,7 @@ impl Render for StatusPicker {
             .child(
                 crate::preferences::form_button(
                     Button::new("status-save")
+                        .debug_selector(|| "status-save".to_owned())
                         .primary()
                         .label("Save")
                         .disabled(!self.has_text),
@@ -527,6 +538,7 @@ impl Render for StatusPicker {
                     .gap_1p5()
                     .child(
                         Button::new("status-sched-1h")
+                            .debug_selector(|| "status-sched-1h".to_owned())
                             .outline()
                             .with_size(gpui_kit::component::Size::XSmall)
                             .label("In 1 hour")
@@ -545,6 +557,7 @@ impl Render for StatusPicker {
                     )
                     .child(
                         Button::new("status-sched-tomorrow")
+                            .debug_selector(|| "status-sched-tomorrow".to_owned())
                             .outline()
                             .with_size(gpui_kit::component::Size::XSmall)
                             .label("Tomorrow 9:00 AM")
@@ -563,6 +576,7 @@ impl Render for StatusPicker {
                     )
                     .child(
                         Button::new("status-sched-next-week")
+                            .debug_selector(|| "status-sched-next-week".to_owned())
                             .outline()
                             .with_size(gpui_kit::component::Size::XSmall)
                             .label("Next week 9:00 AM")

@@ -3563,5 +3563,44 @@ unclosed_code();";
                 CanvasInlineSegment::Text(" <not-a-mention>".into()),
             ]
         );
+
+        // User unfurl containers (`profile_card`) resolve user_id, title/role, and display_name
+        // across `data-user-id`, profile URL href, and bare text token fallbacks.
+        let unfurl_html = r#"
+            <div class="user_unfurl" data-user-id="U01ALICE" data-display-name="Alice Smith">
+                <span class="role">Staff Engineer</span>
+            </div>
+            <div class="user_unfurl">
+                <a href="https://acme.slack.com/team/U02BOB">Bob Jones</a>
+            </div>
+            <div class="user_unfurl" data-title="SRE">
+                Contact @U03CAROL for paging
+            </div>
+        "#;
+        let blocks = parse_canvas_html(unfurl_html);
+        let cards: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                CanvasBlock::ProfileCard {
+                    user_id,
+                    display_name,
+                    title,
+                    ..
+                } => Some((user_id.as_str(), display_name.as_deref(), title.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cards,
+            vec![
+                ("U01ALICE", Some("Alice Smith"), Some("Staff Engineer")),
+                ("U02BOB", Some("Bob Jones"), None),
+                (
+                    "U03CAROL",
+                    Some("Contact @U03CAROL for paging"),
+                    Some("SRE")
+                ),
+            ]
+        );
     }
 }

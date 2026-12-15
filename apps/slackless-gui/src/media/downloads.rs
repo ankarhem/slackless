@@ -129,6 +129,18 @@ pub fn downloads(cx: &App) -> Vec<DownloadRecord> {
         .unwrap_or_default()
 }
 
+/// Seed one InProgress, one Completed, and one Failed download record for headless UI tests.
+#[cfg(test)]
+pub(crate) fn seed_downloads_for_test(cx: &mut App) {
+    let reg = cx.default_global::<DownloadRegistry>();
+    reg.items.clear();
+    let _in_prog = reg.register("archive.tar.gz".into(), "https://ex/a".into());
+    let done = reg.register("spec.pdf".into(), "https://ex/b".into());
+    let fail = reg.register("video.mp4".into(), "https://ex/c".into());
+    reg.complete(done, std::env::temp_dir().join("spec.pdf"), 4096);
+    reg.fail(fail, "connection reset".into());
+}
+
 /// Remove completed and failed entries from the in-app Downloads list.
 pub fn clear_finished_downloads(cx: &mut App) {
     let reg = cx.default_global::<DownloadRegistry>();
@@ -475,6 +487,154 @@ mod tests {
                 assert!(val.contains(";Slackless;"), "unexpected xattr: {val}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn downloads_registry_clear_and_save_download_write_to_configured_temp_dir(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::gpui::AppContext as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("slackless-dl-gpui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dl dir");
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            gpui_kit::base::Root::new(cx.new(|_| gpui::Empty), window, cx)
+        });
+
+        let expected_dir = dir.clone();
+        vcx.update(|window, cx| {
+            set_download_dir(Some(expected_dir.clone()), cx);
+            assert_eq!(effective_download_dir(cx), Some(expected_dir.clone()));
+
+            // Register three entries: one stays InProgress, one Completed, one Failed.
+            let (id_prog, id_done, id_fail) = {
+                let reg = cx.default_global::<DownloadRegistry>();
+                let a = reg.register("in_progress.bin".into(), "https://ex/1".into());
+                let b = reg.register("done.txt".into(), "https://ex/2".into());
+                let c = reg.register("fail.txt".into(), "https://ex/3".into());
+                reg.complete(b, expected_dir.join("done.txt"), 12);
+                reg.fail(c, "network timeout".into());
+                (a, b, c)
+            };
+
+            let snap = downloads(cx);
+            assert_eq!(snap.len(), 3);
+            assert!(
+                snap.iter()
+                    .any(|r| r.id == id_done && matches!(r.status, DownloadStatus::Completed(_)))
+            );
+            assert!(
+                snap.iter()
+                    .any(|r| r.id == id_fail && matches!(r.status, DownloadStatus::Failed(_)))
+            );
+
+            // Clearing finished removes Completed and Failed while keeping InProgress.
+            clear_finished_downloads(cx);
+            let remaining = downloads(cx);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].id, id_prog);
+
+            // `save_download` writes bytes directly into the configured download dir.
+            save_download(
+                "canvas-export.pdf".into(),
+                b"%PDF-1.4\n".to_vec(),
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let saved_path = dir.join("canvas-export.pdf");
+        assert_eq!(
+            std::fs::read(&saved_path).expect("save_download must write file"),
+            b"%PDF-1.4\n"
+        );
+
+        use gpui_kit::component::WindowExt as _;
+
+        // Offline download & download_as notify without crashing, and ask_each_time delegates cleanly.
+        let before_n = vcx.update(|window, cx| {
+            disable_downloads(cx);
+            window.notifications(cx).len()
+        });
+        vcx.update(|window, cx| {
+            download("https://ex/f".into(), "f.bin".into(), window, cx);
+            set_ask_download_location(true, cx);
+            download("https://ex/g".into(), "g.bin".into(), window, cx);
+            set_ask_download_location(false, cx);
+        });
+        let after_n = vcx.update(|window, cx| window.notifications(cx).len());
+        assert!(after_n >= before_n + 2);
+
+        // execute_download covers DefaultFolder failure cleanup and ExplicitPath success/failure.
+        let (id_fail_def, id_ok_exp, id_fail_exp) = vcx.update(|window, cx| {
+            let reg = cx.default_global::<DownloadRegistry>();
+            let a = reg.register("broken.bin".into(), "https://ex/broken".into());
+            let b = reg.register("explicit.txt".into(), "https://ex/exp".into());
+            let c = reg.register("explicit-fail.txt".into(), "https://ex/expf".into());
+            let dir_fail = dir.clone();
+            let exp_ok = dir.join("explicit.txt");
+            let exp_fail = dir.join("explicit-fail.txt");
+            window
+                .spawn(cx, async move |cx| {
+                    execute_download(
+                        |_| async { Err("upstream 500".to_owned()) },
+                        Some(a),
+                        DownloadDestination::DefaultFolder {
+                            dir: Some(dir_fail),
+                            name: "broken.bin".into(),
+                        },
+                        cx,
+                    )
+                    .await;
+                    execute_download(
+                        |path| async move {
+                            std::fs::write(&path, b"hello").map_err(|e| e.to_string())?;
+                            Ok(5)
+                        },
+                        Some(b),
+                        DownloadDestination::ExplicitPath(exp_ok),
+                        cx,
+                    )
+                    .await;
+                    execute_download(
+                        |_| async { Err("disk full".to_owned()) },
+                        Some(c),
+                        DownloadDestination::ExplicitPath(exp_fail),
+                        cx,
+                    )
+                    .await;
+                })
+                .detach();
+            (a, b, c)
+        });
+        vcx.run_until_parked();
+        assert!(!dir.join("broken.bin").exists());
+        assert_eq!(std::fs::read(dir.join("explicit.txt")).unwrap(), b"hello");
+        vcx.update(|_, cx| {
+            let list = downloads(cx);
+            assert!(list.iter().any(|r| {
+                r.id == id_fail_def
+                    && matches!(&r.status, DownloadStatus::Failed(e) if e == "upstream 500")
+            }));
+            assert!(list.iter().any(|r| {
+                r.id == id_ok_exp
+                    && matches!(r.status, DownloadStatus::Completed(_))
+                    && r.bytes == Some(5)
+            }));
+            assert!(list.iter().any(|r| {
+                r.id == id_fail_exp
+                    && matches!(&r.status, DownloadStatus::Failed(e) if e == "disk full")
+            }));
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

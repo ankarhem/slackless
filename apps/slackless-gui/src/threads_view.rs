@@ -1511,4 +1511,193 @@ mod tests {
         });
         assert_eq!(*replies.lock().unwrap(), vec![(eng, a_ts)]);
     }
+
+    #[gpui::test]
+    fn threads_view_card_images_rollback_editing_read_cursor_and_removals_work(
+        cx: &mut TestAppContext,
+    ) {
+        use slackless_core::types::{File, FileId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let me = fixtures.self_user.clone();
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1760000100.000100");
+        let r1_ts = Ts::from("1760000100.000200");
+        let r2_ts = Ts::from("1760000100.000300");
+
+        let root_msg = Message {
+            channel: Some(eng.clone()),
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "Root with diagram".into(),
+            files: vec![File {
+                id: FileId::from("F_THREAD_IMG"),
+                name: Some("diagram.png".into()),
+                mimetype: Some("image/png".into()),
+                filetype: Some("png".into()),
+                original_w: Some(400),
+                original_h: Some(300),
+                url_private: Some("https://files.slack.com/pri/diagram.png".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let reply1 = Message {
+            ts: r1_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me.clone()),
+            text: "First reply".into(),
+            ..Default::default()
+        };
+        let reply2 = Message {
+            ts: r2_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me.clone()),
+            text: "Second reply".into(),
+            ..Default::default()
+        };
+
+        let edits: std::rc::Rc<std::cell::RefCell<Vec<(Ts, String)>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let edits_cb = edits.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &ThreadsEvent, _| {
+                if let ThreadsEvent::EditMessage { ts, content, .. } = ev {
+                    edits_cb
+                        .borrow_mut()
+                        .push((ts.clone(), content.text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![ThreadSubscription {
+                            root: root_msg.clone(),
+                            latest_replies: vec![reply1.clone()],
+                            unread_replies: vec![reply2.clone()],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 1,
+                    },
+                    cx,
+                );
+                // card_images locates image on root; message_in finds root & reply; cursor_before steps back.
+                let (imgs, ix) = v
+                    .card_images(&eng, &root_ts, &root_ts, &ImageOrigin::File(0))
+                    .expect("card_images must locate root attachment");
+                assert_eq!(imgs.len(), 1);
+                assert_eq!(ix, 0);
+                assert_eq!(
+                    v.message_in(&eng, &root_ts, &root_ts)
+                        .map(|m| m.text.as_str()),
+                    Some("Root with diagram")
+                );
+                assert_eq!(
+                    v.message_in(&eng, &root_ts, &r2_ts)
+                        .map(|m| m.text.as_str()),
+                    Some("Second reply")
+                );
+                assert_eq!(v.cursor_before(&eng, &root_ts, &r2_ts), r1_ts);
+
+                // set_card_replies populates full reply list & updates reply_total.
+                v.set_card_replies(&eng, &root_ts, vec![reply1.clone(), reply2.clone()], cx);
+                assert_eq!(v.cards[0].reply_total, 2);
+
+                // mark_thread_read sets and clears unread counts cleanly.
+                assert!(v.mark_thread_read(&eng, &root_ts, Some(&r1_ts), false, cx));
+                assert!(v.is_thread_unread(&eng, &root_ts));
+                assert!(v.mark_thread_read(&eng, &root_ts, Some(&r2_ts), true, cx));
+                assert!(!v.is_thread_unread(&eng, &root_ts));
+
+                // Optimistic reply + rollback removes reply and restores draft to composer.
+                v.activate_thread(&eng, &root_ts, window, cx);
+                v.reply(MessageContent::plain("secret draft"), cx);
+                assert_eq!(v.cards[0].replies.len(), 3);
+                v.rollback_pending_reply(&eng, &root_ts, "secret draft", cx);
+                assert_eq!(v.cards[0].replies.len(), 2);
+                assert_eq!(v.composer.read(cx).text(), "secret draft");
+
+                // insert_emoji & stage_gif forward into the docked composer.
+                v.insert_emoji(
+                    &crate::emoji::EmojiChoice {
+                        name: "sparkles".into(),
+                        glyph: Some("✨".into()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(v.composer.read(cx).text().contains(":sparkles:"));
+                v.stage_gif(
+                    slackless_core::api::GifItem {
+                        id: "g1".into(),
+                        title: "party".into(),
+                        preview_url: "https://example.com/p.gif".into(),
+                        url: "https://example.com/f.gif".into(),
+                        still_url: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(v.composer.read(cx).pending_gif.is_some());
+
+                v.start_edit(eng.clone(), &reply1, window, cx);
+                assert!(v.editing.is_some());
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                let inp = v.editing.as_ref().expect("editing").2.clone();
+                inp.update(cx, |st, cx| {
+                    st.set_value("First reply edited", window, cx);
+                });
+                v.save_edit(cx);
+                assert!(v.editing.is_none());
+                assert_eq!(
+                    v.message_in(&eng, &root_ts, &r1_ts)
+                        .map(|m| m.text.as_str()),
+                    Some("First reply edited")
+                );
+
+                v.start_edit(eng.clone(), &reply1, window, cx);
+                let inp = v.editing.as_ref().expect("editing blank").2.clone();
+                inp.update(cx, |st, cx| st.set_value("   ", window, cx));
+                v.save_edit(cx);
+                assert!(v.editing.is_none());
+
+                v.start_edit(eng.clone(), &reply1, window, cx);
+                assert!(v.editing.is_some());
+                v.cancel_edit(cx);
+                assert!(v.editing.is_none());
+
+                assert!(v.message_in(&eng, &root_ts, &root_ts).is_some());
+                assert!(v.message_in(&eng, &root_ts, &r2_ts).is_some());
+                assert!(v.is_remote());
+                v.expand(eng.clone(), root_ts.clone(), cx);
+                assert_eq!(v.expanded_in(&eng), vec![root_ts.clone()]);
+
+                v.remove_message(&eng, &r2_ts, cx);
+                assert_eq!(v.cards[0].replies.len(), 1);
+                v.remove_message(&eng, &root_ts, cx);
+                assert!(v.cards.is_empty());
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            edits.borrow().as_slice(),
+            &[(r1_ts, "First reply edited".to_owned())]
+        );
+    }
 }

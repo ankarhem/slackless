@@ -614,7 +614,7 @@ pub struct Composer {
     /// Byte offset at the end of a word actively being typed; suppressed until word end or caret move.
     spell_typing_end: Option<usize>,
     /// A GIF selected from the GIFs picker, staged in the composer until send or removal.
-    pending_gif: Option<GifItem>,
+    pub(crate) pending_gif: Option<GifItem>,
     /// Removed/replaced staged GIF URLs awaiting GPU texture eviction on the next render.
     stale_gif_urls: Vec<String>,
     /// Counter for naming pasted clipboard images (`image-1.png`, `image-2.png`, ...).

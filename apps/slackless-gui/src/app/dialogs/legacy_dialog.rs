@@ -446,6 +446,7 @@ impl LegacyDialogView {
                 let view_weak = cx.weak_entity();
                 let name_for_menu = el.name.clone();
                 let dropdown = Button::new(SharedString::from(format!("ld-sel-{ix}")))
+                    .debug_selector(move || format!("ld-sel-{ix}"))
                     .outline()
                     .with_size(Size::Small)
                     .label(btn_label)
@@ -500,6 +501,7 @@ impl LegacyDialogView {
                                 )
                                 .child(
                                     Button::new(SharedString::from(format!("ld-ext-go-{ix}")))
+                                        .debug_selector(move || format!("ld-ext-go-{ix}"))
                                         .outline()
                                         .with_size(Size::Small)
                                         .icon(IconName::Search)
@@ -631,6 +633,7 @@ impl Render for LegacyDialogView {
                     .child(
                         preferences::form_button(
                             Button::new("legacy-dialog-cancel")
+                                .debug_selector(|| "legacy-dialog-cancel".to_owned())
                                 .outline()
                                 .label("Cancel"),
                             cx,
@@ -643,6 +646,7 @@ impl Render for LegacyDialogView {
                     .child(
                         preferences::form_button(
                             Button::new("legacy-dialog-submit")
+                                .debug_selector(|| "legacy-dialog-submit".to_owned())
                                 .primary()
                                 .label(if self.submitting {
                                     "Submitting\u{2026}".to_owned()
@@ -843,6 +847,227 @@ mod tests {
                 Some("Already snoozed")
             );
             assert_eq!(this.submit_error.as_deref(), Some("Check inputs"));
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn legacy_dialog_option_sources_max_length_external_search_and_submit_lifecycle_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, Modifiers};
+        use slackless_core::types::{LegacyDialogOption, LegacyDialogOptionGroup};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let dialog = LegacyDialog {
+            title: "Incident".into(),
+            submit_label: Some("Create".into()),
+            notify_on_cancel: true,
+            elements: vec![
+                LegacyDialogElement {
+                    kind: "text".into(),
+                    label: "Note".into(),
+                    name: "note".into(),
+                    hint: Some("Max 5 chars".into()),
+                    value: Some("hi".into()),
+                    max_length: Some(5),
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "textarea".into(),
+                    label: "Details".into(),
+                    name: "details".into(),
+                    placeholder: Some("More context".into()),
+                    optional: true,
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "select".into(),
+                    label: "Service".into(),
+                    name: "ext".into(),
+                    data_source: Some("external".into()),
+                    min_query_length: Some(3),
+                    optional: true,
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "select".into(),
+                    label: "Owner".into(),
+                    name: "usr".into(),
+                    data_source: Some("users".into()),
+                    optional: true,
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "select".into(),
+                    label: "Channel".into(),
+                    name: "ch".into(),
+                    data_source: Some("channels".into()),
+                    optional: true,
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "select".into(),
+                    label: "Conversation".into(),
+                    name: "conv".into(),
+                    data_source: Some("conversations".into()),
+                    optional: true,
+                    ..Default::default()
+                },
+                LegacyDialogElement {
+                    kind: "select".into(),
+                    label: "Severity".into(),
+                    name: "grp".into(),
+                    data_source: Some("static".into()),
+                    option_groups: vec![LegacyDialogOptionGroup {
+                        label: "Tier 1".into(),
+                        options: vec![LegacyDialogOption {
+                            label: "SEV1".into(),
+                            value: "sev1".into(),
+                        }],
+                    }],
+                    optional: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let slot: Rc<RefCell<Option<Entity<LegacyDialogView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                LegacyDialogView::new(
+                    WeakEntity::new_invalid(),
+                    fx,
+                    "D_INC".into(),
+                    dialog,
+                    window,
+                    cx,
+                )
+            });
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("LegacyDialogView");
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            for ix in 3..=6 {
+                let groups = v.select_option_groups(&v.dialog.elements[ix]);
+                assert!(
+                    groups.iter().any(|(_, opts)| !opts.is_empty()),
+                    "data_source {:?} must produce options",
+                    v.dialog.elements[ix].data_source
+                );
+            }
+            assert_eq!(
+                v.select_option_groups(&v.dialog.elements[6])[0]
+                    .0
+                    .as_deref(),
+                Some("Tier 1")
+            );
+
+            // Exceeding max_length triggers validation error on submit; editing input clears field error.
+            view.update(cx, |this, cx| {
+                this.text_inputs["note"].update(cx, |st, cx| st.set_value("toolong", window, cx));
+                this.submit(window, cx);
+                assert!(
+                    this.field_errors
+                        .get("note")
+                        .is_some_and(|e| e.contains('5')),
+                    "max_length violation must report limit: {:?}",
+                    this.field_errors
+                );
+                assert!(this.submit_error.is_some());
+            });
+            let _ = window.draw(cx);
+            let note_input = view.read(cx).text_inputs["note"].clone();
+            note_input.update(cx, |st, cx| {
+                st.set_value("ok", window, cx);
+                st.focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("!");
+        vcx.run_until_parked();
+        assert!(
+            !view.read_with(vcx, |v, _| v.field_errors.contains_key("note")),
+            "editing an errored input must clear its field error"
+        );
+
+        // External select search button enforces min_query_length, then loads sample suggestions.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.external_queries["ext"].update(cx, |st, cx| st.set_value("ab", window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        let before_notif = vcx.update(|window, cx| window.notifications(cx).len());
+        let search_pt = vcx
+            .debug_bounds("ld-ext-go-2")
+            .expect("ld-ext-go-2 search button")
+            .center();
+        vcx.simulate_click(search_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|window, cx| window.notifications(cx).len()) > before_notif,
+            "too-short external query must notify user"
+        );
+        assert!(
+            view.read_with(vcx, |v, _| !v.external_options.contains_key("ext")),
+            "too-short query must not populate external_options"
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.external_queries["ext"]
+                    .update(cx, |st, cx| st.set_value("deploy", window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_click(search_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            view.read_with(vcx, |v, _| v
+                .external_options
+                .get("ext")
+                .is_some_and(|opts| !opts.is_empty())),
+            "valid sample-mode external search must populate external_options"
+        );
+
+        // apply_submit_result (wrong id, Err, Accepted), sample submit, and notify_cancel_if_needed.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.submitting = true;
+                this.apply_submit_result("OTHER", Err("ignored".into()), window, cx);
+                assert!(this.submitting);
+
+                this.apply_submit_result("D_INC", Err("timeout".into()), window, cx);
+                assert!(!this.submitting);
+                assert_eq!(this.submit_error.as_deref(), Some("timeout"));
+
+                this.apply_submit_result("D_INC", Ok(DialogSubmitResponse::Accepted), window, cx);
+                assert!(this.completed);
+
+                this.completed = false;
+                this.submit(window, cx);
+                assert!(this.completed);
+
+                this.completed = false;
+                this.notify_cancel_if_needed(cx);
+                assert!(this.completed);
+            });
         });
     }
 }

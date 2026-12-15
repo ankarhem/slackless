@@ -450,6 +450,7 @@ impl App {
                 )
                 .child(
                     Button::new("join-channel")
+                        .debug_selector(|| "join-channel".to_owned())
                         .primary()
                         .with_size(gpui_kit::component::Size::Large)
                         .label("Join Channel")

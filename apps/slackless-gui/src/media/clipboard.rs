@@ -472,4 +472,144 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 255, 255]);
     }
+
+    #[gpui_kit::gpui::test]
+    fn copy_image_handles_path_uri_embedded_and_context_menu_actions(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::menu::ContextMenuExt as _;
+        use gpui_kit::{
+            Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton, Render,
+            Resource, SharedString, Styled as _, Window, div, px,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            super::super::disable_downloads(cx);
+        });
+
+        let png = encode_bgra_to_png(1, 1, &[0, 255, 0, 255]).expect("encode png");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slackless-clip-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        let png_path = tmp_dir.join("ok.png");
+        std::fs::write(&png_path, &png).expect("write png");
+        let missing_path = tmp_dir.join("missing.png");
+
+        let img_for_menu = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+        struct MenuHost {
+            image: Arc<Image>,
+        }
+        impl Render for MenuHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let img = self.image.clone();
+                div()
+                    .id("img-menu-target")
+                    .debug_selector(|| "img-menu-target".to_owned())
+                    .size(px(120.))
+                    .context_menu(move |menu, _, _| {
+                        super::image_context_menu(
+                            menu,
+                            ImageSource::Image(img.clone()),
+                            Some((
+                                "https://files.slack.com/pri/pic.png".into(),
+                                "pic.png".into(),
+                            )),
+                            Some("https://files.slack.com/pri/pic.png".into()),
+                            "pic.png".into(),
+                        )
+                    })
+            }
+        }
+
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| MenuHost {
+                image: img_for_menu,
+            });
+            Root::new(host, window, cx)
+        });
+
+        // Local file path succeeds and writes PNG to clipboard.
+        vcx.update(|window, cx| {
+            copy_image_to_clipboard(
+                ImageSource::Resource(Resource::Path(png_path.clone().into())),
+                None,
+                String::new(),
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let copied = vcx
+            .read_from_clipboard()
+            .and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) => Some(img.bytes.clone()),
+                    _ => None,
+                })
+            })
+            .expect("path copy must write PNG to clipboard");
+        assert_eq!(copied, png);
+
+        // Missing file path, uncached URI without fetcher, and uncached Embedded each notify error.
+        for (source, label) in [
+            (
+                ImageSource::Resource(Resource::Path(missing_path.into())),
+                "missing.png",
+            ),
+            (
+                ImageSource::Resource(Resource::Uri("https://example.invalid/a.png".into())),
+                "remote.png",
+            ),
+            (
+                ImageSource::Resource(Resource::Embedded(SharedString::from("missing-asset"))),
+                "embedded.png",
+            ),
+        ] {
+            let before = vcx.update(|window, cx| window.notifications(cx).len());
+            vcx.update(|window, cx| {
+                copy_image_to_clipboard(source, None, label.to_owned(), window, cx);
+            });
+            vcx.run_until_parked();
+            let after = vcx.update(|window, cx| window.notifications(cx).len());
+            assert!(
+                after > before,
+                "failing copy for {label} must emit error notification"
+            );
+        }
+
+        // Right-click image_context_menu: Copy image link writes URL; Download notifies offline.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let target = vcx
+            .debug_bounds("img-menu-target")
+            .expect("img-menu-target")
+            .center();
+        vcx.simulate_mouse_down(target, MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(target, MouseButton::Right, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down down enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("https://files.slack.com/pri/pic.png")
+        );
+
+        let before_dl = vcx.update(|window, cx| window.notifications(cx).len());
+        vcx.simulate_mouse_down(target, MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(target, MouseButton::Right, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down down down enter");
+        vcx.run_until_parked();
+        let after_dl = vcx.update(|window, cx| window.notifications(cx).len());
+        assert!(after_dl > before_dl);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

@@ -370,6 +370,7 @@ impl SummaryDialogView {
             )
             .child(
                 Button::new("summary-open-prefs")
+                    .debug_selector(|| "summary-open-prefs".to_owned())
                     .primary()
                     .with_size(Size::Small)
                     .icon(IconName::SlidersHorizontal)
@@ -493,6 +494,7 @@ impl SummaryDialogView {
                     .gap_1p5()
                     .child(
                         Button::new("summary-copy")
+                            .debug_selector(|| "summary-copy".to_owned())
                             .outline()
                             .with_size(Size::Small)
                             .icon(if copied {
@@ -509,6 +511,7 @@ impl SummaryDialogView {
                     )
                     .child(
                         Button::new("summary-regenerate")
+                            .debug_selector(|| "summary-regenerate".to_owned())
                             .ghost()
                             .with_size(Size::Small)
                             .icon(IconName::RefreshCw)
@@ -623,6 +626,7 @@ impl SummaryDialogView {
                     .gap_1p5()
                     .child(
                         Button::new("summary-error-retry")
+                            .debug_selector(|| "summary-error-retry".to_owned())
                             .primary()
                             .with_size(Size::Small)
                             .icon(IconName::RefreshCw)
@@ -1413,5 +1417,236 @@ mod tests {
             dlg.apply_result(12, Ok(ready), AiProvider::Ollama, "llama3.2".into(), cx);
         });
         view.read_with(cx, |dlg, _| assert!(!dlg.is_from_cache()));
+    }
+
+    #[gpui_kit::gpui::test]
+    fn summary_request_resolve_fixture_messages_and_dialog_copy_work(cx: &mut TestAppContext) {
+        use slackless_core::store::Store;
+        use slackless_core::types::{BotProfile, Conversation, TeamId, UserId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        // 1. fixture_message_to_summary author fallbacks & empty text skip.
+        let fx = crate::fixtures::load();
+        assert!(fixture_message_to_summary(&fx, &Message::default(), false).is_none());
+        let by_user = fixture_message_to_summary(
+            &fx,
+            &Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(fx.self_user.clone()),
+                text: "shipped".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("user message");
+        assert!(by_user.is_thread_root && by_user.text == "shipped");
+        let by_username = fixture_message_to_summary(
+            &fx,
+            &Message {
+                username: Some("webhook-bot".into()),
+                text: "alert".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("username fallback");
+        assert_eq!(by_username.author, "webhook-bot");
+        let by_bot = fixture_message_to_summary(
+            &fx,
+            &Message {
+                bot_profile: Some(BotProfile {
+                    name: "DeployBot".into(),
+                    ..Default::default()
+                }),
+                text: "deployed".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("bot_profile fallback");
+        assert_eq!(by_bot.author, "DeployBot");
+        let unknown = fixture_message_to_summary(
+            &fx,
+            &Message {
+                text: "mystery".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("unknown fallback");
+        assert_eq!(unknown.author, "Unknown");
+
+        // 2. LiveChannel & LiveThread SummaryRequest metadata and SQLite resolve().
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T0SUM");
+        let ch = ChannelId::from("C0SUM");
+        let root_ts = Ts::from("1700001000.000100");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("releases".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_messages(
+                &ws,
+                &ch,
+                &[
+                    Message {
+                        ts: root_ts.clone(),
+                        user: Some(UserId::from("U1")),
+                        text: "Cut release 2.0".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from("1700001010.000100"),
+                        thread_ts: Some(root_ts.clone()),
+                        user: Some(UserId::from("U2")),
+                        text: "QA passed".into(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(store));
+
+        let live_ch = SummaryRequest::LiveChannel {
+            store: shared.clone(),
+            workspace: ws.clone(),
+            channel: ch.clone(),
+            channel_label: "#releases".into(),
+        };
+        assert_eq!(live_ch.cache_key(), SummaryCacheKey::Channel(ch.clone()));
+        assert_eq!(live_ch.display_title(), "#releases");
+        assert_eq!(live_ch.known_item_count(), 0);
+        let ch_target = live_ch.resolve().expect("resolve live channel");
+        assert!(
+            matches!(ch_target, SummaryTarget::Channel { messages, .. } if !messages.is_empty())
+        );
+
+        let live_th = SummaryRequest::LiveThread {
+            store: shared,
+            workspace: ws,
+            channel: ch.clone(),
+            thread_ts: root_ts.clone(),
+            channel_label: "#releases".into(),
+        };
+        assert_eq!(
+            live_th.cache_key(),
+            SummaryCacheKey::Thread(ch.clone(), root_ts)
+        );
+        assert_eq!(live_th.display_title(), "Thread in #releases");
+        let th_target = live_th.resolve().expect("resolve live thread");
+        assert!(matches!(th_target, SummaryTarget::Thread { messages, .. } if messages.len() == 2));
+
+        // 3. SummaryDialogView renders NotConfigured, Loading, Error, and Ready; Copy writes clipboard.
+        let req = SummaryRequest::Direct(SummaryTarget::Transcript {
+            title: "standup.mp4".into(),
+            file_id: Some("F0SUM".into()),
+            text: "All tasks green.".into(),
+            cues: Vec::new(),
+        });
+        assert_eq!(req.known_item_count(), 1);
+        let ready = SummaryResult {
+            summary: "# Summary\n\n- Cut release 2.0\n- QA passed".into(),
+            provider: AiProvider::Ollama,
+            endpoint: "http://localhost:11434/v1".into(),
+            model: "qwen3".into(),
+            target_kind: "channel".into(),
+            title: "#releases".into(),
+            source_items: 2,
+            truncated: false,
+            prompt_tokens: Some(40),
+            completion_tokens: Some(20),
+            total_tokens: Some(60),
+            elapsed_ms: 120,
+        };
+
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let req_in = req.clone();
+        let win = cx.open_window(gpui_kit::size(px(640.), px(640.)), move |window, cx| {
+            let dlg = SummaryDialogView::new(
+                WeakEntity::new_invalid(),
+                req_in,
+                SummaryDialogState::NotConfigured {
+                    target_title: "#releases".into(),
+                    reason: "Configure endpoint".into(),
+                },
+                1,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(dlg.clone());
+            gpui_kit::base::Root::new(dlg, window, cx)
+        });
+        let dlg = slot.borrow_mut().take().expect("SummaryDialogView");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        for (state, expected_sel) in [
+            (
+                SummaryDialogState::NotConfigured {
+                    target_title: "#releases".into(),
+                    reason: "Configure endpoint".into(),
+                },
+                Some("summary-open-prefs"),
+            ),
+            (
+                SummaryDialogState::Loading {
+                    target_title: "#releases".into(),
+                    provider: AiProvider::Ollama,
+                    model: "qwen3".into(),
+                    source_items: 2,
+                },
+                None,
+            ),
+            (
+                SummaryDialogState::Error {
+                    target_title: "#releases".into(),
+                    provider: AiProvider::Ollama,
+                    model: "qwen3".into(),
+                    message: "connection refused".into(),
+                },
+                Some("summary-error-retry"),
+            ),
+            (
+                SummaryDialogState::Ready(ready.clone()),
+                Some("summary-copy"),
+            ),
+        ] {
+            vcx.update(|window, cx| {
+                dlg.update(cx, |d, cx| {
+                    d.state = state;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            if let Some(sel) = expected_sel {
+                assert!(
+                    vcx.debug_bounds(sel).is_some(),
+                    "summary dialog state must render {sel}"
+                );
+            }
+        }
+        assert!(vcx.debug_bounds("summary-regenerate").is_some());
+        let copy_pt = vcx
+            .debug_bounds("summary-copy")
+            .expect("summary-copy")
+            .center();
+        vcx.simulate_click(copy_pt, gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(ready.summary.as_str())
+        );
     }
 }

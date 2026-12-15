@@ -213,8 +213,11 @@ async fn run_session(
     mut ctrl_rx: mpsc::UnboundedReceiver<HuddleControl>,
     updates: mpsc::UnboundedSender<HuddleUpdate>,
 ) {
-    let _trace =
-        crate::flight_recorder::begin_session_trace(creds.channel.as_str(), &creds.attendee_id);
+    let _trace = crate::flight_recorder::begin_session_trace_at(
+        creds.channel.as_str(),
+        &creds.attendee_id,
+        config.trace_path.clone(),
+    );
     let mut snap = HuddleSessionSnapshot {
         phase: HuddlePhase::Connecting,
         channel: creds.channel.clone(),

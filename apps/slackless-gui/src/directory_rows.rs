@@ -493,6 +493,7 @@ pub(super) fn usergroup_row(
         .gap_1()
         .child(
             Button::new(SharedString::from(format!("ug-members-{}", group.id)))
+                .debug_selector(|| format!("ug-members-{}", group.id))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Users)
@@ -508,6 +509,7 @@ pub(super) fn usergroup_row(
         )
         .child(
             Button::new(SharedString::from(format!("ug-edit-{}", group.id)))
+                .debug_selector(|| format!("ug-edit-{}", group.id))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Pencil)
@@ -524,6 +526,7 @@ pub(super) fn usergroup_row(
         .when(!disabled, |row| {
             row.child(
                 Button::new(SharedString::from(format!("ug-add-ch-{}", group.id)))
+                    .debug_selector(|| format!("ug-add-ch-{}", group.id))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::Hash)
@@ -540,6 +543,7 @@ pub(super) fn usergroup_row(
         })
         .child(if disabled {
             Button::new(SharedString::from(format!("ug-enable-{}", group.id)))
+                .debug_selector(|| format!("ug-enable-{}", group.id))
                 .outline()
                 .with_size(Size::XSmall)
                 .icon(IconName::RotateCcw)
@@ -554,6 +558,7 @@ pub(super) fn usergroup_row(
                 })
         } else {
             Button::new(SharedString::from(format!("ug-disable-{}", group.id)))
+                .debug_selector(|| format!("ug-disable-{}", group.id))
                 .ghost()
                 .with_size(Size::XSmall)
                 .label("Disable")
@@ -580,6 +585,7 @@ pub(super) fn usergroup_row(
                         let label = fixtures.user_name(uid).to_owned();
                         h_flex()
                             .id(("ug-member", ix * 1000 + m_ix))
+                            .debug_selector(|| format!("ug-member-{ix}-{m_ix}"))
                             .items_center()
                             .gap_1()
                             .px_2()
@@ -611,6 +617,7 @@ pub(super) fn usergroup_row(
                         .unwrap_or_else(|| ch_id.to_string());
                     div()
                         .id(("ug-channel", ix * 1000 + c_ix))
+                        .debug_selector(|| format!("ug-channel-{ix}-{c_ix}"))
                         .px_2()
                         .py_0p5()
                         .rounded_full()
@@ -646,6 +653,7 @@ pub(super) fn usergroup_row(
         .child(
             h_flex()
                 .id(("directory-usergroup", ix))
+                .debug_selector(|| format!("directory-usergroup-{ix}"))
                 .items_center()
                 .gap_3()
                 .px_4()

@@ -1063,4 +1063,94 @@ mod tests {
             assert_eq!(v.suggested_peer(), Some((d_ok.clone(), u_alice.clone(), 1)));
         });
     }
+
+    #[gpui_kit::gpui::test]
+    fn huddles_view_renders_live_recent_transcript_and_quick_start_states(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::HuddleFilter;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let dm = fx
+            .dms
+            .iter()
+            .find(|c| c.user.as_ref().is_some_and(|u| *u != me))
+            .or_else(|| fx.dms.first())
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| ch.clone());
+        let six_users: Vec<UserId> = fx
+            .people()
+            .take(6)
+            .map(|u| u.id.clone())
+            .chain((0..6).map(|i| UserId::from(format!("U_OVF_{i}"))))
+            .take(6)
+            .collect();
+
+        let slot: Rc<RefCell<Option<gpui_kit::Entity<HuddlesView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fx.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = HuddlesView::new(fx_in, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted HuddlesView");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.begin_live_load(fx.clone(), cx));
+            let _ = window.draw(cx);
+            assert!(view.read(cx).loading);
+
+            view.update(cx, |v, cx| {
+                v.set_huddles(
+                    vec![
+                        RecentHuddle {
+                            channel: ch.clone(),
+                            ts: Ts::from("1700000200.000100"),
+                            participants: six_users.clone(),
+                            live: true,
+                            duration_secs: None,
+                            reply_count: 3,
+                            transcript_call_id: Some("R0LIVE".into()),
+                            transcript_lines: 12,
+                        },
+                        RecentHuddle {
+                            channel: dm.clone(),
+                            ts: Ts::from("1700000100.000100"),
+                            participants: six_users,
+                            live: false,
+                            duration_secs: Some(640),
+                            reply_count: 2,
+                            transcript_call_id: Some("R0REC".into()),
+                            transcript_lines: 8,
+                        },
+                    ],
+                    cx,
+                );
+            });
+            for filter in [HuddleFilter::All, HuddleFilter::Channels, HuddleFilter::Dms] {
+                view.update(cx, |v, cx| {
+                    v.filter = filter;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            }
+            assert!(!view.read(cx).loading);
+            assert_eq!(view.read(cx).huddles.len(), 2);
+            assert!(view.read(cx).suggested_peer().is_some());
+
+            view.update(cx, |v, cx| v.set_huddles(Vec::new(), cx));
+            let _ = window.draw(cx);
+            assert!(view.read(cx).huddles.is_empty());
+        });
+    }
 }

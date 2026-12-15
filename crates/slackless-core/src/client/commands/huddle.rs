@@ -108,6 +108,11 @@ impl<B: Backend> Core<B> {
                 }),
             };
             let transcript_source = audio.transcription_provider.source_tag();
+            #[cfg(any(test, feature = "test-support"))]
+            assert!(
+                audio.trace_path.is_some(),
+                "tests that spawn a huddle session must set HuddleAudioConfig::trace_path to a temp path"
+            );
             let (upd_tx, upd_rx) = tokio::sync::mpsc::unbounded_channel();
             let handle = crate::huddle::spawn_huddle_session(creds, audio, upd_tx);
             let rejected = {

@@ -285,4 +285,37 @@ mod tests {
         assert_eq!(ring.pop_slice(&mut out), 2);
         assert_eq!(&out[..2], &[9, 10]);
     }
+
+    #[test]
+    fn worker_wake_parks_and_unparks_cleanly_on_wake_if_parked_and_shutdown() {
+        let wake = Arc::new(WorkerWake::default());
+        let running = Arc::new(AtomicBool::new(true));
+        let phase = Arc::new(AtomicUsize::new(0));
+
+        let w = Arc::clone(&wake);
+        let r = Arc::clone(&running);
+        let p = Arc::clone(&phase);
+        let handle = std::thread::spawn(move || {
+            w.register();
+            p.store(1, Ordering::Release);
+            w.park_while(Duration::from_secs(2), || p.load(Ordering::Acquire) == 1);
+            p.store(2, Ordering::Release);
+            w.park_until_cleared(&r);
+            p.store(3, Ordering::Release);
+        });
+
+        while phase.load(Ordering::Acquire) < 1 {
+            std::thread::yield_now();
+        }
+        phase.store(10, Ordering::Release);
+        wake.wake_if_parked();
+        while phase.load(Ordering::Acquire) < 2 || phase.load(Ordering::Acquire) == 10 {
+            wake.wake_if_parked();
+            std::thread::yield_now();
+        }
+        running.store(false, Ordering::Release);
+        wake.wake_now();
+        handle.join().expect("worker joined");
+        assert_eq!(phase.load(Ordering::Acquire), 3);
+    }
 }

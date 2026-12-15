@@ -453,4 +453,113 @@ mod tests {
         let huge = "A".repeat(100 * 1024);
         assert!(thumb_tiny_source(Some(&huge)).is_none());
     }
+
+    #[gpui_kit::gpui::test]
+    fn animated_picture_paints_and_coalesces_redraw_schedule_and_placeholder_renders(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{
+            AppContext as _, Context, IntoElement, ObjectFit, ParentElement as _, Render, Resource,
+            Styled as _, Window, div, px,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let f1 = Frame::from_parts(
+            RgbaImage::from_raw(2, 2, vec![255; 16]).expect("f1"),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let f2 = Frame::from_parts(
+            RgbaImage::from_raw(2, 2, vec![128; 16]).expect("f2"),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let anim = Arc::new(RenderImage::new(vec![f1, f2]));
+        let placeholder_img = Arc::new(RenderImage::new(vec![Frame::new(
+            RgbaImage::from_raw(1, 1, vec![0, 0, 0, 255]).unwrap(),
+        )]));
+
+        struct PicHost {
+            anim: Arc<RenderImage>,
+            placeholder: Arc<RenderImage>,
+        }
+        impl Render for PicHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div().size(px(32.)).child(
+                            Picture::new(ImageSource::Render(self.anim.clone()))
+                                .fit(ObjectFit::Contain)
+                                .radius(px(4.)),
+                        ),
+                    )
+                    .child(
+                        div().size(px(120.)).child(
+                            Picture::new(ImageSource::Render(self.anim.clone()))
+                                .fit(ObjectFit::Cover)
+                                .radius(px(8.)),
+                        ),
+                    )
+                    .child(
+                        div().size(px(80.)).child(
+                            Picture::new(ImageSource::Resource(Resource::Uri(
+                                "https://example.invalid/loading.png".into(),
+                            )))
+                            .placeholder(Some(ImageSource::Render(self.placeholder.clone())))
+                            .fit(ObjectFit::ScaleDown)
+                            .radius(px(6.)),
+                        ),
+                    )
+            }
+        }
+
+        let (root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| PicHost {
+                anim,
+                placeholder: placeholder_img,
+            });
+            Root::new(host, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // Verify schedule coalesces views onto an existing earlier deadline and moves up for an
+        // earlier due time while preserving previously registered views.
+        let v1 = root.entity_id();
+        vcx.update(|_, cx| {
+            let v2 = cx.new(|_| gpui_kit::Empty).entity_id();
+            let epoch = cx.default_global::<Clock>().epoch;
+            cx.global_mut::<Clock>().next = None;
+            let later = epoch + Duration::from_millis(500);
+            let earlier = epoch + Duration::from_millis(120);
+            schedule(later, TICK_GIF, v1, cx);
+            let (first_at, first_views) = cx
+                .global::<Clock>()
+                .next
+                .clone()
+                .expect("schedule must populate Clock::next");
+            assert_eq!(first_views, vec![v1]);
+
+            // Later deadline joins existing slot without replacing it.
+            schedule(later + Duration::from_millis(200), TICK_GIF, v2, cx);
+            let (same_at, both_views) = cx.global::<Clock>().next.clone().expect("coalesced slot");
+            assert_eq!(same_at, first_at);
+            assert_eq!(both_views, vec![v1, v2]);
+
+            // Earlier deadline moves the timer up while keeping both views.
+            schedule(earlier, TICK_EMOJI, v1, cx);
+            let (moved_at, kept_views) = cx.global::<Clock>().next.clone().expect("moved slot");
+            assert!(moved_at < first_at);
+            assert_eq!(kept_views, vec![v1, v2]);
+        });
+    }
 }

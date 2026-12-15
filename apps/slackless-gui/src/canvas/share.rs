@@ -178,6 +178,7 @@ pub(super) fn render_share_panel(
             .child(
                 h_flex().justify_end().child(
                     Button::new(SharedString::from(format!("canvas-share-submit-{key}")))
+                        .debug_selector(|| format!("canvas-share-submit-{key}"))
                         .primary()
                         .with_size(Size::XSmall)
                         .icon(IconName::UserPlus)
@@ -253,6 +254,7 @@ pub(super) fn render_share_panel(
         let active = gen_badge.eq_ignore_ascii_case(label);
         let k = key.to_owned();
         Button::new(SharedString::from(format!("canvas-gen-{key}-{tag}")))
+            .debug_selector(|| format!("canvas-gen-{key}-{tag}"))
             .when(active, |b| b.primary())
             .when(!active, |b| b.outline())
             .with_size(Size::XSmall)
@@ -329,6 +331,7 @@ pub(super) fn render_share_panel(
         .child(
             h_flex()
                 .id(SharedString::from(format!("canvas-limit-share-{key}")))
+                .debug_selector(|| format!("canvas-limit-share-{key}"))
                 .items_center()
                 .gap_1p5()
                 .when(is_fixture, |row| row.cursor_pointer())
@@ -445,6 +448,7 @@ pub(super) fn render_share_panel(
                     Button::new(SharedString::from(format!(
                         "canvas-share-promote-{key}-{ix}"
                     )))
+                    .debug_selector(|| format!("canvas-share-promote-{key}-{ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .label("Owner")
@@ -474,6 +478,7 @@ pub(super) fn render_share_panel(
                 )
                 .child(
                     Button::new(SharedString::from(format!("canvas-share-rm-{key}-{ix}")))
+                        .debug_selector(|| format!("canvas-share-rm-{key}-{ix}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)

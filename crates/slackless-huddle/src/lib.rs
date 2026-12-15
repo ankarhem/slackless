@@ -138,6 +138,10 @@ pub struct HuddleAudioConfig {
     pub agc: bool,
     /// Opt-in huddle transcription provider (`SlackBuiltIn` default, `ParakeetV3`, or `WhisperTurbo`).
     pub transcription_provider: TranscriptionProvider,
+    /// Optional explicit path for the huddle flight-recorder trace (`huddle-last.jsonl`).
+    /// When `None`, live runs use [`default_trace_path()`]. Tests that spawn sessions must set
+    /// this to a temporary path so they never overwrite the user's real log directory.
+    pub trace_path: Option<std::path::PathBuf>,
 }
 
 impl Default for HuddleAudioConfig {
@@ -152,6 +156,7 @@ impl Default for HuddleAudioConfig {
             ns: true,
             agc: true,
             transcription_provider: TranscriptionProvider::SlackBuiltIn,
+            trace_path: None,
         }
     }
 }

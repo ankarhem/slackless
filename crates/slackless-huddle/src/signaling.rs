@@ -1441,4 +1441,95 @@ mod tests {
         assert!(matches!(err, HuddleError::Signaling(_)), "{err:?}");
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn content_subscribe_frame_encodes_audio_video_streams_and_rejects_empty_suback() {
+        use futures_util::SinkExt as _;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let creds = HuddleCredentials {
+            channel: slackless_types::ChannelId::from("C1"),
+            call_id: "R1".into(),
+            meeting_id: "M1".into(),
+            attendee_id: "A1#content".into(),
+            external_user_id: "T1-R1-U1#content".into(),
+            join_token: "tok-c".into(),
+            signaling_url: "wss://sig.invalid/control/M1".into(),
+            audio_host_url: "audio.invalid:3478".into(),
+            turn_control_url: String::new(),
+            thread_root_ts: None,
+            canvas_file_id: None,
+            huddle_link: None,
+        };
+        let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+
+        // 1. Plain & compressed content subscribe frames carry both express audio + video descriptors.
+        let plain = build_content_subscribe_frame(&creds, offer, false).unwrap();
+        assert_eq!(plain.r#type, Some(sdk_signal_frame::Type::Subscribe as i32));
+        let sub = plain.sub.as_ref().expect("sub payload");
+        assert_eq!(sub.sdp_offer.as_deref(), Some(offer));
+        assert!(sub.compressed_sdp_offer.is_none());
+        assert_eq!(sub.receive_stream_ids, vec![0]);
+        assert_eq!(sub.audio_checkin, Some(false));
+        assert_eq!(sub.audio_muted, Some(true));
+        assert_eq!(sub.send_streams.len(), 2);
+        assert_eq!(
+            sub.send_streams[0].track_label.as_deref(),
+            Some("AmazonChimeExpressAudio")
+        );
+        assert_eq!(
+            sub.send_streams[1].track_label.as_deref(),
+            Some("AmazonChimeExpressVideo")
+        );
+        assert_eq!(sub.send_streams[1].width, Some(1920));
+        assert_eq!(sub.send_streams[1].height, Some(1200));
+
+        let compressed = build_content_subscribe_frame(&creds, offer, true).unwrap();
+        let csub = compressed.sub.as_ref().expect("compressed sub payload");
+        assert!(csub.sdp_offer.is_none());
+        let raw = csub.compressed_sdp_offer.as_ref().expect("deflated offer");
+        assert!(!raw.is_empty());
+
+        // 2. wait_for_subscribe_ack rejects a SUBSCRIBE_ACK with no suback payload.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    HeaderValue::from_static("_aws_wt_session"),
+                );
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let empty_ack = SdkSignalFrame {
+                r#type: Some(sdk_signal_frame::Type::SubscribeAck as i32),
+                suback: None,
+                ..Default::default()
+            };
+            ws.send(WsMessage::Binary(encode_wire_frame(&empty_ack).into()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+        let creds_ws = HuddleCredentials {
+            signaling_url: format!("ws://{addr}/control/M1"),
+            ..creds
+        };
+        let mut client = ChimeSignalClient::connect(&creds_ws).await.unwrap();
+        let mut seen = 0usize;
+        let err = client
+            .wait_for_subscribe_ack(Duration::from_secs(2), |_| seen += 1)
+            .await
+            .expect_err("empty SUBSCRIBE_ACK payload must error");
+        assert_eq!(seen, 1);
+        assert!(matches!(err, HuddleError::Signaling(_)), "{err:?}");
+        server.await.unwrap();
+    }
 }

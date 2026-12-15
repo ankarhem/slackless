@@ -84,6 +84,7 @@ impl Composer {
                                 let filename = filename.clone();
                                 div()
                                     .id(("snippet-lang", ix))
+                                    .debug_selector(move || format!("snippet-lang-{ix}"))
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()
@@ -135,7 +136,11 @@ impl Composer {
                                         .text_color(muted)
                                         .child("Content"),
                                 )
-                                .child(crate::preferences::text_input_box(&body, true, cx).bg(bg)),
+                                .child(
+                                    crate::preferences::text_input_box(&body, true, cx)
+                                        .debug_selector(|| "snippet-body".to_owned())
+                                        .bg(bg),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -143,7 +148,10 @@ impl Composer {
                                 .gap_2()
                                 .child(
                                     crate::preferences::form_button(
-                                        Button::new("snippet-cancel").outline().label("Cancel"),
+                                        Button::new("snippet-cancel")
+                                            .debug_selector(|| "snippet-cancel".to_owned())
+                                            .outline()
+                                            .label("Cancel"),
                                         cx,
                                     )
                                     .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -151,6 +159,7 @@ impl Composer {
                                 .child(
                                     crate::preferences::form_button(
                                         Button::new("snippet-create")
+                                            .debug_selector(|| "snippet-create".to_owned())
                                             .primary()
                                             .label("Create snippet"),
                                         cx,

@@ -1182,4 +1182,103 @@ mod tests {
             "standalone transcript leaked past -from: filter"
         );
     }
+
+    #[test]
+    fn search_zero_limit_empty_targets_and_transcript_date_bounds_behave_cleanly() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = TeamId::from("T1");
+        let q = SearchQuery::parse("roadmap");
+
+        // Zero limit and empty target/archive slices return empty results immediately.
+        let r0 = search_single_store_all_workspaces(&store, &q, SearchSort::Recent, 0).unwrap();
+        assert!(r0.workspaces_searched.is_empty() && r0.hits.is_empty());
+        let r1 = search_across_stores(&[], &q, SearchSort::Recent, 10).unwrap();
+        assert!(r1.workspaces_searched.is_empty() && r1.hits.is_empty());
+        let r2 = search_disk_archives(&[], &q, SearchSort::Recent, 10).unwrap();
+        assert!(r2.workspaces_searched.is_empty() && r2.hits.is_empty());
+        let h0 = search_huddle_transcripts_across_stores(&[], "roadmap", None, 10);
+        assert!(h0.is_empty());
+
+        // Disk archive search skips missing files and reads valid sqlite archives with empty workspace list.
+        let dir =
+            std::env::temp_dir().join(format!("slackless-search-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.sqlite");
+        let empty_db = dir.join("empty.sqlite");
+        let _empty_store = Store::open(&empty_db).unwrap();
+        let r_disk = search_disk_archives(
+            &[(ws.clone(), missing), (ws.clone(), empty_db)],
+            &q,
+            SearchSort::Recent,
+            10,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r_disk.workspaces_searched.len(), 1);
+        assert!(r_disk.hits.is_empty());
+
+        // Standalone file transcripts honor `before:` / `after:` date bounds against their carrier ts.
+        let mut store = Store::open_in_memory().unwrap();
+        let ch = ChannelId::from("C1");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // 1704067200 = 2024-01-01T00:00:00Z
+        let mut m = Message {
+            ts: Ts::from("1704067200.000100"),
+            user: Some(UserId::from("U1")),
+            text: "recording".into(),
+            ..Default::default()
+        };
+        m.files.push(File {
+            id: FileId::from("F_DATED"),
+            ..Default::default()
+        });
+        store.upsert_messages(&ws, &ch, &[m]).unwrap();
+        store
+            .upsert_file_transcript(&ws, &FileId::from("F_DATED"), "whisper", "annual roadmap")
+            .unwrap();
+
+        let in_range = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("roadmap after:2020-01-01 before:2099-01-01"),
+            SearchSort::Recent,
+            10,
+        )
+        .unwrap();
+        assert!(
+            in_range
+                .hits
+                .iter()
+                .any(|h| h.transcript_file_id.as_ref().map(FileId::as_str) == Some("F_DATED")),
+            "transcript inside before/after window must match"
+        );
+
+        let out_before = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("roadmap before:2020-01-01"),
+            SearchSort::Recent,
+            10,
+        )
+        .unwrap();
+        assert!(out_before.hits.is_empty());
+
+        let out_after = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("roadmap after:2099-01-01"),
+            SearchSort::Recent,
+            10,
+        )
+        .unwrap();
+        assert!(out_after.hits.is_empty());
+    }
 }

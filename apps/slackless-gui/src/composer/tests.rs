@@ -1566,3 +1566,963 @@ fn slash_menu_lists_all_commands_and_scrolls_with_arrow_keys(cx: &mut TestAppCon
 
     drop(root);
 }
+
+#[gpui::test]
+fn composer_link_panel_clip_review_attachments_and_narrow_overflow_update_state(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(380.), gpui::px(420.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| {
+                let tag = match ev {
+                    ComposerEvent::Submit(_) => "send",
+                    ComposerEvent::SubmitWithFiles { .. } => "send_files",
+                    ComposerEvent::Schedule { .. } => "schedule",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| ComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Link panel: fill text & URL, apply -> inserts markdown link & closes panel.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.set_also_send(
+                Some(AlsoSendTarget::Channel {
+                    name: "engineering".into(),
+                    private: false,
+                }),
+                cx,
+            );
+            c.link_open = true;
+            c.link_text_input
+                .update(cx, |s, cx| s.set_value("Docs", window, cx));
+            c.link_input
+                .update(cx, |s, cx| s.set_value("https://example.com", window, cx));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        composer.update(cx, |c, cx| c.apply_link(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            !composer.read(cx).link_open,
+            "apply_link must close link panel"
+        );
+        assert!(
+            composer.read(cx).text().contains("Docs"),
+            "apply_link must insert link text into draft: {}",
+            composer.read(cx).text()
+        );
+    });
+
+    // 2. Clip review confirm attaches the encoded clip into attachments; discard clears review.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.clip_stopping = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        composer.update(cx, |c, cx| {
+            c.clip_stopping = false;
+            c.clip_review = Some(super::ClipReview {
+                filename: "clip.mp4".into(),
+                bytes: vec![0u8; 2048],
+                duration_ms: 5_000,
+                thumbs: Vec::new(),
+                selected_thumb: 0,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        composer.update(cx, |c, cx| c.confirm_clip_review(cx));
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).clip_review.is_none());
+        assert_eq!(
+            composer.read(cx).attachments.len(),
+            1,
+            "confirm_clip_review must stage the clip as a pending attachment"
+        );
+        composer.update(cx, |c, cx| {
+            c.clip_review = Some(super::ClipReview {
+                filename: "discard.mp4".into(),
+                bytes: vec![1u8; 1024],
+                duration_ms: 2_000,
+                thumbs: Vec::new(),
+                selected_thumb: 0,
+            });
+            c.discard_clip_review(cx);
+        });
+        assert!(composer.read(cx).clip_review.is_none());
+        assert_eq!(composer.read(cx).attachments.len(), 1);
+    });
+
+    // 3. Narrow width renders formatting_more & action_more overflow; submitting emits SendFiles.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.submit(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"send_files"),
+        "submitting composer with attached clip must emit ComposerEvent::SendFiles, got {:?}",
+        events.borrow()
+    );
+}
+
+#[gpui::test]
+fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Modifiers;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(320.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| {
+                let tag = match ev {
+                    ComposerEvent::Submit(_) => "submit",
+                    ComposerEvent::Cancel => "cancel",
+                    ComposerEvent::OpenEmojiPicker(_) => "emoji",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| ComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Wide layout shows MD toggle and hides overflow buttons; clicking MD toggles format_markup.
+    assert!(vcx.debug_bounds("fmt-more").is_none());
+    assert!(vcx.debug_bounds("act-more").is_none());
+    let md_pt = vcx
+        .debug_bounds("fmt-markup-mode")
+        .expect("MD toggle button")
+        .center();
+    vcx.simulate_click(md_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| composer.read(cx).format_markup));
+
+    // 2. Clicking Aa (`act-format`) hides formatting toolbar (MD toggle disappears) and clicking again restores it.
+    let aa_pt = vcx
+        .debug_bounds("act-format")
+        .expect("Aa format toggle")
+        .center();
+    vcx.simulate_click(aa_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("fmt-markup-mode").is_none());
+    let aa_pt2 = vcx
+        .debug_bounds("act-format")
+        .expect("Aa format toggle after hide")
+        .center();
+    vcx.simulate_click(aa_pt2, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("fmt-markup-mode").is_some());
+
+    // 3. Clicking emoji button emits OpenEmojiPicker; clicking mention inserts `@` and opens mention menu.
+    let em_pt = vcx
+        .debug_bounds("act-emoji")
+        .expect("emoji button")
+        .center();
+    vcx.simulate_click(em_pt, Modifiers::default());
+    let at_pt = vcx
+        .debug_bounds("act-mention")
+        .expect("mention button")
+        .center();
+    vcx.simulate_click(at_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"emoji"));
+    vcx.read(|cx| {
+        assert!(composer.read(cx).text().contains('@'));
+        assert!(composer.read(cx).menu.is_some());
+    });
+
+    // 4. Staged attachment chip renders with remove button; clicking remove drops it.
+    let tmp_pdf =
+        std::env::temp_dir().join(format!("slackless-composer-att-{}.pdf", std::process::id()));
+    std::fs::write(&tmp_pdf, b"%PDF-1.4\n").expect("write temp pdf");
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.attach_paths(vec![tmp_pdf.clone()], cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let _ = std::fs::remove_file(&tmp_pdf);
+    let file_id = vcx.read(|cx| composer.read(cx).attachments()[0].id);
+    assert_eq!(vcx.read(|cx| composer.read(cx).attachments().len()), 1);
+    let rm_sel: &'static str = Box::leak(format!("attach-rm-{file_id}").into_boxed_str());
+    let rm_pt = vcx
+        .debug_bounds(rm_sel)
+        .expect("remove attachment btn")
+        .center();
+    vcx.simulate_click(rm_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| composer.read(cx).attachments().is_empty()));
+
+    // 5. Edit mode renders Save & Cancel buttons; Cancel emits Cancel and Save emits Submit.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.edit_mode = true;
+            c.load_draft("Updated text", cx);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let cancel_pt = vcx
+        .debug_bounds("edit-cancel")
+        .expect("edit Cancel button")
+        .center();
+    vcx.simulate_click(cancel_pt, Modifiers::default());
+    let save_pt = vcx
+        .debug_bounds("edit-save")
+        .expect("edit Save button")
+        .center();
+    vcx.simulate_click(save_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"cancel"));
+    assert!(events.borrow().contains(&"submit"));
+
+    // 6. Narrow box width collapses formatting & action tail into overflow buttons (`fmt-more`, `act-more`).
+    vcx.simulate_window_resize(win.into(), gpui::size(gpui::px(280.), gpui::px(260.)));
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.edit_mode = false;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("fmt-more").is_some(),
+        "narrow width must render fmt-more"
+    );
+    assert!(
+        vcx.debug_bounds("act-more").is_some(),
+        "narrow width must render act-more"
+    );
+
+    // 7. Clicking narrow overflow menus opens their dropdowns without panicking.
+    let fmt_more_pt = vcx.debug_bounds("fmt-more").expect("fmt-more").center();
+    vcx.simulate_click(fmt_more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let act_more_pt = vcx.debug_bounds("act-more").expect("act-more").center();
+    vcx.simulate_click(act_more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("act-more").is_some());
+}
+
+#[gpui::test]
+fn composer_dropdowns_snippet_dialog_overlays_and_code_backdrop_work_end_to_end(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{AppContext as _, Modifiers};
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::component::WindowExt as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    struct PaddedComposerHarness {
+        composer: Entity<Composer>,
+    }
+    impl Render for PaddedComposerHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pt(gpui::px(120.))
+                .child(self.composer.clone())
+        }
+    }
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(560.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| PaddedComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Wrapped inline code, fenced code block, typing indicator, external file notice,
+    //    upload warning dismiss, and also-send checkbox all render and respond to clicks.
+    let long_code = format!(
+        "See `{}`\n```\nfn main() {{}}\n```",
+        "very_long_identifier_name_".repeat(6)
+    );
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft(&long_code, cx);
+            c.set_scheduling(true, cx);
+            c.set_typing(super::TypingNames::of(&["Alice".into()]), cx);
+            c.set_external_file_notice(Some("Shared with external org".into()), cx);
+            c.set_also_send(
+                Some(super::AlsoSendTarget::Channel {
+                    name: "eng".into(),
+                    private: true,
+                }),
+                cx,
+            );
+            c.upload_warning = Some("File exceeds 1 GB limit".into());
+            c.attachments.push(super::PendingAttachment::new(
+                "log.txt".into(),
+                b"hi".to_vec(),
+                None,
+            ));
+            c.focus_input(window, cx);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let warn_close = vcx
+        .debug_bounds("composer-upload-warn-close")
+        .expect("upload warning close button")
+        .center();
+    vcx.simulate_click(warn_close, Modifiers::default());
+    let also_pt = vcx
+        .debug_bounds("also-send")
+        .expect("also-send checkbox")
+        .center();
+    vcx.simulate_click(also_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).upload_warning.is_none());
+        assert_eq!(
+            composer.read(cx).also_send.as_ref().map(|(_, t)| *t),
+            Some(true)
+        );
+    });
+    assert!(
+        vcx.debug_bounds("composer-upload-warn-close").is_none(),
+        "upload warning close button must disappear after dismissal"
+    );
+
+    // 2. Spelling popover: clicking a guess replaces the misspelled word; Learn removes overlay.
+    vcx.update(|window, cx| {
+        window.activate_window();
+        composer.update(cx, |c, cx| {
+            c.load_draft("teh quick", cx);
+            c.focus_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.activate_window();
+        composer.update(cx, |c, cx| {
+            c.focus_input(window, cx);
+            c.spell_guesses = Some((0..3, "teh".into(), vec!["the".into(), "tea".into()]));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let fix_pt = vcx
+        .debug_bounds("spell-fix-0")
+        .expect("spelling fix chip")
+        .center();
+    vcx.simulate_click(fix_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(composer.read(cx).text(), "the quick");
+        assert!(composer.read(cx).spell_guesses.is_none());
+        composer.update(cx, |c, cx| {
+            c.spell_guesses = Some((0..3, "qux".into(), vec!["quux".into()]));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let learn_pt = vcx
+        .debug_bounds("spell-learn")
+        .expect("spelling learn chip")
+        .center();
+    vcx.simulate_click(learn_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).spell_guesses.is_none());
+    });
+
+    // 3. Clip review thumbnail picker: selecting thumb 1 and clicking Attach stages the clip.
+    let make_thumb = || {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
+        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(img)]))
+    };
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.attachments.clear();
+            c.clip_review = Some(super::ClipReview {
+                filename: "demo.mp4".into(),
+                bytes: vec![0u8; 4096],
+                duration_ms: 12_000,
+                thumbs: vec![make_thumb(), make_thumb()],
+                selected_thumb: 0,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let thumb1_pt = vcx
+        .debug_bounds("clip-thumb-1")
+        .expect("clip thumb 1")
+        .center();
+    vcx.simulate_click(thumb1_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| composer
+            .read(cx)
+            .clip_review
+            .as_ref()
+            .map(|r| r.selected_thumb)),
+        Some(1)
+    );
+    let attach_pt = vcx
+        .debug_bounds("clip-review-attach")
+        .expect("clip attach button")
+        .center();
+    vcx.simulate_click(attach_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).clip_review.is_none());
+        assert_eq!(composer.read(cx).attachments.len(), 1);
+        assert_eq!(composer.read(cx).attachments[0].filename, "demo.mp4");
+    });
+
+    // 4. Toolbar dropdowns: Styles, Plus (+), Schedule, and Slash shortcut button.
+    for sel in ["fmt-styles", "schedule", "act-plus"] {
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("toolbar button {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    assert!(
+        vcx.read(|cx| composer.read(cx).plus_open),
+        "clicking act-plus must open the plus menu"
+    );
+    let slash_pt = vcx.debug_bounds("act-slash").expect("act-slash").center();
+    vcx.simulate_click(slash_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| composer.read(cx).text().contains('/')),
+        "clicking act-slash must insert slash trigger"
+    );
+
+    // 5. Text snippet dialog: Cancel closes without staging; Create with Rust pill stages .rs file.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.attachments.clear();
+            c.open_text_snippet(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "text snippet dialog must open"
+        );
+    });
+    let cancel_pt = vcx
+        .debug_bounds("snippet-cancel")
+        .expect("Cancel snippet button")
+        .center();
+    vcx.simulate_click(cancel_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "snippet dialog must close on cancel"
+        );
+        assert!(composer.read(cx).attachments().is_empty());
+        composer.update(cx, |c, cx| c.open_text_snippet(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let body_pt = vcx
+        .debug_bounds("snippet-body")
+        .expect("snippet body textarea")
+        .center();
+    vcx.simulate_click(body_pt, Modifiers::default());
+    vcx.simulate_input("fn deploy() {}");
+    let rust_pill = vcx
+        .debug_bounds("snippet-lang-1")
+        .expect("Rust language pill")
+        .center();
+    vcx.simulate_click(rust_pill, Modifiers::default());
+    let create_pt = vcx
+        .debug_bounds("snippet-create")
+        .expect("Create snippet button")
+        .center();
+    vcx.simulate_click(create_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "snippet dialog must close on create"
+        );
+        let atts = composer.read(cx).attachments();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].filename, "snippet.rs");
+        assert_eq!(atts[0].bytes, b"fn deploy() {}");
+    });
+}
+
+#[gpui::test]
+fn composer_overflow_menus_and_dropdown_items_execute_actions(cx: &mut TestAppContext) {
+    use gpui::{AppContext as _, Modifiers};
+    use gpui_kit::VisualTestContext;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(600.), gpui::px(520.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            cx.subscribe(&composer, move |_, _, ev, _| match ev {
+                ComposerEvent::OpenGifPicker(_) => ev_sub.borrow_mut().push("gif"),
+                ComposerEvent::Schedule { .. } => ev_sub.borrow_mut().push("schedule"),
+                ComposerEvent::ScheduleCustom { .. } => ev_sub.borrow_mut().push("schedule_custom"),
+                _ => {}
+            })
+            .detach();
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| ComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // 1. At very narrow width (150px), even Slot::Styles moves into `fmt-more` AND `act-more`
+    //    replaces the inline clip/slash buttons. Dismiss each menu with Escape before opening the next.
+    vcx.simulate_window_resize(win.into(), gpui::size(gpui::px(150.), gpui::px(420.)));
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft("hello world", cx);
+            c.set_scheduling(true, cx);
+        });
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let fmt_more_pt = vcx
+        .debug_bounds("fmt-more")
+        .expect("narrow fmt-more")
+        .center();
+    vcx.simulate_click(fmt_more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // Select the first hidden Styles entry via keyboard (Down + Enter) and dismiss cleanly.
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Now open `act-more` (its menu builder was previously blocked by the open `fmt-more` menu!).
+    let act_more_pt = vcx
+        .debug_bounds("act-more")
+        .expect("narrow act-more")
+        .center();
+    vcx.simulate_click(act_more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // Close `act-more` without triggering hardware clip capture; verify no clip started.
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).clip_recorder.is_none());
+    });
+
+    // 2. Widen back and test `schedule` dropdown -> activating `Custom time...` (down+enter)
+    //    and a SendLater preset (up+enter) emit ScheduleCustom and Schedule respectively.
+    vcx.simulate_window_resize(win.into(), gpui::size(gpui::px(600.), gpui::px(520.)));
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.load_draft("Schedule me", cx));
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let sched_pt = vcx
+        .debug_bounds("schedule")
+        .expect("schedule button")
+        .center();
+    vcx.simulate_click(sched_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"schedule_custom"),
+        "activating Custom time from schedule menu must emit ScheduleCustom, got {:?}",
+        events.borrow()
+    );
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.load_draft("Schedule preset", cx));
+        let _ = window.draw(cx);
+    });
+    let sched_pt2 = vcx
+        .debug_bounds("schedule")
+        .expect("schedule button 2")
+        .center();
+    vcx.simulate_click(sched_pt2, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("up enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"schedule"),
+        "activating a SendLater preset from schedule menu must emit Schedule, got {:?}",
+        events.borrow()
+    );
+}
+
+#[gpui::test]
+fn composer_autocomplete_renders_and_inserts_mentions_broadcast_channels_emoji_and_slash(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Render};
+    use gpui_kit::VisualTestContext;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    struct Harness {
+        composer: Entity<Composer>,
+    }
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            gpui::div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(self.composer.clone())
+        }
+    }
+
+    let fx = Arc::new(crate::fixtures::load());
+
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(420.)),
+        move |window, cx| {
+            let composer = Composer::new("Message #eng".into(), fx, window, cx);
+            composer.update(cx, |c, cx| {
+                c.set_broadcast_hint(Some("12 online".into()), cx);
+            });
+            *slot_in.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| Harness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    let triggers = [
+        ("@", "<@"),
+        ("@here", "<!here> "),
+        ("#", "<#"),
+        (":rock", ":"),
+        ("/st", "/"),
+    ];
+    for (draft, expected_prefix) in triggers {
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.focus_input(window, cx);
+                c.load_draft(draft, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                composer.read(cx).menu.is_some(),
+                "draft `{draft}` must open autocomplete menu"
+            );
+        });
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let value = composer.read(cx).text().to_owned();
+            assert!(
+                composer.read(cx).menu.is_none(),
+                "accepting `{draft}` must close autocomplete menu"
+            );
+            assert_ne!(value, draft);
+            assert!(
+                value.starts_with(expected_prefix) && value.ends_with(' '),
+                "accepted `{draft}` must start with `{expected_prefix}` and end with space; got {value:?}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn composer_plus_schedule_narrow_overflow_and_staged_media_controls_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    struct Harness {
+        composer: Entity<Composer>,
+    }
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            gpui::div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(self.composer.clone())
+        }
+    }
+
+    let fx = Arc::new(crate::fixtures::load());
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(290.), gpui::px(420.)),
+        move |window, cx| {
+            let composer = Composer::new("Message #eng".into(), fx, window, cx);
+            composer.update(cx, |c, cx| {
+                c.set_scheduling(true, cx);
+            });
+            cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| {
+                let tag = match ev {
+                    ComposerEvent::OpenGifPicker(_) => "gif",
+                    ComposerEvent::Schedule { .. } => "schedule",
+                    ComposerEvent::ScheduleCustom(_) => "schedule_custom",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| Harness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft("Scheduled update", cx);
+            c.stage_gif(
+                slackless_core::api::GifItem {
+                    id: "g1".into(),
+                    title: "Party".into(),
+                    still_url: "https://media.tenor.com/g1_still.gif".into(),
+                    preview_url: "https://media.tenor.com/g1_prev.gif".into(),
+                    url: "https://media.tenor.com/g1.gif".into(),
+                },
+                window,
+                cx,
+            );
+            c.attachments.push(super::PendingAttachment {
+                id: 101,
+                filename: "voice.m4a".into(),
+                bytes: vec![1, 2, 3],
+                preview: None,
+            });
+            c.attachments.push(super::PendingAttachment {
+                id: 102,
+                filename: "demo.mp4".into(),
+                bytes: vec![4, 5, 6],
+                preview: None,
+            });
+            c.attachments.push(super::PendingAttachment {
+                id: 103,
+                filename: "spec.pdf".into(),
+                bytes: vec![7, 8, 9],
+                preview: None,
+            });
+            c.clip_stopping = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).pending_gif.is_some());
+        assert_eq!(composer.read(cx).attachments.len(), 3);
+    });
+
+    // Narrow width mounts `act-more` overflow menu; selecting "Run shortcut" opens `/` menu.
+    let more_pt = vcx
+        .debug_bounds("act-more")
+        .expect("narrow composer must render act-more overflow button")
+        .center();
+    vcx.simulate_click(more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down down down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).text().contains('/'));
+        composer.update(cx, |c, cx| {
+            c.clip_stopping = false;
+            c.load_draft("Scheduled update", cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // Schedule menu: item 0 schedules preset, item 4 opens custom time.
+    let sched_pt = vcx
+        .debug_bounds("schedule")
+        .expect("schedule dropdown trigger")
+        .center();
+    vcx.simulate_click(sched_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"schedule"));
+
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.load_draft("Custom time update", cx));
+        let _ = window.draw(cx);
+    });
+    let sched_pt = vcx.debug_bounds("schedule").expect("schedule").center();
+    vcx.simulate_click(sched_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down down down down enter");
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"schedule_custom"));
+
+    // Plus menu: item 1 (GIF) emits OpenGifPicker; item 2 (Text snippet) wraps/inserts code fence.
+    let plus_pt = vcx
+        .debug_bounds("act-plus")
+        .expect("act-plus button")
+        .center();
+    vcx.simulate_click(plus_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down enter");
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"gif"));
+
+    vcx.simulate_click(plus_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Text snippet plus-menu item must open the snippet dialog"
+        );
+        window.close_dialog(cx);
+    });
+}

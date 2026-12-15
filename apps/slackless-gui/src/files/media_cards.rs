@@ -142,6 +142,14 @@ pub(crate) fn fetch_clip_vtt_if_needed(
     .detach();
 }
 
+/// Current transcript fetch/expansion status for `file_id` (used by tests).
+#[cfg(test)]
+pub(crate) fn is_clip_transcript_expanded_for_test(file_id: &FileId, cx: &App) -> bool {
+    cx.try_global::<ClipTranscriptStore>()
+        .and_then(|store| store.entries.get(file_id))
+        .is_some_and(|e| e.expanded)
+}
+
 /// Expandable clip transcript pill + selectable transcript panel (`F-CORE-129`).
 fn clip_transcript_section(
     fixtures: &Fixtures,
@@ -177,6 +185,7 @@ fn clip_transcript_section(
             .child(
                 h_flex()
                     .id(toggle_id)
+                    .debug_selector(|| format!("clip-transcript-toggle-{}", file.id))
                     .cursor_pointer()
                     .items_center()
                     .gap_1p5()
@@ -474,6 +483,7 @@ pub(super) fn audio_card(fixtures: &Fixtures, file: &File, order_base: u64, cx: 
     });
     let mut play_btn = div()
         .id(SharedString::from(format!("audio-play-{}", file.id)))
+        .debug_selector(|| format!("audio-play-{}", file.id))
         .size(px(36.))
         .flex_none()
         .rounded_full()
@@ -784,6 +794,7 @@ impl RenderOnce for VideoFrame {
                 },
                 14.,
             )
+            .debug_selector(|| format!("video-inline-play-{}", file.id))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 crate::media::toggle_inline_video_pause(&id_play, window, cx);
@@ -802,6 +813,7 @@ impl RenderOnce for VideoFrame {
 
             let rate_btn = div()
                 .id(SharedString::from(format!("video-inline-rate-{}", file.id)))
+                .debug_selector(|| format!("video-inline-rate-{}", file.id))
                 .flex_none()
                 .px_1()
                 .h(px(22.))
@@ -830,6 +842,7 @@ impl RenderOnce for VideoFrame {
                 },
                 14.,
             )
+            .debug_selector(|| format!("video-inline-mute-{}", file.id))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 crate::media::toggle_inline_video_mute(&id_mute, window, cx);
@@ -840,6 +853,7 @@ impl RenderOnce for VideoFrame {
                 IconName::X,
                 13.,
             )
+            .debug_selector(|| format!("video-inline-close-{}", file.id))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 crate::media::stop_inline_video(&id_close, window, cx);
@@ -852,6 +866,7 @@ impl RenderOnce for VideoFrame {
                     IconName::Maximize2,
                     cx,
                 )
+                .debug_selector(|| format!("video-inline-expand-{}", file.id))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     crate::media::stop_inline_video_for_expand(&id_expand, window, cx);

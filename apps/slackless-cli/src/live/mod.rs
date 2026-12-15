@@ -9,9 +9,9 @@
 //! - `status` (show, set, clear), `unread`, and `backfill`
 
 mod canvas;
-mod channels;
+pub(crate) mod channels;
 mod files;
-mod huddle;
+pub(crate) mod huddle;
 mod list;
 mod saved;
 pub(crate) mod session;

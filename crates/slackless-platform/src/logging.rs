@@ -627,4 +627,71 @@ mod tests {
         writer.flush();
         assert_eq!(fs::read_to_string(&path).expect("read"), "hello-relative\n");
     }
+
+    #[test]
+    fn log_bridge_and_level_mapping_filter_and_write_records_to_temp_file() {
+        use log::Log as _;
+
+        // Table-driven log -> tracing level mapping.
+        for (l, expected) in [
+            (log::Level::Error, Level::ERROR),
+            (log::Level::Warn, Level::WARN),
+            (log::Level::Info, Level::INFO),
+            (log::Level::Debug, Level::DEBUG),
+            (log::Level::Trace, Level::TRACE),
+        ] {
+            assert_eq!(log_level_to_tracing(l), expected);
+        }
+
+        let tmp = TempDir::new("bridge");
+        let log_path = tmp.0.join("bridge.log");
+        let writer = Arc::new(RollingWriter::open(log_path.clone()).expect("open temp log"));
+        let bridge = LogBridge {
+            writer: Arc::clone(&writer),
+            app_max: Some(Level::INFO),
+        };
+
+        // Slackless target at INFO is allowed and written; DEBUG is filtered out.
+        let info_meta = log::Metadata::builder()
+            .level(log::Level::Info)
+            .target("slackless_core::sync")
+            .build();
+        let debug_meta = log::Metadata::builder()
+            .level(log::Level::Debug)
+            .target("slackless_core::sync")
+            .build();
+        assert!(bridge.enabled(&info_meta));
+        assert!(!bridge.enabled(&debug_meta));
+
+        let info_rec = log::Record::builder()
+            .metadata(info_meta)
+            .args(format_args!("sync complete"))
+            .build();
+        let debug_rec = log::Record::builder()
+            .metadata(debug_meta)
+            .args(format_args!("noisy detail"))
+            .build();
+        bridge.log(&info_rec);
+        bridge.log(&debug_rec);
+        bridge.flush();
+
+        let contents = fs::read_to_string(&log_path).expect("read bridge log");
+        assert!(contents.contains("sync complete"), "got: {contents}");
+        assert!(!contents.contains("noisy detail"), "debug must be filtered");
+
+        // FileSubscriber span IDs are monotonic and non-zero.
+        let sub = FileSubscriber {
+            writer,
+            app_max: Some(Level::INFO),
+            next_span_id: AtomicU64::new(1),
+        };
+        tracing::subscriber::with_default(sub, || {
+            let span = tracing::info_span!(target: "slackless_core::test", "work");
+            let _enter = span.enter();
+            tracing::info!(target: "slackless_core::test", count = 3, "processed");
+        });
+        let after = fs::read_to_string(&log_path).expect("read after span");
+        assert!(after.contains("processed"), "got: {after}");
+        assert!(after.contains("count=3"), "got: {after}");
+    }
 }

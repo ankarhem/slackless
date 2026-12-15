@@ -2060,4 +2060,317 @@ mod tests {
             other => panic!("expected Channel target, got {other:?}"),
         }
     }
+
+    #[test]
+    fn provider_from_key_packing_error_extraction_and_store_targets_cover_edge_cases() {
+        // 1. AiProvider::from_key, label, index & from_index table.
+        for (key, expected) in [
+            ("ollama", Some(AiProvider::Ollama)),
+            ("Ollama", Some(AiProvider::Ollama)),
+            ("lmstudio", Some(AiProvider::LmStudio)),
+            ("lm-studio", Some(AiProvider::LmStudio)),
+            ("openai", Some(AiProvider::OpenAi)),
+            ("open_ai", Some(AiProvider::OpenAi)),
+            ("custom", Some(AiProvider::Custom)),
+            ("unknown-provider", None),
+        ] {
+            assert_eq!(AiProvider::from_key(key), expected, "key={key}");
+        }
+        for p in AiProvider::ALL {
+            assert_eq!(AiProvider::from_index(p.index()), p);
+            assert!(!p.label().is_empty());
+            assert!(!p.short_label().is_empty());
+        }
+
+        // 2. pack_lines_keep_head_and_tail preserves head+tail for threads and tail for channels.
+        let lines: Vec<String> = (0..10)
+            .map(|i| format!("user{i}: message payload number {i} with enough text"))
+            .collect();
+        let (thread_packed, thread_trunc) = pack_lines_keep_head_and_tail(&lines, 240, true);
+        assert!(thread_trunc);
+        assert!(thread_packed.contains("user0:"));
+        assert!(thread_packed.contains("omitted"));
+        assert!(thread_packed.contains("user9:"));
+
+        let (chan_packed, chan_trunc) = pack_lines_keep_head_and_tail(&lines, 180, false);
+        assert!(chan_trunc);
+        assert!(!chan_packed.contains("user0:"));
+        assert!(chan_packed.contains("user9:"));
+
+        // Single huge line clips with ellipsis.
+        let (single, single_trunc) = pack_lines_keep_head_and_tail(&["a".repeat(200)], 50, false);
+        assert!(single_trunc);
+        assert!(single.ends_with('…'));
+
+        // 3. extract_error_detail handles JSON error objects, top-level message, plain text, and empty body.
+        assert_eq!(
+            extract_error_detail(429, br#"{"error":{"message":"quota exceeded"}}"#, None),
+            "quota exceeded"
+        );
+        assert_eq!(
+            extract_error_detail(401, br#"{"message":"bad key sk-123"}"#, Some("sk-123")),
+            "bad key [REDACTED]"
+        );
+        assert_eq!(
+            extract_error_detail(504, b"gateway timeout", None),
+            "gateway timeout"
+        );
+        assert_eq!(extract_error_detail(502, b"   ", None), "HTTP 502");
+
+        // 4. load_thread_target, load_channel_target, load_transcript_target errors & success.
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+        assert!(matches!(
+            load_thread_target(&store, &ws, &ch, &Ts::from("1700.1")),
+            Err(SummarizeError::EmptyInput(_))
+        ));
+        assert!(matches!(
+            load_channel_target(&store, &ws, &ch, 10),
+            Err(SummarizeError::EmptyInput(_))
+        ));
+        assert!(matches!(
+            load_transcript_target(&store, &ws, &FileId::from("F404")),
+            Err(SummarizeError::EmptyInput(_))
+        ));
+
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F1"),
+                "parakeet-v3",
+                "We decided to cut release 1.2",
+            )
+            .expect("upsert transcript");
+        match load_transcript_target(&store, &ws, &FileId::from("F1")).expect("transcript target") {
+            SummaryTarget::Transcript { file_id, text, .. } => {
+                assert_eq!(file_id.as_deref(), Some("F1"));
+                assert_eq!(text, "We decided to cut release 1.2");
+            }
+            other => panic!("expected Transcript target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blocking_summarize_and_test_connection_work_from_non_tokio_thread() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{ "id": "llama3.2" }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "llama3.2",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Concise summary." }
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let cfg = AiSummaryConfig {
+            provider: AiProvider::Ollama,
+            base_url: format!("{}/v1", server.uri()),
+            model: "llama3.2".into(),
+            api_key: None,
+            ..AiSummaryConfig::default()
+        };
+        let target = SummaryTarget::Channel {
+            channel_label: "#ops".into(),
+            topic: None,
+            messages: vec![SummaryMessage {
+                author: "Bob".into(),
+                timestamp: None,
+                text: "Deploying v2 now.".into(),
+                is_thread_root: false,
+            }],
+        };
+
+        let (conn, sum) = std::thread::spawn(move || {
+            let c = test_connection_blocking(&cfg).expect("blocking test_connection");
+            let s = summarize_blocking(&cfg, &target).expect("blocking summarize");
+            (c, s)
+        })
+        .join()
+        .expect("join thread");
+
+        assert_eq!(conn.model, "llama3.2");
+        assert_eq!(sum.summary, "Concise summary.");
+        drop(server);
+        drop(rt);
+    }
+
+    #[tokio::test]
+    async fn catchup_prompt_choice_variants_channel_labels_and_probe_fallback_work() {
+        use crate::catchup::{
+            CatchUpBriefing, CatchUpExcerpt, CatchUpThread, CatchUpTranscript,
+            CatchUpUnreadChannel, CatchUpWindow, TranscriptKind,
+        };
+        use slackless_types::{Conversation, User};
+
+        // 1. CatchUp briefing prompt formats channels, active threads, and transcripts.
+        let mut briefing = CatchUpBriefing::empty(CatchUpWindow::Last24h, 1_700_000_000);
+        briefing.unread_channels.push(CatchUpUnreadChannel {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            channel: ChannelId::from("C1"),
+            channel_label: "#ops".into(),
+            is_dm: false,
+            message_count: 5,
+            mention_count: 1,
+            latest_ts: Ts::from("1700000100.000100"),
+            latest_at: 1_700_000_100,
+            excerpts: vec![CatchUpExcerpt {
+                author_name: "Alice".into(),
+                text: "DB failover complete".into(),
+                ts: Ts::from("1700000100.000100"),
+                created_at: 1_700_000_100,
+            }],
+        });
+        briefing.active_threads.push(CatchUpThread {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            channel: ChannelId::from("C1"),
+            channel_label: "#ops".into(),
+            thread_ts: Ts::from("1700000100.000100"),
+            new_reply_count: 3,
+            total_reply_count: 7,
+            root_author: "Alice".into(),
+            root_excerpt: "Incident #42".into(),
+            latest_reply_ts: Ts::from("1700000200.000100"),
+            latest_reply_author: "Bob".into(),
+            latest_reply_excerpt: "Mitigated".into(),
+            latest_reply_at: 1_700_000_200,
+        });
+        briefing.transcripts.push(CatchUpTranscript {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            kind: TranscriptKind::Huddle,
+            channel: Some(ChannelId::from("C1")),
+            channel_label: Some("#ops".into()),
+            message_ts: None,
+            file_id: None,
+            call_id: Some("R1".into()),
+            title: "Standup".into(),
+            source: "parakeet-v3".into(),
+            excerpt: "Release cut at 3pm".into(),
+            updated_at: 1_700_000_300,
+        });
+        let prompt =
+            build_prompt(&SummaryTarget::CatchUp { briefing }, 16_000).expect("catchup prompt");
+        assert!(prompt.user.contains("## Active threads"));
+        assert!(prompt.user.contains("Incident #42"));
+        assert!(prompt.user.contains("## New transcripts"));
+        assert!(prompt.user.contains("Release cut at 3pm"));
+
+        // 2. extract_choice_text handles multi-part array content and legacy `.text` field.
+        let arr_choice = ChatChoice {
+            message: Some(ChatResponseMessage {
+                content: Some(serde_json::json!([
+                    {"type": "text", "text": "Line A"},
+                    "Line B"
+                ])),
+            }),
+            text: None,
+        };
+        assert_eq!(
+            extract_choice_text(&arr_choice).as_deref(),
+            Some("Line A\nLine B")
+        );
+        let legacy_choice = ChatChoice {
+            message: None,
+            text: Some("  Legacy completion  ".into()),
+        };
+        assert_eq!(
+            extract_choice_text(&legacy_choice).as_deref(),
+            Some("Legacy completion")
+        );
+
+        // 3. channel_label_and_topic resolves DM peer name and unknown channel id fallback.
+        let mut store = Store::open_in_memory().expect("store");
+        let ws = TeamId::from("T1");
+        let dm = ChannelId::from("D1");
+        let u_peer = UserId::from("U_PEER");
+        store
+            .upsert_user(
+                &ws,
+                &User {
+                    id: u_peer.clone(),
+                    name: "peer".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert user");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: dm.clone(),
+                    is_im: true,
+                    user: Some(u_peer.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert dm");
+        let users = HashMap::from([(u_peer, "Peer Name".to_owned())]);
+        assert_eq!(
+            channel_label_and_topic(&store, &ws, &dm, &users),
+            ("@Peer Name".to_owned(), None)
+        );
+        assert_eq!(
+            channel_label_and_topic(&store, &ws, &ChannelId::from("C_MISSING"), &users),
+            ("C_MISSING".to_owned(), None)
+        );
+
+        // 4. test_connection falls back to completion probe when /v1/models returns 404,
+        //    and surfaces HTTP 500 when the probe itself fails.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "custom-model",
+                "choices": [{ "text": "pong" }]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_json(serde_json::json!({ "error": { "message": "model crashed" } })),
+            )
+            .mount(&server)
+            .await;
+
+        let cfg = AiSummaryConfig {
+            provider: AiProvider::Custom,
+            base_url: format!("{}/v1", server.uri()),
+            model: "custom-model".into(),
+            api_key: Some("sk-secret".into()),
+            ..AiSummaryConfig::default()
+        };
+        let ok = test_connection(&cfg).await.expect("probe fallback ok");
+        assert_eq!(ok.model_listed, Some(true));
+        assert!(ok.detail.contains("completion probe"));
+
+        let err = test_connection(&cfg).await.expect_err("probe 500 error");
+        assert!(matches!(
+            err,
+            SummarizeError::HttpStatus { status: 500, ref message } if message.contains("model crashed")
+        ));
+    }
 }

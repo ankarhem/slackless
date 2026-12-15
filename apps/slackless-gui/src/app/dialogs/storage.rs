@@ -63,7 +63,10 @@ impl App {
                 .when(has_finished, |row| {
                     row.child(
                         preferences::form_button(
-                            Button::new("downloads-clear").ghost().label("Clear list"),
+                            Button::new("downloads-clear")
+                                .debug_selector(|| "downloads-clear".to_owned())
+                                .ghost()
+                                .label("Clear list"),
                             cx,
                         )
                         .on_click(|_, window, cx| {
@@ -1060,6 +1063,7 @@ impl App {
                                     .label("Channel"),
                                 cx,
                             )
+                            .debug_selector(|| "transcript-go-channel".to_owned())
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = jump_this.update(cx, |app, cx| {
@@ -1070,6 +1074,7 @@ impl App {
                         .child(
                             preferences::form_button(
                                 Button::new("transcript-copy-md")
+                                    .debug_selector(|| "transcript-copy-md".to_owned())
                                     .outline()
                                     .icon(IconName::Copy)
                                     .label("Copy MD")
@@ -1089,6 +1094,7 @@ impl App {
                         .child(
                             preferences::form_button(
                                 Button::new("transcript-export-md")
+                                    .debug_selector(|| "transcript-export-md".to_owned())
                                     .outline()
                                     .icon(IconName::Download)
                                     .label("Save MD\u{2026}")
@@ -1131,6 +1137,7 @@ impl App {
                         .child(
                             preferences::form_button(
                                 Button::new("transcript-export-json")
+                                    .debug_selector(|| "transcript-export-json".to_owned())
                                     .outline()
                                     .icon(IconName::FileCode)
                                     .label("Save JSON\u{2026}")
@@ -1179,6 +1186,7 @@ impl App {
                         .when(!segments.is_empty(), |row| {
                             row.child(
                                 Button::new("transcript-delete")
+                                    .debug_selector(|| "transcript-delete".to_owned())
                                     .ghost()
                                     .with_size(Size::Small)
                                     .icon(IconName::Trash)
@@ -1767,7 +1775,8 @@ impl App {
                                label: &'static str,
                                selected: bool,
                                on_pick: Box<dyn Fn(&mut gpui::App) + 'static>| {
-                Button::new(id)
+                Button::new(id.clone())
+                    .debug_selector(|| id.to_string())
                     .with_size(Size::XSmall)
                     .when(selected, |b| b.primary())
                     .when(!selected, |b| b.ghost())
@@ -2078,6 +2087,7 @@ impl App {
                                         )
                                         .child(
                                             Button::new(("storage-bf-row-go", ix))
+                                                .debug_selector(move || format!("storage-bf-row-go-{ix}"))
                                                 .ghost()
                                                 .with_size(Size::XSmall)
                                                 .icon(IconName::RotateCcw)
@@ -2115,6 +2125,7 @@ impl App {
                         .child(
                             preferences::form_button(
                                 Button::new("storage-dlg-compact")
+                                    .debug_selector(|| "storage-dlg-compact".to_owned())
                                     .outline()
                                     .label("Compact SQLite"),
                                 cx,
@@ -2140,6 +2151,7 @@ impl App {
                         .child(
                             preferences::form_button(
                                 Button::new("storage-dlg-verify")
+                                    .debug_selector(|| "storage-dlg-verify".to_owned())
                                     .outline()
                                     .icon(IconName::Check)
                                     .disabled(sample || integrity_running)

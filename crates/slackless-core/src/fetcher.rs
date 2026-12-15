@@ -762,4 +762,70 @@ mod tests {
             "Drop guard must remove URL from in_flight on panic"
         );
     }
+
+    #[tokio::test]
+    async fn download_to_path_streams_public_and_private_urls_atomically_and_reports_errors() {
+        let dir = unique_temp_dir("dl-path");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let srv = spawn_test_server(|path, headers| {
+            if path == "/public.bin" {
+                (200, "application/octet-stream", b"public-payload".to_vec())
+            } else if path == "/private.bin" {
+                // Private route uses SlackApi::download_file_to_path (sends session Cookie header).
+                let has_cookie = headers.to_ascii_lowercase().contains("cookie:")
+                    && headers.contains("xoxd-dl-test");
+                if has_cookie {
+                    (200, "application/octet-stream", b"private-payload".to_vec())
+                } else {
+                    (401, "text/plain", b"missing auth".to_vec())
+                }
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        });
+
+        let api = SlackApi::new(
+            &format!("{}/api/", srv.base_url),
+            "xoxc-dl-test",
+            "xoxd-dl-test",
+        )
+        .expect("slack api");
+        let private_prefix = format!("{}/private", srv.base_url);
+        let fetcher = Fetcher::new_for_test(
+            Handle::current(),
+            Some(api),
+            Some(dir.clone()),
+            private_prefix,
+        );
+
+        let pub_dest = dir.join("public.bin");
+        let pub_len = fetcher
+            .download_to_path(format!("{}/public.bin", srv.base_url), pub_dest.clone())
+            .await
+            .expect("public download");
+        assert_eq!(pub_len, b"public-payload".len() as u64);
+        assert_eq!(std::fs::read(&pub_dest).unwrap(), b"public-payload");
+
+        let priv_dest = dir.join("private.bin");
+        let priv_len = fetcher
+            .download_to_path(format!("{}/private.bin", srv.base_url), priv_dest.clone())
+            .await
+            .expect("private download");
+        assert_eq!(priv_len, b"private-payload".len() as u64);
+        assert_eq!(std::fs::read(&priv_dest).unwrap(), b"private-payload");
+
+        let err_dest = dir.join("missing.bin");
+        assert!(
+            fetcher
+                .download_to_path(format!("{}/missing.bin", srv.base_url), err_dest.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            !err_dest.exists(),
+            "failed download must not leave dest file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

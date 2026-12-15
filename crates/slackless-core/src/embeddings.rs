@@ -1317,4 +1317,130 @@ mod tests {
             "unexpected load error: {load_err}"
         );
     }
+
+    #[test]
+    fn pool_embedding_tensor_and_fold_bert_uncased_cover_all_pooling_modes_and_errors() {
+        // 1. 3D CLS pooling normalizes token 0 per batch item.
+        let data_3d = vec![
+            3.0_f32, 4.0, // b=0, s=0 (CLS) -> norm 5 -> [0.6, 0.8]
+            9.0, 9.0, // b=0, s=1 (ignored by CLS)
+            0.0, 5.0, // b=1, s=0 (CLS) -> [0.0, 1.0]
+            1.0, 1.0, // b=1, s=1
+        ];
+        let mask = vec![1i64, 1, 1, 0];
+        let cls = pool_embedding_tensor(&[2, 2, 2], &data_3d, 2, 2, &mask, true).expect("CLS");
+        assert!((cls[0][0] - 0.6).abs() < 1e-5 && (cls[0][1] - 0.8).abs() < 1e-5);
+        assert!((cls[1][0] - 0.0).abs() < 1e-5 && (cls[1][1] - 1.0).abs() < 1e-5);
+
+        // 2. 3D attention-masked mean pooling averages only masked-in tokens.
+        let mean = pool_embedding_tensor(&[2, 2, 2], &data_3d, 2, 2, &mask, false).expect("mean");
+        // b=0 averages (3,4) and (9,9) -> (6, 6.5), normalized.
+        let norm0 = (6.0_f32 * 6.0 + 6.5 * 6.5).sqrt();
+        assert!((mean[0][0] - 6.0 / norm0).abs() < 1e-5);
+        // b=1 has mask [1, 0] -> only (0, 5) -> [0, 1].
+        assert!((mean[1][1] - 1.0).abs() < 1e-5);
+
+        // 3. 2D pre-pooled tensor normalizes each row.
+        let pooled_2d = pool_embedding_tensor(&[2, 2], &[3.0, 4.0, 0.0, 2.0], 2, 2, &mask, false)
+            .expect("2D pool");
+        assert!((pooled_2d[0][0] - 0.6).abs() < 1e-5);
+        assert!((pooled_2d[1][1] - 1.0).abs() < 1e-5);
+
+        // 4. Short buffer & bad rank return descriptive errors without panicking.
+        assert!(
+            pool_embedding_tensor(&[2, 2, 2], &[1.0; 4], 2, 2, &mask, false)
+                .expect_err("short 3D")
+                .contains("too short")
+        );
+        assert!(
+            pool_embedding_tensor(&[2, 2], &[1.0; 2], 2, 2, &mask, false)
+                .expect_err("short 2D")
+                .contains("too short")
+        );
+        assert!(
+            pool_embedding_tensor(&[2, 2, 2, 2], &[1.0; 16], 2, 2, &mask, false)
+                .expect_err("4D rank")
+                .contains("unexpected")
+        );
+
+        // 5. fold_bert_uncased folds Latin accents & lowercases ASCII cleanly.
+        assert_eq!(fold_bert_uncased("Café Résumé!"), "cafe resume!");
+    }
+
+    #[tokio::test]
+    async fn download_files_to_dir_downloads_skips_existing_and_rejects_empty_and_http_errors() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/vocab.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello\nworld\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/empty.onnx"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/err.onnx"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let dir = std::env::temp_dir().join(format!("slackless-emb-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let seen: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let url_vocab = format!("{}/vocab.txt", server.uri());
+        download_files_to_dir(&dir, vec![(url_vocab.clone(), "vocab.txt")], move |p| {
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((p.file_name, p.downloaded_bytes));
+        })
+        .await
+        .expect("download vocab.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("vocab.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+        assert!(!seen.lock().unwrap().is_empty());
+
+        // Second call skips existing non-empty file without issuing another HTTP GET (wiremock expect(1)).
+        let skipped_seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let skip_cb = Arc::clone(&skipped_seen);
+        download_files_to_dir(&dir, vec![(url_vocab, "vocab.txt")], move |p| {
+            skip_cb.lock().unwrap().push(p.downloaded_bytes);
+        })
+        .await
+        .expect("skip existing");
+        assert_eq!(skipped_seen.lock().unwrap().as_slice(), &[12]);
+
+        // Empty 0-byte response is rejected.
+        let empty_err = download_files_to_dir(
+            &dir,
+            vec![(format!("{}/empty.onnx", server.uri()), "empty.onnx")],
+            |_| {},
+        )
+        .await
+        .expect_err("0-byte file must error");
+        assert!(empty_err.contains("0 bytes"), "err={empty_err}");
+
+        // HTTP 500 error propagates cleanly.
+        let http_err = download_files_to_dir(
+            &dir,
+            vec![(format!("{}/err.onnx", server.uri()), "err.onnx")],
+            |_| {},
+        )
+        .await
+        .expect_err("HTTP 500 must error");
+        assert!(http_err.contains("download failed"), "err={http_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

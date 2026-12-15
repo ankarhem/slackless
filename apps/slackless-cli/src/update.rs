@@ -213,7 +213,20 @@ pub async fn run_update(
     } else {
         UpdateChannel::Stable
     };
-    let release = match updater::fetch_latest_release_on(channel).await {
+    let fetched = updater::fetch_latest_release_on(channel).await;
+    run_update_with_fetched(ctx, channel, fetched, check_only, force, restart, beta).await
+}
+
+pub(crate) async fn run_update_with_fetched(
+    ctx: &Ctx,
+    channel: UpdateChannel,
+    fetched: std::result::Result<Option<updater::ReleaseInfo>, String>,
+    check_only: bool,
+    force: bool,
+    restart: bool,
+    beta: bool,
+) -> Result<ExitCode> {
+    let release = match fetched {
         Ok(Some(r)) => r,
         Ok(None) => {
             let label = if beta { "beta or stable" } else { "stable" };
@@ -449,5 +462,135 @@ mod tests {
         assert_eq!(sanitize_stage_component(".hidden"), "release");
         assert_eq!(sanitize_stage_component(""), "release");
         assert_eq!(sanitize_stage_component("v1.0/bad name"), "v1.0_bad_name");
+    }
+
+    #[tokio::test]
+    async fn run_update_handles_wiremock_feed_none_up_to_date_available_beta_and_error() {
+        use slackless_core::domain::updater::{ReleaseTarget, fetch_release_from_url_for_channel};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let target = ReleaseTarget::MacosArm64;
+        let suffix = "-macos-arm64.app.tar.gz";
+        let stable_asset = format!("Slackless-9999.12.31-01{suffix}");
+        let old_asset = format!("Slackless-0.0.1{suffix}");
+        let beta_asset = format!("Slackless-9999.12.31-02{suffix}");
+
+        Mock::given(method("GET"))
+            .and(path("/empty"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v0.0.1",
+                "html_url": "https://example.invalid/releases/v0.0.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": old_asset, "browser_download_url": "https://example.invalid/a.tar.gz" },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/newer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v9999.12.31-01",
+                "html_url": "https://example.invalid/releases/v9999.12.31-01",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": stable_asset, "browser_download_url": "https://example.invalid/new.tar.gz" },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/beta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "tag_name": "v9999.12.31-02",
+                "html_url": "https://example.invalid/releases/beta",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    { "name": beta_asset, "browser_download_url": "https://example.invalid/beta.tar.gz" },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums" }
+                ]
+            }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/err"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let cases = [
+            (
+                "/empty",
+                UpdateChannel::Beta,
+                true,
+                false,
+                true,
+                ExitCode::SUCCESS,
+            ),
+            (
+                "/old",
+                UpdateChannel::Stable,
+                false,
+                false,
+                false,
+                ExitCode::SUCCESS,
+            ),
+            (
+                "/newer",
+                UpdateChannel::Stable,
+                true,
+                false,
+                false,
+                ExitCode::SUCCESS,
+            ),
+            (
+                "/beta",
+                UpdateChannel::Beta,
+                true,
+                false,
+                true,
+                ExitCode::SUCCESS,
+            ),
+            (
+                "/err",
+                UpdateChannel::Stable,
+                true,
+                false,
+                false,
+                ExitCode::FAILURE,
+            ),
+        ];
+        for (route, channel, check_only, force, beta, expected_code) in cases {
+            for json in [false, true] {
+                let ctx = Ctx::with_sessions(json, None, Vec::new());
+                let url = format!("{}{route}", server.uri());
+                let is_list = matches!(channel, UpdateChannel::Beta);
+                let fetched = fetch_release_from_url_for_channel(
+                    &url,
+                    channel,
+                    target,
+                    is_list,
+                    "Slackless/test",
+                )
+                .await;
+                let code =
+                    run_update_with_fetched(&ctx, channel, fetched, check_only, force, false, beta)
+                        .await
+                        .expect("run_update_with_fetched");
+                assert_eq!(code, expected_code, "route={route} json={json}");
+            }
+        }
     }
 }

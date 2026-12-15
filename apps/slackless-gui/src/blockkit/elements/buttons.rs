@@ -21,6 +21,7 @@ pub(in crate::blockkit) fn button(
     }
     let (on_action, attachment) = (kcx.on_action.clone(), kcx.attachment);
     let button = Button::new(SharedString::from(format!("bk-{key}")))
+        .debug_selector(|| format!("bk-{key}"))
         .with_size(Size::Small)
         .label(label.clone());
     let button = match element["style"].as_str() {
@@ -95,6 +96,7 @@ pub(in crate::blockkit) fn workflow_button(
     let action = action_base(element, block);
     let (on_action, attachment, links) = (kcx.on_action.clone(), kcx.attachment, kcx.links.clone());
     let button = Button::new(SharedString::from(format!("bk-wf-{key}")))
+        .debug_selector(|| format!("bk-wf-{key}"))
         .with_size(Size::Small)
         .icon(IconName::Zap)
         .label(label.clone());
@@ -152,6 +154,7 @@ pub(in crate::blockkit) fn workflow_button(
     };
     let copy_url = trigger_url.clone();
     let menu_btn = Button::new(SharedString::from(format!("bk-wf-more-{key}")))
+        .debug_selector(|| format!("bk-wf-more-{key}"))
         .ghost()
         .with_size(Size::Small)
         .icon(IconName::ChevronDown)
@@ -238,6 +241,7 @@ pub(in crate::blockkit) fn overflow(
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     let (on_action, attachment, links) = (kcx.on_action.clone(), kcx.attachment, kcx.links.clone());
     Button::new(SharedString::from(format!("bk-{key}")))
+        .debug_selector(|| format!("bk-{key}"))
         .ghost()
         .with_size(Size::Small)
         .icon(IconName::Ellipsis)

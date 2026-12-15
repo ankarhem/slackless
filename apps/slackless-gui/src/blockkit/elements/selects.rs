@@ -99,6 +99,7 @@ pub(in crate::blockkit) fn external_select(
     let action_for_btn = action_id.clone();
     let block_for_btn = block_id.clone();
     let fetch_btn = Button::new(SharedString::from(format!("bk-ext-load-{key}")))
+        .debug_selector(|| format!("bk-ext-load-{key}"))
         .outline()
         .with_size(Size::Small)
         .icon(IconName::Search)
@@ -238,6 +239,7 @@ pub(in crate::blockkit) fn select(
             (kcx.kit.cloned(), kcx.on_action.clone(), kcx.attachment);
         let all_opts = options.clone();
         return Button::new(SharedString::from(format!("bk-{key}")))
+            .debug_selector(|| format!("bk-{key}"))
             .outline()
             .with_size(Size::Small)
             .label(label)
@@ -390,6 +392,7 @@ pub(in crate::blockkit) fn dropdown(
     } = spec;
     let build_action = std::rc::Rc::new(build_action);
     Button::new(SharedString::from(format!("bk-{key}")))
+        .debug_selector(|| format!("bk-{key}"))
         .outline()
         .with_size(Size::Small)
         .when_some(icon, |button, icon| button.icon(icon))
@@ -496,6 +499,7 @@ pub(in crate::blockkit) fn checkboxes(
             .then(|| text_object(&text_obj, kcx, false, cx))
             .flatten();
         let cb = Checkbox::new(SharedString::from(format!("bk-{key}-{value}")))
+            .debug_selector(|| format!("bk-{key}-{value}"))
             .when(rich_label.is_none(), |c| c.label(plain_label(&text, cx)))
             .checked(is_checked)
             .on_click(move |now: &bool, window, cx| {
@@ -603,6 +607,7 @@ pub(in crate::blockkit) fn radios(
                 .then(|| text_object(&text_obj, kcx, false, cx))
                 .flatten();
             let r = Radio::new(SharedString::from(format!("bk-{key}-{value}")))
+                .debug_selector(|| format!("bk-{key}-{value}"))
                 .when(rich_label.is_none(), |rad| {
                     rad.label(plain_label(&text, cx))
                 })

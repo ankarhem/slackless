@@ -131,6 +131,7 @@ pub fn open_custom_datetime_dialog(
                                     .label(confirm_label),
                                 cx,
                             )
+                            .debug_selector(|| "custom-datetime-save".to_owned())
                             .on_click(move |_, window, cx| {
                                 let d = date_state.read(cx).value().trim().to_owned();
                                 let t = time_state.read(cx).value().trim().to_owned();
@@ -702,6 +703,7 @@ impl LaterView {
         let this = cx.weak_entity();
         let id = SharedString::from(format!("later-remind-{}-{}", key.channel, key.ts.as_str()));
         Button::new(id)
+            .debug_selector(|| format!("later-remind-{}-{}", key.channel, key.ts.as_str()))
             .ghost()
             .with_size(Size::Small)
             .icon(IconName::AlarmClock)
@@ -781,6 +783,7 @@ impl Render for LaterView {
                 let count = self.count(tab);
                 div()
                     .id(SharedString::from(format!("later-tab-{label}")))
+                    .debug_selector(move || format!("later-tab-{label}"))
                     .h_full()
                     .flex()
                     .items_center()
@@ -812,6 +815,7 @@ impl Render for LaterView {
             .map(|(f, label)| {
                 let on = f == filter;
                 Button::new(SharedString::from(format!("later-filter-{label}")))
+                    .debug_selector(move || format!("later-filter-{label}"))
                     .when(on, |b| b.primary())
                     .when(!on, |b| b.ghost())
                     .with_size(Size::XSmall)
@@ -876,6 +880,7 @@ impl Render for LaterView {
                         actions = actions
                             .child(
                                 Button::new(("later-complete", ix))
+                                    .debug_selector(move || format!("later-complete-{ix}"))
                                     .ghost()
                                     .with_size(Size::Small)
                                     .icon(IconName::CircleCheck)
@@ -887,6 +892,7 @@ impl Render for LaterView {
                             .child(self.reminder_button(key.clone(), item.due.is_some(), cx))
                             .child(
                                 Button::new(("later-archive", ix))
+                                    .debug_selector(move || format!("later-archive-{ix}"))
                                     .ghost()
                                     .with_size(Size::Small)
                                     .icon(IconName::Archive)
@@ -900,6 +906,7 @@ impl Render for LaterView {
                         let restore_key = key.clone();
                         actions = actions.child(
                             Button::new(("later-restore", ix))
+                                .debug_selector(move || format!("later-restore-{ix}"))
                                 .ghost()
                                 .with_size(Size::Small)
                                 .icon(IconName::RotateCcw)
@@ -916,6 +923,7 @@ impl Render for LaterView {
                 actions = actions
                     .child(
                         Button::new(("later-toggle-todo", ix))
+                            .debug_selector(move || format!("later-toggle-todo-{ix}"))
                             .ghost()
                             .with_size(Size::Small)
                             .icon(if is_todo_item {
@@ -934,6 +942,7 @@ impl Render for LaterView {
                     )
                     .child(
                         Button::new(("later-remove", ix))
+                            .debug_selector(move || format!("later-remove-{ix}"))
                             .ghost()
                             .with_size(Size::Small)
                             .icon(IconName::Trash)
@@ -959,6 +968,7 @@ impl Render for LaterView {
                     .child(
                         h_flex()
                             .id(("later-row-open", ix))
+                            .debug_selector(move || format!("later-row-open-{ix}"))
                             .flex_1()
                             .min_w_0()
                             .items_start()
@@ -1079,7 +1089,10 @@ impl Render for LaterView {
                     )
                     .child(
                         crate::preferences::form_button(
-                            Button::new("later-todo-add").primary().label("Add"),
+                            Button::new("later-todo-add")
+                                .debug_selector(|| "later-todo-add".to_owned())
+                                .primary()
+                                .label("Add"),
                             cx,
                         )
                         .on_click(cx.listener(
@@ -1097,7 +1110,10 @@ impl Render for LaterView {
                     )
                     .child(
                         crate::preferences::form_button(
-                            Button::new("later-todo-cancel").ghost().label("Cancel"),
+                            Button::new("later-todo-cancel")
+                                .debug_selector(|| "later-todo-cancel".to_owned())
+                                .ghost()
+                                .label("Cancel"),
                             cx,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1131,6 +1147,7 @@ impl Render for LaterView {
                             .gap_2()
                             .child(
                                 Button::new("later-new-todo")
+                                    .debug_selector(|| "later-new-todo".to_owned())
                                     .primary()
                                     .with_size(Size::Small)
                                     .icon(IconName::Plus)
@@ -1155,6 +1172,7 @@ impl Render for LaterView {
                                 |row| {
                                     row.child(
                                         Button::new("later-clear-completed")
+                                            .debug_selector(|| "later-clear-completed".to_owned())
                                             .ghost()
                                             .with_size(Size::Small)
                                             .label("Clear completed")
@@ -1166,6 +1184,7 @@ impl Render for LaterView {
                             )
                             .child(
                                 Button::new("later-popout")
+                                    .debug_selector(|| "later-popout".to_owned())
                                     .ghost()
                                     .with_size(Size::Small)
                                     .icon(IconName::ExternalLink)
@@ -1176,6 +1195,7 @@ impl Render for LaterView {
                             )
                             .child(
                                 Button::new("later-close")
+                                    .debug_selector(|| "later-close".to_owned())
                                     .ghost()
                                     .with_size(Size::Small)
                                     .icon(IconName::X)
@@ -1574,5 +1594,324 @@ mod tests {
             v.set_workspace(1, cx);
             assert!(!v.creating_todo);
         });
+    }
+
+    #[gpui::test]
+    fn later_view_renders_tabs_items_and_custom_datetime_dialog_confirms_schedule(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let view_slot: Rc<RefCell<Option<Entity<LaterView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = view_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = LaterView::new(cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow_mut().take().expect("mounted LaterView");
+
+        // 1. Save active, completed, and archived items and render every tab.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.save(
+                    SaveRequest {
+                        channel: ChannelId::from("C0ENG"),
+                        ts: Ts::from("1700000100.000100"),
+                        author: "Alice".into(),
+                        text: "Follow up on deploy".into(),
+                        saved: true,
+                        due: Some(2_000_000_000),
+                    },
+                    0,
+                    "# engineering".into(),
+                    cx,
+                );
+                v.creating_todo = true;
+                let k = v.items[0].key();
+                v.set_state(&k, LaterState::InProgress, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        for (selector, expected_tab) in [
+            ("later-tab-Archived", LaterState::Archived),
+            ("later-tab-Completed", LaterState::Completed),
+            ("later-tab-In progress", LaterState::InProgress),
+        ] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("Later tab {selector:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert!(
+                    view.read(cx).tab == expected_tab,
+                    "clicking {selector:?} must switch LaterView tab"
+                );
+            });
+        }
+
+        // 2. Custom date/time dialog pre-fills valid future schedule and invokes on_confirm on Save.
+        let confirmed: Rc<RefCell<Vec<(u64, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let conf_cb = confirmed.clone();
+        vcx.update(|window, cx| {
+            open_custom_datetime_dialog(
+                "Schedule reminder",
+                "Pick a local date and time.",
+                "Set reminder",
+                window,
+                cx,
+                move |at, d, t, _, _| conf_cb.borrow_mut().push((at, d, t)),
+            );
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "custom datetime dialog must open"
+            );
+        });
+        let save_pt = vcx
+            .debug_bounds("custom-datetime-save")
+            .expect("custom-datetime-save button must render")
+            .center();
+        vcx.simulate_click(save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "dialog must close on valid confirm"
+            );
+            assert_eq!(
+                confirmed.borrow().len(),
+                1,
+                "valid default date/time must invoke on_confirm once"
+            );
+            assert!(confirmed.borrow()[0].0 > 0);
+        });
+    }
+
+    #[gpui::test]
+    fn later_view_todo_creation_filters_reminders_and_row_actions_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+        use gpui_kit::VisualTestContext;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = LaterView::new(cx);
+            cx.subscribe(&view, move |_, _, ev: &LaterEvent, _| {
+                let tag = match ev {
+                    LaterEvent::Open { .. } => "open",
+                    LaterEvent::PopOut => "popout",
+                    LaterEvent::Close => "close",
+                    _ => "other",
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted LaterView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Seed a saved message with a reminder, then create a personal to-do via the UI bar.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.save(
+                    SaveRequest {
+                        channel: ChannelId::from("C0ENG"),
+                        ts: Ts::from("1700000100.000100"),
+                        author: "Alice".into(),
+                        text: "Review RFC".into(),
+                        saved: true,
+                        due: Some(2_000_000_000),
+                    },
+                    0,
+                    "# engineering".into(),
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        let new_pt = vcx
+            .debug_bounds("later-new-todo")
+            .expect("New to-do btn")
+            .center();
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // Cancel hides the composer, clicking New to-do reopens it and Add creates the to-do.
+        let cancel_pt = vcx
+            .debug_bounds("later-todo-cancel")
+            .expect("todo cancel")
+            .center();
+        vcx.simulate_click(cancel_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!vcx.read(|cx| view.read(cx).creating_todo));
+
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let input = view.read(cx).todo_input.clone().expect("todo_input");
+            input.update(cx, |st, cx| st.set_value("Ship coverage PR", window, cx));
+            let _ = window.draw(cx);
+        });
+        let add_pt = vcx
+            .debug_bounds("later-todo-add")
+            .expect("todo add")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).items.len(), 2);
+            assert!(view.read(cx).items[0].is_personal_todo());
+        });
+
+        // 2. Clicking filter pills filters visible rows (Saved hides personal todo, All restores both).
+        let saved_f = vcx
+            .debug_bounds("later-filter-Saved")
+            .expect("Saved filter")
+            .center();
+        vcx.simulate_click(saved_f, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("later-row-open-0").is_none());
+        assert!(vcx.debug_bounds("later-row-open-1").is_some());
+
+        let all_f = vcx
+            .debug_bounds("later-filter-All")
+            .expect("All filter")
+            .center();
+        vcx.simulate_click(all_f, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let rem_pt = vcx
+            .debug_bounds("later-remind-C0ENG-1700000100.000100")
+            .expect("reminder button")
+            .center();
+        vcx.simulate_click(rem_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                view.read(cx).items[1].due.is_some(),
+                "picking reminder preset must set due"
+            );
+        });
+        let rem_pt2 = vcx
+            .debug_bounds("later-remind-C0ENG-1700000100.000100")
+            .expect("reminder button remove")
+            .center();
+        vcx.simulate_click(rem_pt2, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("up enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                view.read(cx).items[1].due.is_none(),
+                "Remove reminder must clear due"
+            );
+        });
+        let rem_pt3 = vcx
+            .debug_bounds("later-remind-C0ENG-1700000100.000100")
+            .expect("reminder button custom")
+            .center();
+        vcx.simulate_click(rem_pt3, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("up enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "Custom reminder must open dialog"
+            );
+            window.close_dialog(cx);
+            let _ = window.draw(cx);
+        });
+        let open_saved = vcx
+            .debug_bounds("later-row-open-1")
+            .expect("saved row")
+            .center();
+        vcx.simulate_click(open_saved, Modifiers::default());
+        let toggle_todo = vcx
+            .debug_bounds("later-toggle-todo-1")
+            .expect("toggle todo btn")
+            .center();
+        vcx.simulate_click(toggle_todo, Modifiers::default());
+        let open_todo = vcx
+            .debug_bounds("later-row-open-0")
+            .expect("personal todo row")
+            .center();
+        vcx.simulate_click(open_todo, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(view.read(cx).items[1].is_todo);
+            assert!(view.read(cx).items[0].state == LaterState::Completed);
+        });
+
+        // 4. Switch to Completed -> Restore -> Complete again -> Clear completed; test PopOut & Close.
+        let comp_tab = vcx
+            .debug_bounds("later-tab-Completed")
+            .expect("Completed tab")
+            .center();
+        vcx.simulate_click(comp_tab, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let clear_pt = vcx
+            .debug_bounds("later-clear-completed")
+            .expect("Clear completed button")
+            .center();
+        vcx.simulate_click(clear_pt, Modifiers::default());
+        let pop_pt = vcx.debug_bounds("later-popout").expect("popout").center();
+        vcx.simulate_click(pop_pt, Modifiers::default());
+        let close_pt = vcx.debug_bounds("later-close").expect("close").center();
+        vcx.simulate_click(close_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(view.read(cx).count(LaterState::Completed), 0);
+        });
+        let recorded = events.borrow();
+        for expected in ["open", "popout", "close"] {
+            assert!(
+                recorded.contains(&expected),
+                "expected {expected} in {recorded:?}"
+            );
+        }
     }
 }

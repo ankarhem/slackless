@@ -164,6 +164,7 @@ impl ImageViewer {
             .child(
                 div()
                     .id("viewer-close")
+                    .debug_selector(|| "viewer-close".to_owned())
                     .flex_none()
                     .size(px(CONTROL_BUTTON))
                     .flex()

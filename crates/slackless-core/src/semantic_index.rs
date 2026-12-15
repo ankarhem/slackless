@@ -2124,7 +2124,7 @@ mod tests {
         let emb = HashProjectionEmbedder::new(64);
         let mut index = SemanticIndex::open_in_memory().expect("index");
         let missing = (TeamId::from("T_NONE"), dir.join("missing.sqlite"));
-        let archives = vec![missing.clone(), (file_ws, db_path)];
+        let archives = vec![missing.clone(), (file_ws, db_path.clone())];
 
         let report = index_disk_archives(&archives, &mut index, &emb, |_| {}).expect("index disk");
         assert_eq!(report.embedded, 4);
@@ -2251,5 +2251,148 @@ mod tests {
             assert_eq!(sv[0].segment.call_id, "R2");
             assert_eq!(sv[0].workspace, inner_ws);
         }
+
+        // Multi-workspace archive (2 inner workspaces in one DB) + FileTranscript semantic filters
+        // (`has:file`, `before:`, `after:`, `-term`, incompatible `in:#ch`) + store-target huddle search.
+        let extra_ws = TeamId::from("T_EXTRA");
+        {
+            let mut s = Store::open(&db_path).expect("reopen db");
+            s.upsert_team(
+                &extra_ws,
+                &slackless_types::Team {
+                    id: extra_ws.clone(),
+                    name: "ExtraCo".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s.upsert_file_transcript(
+                &inner_ws,
+                &FileId::from("F_AUDIO1"),
+                "parakeet-v3",
+                "kubernetes failover runbook postmortem",
+            )
+            .unwrap();
+            s.insert_huddle_transcript_segment(
+                &extra_ws,
+                &slackless_store::NewHuddleTranscriptSegment {
+                    channel: &ChannelId::from("C_EXT"),
+                    call_id: "R_EXT",
+                    thread_root_ts: None,
+                    speaker_id: None,
+                    lang: Some("en"),
+                    source: "parakeet-v3",
+                    text: "kubernetes failover drill in extra workspace",
+                    at_ms: 1_700_000_500_000,
+                },
+            )
+            .unwrap();
+        }
+        let report2 = index_disk_archives(&archives, &mut index, &emb, |_| {}).expect("reindex");
+        assert!(report2.embedded >= 2);
+
+        // FileTranscript hit appears with `has:file`, is filtered out by `-postmortem` and `in:#ops`.
+        let q_file = SearchQuery::parse("kubernetes failover has:file");
+        let file_hits = hybrid_search_disk_archives(
+            &archives,
+            &index,
+            &emb,
+            &q_file,
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("file transcript search");
+        assert!(
+            file_hits
+                .hits
+                .iter()
+                .any(|h| h.transcript_file_id.as_ref().map(|f| f.as_str()) == Some("F_AUDIO1")),
+            "has:file semantic search must return F_AUDIO1 transcript hit"
+        );
+        let q_excl = SearchQuery::parse("kubernetes failover has:file -postmortem");
+        let excl_hits = hybrid_search_disk_archives(
+            &archives,
+            &index,
+            &emb,
+            &q_excl,
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("excluded term search");
+        assert!(
+            !excl_hits
+                .hits
+                .iter()
+                .any(|h| h.transcript_file_id.as_ref().map(|f| f.as_str()) == Some("F_AUDIO1")),
+            "-postmortem must filter out F_AUDIO1"
+        );
+        let q_in = SearchQuery::parse("kubernetes failover in:#ops");
+        let in_hits = hybrid_search_disk_archives(
+            &archives,
+            &index,
+            &emb,
+            &q_in,
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("in:#ops search");
+        assert!(
+            !in_hits
+                .hits
+                .iter()
+                .any(|h| h.transcript_file_id.as_ref().map(|f| f.as_str()) == Some("F_AUDIO1")),
+            "in:#ops is incompatible with file transcripts"
+        );
+
+        // Store-target huddle transcript search across both workspaces with lang filter.
+        let store_arc = std::sync::Arc::new(std::sync::Mutex::new(
+            Store::open(&db_path).expect("open store for targets"),
+        ));
+        let targets = vec![
+            crate::search::WorkspaceSearchTarget {
+                workspace: inner_ws.clone(),
+                workspace_name: Some("InnerCo".into()),
+                store: std::sync::Arc::clone(&store_arc),
+            },
+            crate::search::WorkspaceSearchTarget {
+                workspace: extra_ws.clone(),
+                workspace_name: Some("ExtraCo".into()),
+                store: store_arc,
+            },
+        ];
+        let store_en = hybrid_search_huddle_transcripts_across_stores(
+            &targets,
+            &index,
+            &emb,
+            "kubernetes failover",
+            Some("en"),
+            SearchMode::Hybrid,
+            10,
+        )
+        .expect("hybrid store transcript search");
+        assert!(
+            store_en.iter().any(|h| h.segment.call_id == "R1")
+                && store_en.iter().any(|h| h.segment.call_id == "R_EXT"),
+            "must find English segments across both workspaces; got {:?}",
+            store_en
+                .iter()
+                .map(|h| &h.segment.call_id)
+                .collect::<Vec<_>>()
+        );
+        let store_sem_sv = hybrid_search_huddle_transcripts_across_stores(
+            &targets,
+            &index,
+            &emb,
+            "kubernetes failover",
+            Some("sv"),
+            SearchMode::Semantic,
+            10,
+        )
+        .expect("semantic sv transcript search");
+        assert_eq!(store_sem_sv.len(), 1);
+        assert_eq!(store_sem_sv[0].segment.call_id, "R2");
     }
 }

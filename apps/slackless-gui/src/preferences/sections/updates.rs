@@ -3,6 +3,77 @@
 use super::*;
 
 impl Preferences {
+    // Each action row is built in its own function: a `Button` is large, and building all of
+    // them in `software_updates_group` gives it an oversized stack frame.
+
+    /// The update card's one disabled button while a check or download runs.
+    fn update_busy_action(&self, id: &'static str, label: &'static str, primary: bool) -> Div {
+        let button = Button::new(id).debug_selector(|| id.to_owned());
+        let button = if primary {
+            button.primary()
+        } else {
+            button.outline()
+        };
+        h_flex()
+            .gap_1p5()
+            .child(self.btn(button.disabled(true).label(label)))
+    }
+
+    /// The update card's one button that checks for updates again.
+    fn update_check_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        h_flex().gap_1p5().child(
+            self.btn(
+                Button::new(id)
+                    .debug_selector(|| id.to_owned())
+                    .outline()
+                    .label(label),
+            )
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.emit(PreferencesEvent::CheckForUpdates);
+            })),
+        )
+    }
+
+    /// The update card's actions while an update is ready: release notes, check again, and
+    /// download. `ids` name those three buttons.
+    fn update_available_actions(
+        &self,
+        ids: [&'static str; 3],
+        notes_url: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let [notes, recheck, download] = ids;
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                self.btn(Button::new(notes).ghost().label("Release notes"))
+                    .on_click(move |_, _, cx| cx.open_url(&notes_url)),
+            )
+            .child(
+                self.btn(Button::new(recheck).outline().label("Check again"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(PreferencesEvent::CheckForUpdates);
+                    })),
+            )
+            .child(
+                self.btn(
+                    Button::new(download)
+                        .debug_selector(|| download.to_owned())
+                        .primary()
+                        .label("Download & restart"),
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(PreferencesEvent::InstallUpdate);
+                })),
+            )
+    }
+
     pub(super) fn software_updates_group(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::updater::{UpdateState, installed_version, is_dev_build};
         let theme = cx.theme();
@@ -20,14 +91,7 @@ impl Preferences {
                 Some(SharedString::from(current)),
                 "Contacting GitHub Releases.".to_owned(),
                 false,
-                h_flex().gap_1p5().child(
-                    self.btn(
-                        Button::new("adv-upd-checking")
-                            .outline()
-                            .disabled(true)
-                            .label("Checking\u{2026}"),
-                    ),
-                ),
+                self.update_busy_action("adv-upd-checking", "Checking\u{2026}", false),
             ),
             UpdateState::Downloading(ver) => (
                 primary,
@@ -35,14 +99,7 @@ impl Preferences {
                 Some(SharedString::from(ver.clone())),
                 "Verifying package and preparing restart.".to_owned(),
                 false,
-                h_flex().gap_1p5().child(
-                    self.btn(
-                        Button::new("adv-upd-downloading")
-                            .primary()
-                            .disabled(true)
-                            .label("Downloading\u{2026}"),
-                    ),
-                ),
+                self.update_busy_action("adv-upd-downloading", "Downloading\u{2026}", true),
             ),
             UpdateState::Available(rel) => {
                 let ver = if rel.is_prerelease {
@@ -61,33 +118,11 @@ impl Preferences {
                     Some(SharedString::from(ver)),
                     format!("Currently running {current}."),
                     false,
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            self.btn(Button::new("adv-upd-notes").ghost().label("Release notes"))
-                                .on_click(move |_, _, cx| cx.open_url(&notes_url)),
-                        )
-                        .child(
-                            self.btn(
-                                Button::new("adv-upd-recheck")
-                                    .outline()
-                                    .label("Check again"),
-                            )
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(PreferencesEvent::CheckForUpdates);
-                            })),
-                        )
-                        .child(
-                            self.btn(
-                                Button::new("adv-upd-download")
-                                    .primary()
-                                    .label("Download & restart"),
-                            )
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(PreferencesEvent::InstallUpdate);
-                            })),
-                        ),
+                    self.update_available_actions(
+                        ["adv-upd-notes", "adv-upd-recheck", "adv-upd-download"],
+                        notes_url,
+                        cx,
+                    ),
                 )
             }
             UpdateState::UpToDate => (
@@ -100,16 +135,7 @@ impl Preferences {
                     "You have the latest release of Slackless.".to_owned()
                 },
                 false,
-                h_flex().gap_1p5().child(
-                    self.btn(
-                        Button::new("adv-upd-check-again")
-                            .outline()
-                            .label("Check for updates"),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(PreferencesEvent::CheckForUpdates);
-                    })),
-                ),
+                self.update_check_action("adv-upd-check-again", "Check for updates", cx),
             ),
             UpdateState::Error(err) => (
                 danger,
@@ -117,12 +143,7 @@ impl Preferences {
                 Some(SharedString::from(current)),
                 err.clone(),
                 true,
-                h_flex().gap_1p5().child(
-                    self.btn(Button::new("adv-upd-retry").outline().label("Try again"))
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(PreferencesEvent::CheckForUpdates);
-                        })),
-                ),
+                self.update_check_action("adv-upd-retry", "Try again", cx),
             ),
             UpdateState::Idle => match &self.available_update {
                 Some(rel) => {
@@ -134,41 +155,15 @@ impl Preferences {
                         Some(SharedString::from(ver)),
                         format!("Currently running {current}."),
                         false,
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                self.btn(
-                                    Button::new("adv-upd-notes-cached")
-                                        .ghost()
-                                        .label("Release notes"),
-                                )
-                                .on_click(move |_, _, cx| cx.open_url(&notes_url)),
-                            )
-                            .child(
-                                self.btn(
-                                    Button::new("adv-upd-recheck-cached")
-                                        .outline()
-                                        .label("Check again"),
-                                )
-                                .on_click(cx.listener(
-                                    |_, _, _, cx| {
-                                        cx.emit(PreferencesEvent::CheckForUpdates);
-                                    },
-                                )),
-                            )
-                            .child(
-                                self.btn(
-                                    Button::new("adv-upd-download-cached")
-                                        .primary()
-                                        .label("Download & restart"),
-                                )
-                                .on_click(cx.listener(
-                                    |_, _, _, cx| {
-                                        cx.emit(PreferencesEvent::InstallUpdate);
-                                    },
-                                )),
-                            ),
+                        self.update_available_actions(
+                            [
+                                "adv-upd-notes-cached",
+                                "adv-upd-recheck-cached",
+                                "adv-upd-download-cached",
+                            ],
+                            notes_url,
+                            cx,
+                        ),
                     )
                 }
                 None => (
@@ -187,16 +182,7 @@ impl Preferences {
                     }
                     .to_owned(),
                     false,
-                    h_flex().gap_1p5().child(
-                        self.btn(
-                            Button::new("adv-upd-check")
-                                .outline()
-                                .label("Check for updates"),
-                        )
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(PreferencesEvent::CheckForUpdates);
-                        })),
-                    ),
+                    self.update_check_action("adv-upd-check", "Check for updates", cx),
                 ),
             },
         };

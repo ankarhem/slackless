@@ -186,6 +186,7 @@ pub(super) fn render_live_list(
             let hover = theme.accent;
             let cell = h_flex()
                 .id(("list-col-hdr", ix))
+                .debug_selector(move || format!("list-col-hdr-{ix}"))
                 .w(px(width))
                 .flex_none()
                 .items_center()
@@ -229,6 +230,7 @@ pub(super) fn render_live_list(
         let row_el = visible_cols.iter().fold(
             h_flex()
                 .id(("list-live-row", row_ix))
+                .debug_selector(move || format!("list-live-row-{row_ix}"))
                 .border_t_1()
                 .border_color(theme.border)
                 .text_sm()
@@ -365,6 +367,7 @@ pub(super) fn render_live_list(
         let card_hover = theme.secondary.opacity(0.6);
         let ring = theme.ring;
         h_flex()
+            .debug_selector(|| "list-board-view".to_owned())
             .items_start()
             .gap_3()
             .children(
@@ -414,6 +417,7 @@ pub(super) fn render_live_list(
                                 let primary_scope = format!("brd-{}-{}", rec.id, primary_col.id);
                                 let mut card = v_flex()
                                     .id(("list-live-card", row_ix))
+                                    .debug_selector(move || format!("list-live-card-{row_ix}"))
                                     .gap_1p5()
                                     .p_2p5()
                                     .rounded_md()

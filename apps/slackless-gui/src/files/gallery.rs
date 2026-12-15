@@ -229,6 +229,7 @@ fn image_tile(
     let source_for_menu = image.source.clone();
     div()
         .id(SharedString::from(format!("file-open-{}", file.id)))
+        .debug_selector(|| format!("file-open-{}", file.id))
         .group(group.clone())
         .relative()
         .w(px(w))
@@ -316,6 +317,7 @@ pub(super) fn image_attachment(
     let group = SharedString::from(format!("file-tile-{}", file.id));
     let mut frame = div()
         .id(SharedString::from(format!("file-open-{}", file.id)))
+        .debug_selector(|| format!("file-open-{}", file.id))
         .group(group.clone())
         .relative()
         .w(px(w))

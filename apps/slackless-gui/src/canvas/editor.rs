@@ -146,6 +146,7 @@ fn render_inline_toolbar(
             let ed = editor.clone();
             let k = key.to_owned();
             Button::new(SharedString::from(format!("canvas-inl-{k}-{id_suffix}")))
+                .debug_selector(|| format!("canvas-inl-{key}-{id_suffix}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(icon)
@@ -212,6 +213,7 @@ fn render_inline_toolbar(
         .child(div().w(px(1.)).h(px(16.)).bg(theme.border).mx_1())
         .child(
             Button::new(SharedString::from(format!("canvas-emoji-btn-{key}")))
+                .debug_selector(|| format!("canvas-emoji-btn-{key}"))
                 .when(ui.emoji_popover_open, |b| b.primary())
                 .when(!ui.emoji_popover_open, |b| b.ghost())
                 .with_size(Size::XSmall)
@@ -247,6 +249,7 @@ fn render_inline_toolbar(
         })
         .child(
             Button::new(SharedString::from(format!("canvas-slash-btn-{key}")))
+                .debug_selector(|| format!("canvas-slash-btn-{key}"))
                 .when(show_slash, |b| b.primary())
                 .when(!show_slash, |b| b.outline())
                 .with_size(Size::XSmall)
@@ -270,6 +273,7 @@ fn render_inline_toolbar(
         .child(div().flex_1())
         .child(
             Button::new(SharedString::from(format!("canvas-undo-{key}")))
+                .debug_selector(|| format!("canvas-undo-{key}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Undo)
@@ -297,6 +301,7 @@ fn render_inline_toolbar(
         )
         .child(
             Button::new(SharedString::from(format!("canvas-redo-{key}")))
+                .debug_selector(|| format!("canvas-redo-{key}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Redo)
@@ -330,6 +335,7 @@ fn render_block_toolbar(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
             let ed = editor.clone();
             let k = key.to_owned();
             Button::new(SharedString::from(format!("canvas-blk-{k}-{id_suffix}")))
+                .debug_selector(|| format!("canvas-blk-{key}-{id_suffix}"))
                 .outline()
                 .with_size(Size::XSmall)
                 .label(label)
@@ -407,6 +413,7 @@ fn render_block_toolbar(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
         ))
         .child(
             Button::new(SharedString::from(format!("canvas-tbl-row-{key}")))
+                .debug_selector(|| format!("canvas-tbl-row-{key}"))
                 .outline()
                 .with_size(Size::XSmall)
                 .label("+ Row")
@@ -430,6 +437,7 @@ fn render_block_toolbar(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
         )
         .child(
             Button::new(SharedString::from(format!("canvas-tbl-col-{key}")))
+                .debug_selector(|| format!("canvas-tbl-col-{key}"))
                 .outline()
                 .with_size(Size::XSmall)
                 .label("+ Col")
@@ -460,6 +468,7 @@ fn render_block_toolbar(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
         .child(div().flex_1())
         .child(
             Button::new(SharedString::from(format!("canvas-line-up-{key}")))
+                .debug_selector(|| format!("canvas-line-up-{key}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::ArrowUp)
@@ -472,6 +481,7 @@ fn render_block_toolbar(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
         )
         .child(
             Button::new(SharedString::from(format!("canvas-line-down-{key}")))
+                .debug_selector(|| format!("canvas-line-down-{key}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::ArrowDown)
@@ -497,6 +507,7 @@ fn render_emoji_popover(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
             Button::new(SharedString::from(format!(
                 "canvas-pick-emoji-{key}-{code}"
             )))
+            .debug_selector(|| format!("canvas-pick-emoji-{key}-{code}"))
             .ghost()
             .with_size(Size::XSmall)
             .label(glyph)
@@ -533,6 +544,7 @@ fn render_emoji_popover(key: &str, editor: &Entity<TextareaState>, cx: &App) -> 
                 )
                 .child(
                     Button::new(SharedString::from(format!("canvas-emoji-close-{key}")))
+                        .debug_selector(|| format!("canvas-emoji-close-{key}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
@@ -585,6 +597,7 @@ fn render_slash_palette(
                         "canvas-slash-item-{key}-{}",
                         spec.trigger
                     )))
+                    .debug_selector(|| format!("canvas-slash-item-{key}-{}", spec.trigger))
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -679,6 +692,7 @@ fn render_slash_palette(
                 )
                 .child(
                     Button::new(SharedString::from(format!("canvas-slash-close-{key}")))
+                        .debug_selector(|| format!("canvas-slash-close-{key}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
@@ -727,6 +741,7 @@ fn render_editor_footer(
         )
         .child(
             Button::new(SharedString::from(format!("canvas-save-{key}")))
+                .debug_selector(|| "canvas-save-btn".to_owned())
                 .primary()
                 .with_size(Size::Small)
                 .icon(IconName::Check)

@@ -270,6 +270,7 @@ impl EmojiPicker {
         if !self.fixtures.sample && self.gif_loaded_query.is_some() {
             return div()
                 .id("gif-grid-empty")
+                .debug_selector(|| "gif-grid-empty".to_owned())
                 .h(body_h)
                 .p_4()
                 .text_sm()
@@ -285,6 +286,7 @@ impl EmojiPicker {
             let display = SharedString::from(format!("Send /giphy \u{201C}{query}\u{201D}"));
             h_flex()
                 .id("gif-run-query")
+                .debug_selector(|| "gif-run-query".to_owned())
                 .w_full()
                 .px_3()
                 .py_2()

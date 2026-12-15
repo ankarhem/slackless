@@ -511,6 +511,7 @@ impl Render for DraftsView {
                         let del_ch = channel.clone();
                         h_flex().child(
                             Button::new(("draft-delete", ix))
+                                .debug_selector(|| format!("draft-delete-{ix}"))
                                 .ghost()
                                 .with_size(Size::Small)
                                 .icon(IconName::Trash)
@@ -525,6 +526,7 @@ impl Render for DraftsView {
                         .gap_1()
                         .child(
                             Button::new(("scheduled-send", ix))
+                                .debug_selector(|| format!("scheduled-send-{ix}"))
                                 .ghost()
                                 .with_size(Size::Small)
                                 .label("Send now")
@@ -535,6 +537,7 @@ impl Render for DraftsView {
                         )
                         .child(
                             Button::new(("scheduled-cancel", ix))
+                                .debug_selector(|| format!("scheduled-cancel-{ix}"))
                                 .ghost()
                                 .with_size(Size::Small)
                                 .label("Cancel")
@@ -547,6 +550,7 @@ impl Render for DraftsView {
                 };
                 h_flex()
                     .id(("drafts-row", ix))
+                    .debug_selector(|| format!("drafts-row-{ix}"))
                     .items_start()
                     .gap_3()
                     .px_4()

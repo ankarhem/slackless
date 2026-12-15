@@ -1700,3 +1700,197 @@ async fn system_wake_probes_live_session_and_drops_silent_socket_fast() {
     let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn happy_eyeballs_fallback_and_wake_before_hello_and_reconnect_now_work() {
+    use crate::driver::connect_tcp_happy_eyeballs;
+
+    // 1. Happy Eyeballs: empty addrs errors; closed port followed by live port falls back immediately.
+    assert!(
+        connect_tcp_happy_eyeballs(Vec::new(), Duration::from_millis(50))
+            .await
+            .is_err()
+    );
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move { live.accept().await.unwrap() });
+    let stream = connect_tcp_happy_eyeballs(vec![dead_addr, live_addr], Duration::from_secs(5))
+        .await
+        .expect("happy eyeballs must fall back to live addr");
+    assert_eq!(stream.peer_addr().unwrap(), live_addr);
+    drop(stream);
+    let _ = accept_task.await.unwrap();
+    assert!(
+        connect_tcp_happy_eyeballs(vec![dead_addr], Duration::from_millis(50))
+            .await
+            .is_err()
+    );
+
+    // 2. Wake BEFORE hello drops stalled handshake immediately; ReconnectNow while connected
+    //    drops active session and reconnects cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (s1_accepted_tx, s1_accepted_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        // Session 1: accept WS but stall before sending hello.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        let _ = s1_accepted_tx.send(());
+
+        // Session 2: send hello, wait for close from ReconnectNow.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws2.next().await;
+
+        // Session 3: send hello after ReconnectNow.
+        let (s3, _) = listener.accept().await.unwrap();
+        let mut ws3 = tokio_tungstenite::accept_async(s3).await.unwrap();
+        ws3.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws3.next().await;
+        let _ = ws1.close(None).await;
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-prehello"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    // Wait until session 1 is accepted (before hello), then send Wake -> must reconnect to session 2!
+    s1_accepted_rx.await.unwrap();
+    client.on_system_wake().unwrap();
+
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            break;
+        }
+    }
+
+    // Now trigger ReconnectNow while connected -> must reconnect to session 3!
+    client.reconnect_now().unwrap();
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            break;
+        }
+    }
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_reconnect_url_and_expired_reconnect_url_401_fall_back_to_base_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let trusted_reconnect = format!("ws://{addr}/reconnect-expired");
+
+    let server = tokio::spawn(async move {
+        // 1. First session sends an untrusted reconnect_url (different host) then closes.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        ws1.send(Message::text(
+            r#"{"type":"reconnect_url","url":"wss://evil.example.com/hijack"}"#,
+        ))
+        .await
+        .unwrap();
+        let _ = ws1.close(None).await;
+
+        // 2. Client must fall back to base_url (not evil.example.com); send a trusted reconnect_url.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        ws2.send(Message::text(format!(
+            r#"{{"type":"reconnect_url","url":"{trusted_reconnect}"}}"#
+        )))
+        .await
+        .unwrap();
+        let _ = ws2.close(None).await;
+
+        // 3. Client tries the trusted reconnect_url; reject with HTTP 401 -> must NOT stop, must
+        //    fall back to base_url on the next attempt.
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s3.read(&mut buf).await.unwrap();
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req_str.starts_with("GET /reconnect-expired "),
+            "expected reconnect_url dial, got: {req_str}"
+        );
+        s3.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(s3);
+
+        // 4. Client falls back to base_url; accept, say hello, then close.
+        let (s4, _) = listener.accept().await.unwrap();
+        let mut ws4 = tokio_tungstenite::accept_async(s4).await.unwrap();
+        ws4.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws4.next().await;
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-reconnect-test"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(5),
+        max: Duration::from_millis(10),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut connected_count = 0usize;
+    let mut saw_401_reconnecting = false;
+    for _ in 0..30 {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                connected_count += 1;
+                if connected_count == 3 {
+                    break;
+                }
+            }
+            RtmEvent::State(ConnectionState::Reconnecting { reason, .. })
+                if reason.contains("401") =>
+            {
+                saw_401_reconnecting = true;
+            }
+            RtmEvent::State(ConnectionState::Disconnected { reason }) => {
+                panic!("driver must not stop on expired reconnect_url 401: {reason}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(connected_count, 3);
+    assert!(saw_401_reconnecting);
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
+}

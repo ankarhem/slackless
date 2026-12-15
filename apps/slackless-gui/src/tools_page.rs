@@ -320,6 +320,7 @@ impl Render for ToolsPage {
             let active = t == tab;
             div()
                 .id(SharedString::from(format!("tools-tab-{label}")))
+                .debug_selector(move || format!("tools-tab-{label}"))
                 .h_full()
                 .flex()
                 .items_center()
@@ -460,6 +461,7 @@ impl Render for ToolsPage {
                                             .gap_1()
                                             .child(
                                                 Button::new(("tools-app-copy", ix))
+                                                    .debug_selector(|| format!("tools-app-copy-{ix}"))
                                                     .ghost()
                                                     .with_size(Size::XSmall)
                                                     .icon(IconName::Link)
@@ -480,6 +482,7 @@ impl Render for ToolsPage {
                                             )
                                             .child(
                                                 Button::new(("tools-app-open", ix))
+                                                    .debug_selector(|| format!("tools-app-open-{ix}"))
                                                     .outline()
                                                     .with_size(Size::XSmall)
                                                     .label("Open")
@@ -557,6 +560,7 @@ impl Render for ToolsPage {
                                 )
                                 .child(
                                     Button::new(("tools-cmd-use", ix))
+                                        .debug_selector(|| format!("tools-cmd-use-{ix}"))
                                         .outline()
                                         .with_size(Size::XSmall)
                                         .label("Use")
@@ -692,6 +696,7 @@ impl Render for ToolsPage {
                                             Button::new(SharedString::from(format!(
                                                 "tools-inv-accept-{ix}"
                                             )))
+                                            .debug_selector(|| format!("tools-inv-accept-{ix}"))
                                             .primary()
                                             .with_size(Size::XSmall)
                                             .label("Accept")
@@ -709,6 +714,7 @@ impl Render for ToolsPage {
                                             Button::new(SharedString::from(format!(
                                                 "tools-inv-revoke-{ix}"
                                             )))
+                                            .debug_selector(|| format!("tools-inv-revoke-{ix}"))
                                             .outline()
                                             .with_size(Size::XSmall)
                                             .label("Revoke")
@@ -1029,5 +1035,377 @@ mod tests {
             assert_eq!(icon, IconName::Users);
             assert!(!label.starts_with("mpdm-"), "raw mpim slug leaked: {label}");
         });
+
+        // 5. Clicking ToolsPage tabs switches views via click handlers; switching to Connect when
+        //    invites are unloaded emits RefreshConnectInvites, and landing invites/errors updates UI.
+        let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&page, move |_, ev: &ToolsPageEvent, _| {
+                let tag = match ev {
+                    ToolsPageEvent::RefreshConnectInvites => "refresh_connect",
+                    ToolsPageEvent::OpenAppDm(_) => "open_app_dm",
+                    ToolsPageEvent::InsertCommand(_) => "insert_cmd",
+                    ToolsPageEvent::AcceptConnectInvite { .. } => "accept_inv",
+                    ToolsPageEvent::RevokeConnectInvite(_) => "revoke_inv",
+                    ToolsPageEvent::OpenChannel(_) => "open_ch",
+                    ToolsPageEvent::Close => "close",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            let _ = window.draw(cx);
+        });
+        // Click Installed apps Copy & Open buttons before switching tabs.
+        let copy_pt = vcx
+            .debug_bounds("tools-app-copy-0")
+            .expect("app copy button")
+            .center();
+        vcx.simulate_click(copy_pt, gpui::Modifiers::default());
+        let open_pt = vcx
+            .debug_bounds("tools-app-open-0")
+            .expect("app open button")
+            .center();
+        vcx.simulate_click(open_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                cx.read_from_clipboard()
+                    .and_then(|c| c.text())
+                    .is_some_and(|t| t.starts_with("slack://app?")),
+                "clicking tools-app-copy-0 must copy app deep link"
+            );
+        });
+        assert!(events.borrow().contains(&"open_app_dm"));
+
+        for (selector, expected_tab) in [
+            ("tools-tab-Slash commands", ToolsTab::Commands),
+            ("tools-tab-Slack Connect", ToolsTab::Connect),
+            ("tools-tab-Installed apps", ToolsTab::Apps),
+        ] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("Tools tab {selector:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert!(
+                    page.read(cx).tab == expected_tab,
+                    "clicking {selector:?} must switch ToolsPage tab"
+                );
+            });
+            if expected_tab == ToolsTab::Commands {
+                let use_pt = vcx
+                    .debug_bounds("tools-cmd-use-0")
+                    .expect("slash command Use button")
+                    .center();
+                vcx.simulate_click(use_pt, gpui::Modifiers::default());
+                vcx.run_until_parked();
+                assert!(events.borrow().contains(&"insert_cmd"));
+            }
+        }
+        assert!(
+            events.borrow().contains(&"refresh_connect"),
+            "clicking Slack Connect tab while invites are unloaded must emit RefreshConnectInvites"
+        );
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.set_connect_invites(
+                    Ok(vec![
+                        slackless_core::api::ConnectInvite {
+                            id: "I0PEND".into(),
+                            channel_name: Some("partner-ops".into()),
+                            direction: "incoming".into(),
+                            status: "pending".into(),
+                            inviting_team_name: Some("Partner Co".into()),
+                            ..Default::default()
+                        },
+                        slackless_core::api::ConnectInvite {
+                            id: "I0OUT".into(),
+                            channel_name: Some("vendor-sync".into()),
+                            direction: "outgoing".into(),
+                            status: "pending".into(),
+                            recipient_email: Some("ops@partner.test".into()),
+                            ..Default::default()
+                        },
+                    ]),
+                    cx,
+                );
+                p.tab = ToolsTab::Connect;
+            });
+            let _ = window.draw(cx);
+        });
+        let accept_pt = vcx
+            .debug_bounds("tools-inv-accept-0")
+            .expect("Accept invite button")
+            .center();
+        vcx.simulate_click(accept_pt, gpui::Modifiers::default());
+        let revoke_pt = vcx
+            .debug_bounds("tools-inv-revoke-1")
+            .expect("Revoke invite button")
+            .center();
+        vcx.simulate_click(revoke_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(events.borrow().contains(&"accept_inv"));
+        assert!(events.borrow().contains(&"revoke_inv"));
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.set_connect_invites(Err("missing_scope".into()), cx);
+            });
+            let _ = window.draw(cx);
+            assert!(matches!(
+                page.read(cx).connect_invites.as_ref(),
+                Some(Err(msg)) if msg == "missing_scope"
+            ));
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn tools_page_covers_bot_only_external_apps_empty_filters_and_connect_variants(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use slackless_core::types::{BotId, BotProfile};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.teams = vec![
+            Team {
+                id: TeamId::from("T_OWN"),
+                name: "Own".into(),
+                domain: "own".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T_P1"),
+                name: "Partner One".into(),
+                domain: "p1".into(),
+                is_verified: true,
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T_P2"),
+                name: "Partner Two".into(),
+                domain: "p2".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T_P3"),
+                name: "Partner Three".into(),
+                domain: "p3".into(),
+                ..Default::default()
+            },
+        ];
+        fx.set_rail_workspaces(vec![fx.teams[0].clone()]);
+
+        let ext_app_uid = UserId::from("U_EXT_APP");
+        let partner_uid = UserId::from("U_P1_USER");
+        fx.users_mut().extend([
+            User {
+                id: ext_app_uid.clone(),
+                name: "ext-bot".into(),
+                real_name: Some("External Bot".into()),
+                is_app_user: true,
+                team_id: Some(TeamId::from("T_P1")),
+                ..Default::default()
+            },
+            User {
+                id: partner_uid.clone(),
+                name: "pat".into(),
+                real_name: Some("Pat One".into()),
+                team_id: Some(TeamId::from("T_P1")),
+                ..Default::default()
+            },
+        ]);
+        fx.bots.write().expect("bots lock").insert(
+            BotId::from("B_ORPHAN"),
+            BotProfile {
+                id: BotId::from("B_ORPHAN"),
+                app_id: None,
+                name: "Orphan Bot".into(),
+                icons: None,
+                deleted: false,
+                team_id: None,
+                updated: None,
+            },
+        );
+        fx.app_commands.push(AppCommand {
+            name: "pager".into(),
+            usage: String::new(),
+            description: String::new(),
+            app_id: Some("A_PAGER".into()),
+            app_name: Some("Pager".into()),
+        });
+
+        let ext_im = Conversation {
+            id: ChannelId::from("D_EXT_IM"),
+            is_im: true,
+            is_ext_shared: true,
+            user: Some(partner_uid),
+            ..Default::default()
+        };
+        let ext_priv = Conversation {
+            id: ChannelId::from("C_EXT_PRIV"),
+            name: None,
+            is_channel: true,
+            is_private: true,
+            is_ext_shared: true,
+            conversation_host_id: Some(TeamId::from("T_P1")),
+            connected_team_ids: vec![
+                TeamId::from("T_P1"),
+                TeamId::from("T_P2"),
+                TeamId::from("T_P3"),
+            ],
+            ..Default::default()
+        };
+        let ext_pub = Conversation {
+            id: ChannelId::from("C_EXT_PUB"),
+            name: None,
+            is_channel: true,
+            is_ext_shared: true,
+            ..Default::default()
+        };
+        let org_ch = Conversation {
+            id: ChannelId::from("C_ORG_ONLY"),
+            name: Some("org-news".into()),
+            is_channel: true,
+            is_org_shared: true,
+            ..Default::default()
+        };
+        let shared_ch = Conversation {
+            id: ChannelId::from("C_SHARED_ONLY"),
+            name: Some("shared-room".into()),
+            is_channel: true,
+            is_shared: true,
+            ..Default::default()
+        };
+        fx.dms.push(ext_im.clone());
+        fx.channels
+            .extend([ext_priv.clone(), ext_pub.clone(), org_ch, shared_ch]);
+
+        let fx_arc = Arc::new(fx);
+        let mounted: Rc<RefCell<Option<Entity<ToolsPage>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = ToolsPage::new(fx_arc.clone(), window, cx);
+            cx.subscribe(&page, move |_, _, ev: &ToolsPageEvent, _| {
+                let tag = match ev {
+                    ToolsPageEvent::RefreshConnectInvites => "refresh",
+                    ToolsPageEvent::OpenChannel(_) => "open_ch",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot.borrow_mut() = Some(page.clone());
+            Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("ToolsPage");
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            page.update(cx, |p, _| {
+                let apps = p.apps("");
+                assert!(
+                    apps.iter()
+                        .any(|(uid, name, _)| uid.is_none() && name == "Orphan Bot"),
+                    "bot-only profile must appear with None user_id"
+                );
+                assert!(
+                    apps.iter()
+                        .any(|(uid, _, _)| uid.as_ref() == Some(&ext_app_uid)),
+                    "external app user must appear in Installed apps"
+                );
+                assert_eq!(
+                    p.connect_channel_display(&ext_im).0,
+                    IconName::MessageSquare
+                );
+                assert_eq!(p.connect_channel_display(&ext_priv).0, IconName::Lock);
+                assert_eq!(p.connect_channel_display(&ext_pub).0, IconName::Hash);
+                assert!(
+                    p.slash_commands("pager")
+                        .iter()
+                        .any(|(name, _, desc)| name == "/pager" && desc == "Pager")
+                );
+            });
+
+            // Empty-filter states across all three tabs.
+            let filter = page.read(cx).filter.clone();
+            filter.update(cx, |s, cx| s.set_value("zzz-no-such-match", window, cx));
+            for tab in [ToolsTab::Apps, ToolsTab::Commands, ToolsTab::Connect] {
+                page.update(cx, |p, cx| {
+                    p.tab = tab;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            }
+            page.update(cx, |p, cx| {
+                let needle = p.needle(cx);
+                assert!(p.apps(&needle).is_empty());
+                assert!(p.slash_commands(&needle).is_empty());
+                assert!(p.connect_channels(&needle).is_empty());
+            });
+
+            // Clear filter and render Connect tab with empty invites, then non-pending/unknown invite.
+            filter.update(cx, |s, cx| s.set_value("", window, cx));
+            page.update(cx, |p, cx| {
+                p.tab = ToolsTab::Connect;
+                p.set_connect_invites(Ok(Vec::new()), cx);
+            });
+            let _ = window.draw(cx);
+            page.update(cx, |p, cx| {
+                p.set_connect_invites(
+                    Ok(vec![slackless_core::api::ConnectInvite {
+                        id: "I_MISC".into(),
+                        channel_name: None,
+                        direction: "other".into(),
+                        status: String::new(),
+                        ..Default::default()
+                    }]),
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+
+            // Workspace swap clears cached connect_invites and emits RefreshConnectInvites.
+            let mut other_fx = crate::fixtures::load();
+            other_fx.teams = vec![Team {
+                id: TeamId::from("T_OTHER"),
+                name: "Other".into(),
+                domain: "other".into(),
+                ..Default::default()
+            }];
+            other_fx.set_rail_workspaces(vec![other_fx.teams[0].clone()]);
+            page.update(cx, |p, cx| {
+                p.set_fixtures(Arc::new(other_fx), cx);
+                assert!(p.connect_invites.is_none());
+            });
+            let mut no_team_fx = crate::fixtures::load();
+            no_team_fx.teams.clear();
+            no_team_fx.set_rail_workspaces(Vec::new());
+            page.update(cx, |p, cx| {
+                p.set_fixtures(Arc::new(no_team_fx), cx);
+                assert_eq!(
+                    p.format_app_link(&ext_app_uid),
+                    "slack://app?id=U_EXT_APP&tab=home"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().contains(&"refresh"),
+            "switching workspace on Connect tab must emit RefreshConnectInvites"
+        );
     }
 }

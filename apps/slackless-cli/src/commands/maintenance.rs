@@ -585,7 +585,7 @@ pub(crate) fn build_archive_status_report(
 }
 
 /// Reports embedding-model download progress on stderr for humans; `--json` output stays clean.
-fn download_progress(json_mode: bool) -> impl Fn(EmbeddingDownloadProgress) {
+pub(crate) fn download_progress(json_mode: bool) -> impl Fn(EmbeddingDownloadProgress) {
     move |p| {
         if json_mode {
             return;
@@ -815,7 +815,7 @@ pub(crate) fn index_semantic_archives_with_embedder(
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn emit_semantic_index_report(
+pub(crate) fn emit_semantic_index_report(
     ctx: &Ctx,
     report: &SemanticIndexReport,
     index: &SemanticIndex,

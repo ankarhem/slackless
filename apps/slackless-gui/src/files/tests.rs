@@ -814,3 +814,694 @@ fn file_classifiers_handle_uppercase_external_and_gallery_narrow_widths() {
         }
     }
 }
+
+#[gpui::test]
+fn audio_video_snippet_and_gallery_cards_render_and_track_transcript_state(
+    cx: &mut TestAppContext,
+) {
+    use slackless_core::types::{File, FileId, Message, Ts};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let aud_id = FileId::from("F_AUD_CARD");
+    let vid_id = FileId::from("F_VID_CARD");
+    let audio = File {
+        id: aud_id.clone(),
+        name: Some("standup.mp3".into()),
+        title: Some("Morning standup".into()),
+        mimetype: Some("audio/mpeg".into()),
+        filetype: Some("mp3".into()),
+        size: Some(128_000),
+        url_private: Some("https://files.slack.com/pri/standup.mp3".into()),
+        ..Default::default()
+    };
+    let mut video = File {
+        id: vid_id.clone(),
+        name: Some("walkthrough.mp4".into()),
+        title: Some("Checkout walkthrough".into()),
+        mimetype: Some("video/mp4".into()),
+        filetype: Some("mp4".into()),
+        size: Some(2_048_000),
+        url_private: Some("https://files.slack.com/pri/walkthrough.mp4".into()),
+        ..Default::default()
+    };
+    video.extra.insert("duration_ms".into(), json!(45_000));
+    let snippet = File {
+        id: FileId::from("F_SNIP"),
+        name: Some("deploy.rs".into()),
+        title: Some("Deploy script".into()),
+        filetype: Some("rust".into()),
+        mode: Some("snippet".into()),
+        preview: Some("fn main() {\n    println!(\"ship\");\n}".into()),
+        ..Default::default()
+    };
+    let img1 = File {
+        id: FileId::from("F_IMG1"),
+        name: Some("shot1.png".into()),
+        mimetype: Some("image/png".into()),
+        filetype: Some("png".into()),
+        original_w: Some(800),
+        original_h: Some(600),
+        thumb_480: Some("https://files.slack.com/tmb/shot1.png".into()),
+        url_private: Some("https://files.slack.com/pri/shot1.png".into()),
+        ..Default::default()
+    };
+    let img2 = File {
+        id: FileId::from("F_IMG2"),
+        name: Some("shot2.png".into()),
+        mimetype: Some("image/png".into()),
+        filetype: Some("png".into()),
+        original_w: Some(600),
+        original_h: Some(800),
+        thumb_480: Some("https://files.slack.com/tmb/shot2.png".into()),
+        url_private: Some("https://files.slack.com/pri/shot2.png".into()),
+        ..Default::default()
+    };
+
+    let mut fixtures = crate::fixtures::load().with_file_transcript(
+        aud_id.clone(),
+        "Everything deployed cleanly this morning.".into(),
+    );
+    fixtures.sample = false;
+    let msg = Message {
+        ts: Ts::from("1700000900.000100"),
+        files: vec![audio, video, snippet],
+        ..Default::default()
+    };
+    let gallery_msg = Message {
+        ts: Ts::from("1700000901.000100"),
+        files: vec![img1, img2],
+        ..Default::default()
+    };
+
+    struct MediaCardsHost {
+        fixtures: crate::fixtures::Fixtures,
+        msg: Message,
+        gallery_msg: Message,
+        opened: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    }
+    impl Render for MediaCardsHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let opened = self.opened.clone();
+            let on_open: crate::image_viewer::ImageClick = std::rc::Rc::new(move |origin, _, _| {
+                if let crate::image_viewer::ImageOrigin::File(ix) = origin {
+                    opened.borrow_mut().push(ix);
+                }
+            });
+            let cards = super::attachments(&self.fixtures, &self.msg, Some(&on_open), cx);
+            let gallery = super::attachments(&self.fixtures, &self.gallery_msg, Some(&on_open), cx);
+            assert!(
+                cards.is_some() && gallery.is_some(),
+                "attachments() must produce elements for media cards and multi-image gallery"
+            );
+            gpui::div().size_full().children(cards).children(gallery)
+        }
+    }
+
+    cx.update(|cx| {
+        super::media_cards::set_clip_transcript_expanded(aud_id.clone(), true, cx);
+        super::media_cards::set_clip_transcript_expanded(vid_id.clone(), true, cx);
+        super::media_cards::set_clip_transcript_error(
+            vid_id.clone(),
+            Some("No audio track".into()),
+            cx,
+        );
+    });
+    use gpui::AppContext as _;
+    let opened: std::rc::Rc<std::cell::RefCell<Vec<usize>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let opened_in = opened.clone();
+    let host_slot: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<MediaCardsHost>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let host_slot_in = host_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(1800.)),
+        move |window, cx| {
+            let view = cx.new(|_| MediaCardsHost {
+                fixtures,
+                msg,
+                gallery_msg,
+                opened: opened_in,
+            });
+            *host_slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let host = host_slot.borrow_mut().take().expect("MediaCardsHost");
+    let mut cx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!super::media_cards::clip_transcript_status(&aud_id, cx).loading);
+        assert_eq!(
+            super::media_cards::clip_transcript_status(&vid_id, cx)
+                .error
+                .as_deref(),
+            Some("No audio track")
+        );
+    });
+    // Every rendered card type must produce its expected interactive control, and inline video
+    // close control must stay hidden before playback starts.
+    for (label, sel) in [
+        ("audio card play button", "audio-play-F_AUD_CARD"),
+        ("snippet copy button", "snippet-copy-F_SNIP"),
+        ("gallery image 1 tile", "file-open-F_IMG1"),
+        ("gallery image 2 tile", "file-open-F_IMG2"),
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "{label} ({sel}) must render"
+        );
+    }
+    // Clicking gallery image 1 invokes the ImageClick callback with its file index.
+    let img1_pt = cx
+        .debug_bounds("file-open-F_IMG1")
+        .expect("gallery image 1 tile")
+        .center();
+    cx.simulate_click(img1_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        opened.borrow().as_slice(),
+        [0],
+        "clicking F_IMG1 gallery tile must invoke on_open with file index 0"
+    );
+
+    assert!(
+        cx.debug_bounds("video-inline-close-F_VID_CARD").is_none(),
+        "inline video close button must not render before video playback starts"
+    );
+
+    // Seed active inline video playback on F_VID_CARD so the live video player card renders.
+    cx.update(|window, cx| {
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: vid_id.to_string(),
+                title: "Checkout walkthrough".into(),
+                url: "https://files.slack.com/pri/walkthrough.mp4".into(),
+                ext: "mp4".into(),
+                ..Default::default()
+            },
+            true,
+            true,
+            cx,
+        );
+        let _ = window.draw(cx);
+        assert!(crate::media::inline_video_snapshot(vid_id.as_str(), cx).is_some());
+    });
+    let close_vid = cx
+        .debug_bounds("video-inline-close-F_VID_CARD")
+        .expect("active inline video card close button")
+        .center();
+    cx.simulate_click(close_vid, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            crate::media::inline_video_snapshot(vid_id.as_str(), cx).is_none(),
+            "clicking inline video card close button must stop playback"
+        );
+    });
+    assert!(
+        cx.debug_bounds("video-inline-close-F_VID_CARD").is_none(),
+        "inline video close button must disappear once playback stops"
+    );
+
+    // Also exercise compact (< 280px) inline video transport controls (play, rate, mute, expand).
+    let narrow_msg = Message {
+        ts: Ts::from("1700000105.000100"),
+        files: vec![File {
+            id: FileId::from("F_VID_NARROW"),
+            name: Some("portrait.mp4".into()),
+            title: Some("Portrait clip".into()),
+            mimetype: Some("video/mp4".into()),
+            filetype: Some("mp4".into()),
+            original_w: Some(180),
+            original_h: Some(320),
+            url_private: Some("https://files.slack.com/pri/portrait.mp4".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.msg = narrow_msg;
+            cx.notify();
+        });
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: "F_VID_NARROW".into(),
+                title: "Portrait clip".into(),
+                url: "https://files.slack.com/pri/portrait.mp4".into(),
+                ext: "mp4".into(),
+                ..Default::default()
+            },
+            true,
+            true,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    for sel in [
+        "video-inline-play-F_VID_NARROW",
+        "video-inline-rate-F_VID_NARROW",
+        "video-inline-mute-F_VID_NARROW",
+    ] {
+        let pt = cx.debug_bounds(sel).expect(sel).center();
+        cx.simulate_click(pt, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+    let exp_pt = cx
+        .debug_bounds("video-inline-expand-F_VID_NARROW")
+        .expect("video-inline-expand-F_VID_NARROW")
+        .center();
+    opened.borrow_mut().clear();
+    cx.simulate_click(exp_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        opened.borrow().as_slice(),
+        [0],
+        "clicking inline video expand button must invoke on_open with file index 0"
+    );
+    cx.update(|_, cx| {
+        assert!(
+            crate::media::inline_video_snapshot("F_VID_NARROW", cx).is_none(),
+            "expanding inline video must stop inline playback for viewer handoff"
+        );
+    });
+
+    // Also exercise paused inline video overlay (`!snap.playing`) and oversized snippet with empty lines & omitted_lines banner.
+    let mut big_lines: Vec<String> = (1..=45)
+        .map(|i| {
+            if i % 10 == 0 {
+                String::new()
+            } else {
+                format!("fn step_{i}() {{}}")
+            }
+        })
+        .collect();
+    big_lines.push("fn end() {}".into());
+    let big_code = big_lines.join("\n");
+    let big_snip = File {
+        id: FileId::from("F_BIG_SNIP"),
+        name: Some("big.rs".into()),
+        title: Some("Big snippet".into()),
+        filetype: Some("rust".into()),
+        mode: Some("snippet".into()),
+        preview: Some(big_code),
+        ..Default::default()
+    };
+    let paused_vid = File {
+        id: FileId::from("F_VID_PAUSED"),
+        name: Some("paused.mp4".into()),
+        title: Some("Paused clip".into()),
+        mimetype: Some("video/mp4".into()),
+        filetype: Some("mp4".into()),
+        original_w: Some(480),
+        original_h: Some(270),
+        url_private: Some("https://files.slack.com/pri/paused.mp4".into()),
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.msg = Message {
+                ts: Ts::from("1700000106.000100"),
+                files: vec![paused_vid, big_snip],
+                ..Default::default()
+            };
+            cx.notify();
+        });
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: "F_VID_PAUSED".into(),
+                title: "Paused clip".into(),
+                url: "https://files.slack.com/pri/paused.mp4".into(),
+                ext: "mp4".into(),
+                ..Default::default()
+            },
+            true,
+            true,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("video-inline-play-F_VID_PAUSED").is_some(),
+        "paused inline video must still expose play button"
+    );
+    let big_tog = cx
+        .debug_bounds("snippet-toggle-F_BIG_SNIP")
+        .expect("big snippet toggle")
+        .center();
+    cx.simulate_click(big_tog, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        crate::media::stop_inline_video("F_VID_PAUSED", window, cx);
+        assert!(crate::media::inline_video_snapshot("F_VID_PAUSED", cx).is_none());
+    });
+}
+
+#[gpui::test]
+fn snippet_expand_copy_external_pdf_and_waveform_clip_transcript_toggle_work(
+    cx: &mut TestAppContext,
+) {
+    use gpui::AppContext as _;
+    use slackless_core::types::{File, FileId, Message, Ts};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let long_code = (1..=16)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut long_snip = File {
+        id: FileId::from("F_LONG_SNIP"),
+        name: Some("long.rs".into()),
+        title: Some("Long Rust snippet".into()),
+        filetype: Some("rust".into()),
+        mode: Some("snippet".into()),
+        preview: Some(long_code.clone()),
+        url_private_download: Some("https://files.slack.com/pri/long.rs".into()),
+        ..Default::default()
+    };
+    long_snip
+        .extra
+        .insert("preview_is_truncated".into(), json!(true));
+    long_snip.extra.insert("lines".into(), json!(40));
+
+    let ext_doc = File {
+        id: FileId::from("F_GDRIVE"),
+        name: Some("Q4 Roadmap".into()),
+        title: Some("Q4 Roadmap".into()),
+        is_external: true,
+        external_type: Some("gdrive".into()),
+        permalink: Some("https://drive.google.com/file/d/abc".into()),
+        ..Default::default()
+    };
+    let zip_file = File {
+        id: FileId::from("F_ZIP"),
+        name: Some("bundle.zip".into()),
+        pretty_type: Some("Zip".into()),
+        filetype: Some("zip".into()),
+        size: Some(42_000),
+        url_private_download: Some("https://files.slack.com/pri/bundle.zip".into()),
+        ..Default::default()
+    };
+    let pdf_file = File {
+        id: FileId::from("F_PDF"),
+        name: Some("spec.pdf".into()),
+        mimetype: Some("application/pdf".into()),
+        filetype: Some("pdf".into()),
+        size: Some(98_000),
+        url_private: Some("https://files.slack.com/pri/spec.pdf".into()),
+        ..Default::default()
+    };
+    let mut wave_audio = File {
+        id: FileId::from("F_WAVE"),
+        name: Some("voice.m4a".into()),
+        mimetype: Some("audio/mp4".into()),
+        filetype: Some("m4a".into()),
+        size: Some(64_000),
+        url_private: Some("https://files.slack.com/pri/voice.m4a".into()),
+        ..Default::default()
+    };
+    wave_audio.extra.insert("duration_ms".into(), json!(9_000));
+    wave_audio.extra.insert(
+        "audio_wave_samples".into(),
+        json!([10, 40, 85, 60, 25, 90, 50, 30]),
+    );
+
+    let fixtures = crate::fixtures::load().with_file_transcript(
+        FileId::from("F_WAVE"),
+        "Waveform voice clip transcript.".into(),
+    );
+    let msg = Message {
+        ts: Ts::from("1700000950.000100"),
+        files: vec![long_snip, ext_doc, zip_file, pdf_file, wave_audio],
+        ..Default::default()
+    };
+
+    struct CardsHost {
+        fixtures: crate::fixtures::Fixtures,
+        msg: Message,
+        opened: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    }
+    impl Render for CardsHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let opened = self.opened.clone();
+            let on_open: crate::image_viewer::ImageClick = std::rc::Rc::new(move |origin, _, _| {
+                if let crate::image_viewer::ImageOrigin::File(ix) = origin {
+                    opened.borrow_mut().push(ix);
+                }
+            });
+            gpui::div().size_full().children(super::attachments(
+                &self.fixtures,
+                &self.msg,
+                Some(&on_open),
+                cx,
+            ))
+        }
+    }
+
+    let opened: std::rc::Rc<std::cell::RefCell<Vec<usize>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let opened_in = opened.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(1800.)),
+        move |window, cx| {
+            let view = cx.new(|_| CardsHost {
+                fixtures,
+                msg,
+                opened: opened_in,
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    for (label, sel) in [
+        ("long snippet copy button", "snippet-copy-F_LONG_SNIP"),
+        ("long snippet toggle button", "snippet-toggle-F_LONG_SNIP"),
+        ("external gdrive card", "ext-file-card-F_GDRIVE"),
+        ("generic zip file card", "file-card-F_ZIP"),
+        ("PDF preview card", "pdf-card-F_PDF"),
+        (
+            "waveform clip transcript toggle",
+            "clip-transcript-toggle-F_WAVE",
+        ),
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "{label} ({sel}) must render"
+        );
+    }
+
+    let copy_pt = vcx
+        .debug_bounds("snippet-copy-F_LONG_SNIP")
+        .expect("snippet copy")
+        .center();
+    vcx.simulate_click(copy_pt, gpui::Modifiers::default());
+    let toggle_pt = vcx
+        .debug_bounds("snippet-toggle-F_LONG_SNIP")
+        .expect("snippet toggle")
+        .center();
+    vcx.simulate_click(toggle_pt, gpui::Modifiers::default());
+    let pdf_pt = vcx
+        .debug_bounds("pdf-card-F_PDF")
+        .expect("pdf card")
+        .center();
+    vcx.simulate_click(pdf_pt, gpui::Modifiers::default());
+    let transcript_pt = vcx
+        .debug_bounds("clip-transcript-toggle-F_WAVE")
+        .expect("transcript toggle")
+        .center();
+    vcx.simulate_click(transcript_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let clip_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip_text, long_code);
+        let snip_state = cx
+            .try_global::<super::snippet::SnippetStore>()
+            .and_then(|s| s.entries.get(&FileId::from("F_LONG_SNIP")))
+            .expect("snippet state recorded");
+        assert!(snip_state.expanded, "snippet toggle must expand card");
+        assert!(snip_state.copied, "snippet copy must mark card copied");
+        assert!(super::media_cards::is_clip_transcript_expanded_for_test(
+            &FileId::from("F_WAVE"),
+            cx,
+        ));
+    });
+    assert_eq!(opened.borrow().as_slice(), [3]);
+}
+
+#[gpui::test]
+fn snippet_card_truncated_offline_error_and_clip_vtt_fetch_update_store_and_render(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+    use slackless_core::types::{Message, Ts};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::media::disable_downloads(cx);
+    });
+
+    // 1. Truncated server snippet without live fetcher: clicking Show more expands and records offline notice.
+    let mut extra = serde_json::Map::new();
+    extra.insert("preview_is_truncated".to_owned(), serde_json::json!(true));
+    extra.insert("lines_more".to_owned(), serde_json::json!(42));
+    extra.insert("lines".to_owned(), serde_json::json!(45));
+    let trunc_snippet = File {
+        id: FileId::from("F_TRUNC_SNIP"),
+        name: Some("deploy.rs".into()),
+        title: Some("deploy.rs".into()),
+        filetype: Some("rust".into()),
+        pretty_type: Some("Rust".into()),
+        mode: Some("snippet".into()),
+        preview: Some("fn main() {\n    println!(\"a\");\n    println!(\"b\");\n}".into()),
+        url_private: Some("https://files.slack.com/pri/deploy.rs".into()),
+        extra,
+        ..Default::default()
+    };
+    let vid_fail = File {
+        id: FileId::from("F_VID_FAIL"),
+        name: Some("broken.mp4".into()),
+        mimetype: Some("video/mp4".into()),
+        filetype: Some("mp4".into()),
+        url_private: Some("https://files.slack.com/pri/broken.mp4".into()),
+        ..Default::default()
+    };
+    let pdf_prev = File {
+        id: FileId::from("F_PDF_PREV"),
+        name: Some("spec.pdf".into()),
+        title: Some("Spec PDF".into()),
+        mimetype: Some("application/pdf".into()),
+        filetype: Some("pdf".into()),
+        thumb_pdf: Some("https://files.slack.com/tmb/spec.png".into()),
+        url_private_download: Some("https://files.slack.com/pri/spec.pdf".into()),
+        ..Default::default()
+    };
+    let msg = Message {
+        ts: Ts::from("1700001001.000100"),
+        files: vec![trunc_snippet, vid_fail, pdf_prev],
+        ..Default::default()
+    };
+    let fixtures = crate::fixtures::load();
+    struct TruncHost {
+        fixtures: crate::fixtures::Fixtures,
+        msg: Message,
+    }
+    impl Render for TruncHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            gpui::div().size_full().children(super::attachments(
+                &self.fixtures,
+                &self.msg,
+                None,
+                cx,
+            ))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(700.)),
+        move |window, cx| {
+            let host = cx.new(|_| TruncHost { fixtures, msg });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: "F_VID_FAIL".into(),
+                title: "broken.mp4".into(),
+                url: "https://files.slack.com/pri/broken.mp4".into(),
+                ext: "mp4".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let toggle_pt = vcx
+        .debug_bounds("snippet-toggle-F_TRUNC_SNIP")
+        .expect("snippet-toggle-F_TRUNC_SNIP")
+        .center();
+    vcx.simulate_click(toggle_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let pdf_pt = vcx
+        .debug_bounds("pdf-card-F_PDF_PREV")
+        .expect("pdf-card-F_PDF_PREV with thumb preview must render")
+        .center();
+    let notifs_before = vcx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.notifications(cx).len()
+    });
+    vcx.simulate_click(pdf_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        assert!(
+            window.notifications(cx).len() > notifs_before,
+            "clicking PDF card without on_open must trigger offline download notification"
+        );
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = cx
+            .global::<super::snippet::SnippetStore>()
+            .entries
+            .get(&FileId::from("F_TRUNC_SNIP"))
+            .expect("SnippetStore entry for F_TRUNC_SNIP");
+        assert!(st.expanded, "clicking toggle must expand truncated snippet");
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("live Slack session")),
+            "offline truncated snippet expand must record live-session error; got {:?}",
+            st.error
+        );
+
+        // 2. fetch_clip_vtt_if_needed without fetcher sets signed-in error cleanly.
+        let clip_id = FileId::from("F_VTT_OFFLINE");
+        super::media_cards::fetch_clip_vtt_if_needed(
+            clip_id.clone(),
+            "https://files.slack.com/pri/clip.vtt".into(),
+            window,
+            cx,
+        );
+        let status = super::clip_transcript_status(&clip_id, cx);
+        assert!(!status.loading);
+        assert!(
+            status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("signed-in")),
+            "fetch_clip_vtt_if_needed offline must record signed-in error; got {:?}",
+            status.error
+        );
+    });
+}

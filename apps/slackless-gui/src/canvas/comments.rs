@@ -177,6 +177,7 @@ pub(super) fn render_comments_drawer(
                         )
                         .child(
                             Button::new(SharedString::from(format!("canvas-cmt-resall-no-{key}")))
+                                .debug_selector(|| format!("canvas-cmt-resall-no-{key}"))
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .label("Cancel")
@@ -189,6 +190,7 @@ pub(super) fn render_comments_drawer(
             let k_ask = key.to_owned();
             h_flex().justify_end().child(
                 Button::new(SharedString::from(format!("canvas-cmt-resall-{key}")))
+                    .debug_selector(|| format!("canvas-cmt-resall-{key}"))
                     .outline()
                     .with_size(Size::XSmall)
                     .icon(IconName::CheckCheck)
@@ -327,6 +329,7 @@ pub(super) fn render_comments_drawer(
                         Button::new(SharedString::from(format!(
                             "canvas-cmt-reply-btn-{key}-{ix}"
                         )))
+                        .debug_selector(|| format!("canvas-cmt-reply-btn-{key}-{ix}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::Reply)
@@ -360,6 +363,7 @@ pub(super) fn render_comments_drawer(
                     )
                     .child(
                         Button::new(SharedString::from(format!("canvas-cmt-res-btn-{key}-{ix}")))
+                            .debug_selector(|| format!("canvas-cmt-res-btn-{key}-{ix}"))
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(if is_resolved {
@@ -437,6 +441,7 @@ pub(super) fn render_comments_drawer(
                                     Button::new(SharedString::from(format!(
                                         "canvas-cmt-reply-send-{key}-{ix}"
                                     )))
+                                    .debug_selector(|| format!("canvas-cmt-reply-send-{key}-{ix}"))
                                     .primary()
                                     .with_size(Size::XSmall)
                                     .label("Send")
@@ -504,6 +509,7 @@ pub(super) fn render_comments_drawer(
             .child(
                 h_flex().justify_end().child(
                     Button::new(SharedString::from(format!("canvas-comment-post-{key}")))
+                        .debug_selector(|| format!("canvas-comment-post-{key}"))
                         .primary()
                         .with_size(Size::XSmall)
                         .label("Comment")

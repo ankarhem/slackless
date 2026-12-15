@@ -96,6 +96,7 @@ impl Preferences {
         let open_storage_dialog = self
             .btn(
                 Button::new("adv-open-storage")
+                    .debug_selector(|| "adv-open-storage".to_owned())
                     .outline()
                     .label("Archive & backfill\u{2026}"),
             )
@@ -110,6 +111,7 @@ impl Preferences {
                 slackless_core::BackfillStatus::Paused => self
                     .btn(
                         Button::new("adv-backfill-resume")
+                            .debug_selector(|| "adv-backfill-resume".to_owned())
                             .primary()
                             .label("Resume backfill"),
                     )
@@ -117,6 +119,7 @@ impl Preferences {
                 slackless_core::BackfillStatus::Running => self
                     .btn(
                         Button::new("adv-backfill-pause")
+                            .debug_selector(|| "adv-backfill-pause".to_owned())
                             .outline()
                             .label("Pause backfill"),
                     )
@@ -124,6 +127,7 @@ impl Preferences {
                 _ => self
                     .btn(
                         Button::new("adv-backfill-start")
+                            .debug_selector(|| "adv-backfill-start".to_owned())
                             .outline()
                             .label("Backfill workspace"),
                     )
@@ -145,6 +149,7 @@ impl Preferences {
         let compact_db = self
             .btn(
                 Button::new("adv-compact-db")
+                    .debug_selector(|| "adv-compact-db".to_owned())
                     .outline()
                     .label("Compact database"),
             )
@@ -152,6 +157,7 @@ impl Preferences {
         let clear_media_cache = self
             .btn(
                 Button::new("adv-prune-media")
+                    .debug_selector(|| "adv-prune-media".to_owned())
                     .outline()
                     .label("Clear media cache"),
             )
@@ -748,9 +754,15 @@ impl Preferences {
                 let active = preset == provider;
                 let id = SharedString::from(format!("adv-ai-provider-{}", preset.key()));
                 let btn = self.btn(if active {
-                    Button::new(id).primary().label(preset.short_label())
+                    Button::new(id)
+                        .debug_selector(|| format!("adv-ai-provider-{}", preset.key()))
+                        .primary()
+                        .label(preset.short_label())
                 } else {
-                    Button::new(id).outline().label(preset.short_label())
+                    Button::new(id)
+                        .debug_selector(|| format!("adv-ai-provider-{}", preset.key()))
+                        .outline()
+                        .label(preset.short_label())
                 });
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     let prev = this.settings.ai_summary.provider;

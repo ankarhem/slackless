@@ -161,6 +161,7 @@ pub(super) fn render_list_share_panel(
                 let active = state.share_tab == tab;
                 let key = list_key.to_owned();
                 Button::new(SharedString::from(format!("list-share-tab-{key}-{label}")))
+                    .debug_selector(move || format!("list-share-tab-{label}"))
                     .when(active, |b| b.primary())
                     .when(!active, |b| b.ghost())
                     .with_size(Size::XSmall)
@@ -521,6 +522,7 @@ fn render_share_tab(
         .child(
             h_flex().justify_end().child(
                 Button::new(SharedString::from(format!("list-share-submit-{list_key}")))
+                    .debug_selector(|| format!("list-share-submit-{list_key}"))
                     .primary()
                     .with_size(Size::XSmall)
                     .icon(IconName::UserPlus)
@@ -612,6 +614,7 @@ fn render_access_tab(
         let active = gen_badge.eq_ignore_ascii_case(label);
         let k = list_key.to_owned();
         Button::new(SharedString::from(format!("list-gen-{list_key}-{tag}")))
+            .debug_selector(|| format!("list-gen-{list_key}-{tag}"))
             .when(active, |b| b.primary())
             .when(!active, |b| b.outline())
             .with_size(Size::XSmall)
@@ -728,6 +731,7 @@ fn render_access_tab(
                     Button::new(SharedString::from(format!(
                         "list-share-promote-{list_key}-{ix}"
                     )))
+                    .debug_selector(|| format!("list-share-promote-{list_key}-{ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .label("Owner")
@@ -760,6 +764,7 @@ fn render_access_tab(
                     Button::new(SharedString::from(format!(
                         "list-share-rm-usr-{list_key}-{ix}"
                     )))
+                    .debug_selector(|| format!("list-share-rm-usr-{list_key}-{ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::X)
@@ -832,6 +837,7 @@ fn render_access_tab(
                         Button::new(SharedString::from(format!(
                             "list-share-rm-ch-{list_key}-{ix}"
                         )))
+                        .debug_selector(|| format!("list-share-rm-ch-{list_key}-{ix}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
@@ -945,6 +951,7 @@ fn render_settings_tab(
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("list-limit-share-{list_key}")))
+                        .debug_selector(|| format!("list-limit-share-{list_key}"))
                         .items_center()
                         .gap_1p5()
                         .cursor_pointer()

@@ -685,6 +685,7 @@ impl Render for AppModalStack {
                     .when(has_prev, |row| {
                         row.child(
                             Button::new("modal-back")
+                                .debug_selector(|| "modal-back".to_owned())
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::ArrowLeft)
@@ -735,7 +736,10 @@ impl Render for AppModalStack {
             .border_color(border)
             .child(
                 preferences::form_button(
-                    Button::new("modal-close").outline().label(close_label),
+                    Button::new("modal-close")
+                        .debug_selector(|| "modal-close".to_owned())
+                        .outline()
+                        .label(close_label),
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -750,6 +754,7 @@ impl Render for AppModalStack {
             footer = footer.child(
                 preferences::form_button(
                     Button::new("modal-submit")
+                        .debug_selector(|| "modal-submit".to_owned())
                         .primary()
                         .disabled(submitting)
                         .label(if submitting {

@@ -389,7 +389,7 @@ impl ReplySweepSink for CliSweep<'_> {
 
 /// Every member channel and DM of the workspace, pulling the conversation list from Slack once
 /// when the archive knows none yet.
-async fn backfill_targets(
+pub(crate) async fn backfill_targets(
     session: &LiveSession,
     archive: &mut Archive,
 ) -> Result<Vec<(ChannelId, Option<String>)>, CmdError> {

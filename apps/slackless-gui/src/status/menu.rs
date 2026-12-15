@@ -122,6 +122,7 @@ impl UserMenu {
 fn row_base(id: &'static str, hot: bool, blue: Hsla, on_blue: Hsla) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .h(px(28.))
         .px_6()
         .items_center()
@@ -216,6 +217,7 @@ impl Render for UserMenu {
 
         let status_box = h_flex()
             .id("menu-status")
+            .debug_selector(|| "menu-status".to_owned())
             .mx_6()
             .my_2()
             .h(px(40.))
@@ -248,6 +250,7 @@ impl Render for UserMenu {
                     .child(
                         div()
                             .id("menu-status-clear")
+                            .debug_selector(|| "menu-status-clear".to_owned())
                             .size(px(20.))
                             .rounded_sm()
                             .flex()
@@ -464,6 +467,7 @@ impl Render for UserMenu {
         let submenu = pause_open.then(|| {
             v_flex()
                 .id("menu-submenu")
+                .debug_selector(|| "menu-submenu".to_owned())
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .absolute()

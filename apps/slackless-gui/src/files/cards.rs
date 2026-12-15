@@ -30,6 +30,7 @@ pub(super) fn external_file_card(file: &File, cx: &App) -> Div {
         .or_else(|| file.permalink_public.clone());
     let mut card = h_flex()
         .id(SharedString::from(format!("ext-file-card-{}", file.id)))
+        .debug_selector(|| format!("ext-file-card-{}", file.id))
         .w(px(CARD_W))
         .max_w_full()
         .items_center()
@@ -103,6 +104,7 @@ pub(super) fn file_card(file: &File, cx: &App) -> Div {
     let name = file_name(file);
     let card = h_flex()
         .id(SharedString::from(format!("file-card-{}", file.id)))
+        .debug_selector(|| format!("file-card-{}", file.id))
         .w(px(CARD_W))
         .max_w_full()
         .items_center()
@@ -274,6 +276,7 @@ impl RenderOnce for PdfPreviewCard {
 
         let mut card = v_flex()
             .id(SharedString::from(format!("pdf-card-{}", file.id)))
+            .debug_selector(|| format!("pdf-card-{}", file.id))
             .w(px(CARD_W))
             .max_w_full()
             .rounded_lg()

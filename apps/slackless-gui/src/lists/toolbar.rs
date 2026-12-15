@@ -40,15 +40,20 @@ pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<D
                     .border_color(theme.border)
                     .bg(theme.secondary.opacity(0.3))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Textarea::new(&input)
-                                .with_size(m.input_size)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
+                        div()
+                            .debug_selector(|| "list-live-add-input".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&input)
+                                    .with_size(m.input_size)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                     )
                     .child(
                         Button::new("list-live-add-save")
+                            .debug_selector(|| "list-live-add-save".to_owned())
                             .primary()
                             .with_size(Size::XSmall)
                             .label("Add")
@@ -171,6 +176,7 @@ pub(super) fn render_live_toolbar(
     let list_key = list_key.to_owned();
     let can_edit = actions.on_update_cell.is_some() || actions.on_create_item.is_some();
     h_flex()
+        .debug_selector(|| "list-toolbar".to_owned())
         .items_center()
         .flex_wrap()
         .gap_2()
@@ -214,6 +220,7 @@ pub(super) fn render_live_toolbar(
                 let key_add = list_key.clone();
                 row.child(
                     Button::new("list-live-add-item")
+                        .debug_selector(|| "list-live-add-item".to_owned())
                         .primary()
                         .with_size(Size::XSmall)
                         .icon(IconName::Plus)
@@ -248,6 +255,7 @@ pub(super) fn render_live_toolbar(
                 "Show archived".to_owned()
             };
             Button::new("list-toggle-archived")
+                .debug_selector(|| "list-toggle-archived".to_owned())
                 .when(showing, |b| b.primary())
                 .when(!showing, |b| b.outline())
                 .with_size(Size::XSmall)
@@ -272,6 +280,7 @@ pub(super) fn render_live_toolbar(
                 let count = ids.len();
                 row.child(
                     Button::new("list-archive-completed")
+                        .debug_selector(|| "list-archive-completed".to_owned())
                         .outline()
                         .with_size(Size::XSmall)
                         .icon(IconName::Archive)
@@ -316,6 +325,7 @@ pub(super) fn render_live_toolbar(
             let primary_col_ix = primary_ix;
             row.child(
                 Button::new("list-import-csv")
+                    .debug_selector(|| "list-import-csv".to_owned())
                     .outline()
                     .with_size(Size::XSmall)
                     .icon(IconName::FileText)
@@ -410,6 +420,7 @@ pub(super) fn render_live_toolbar(
             let key_share = list_key.clone();
             let open = state.share_open;
             Button::new("list-share-access")
+                .debug_selector(|| "list-share-access".to_owned())
                 .when(open, |b| b.primary())
                 .when(!open, |b| b.outline())
                 .with_size(Size::XSmall)
@@ -441,6 +452,7 @@ pub(super) fn render_live_toolbar(
         .when_some(actions.on_add_tab.clone(), |row, add_tab| {
             row.child(
                 Button::new("list-add-tab")
+                    .debug_selector(|| "list-add-tab".to_owned())
                     .outline()
                     .with_size(Size::XSmall)
                     .icon(IconName::Plus)
@@ -452,6 +464,7 @@ pub(super) fn render_live_toolbar(
         .when_some(actions.on_delete_list.clone(), |row, delete_list| {
             row.child(
                 Button::new("list-delete")
+                    .debug_selector(|| "list-delete".to_owned())
                     .outline()
                     .with_size(Size::XSmall)
                     .icon(IconName::Trash)

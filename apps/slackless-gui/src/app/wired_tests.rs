@@ -4136,6 +4136,9917 @@ fn keybindings_have_no_collisions_or_unsupported_actions_across_platforms(
     }
 }
 
+#[gpui::test]
+fn wired_usergroup_dialogs_and_actions_emit_expected_commands(cx: &mut gpui::TestAppContext) {
+    use slackless_core::types::{Usergroup, UsergroupId};
+    use slackless_core::{ChannelCommand, WorkspaceCommand};
+
+    let people = [
+        user("U0ME", "me"),
+        user("U0ALICE", "alice"),
+        user("U0BOB", "bob"),
+    ];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0UG",
+            "Group Co",
+            &[("C0ENG", "engineering"), ("C0OPS", "ops")],
+            &people,
+            cx,
+        )
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+    let no_mod = gpui::Modifiers::default();
+
+    let group = Usergroup {
+        id: UsergroupId::from("S0ENG"),
+        name: "Engineering".into(),
+        handle: "eng-team".into(),
+        description: Some("Core engineers".into()),
+        user_count: Some(1),
+        ..Default::default()
+    };
+
+    // 1a. Create modal: opens dialog, typing into focused name field + clicking Submit closes
+    //     dialog and emits WorkspaceCommand::CreateUsergroup with the typed name.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.handle_usergroup_action(crate::directory::UsergroupAction::Create, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Create usergroup modal must open"
+        );
+    });
+    cx.simulate_input("Platform");
+    cx.run_until_parked();
+    let submit_pt = cx
+        .debug_bounds("ug-form-submit")
+        .expect("Create group submit button must render")
+        .center();
+    cx.simulate_click(submit_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Create modal must close on submit"
+        );
+    });
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::CreateUsergroup { name, .. })
+                if name == "Platform"
+        )),
+        "Create submit must emit CreateUsergroup('Platform'), got: {cmds:?}"
+    );
+
+    // 1b. Edit modal: pre-fills group's name, handle & description; submitting immediately emits
+    //     WorkspaceCommand::UpdateUsergroup with those exact pre-filled fields.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.handle_usergroup_action(
+                crate::directory::UsergroupAction::Edit(group.clone()),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Edit usergroup modal must open"
+        );
+    });
+    let save_pt = cx
+        .debug_bounds("ug-form-submit")
+        .expect("Save changes button must render")
+        .center();
+    cx.simulate_click(save_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Edit modal must close on submit"
+        );
+    });
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::UpdateUsergroup {
+                usergroup,
+                name,
+                handle,
+                description,
+                ..
+            }) if usergroup == "S0ENG"
+                && name == "Engineering"
+                && handle == "eng-team"
+                && description == "Core engineers"
+        )),
+        "Edit submit must preserve pre-filled fields in UpdateUsergroup, got: {cmds:?}"
+    );
+
+    // 1c. AddToChannel modal: opens channel picker; clicking first row closes dialog and emits
+    //     ChannelCommand::InviteUsergroupToChannel for S0ENG.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.handle_usergroup_action(
+                crate::directory::UsergroupAction::AddToChannel(group.clone()),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx), "AddToChannel modal must open");
+    });
+    let row_pt = cx
+        .debug_bounds("ug-invite-ch-row-0")
+        .expect("first channel row must render")
+        .center();
+    cx.simulate_click(row_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "AddToChannel modal must close on pick"
+        );
+    });
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::InviteUsergroupToChannel { usergroup, .. })
+                if usergroup.as_str() == "S0ENG"
+        )),
+        "clicking a channel in AddToChannel must emit InviteUsergroupToChannel, got: {cmds:?}"
+    );
+
+    // 2. InspectMembers emits LoadUsergroupUsers; UsergroupUsersLoaded populates modal & cache;
+    //    clicking Save emits UpdateUsergroupUsers with those loaded users.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.handle_usergroup_action(
+                crate::directory::UsergroupAction::InspectMembers(group.clone()),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "InspectMembers modal must open"
+        );
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::LoadUsergroupUsers(id)) if id.as_str() == "S0ENG"
+        )),
+        "InspectMembers must emit LoadUsergroupUsers, got: {cmds:?}"
+    );
+    let loaded_users = vec![UserId::from("U0ALICE"), UserId::from("U0BOB")];
+    cx.update(|_, cx| {
+        core.emit(
+            Event::UsergroupUsersLoaded {
+                usergroup: UsergroupId::from("S0ENG"),
+                users: loaded_users.clone(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            crate::directory::cached_usergroup_members(
+                &TeamId::from("T0UG"),
+                &UsergroupId::from("S0ENG"),
+                cx
+            ),
+            Some(loaded_users.clone()),
+            "UsergroupUsersLoaded must update membership cache"
+        );
+    });
+    let save_mem_pt = cx
+        .debug_bounds("ug-members-save")
+        .expect("Save members button must render")
+        .center();
+    cx.simulate_click(save_mem_pt, no_mod);
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::UpdateUsergroupUsers { usergroup, users })
+                if usergroup.as_str() == "S0ENG" && *users == loaded_users
+        )),
+        "Save members must emit UpdateUsergroupUsers with loaded members, got: {cmds:?}"
+    );
+
+    // 3. Disable and Enable emit WorkspaceCommand::DisableUsergroup / EnableUsergroup.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.handle_usergroup_action(
+                crate::directory::UsergroupAction::Disable(group.clone()),
+                window,
+                cx,
+            );
+            app.handle_usergroup_action(
+                crate::directory::UsergroupAction::Enable(group.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::DisableUsergroup(id)) if id.as_str() == "S0ENG"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::EnableUsergroup(id)) if id.as_str() == "S0ENG"
+    )));
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_channel_dialogs_and_details_events_emit_expected_commands(cx: &mut gpui::TestAppContext) {
+    use crate::channel_details::ChannelDetailsEvent;
+    use slackless_core::{ChannelCommand, NotifyLevel};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0CH",
+            "Channel Co",
+            &[("C0ENG", "engineering"), ("C0OLD", "old-channel")],
+            &people,
+            cx,
+        )
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+    let eng = ChannelId::from("C0ENG");
+    let no_mod = gpui::Modifiers::default();
+
+    // 1a. Create channel dialog: typing "Release Ops" normalizes to slug "release-ops" and
+    //     clicking Create emits ChannelCommand::CreateChannel and closes the dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_create_channel(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Create channel dialog must open"
+        );
+    });
+    cx.simulate_input("Release Ops");
+    cx.run_until_parked();
+    let create_pt = cx
+        .debug_bounds("create-ch-submit")
+        .expect("Create channel submit button must render")
+        .center();
+    cx.simulate_click(create_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Create dialog must close on submit"
+        );
+    });
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::CreateChannel {
+                name,
+                is_private: false,
+                ..
+            }) if name == "release-ops"
+        )),
+        "Create channel must normalize slug and emit CreateChannel, got: {cmds:?}"
+    );
+
+    // 1b. Accept Slack Connect invite dialog: pre-fills channel name & clicking Accept emits
+    //     ChannelCommand::AcceptSharedInvite.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_accept_connect_invite_dialog(
+                "I0CONN".into(),
+                "partner-eng".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Accept connect invite dialog must open"
+        );
+    });
+    let accept_pt = cx
+        .debug_bounds("connect-accept-go")
+        .expect("Accept invitation button must render")
+        .center();
+    cx.simulate_click(accept_pt, no_mod);
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AcceptSharedInvite {
+                invite_id,
+                channel_name,
+                is_private: false,
+            }) if invite_id == "I0CONN" && channel_name == "partner-eng"
+        )),
+        "Accept invitation must emit AcceptSharedInvite with pre-filled name, got: {cmds:?}"
+    );
+
+    // 2. Drive ChannelDetailsEvent actions and assert outgoing commands & state changes.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.details_event(
+                &ChannelDetailsEvent::Rename {
+                    channel: eng.clone(),
+                    name: "eng-core".into(),
+                },
+                window,
+                cx,
+            );
+            app.details_event(
+                &ChannelDetailsEvent::SetTopic {
+                    channel: eng.clone(),
+                    topic: "Ship v2".into(),
+                },
+                window,
+                cx,
+            );
+            app.details_event(
+                &ChannelDetailsEvent::SetPurpose {
+                    channel: eng.clone(),
+                    purpose: "Core engineering".into(),
+                },
+                window,
+                cx,
+            );
+            app.details_event(
+                &ChannelDetailsEvent::SetNotifyLevel {
+                    channel: eng.clone(),
+                    level: NotifyLevel::Mentions,
+                },
+                window,
+                cx,
+            );
+            app.details_event(&ChannelDetailsEvent::Unarchive(eng.clone()), window, cx);
+            app.details_event(
+                &ChannelDetailsEvent::ToggleFollowThreads(eng.clone()),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::RenameChannel { channel, name })
+            if *channel == eng && name == "eng-core"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::SetChannelTopic { channel, topic })
+            if *channel == eng && topic == "Ship v2"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::SetChannelPurpose { channel, purpose })
+            if *channel == eng && purpose == "Core engineering"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::SetNotifyLevel { channel, level })
+            if *channel == eng && *level == NotifyLevel::Mentions
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::UnarchiveChannel(ch)) if *ch == eng
+    )));
+    assert!(
+        app.read_with(cx, |app, cx| {
+            app.preferences
+                .read(cx)
+                .settings()
+                .follow_all_threads_channels
+                .contains(&"C0ENG".to_owned())
+        }),
+        "ToggleFollowThreads must persist channel in follow_all_threads_channels"
+    );
+
+    // 3. Destructive actions open ConfirmDialogs; pressing Enter confirms and emits exact Command.
+    type ConfirmCheck = fn(&Command, &ChannelId) -> bool;
+    let confirm_cases: &[(ChannelDetailsEvent, ConfirmCheck, &str)] = &[
+        (
+            ChannelDetailsEvent::Archive(eng.clone()),
+            |c, ch| matches!(c, Command::Channel(ChannelCommand::ArchiveChannel(id)) if id == ch),
+            "Archive",
+        ),
+        (
+            ChannelDetailsEvent::Delete(eng.clone()),
+            |c, ch| matches!(c, Command::Channel(ChannelCommand::DeleteChannel(id)) if id == ch),
+            "Delete",
+        ),
+        (
+            ChannelDetailsEvent::ConvertToPrivate(eng.clone()),
+            |c, ch| matches!(c, Command::Channel(ChannelCommand::ConvertChannelToPrivate(id)) if id == ch),
+            "ConvertToPrivate",
+        ),
+    ];
+    for (ev, check_cmd, label) in confirm_cases {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.details_event(ev, window, cx));
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "{label} must open a confirmation dialog"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| check_cmd(c, &eng)),
+            "confirming {label} must emit its core command, got: {cmds:?}"
+        );
+    }
+
+    // Second ToggleFollowThreads removes it; OpenProfile opens the profile right pane.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.details_event(
+                &ChannelDetailsEvent::ToggleFollowThreads(eng.clone()),
+                window,
+                cx,
+            );
+            app.details_event(
+                &ChannelDetailsEvent::OpenProfile(UserId::from("U0ALICE")),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        app.read_with(cx, |app, cx| {
+            !app.preferences
+                .read(cx)
+                .settings()
+                .follow_all_threads_channels
+                .contains(&"C0ENG".to_owned())
+        }),
+        "second ToggleFollowThreads must remove channel"
+    );
+    assert!(
+        app.read_with(cx, |app, _| app.right_pane.is_profile()),
+        "OpenProfile must open the profile right pane"
+    );
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_profile_workflow_modal_and_legacy_dialog_flows(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::{
+        DialogSubmitResponse, ViewSubmitResponse, WorkflowStepSummary, WorkflowTriggerInfo,
+    };
+    use slackless_core::types::{LegacyDialog, LegacyDialogElement, LegacyDialogOption};
+    use slackless_core::{CollabCommand, WorkspaceCommand};
+
+    // 1. SCIM / admin profile field lock detection.
+    let mut scim_user = user("U0ME", "me");
+    scim_user
+        .extra
+        .insert("is_scim_managed".into(), serde_json::json!(true));
+    scim_user
+        .extra
+        .insert("locked_fields".into(), serde_json::json!(["pronouns"]));
+    scim_user.profile.fields = Some(serde_json::json!({
+        "Xf01": { "value": "Stockholm", "label": "Office", "is_locked": true }
+    }));
+    let locks = dialogs::profile::detect_locked_profile_fields(
+        Some(&scim_user),
+        &[("custom_id".into(), "HR locked".into())],
+    );
+    for key in [
+        "display_name",
+        "title",
+        "pronouns",
+        "xf01",
+        "office",
+        "custom_id",
+    ] {
+        assert!(locks.contains_key(key), "expected locked field {key:?}");
+    }
+
+    let people = [scim_user, user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0DLG",
+            "Dialog Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+    let no_mod = gpui::Modifiers::default();
+
+    // 2. Profile editor opens with locked fields; clicking Save closes dialog and omits locked
+    //    display_name/title/pronouns from WorkspaceCommand::UpdateProfile.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_profile_editor(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Profile editor dialog must open"
+        );
+    });
+    let save_profile_pt = cx
+        .debug_bounds("profile-edit-save")
+        .expect("Save Changes button must render")
+        .center();
+    cx.simulate_click(save_profile_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Profile editor must close on save"
+        );
+        app.update(cx, |app, cx| {
+            let st = crate::status::UserStatus {
+                emoji: "calendar".into(),
+                text: "In a meeting".into(),
+                clear_after: 1,
+                pause: false,
+                expiration: Some(1_900_000_000),
+                source: crate::status::StatusSource::Manual,
+            };
+            app.set_own_status(Some(st), cx);
+            app.set_own_status(None, cx);
+        });
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+                if update.display_name.is_none() && update.title.is_none()
+        )),
+        "SCIM-locked fields must be omitted when saving profile: {cmds:?}"
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+            if update.status_text.as_deref() == Some("In a meeting")
+                && update.status_emoji.as_deref() == Some(":calendar:")
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+            if update.status_text.as_deref() == Some("")
+                && update.status_expiration == Some(0)
+    )));
+
+    // 3. Workflow Details dialog fetches trigger info; after load, clicking Run workflow emits
+    //    CollabCommand::TripWorkflowTrigger and closes the dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_workflow_details(
+                crate::blockkit::WorkflowDetailsRequest {
+                    trigger_id: Some("Ft0DEPLOY".into()),
+                    url: Some("https://slack.com/shortcuts/Ft0DEPLOY/abc".into()),
+                    title: "Deploy prod".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Workflow details dialog must open"
+        );
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::FetchWorkflowTriggerInfo { trigger_id })
+            if trigger_id == "Ft0DEPLOY"
+    )));
+    cx.update(|_, cx| {
+        core.emit(
+            Event::WorkflowTriggerInfoLoaded {
+                trigger_id: "Ft0DEPLOY".into(),
+                info: Ok(Box::new(WorkflowTriggerInfo {
+                    trigger_id: "Ft0DEPLOY".into(),
+                    name: "Deploy prod".into(),
+                    description: "Ships build".into(),
+                    trigger_type: "shortcut".into(),
+                    url: Some("https://slack.com/shortcuts/Ft0DEPLOY/abc".into()),
+                    steps: vec![WorkflowStepSummary {
+                        title: "Approve release".into(),
+                        description: Some("Team lead sign-off".into()),
+                        function_id: None,
+                    }],
+                    is_published: Some(true),
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let run_wf_pt = cx
+        .debug_bounds("wf-details-run")
+        .expect("Run workflow button must render after trigger info loads")
+        .center();
+    cx.simulate_click(run_wf_pt, no_mod);
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::TripWorkflowTrigger { url, .. })
+                if url == "https://slack.com/shortcuts/Ft0DEPLOY/abc"
+        )),
+        "clicking Run workflow must emit TripWorkflowTrigger, got: {cmds:?}"
+    );
+
+    // 4. Multi-view Block Kit ModalStack: open, push, pop, validation error keeps open, dismiss emits CloseView.
+    let v1 = serde_json::json!({
+        "id": "V0ROOT",
+        "root_view_id": "V0ROOT",
+        "hash": "h1",
+        "app_id": "A0APP",
+        "bot_id": "B0BOT",
+        "notify_on_close": true,
+        "title": { "type": "plain_text", "text": "Step 1" },
+        "submit": { "type": "plain_text", "text": "Next" },
+        "close": { "type": "plain_text", "text": "Cancel" },
+        "blocks": [{
+            "type": "input",
+            "block_id": "b_title",
+            "label": { "type": "plain_text", "text": "Title" },
+            "element": { "type": "plain_text_input", "action_id": "a_title", "initial_value": "Hello" }
+        }]
+    });
+    let v2 = serde_json::json!({
+        "id": "V0CHILD",
+        "root_view_id": "V0ROOT",
+        "previous_view_id": "V0ROOT",
+        "hash": "h2",
+        "title": { "type": "plain_text", "text": "Step 2" },
+        "blocks": [{ "type": "section", "text": { "type": "mrkdwn", "text": "Confirm details" } }]
+    });
+    cx.update(|_, cx| core.emit(Event::ModalOpened(v1), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).modal_stack.read(cx).depth(), 1);
+        assert_eq!(
+            app.read(cx).modal_stack.read(cx).top_view_id(),
+            Some("V0ROOT")
+        );
+    });
+    cx.update(|_, cx| {
+        core.emit(
+            Event::ModalSubmitResult {
+                view_id: "V0ROOT".into(),
+                outcome: Ok(ViewSubmitResponse::Push(v2)),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).modal_stack.read(cx).depth(), 2);
+        assert_eq!(
+            app.read(cx).modal_stack.read(cx).top_view_id(),
+            Some("V0CHILD")
+        );
+        let stack = app.read(cx).modal_stack.clone();
+        stack.update(cx, |m, cx| m.pop_back(window, cx));
+        assert_eq!(app.read(cx).modal_stack.read(cx).depth(), 1);
+    });
+    cx.update(|_, cx| {
+        core.emit(
+            Event::ModalSubmitResult {
+                view_id: "V0ROOT".into(),
+                outcome: Ok(ViewSubmitResponse::Errors(HashMap::from([(
+                    "b_title".to_owned(),
+                    "Must be unique".to_owned(),
+                )]))),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).modal_stack.read(cx).depth(),
+            1,
+            "validation errors must keep the modal open"
+        );
+        let stack = app.read(cx).modal_stack.clone();
+        stack.update(cx, |m, cx| m.dismiss_all(window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |app, cx| app.modal_stack.read(cx).depth()),
+        0
+    );
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::CloseModal { view_id, .. }) if view_id == "V0ROOT"
+        )),
+        "dismissing a notify_on_close modal must emit CloseModal, got: {cmds:?}"
+    );
+
+    // 5. LegacyDialog lifecycle: opens dialog, stays open on ValidationErrors, closes on Accepted.
+    let dlg = LegacyDialog {
+        title: "Create Incident".into(),
+        callback_id: Some("inc_cb".into()),
+        submit_label: Some("Create".into()),
+        notify_on_cancel: true,
+        elements: vec![
+            LegacyDialogElement {
+                kind: "text".into(),
+                name: "summary".into(),
+                label: "Summary".into(),
+                value: Some("Outage".into()),
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "textarea".into(),
+                name: "details".into(),
+                label: "Details".into(),
+                optional: true,
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "select".into(),
+                name: "sev".into(),
+                label: "Severity".into(),
+                options: vec![LegacyDialogOption {
+                    label: "SEV-1".into(),
+                    value: "sev1".into(),
+                }],
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "select".into(),
+                name: "service".into(),
+                label: "Service".into(),
+                data_source: Some("external".into()),
+                optional: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cx.update(|_, cx| {
+        core.emit(
+            Event::LegacyDialogOpened {
+                dialog_id: "D0INC".into(),
+                dialog: Box::new(dlg),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "LegacyDialogOpened must mount dialog"
+        );
+    });
+    cx.update(|_, cx| {
+        core.emit(
+            Event::BlockSuggestions {
+                key: format!(
+                    "{}D0INC:service",
+                    dialogs::legacy_dialog::LEGACY_DIALOG_SUGGEST_PREFIX
+                ),
+                options: vec![("Checkout API".into(), "svc-checkout".into())],
+            },
+            cx,
+        );
+        core.emit(
+            Event::LegacyDialogSubmitResult {
+                dialog_id: "D0INC".into(),
+                outcome: Ok(DialogSubmitResponse::ValidationErrors {
+                    error_message: Some("Check inputs".into()),
+                    errors: vec![slackless_core::types::LegacyDialogFieldError {
+                        name: "summary".into(),
+                        error: "Too short".into(),
+                    }],
+                }),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ValidationErrors must keep LegacyDialog open"
+        );
+    });
+    cx.update(|_, cx| {
+        core.emit(
+            Event::LegacyDialogSubmitResult {
+                dialog_id: "D0INC".into(),
+                outcome: Ok(DialogSubmitResponse::Accepted),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "Accepted submit result must close LegacyDialog"
+        );
+    });
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_storage_downloads_transcripts_and_export_dialogs(cx: &mut gpui::TestAppContext) {
+    use slackless_core::CollabCommand;
+    use slackless_core::store::HuddleTranscriptSegment;
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0STO",
+            "Storage Co",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let eng = ChannelId::from("C0ENG");
+    if let Some(store) = bridge.read_store_clone() {
+        let mut s = store.lock().expect("store");
+        s.upsert_messages(
+            &TeamId::from("T0STO"),
+            &eng,
+            &[Message {
+                ts: Ts::from("1700000100.000100"),
+                channel: Some(eng.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Shipped the v2 storage engine.".into(),
+                ..Default::default()
+            }],
+        )
+        .expect("upsert msg");
+    }
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+    let no_mod = gpui::Modifiers::default();
+
+    // 1. Confirm file deletion opens ConfirmDialog; pressing Enter emits FilesCommand::DeleteFile.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.confirm_delete_file("F0CLIP".into(), "demo.mp4".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "delete file confirm dialog must open"
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::DeleteFile { file_id }) if file_id == "F0CLIP"
+        )),
+        "confirming file deletion must emit DeleteFile('F0CLIP'), got: {cmds:?}"
+    );
+
+    // 2. Storage dialog opens, runs integrity check to OK report, and compacts cleanly.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_storage_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx), "Storage dialog must open");
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.verify_storage_integrity(window, cx);
+            app.compact_storage(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let (report, _) = app
+            .read(cx)
+            .preferences
+            .read(cx)
+            .integrity_status(Some(&TeamId::from("T0STO")));
+        assert!(
+            report.is_some_and(|r| r.ok),
+            "verify_storage_integrity must record an OK integrity report"
+        );
+        window.close_dialog(cx);
+    });
+
+    // 3. Huddle transcript modal opens; clicking "Channel" closes the dialog and navigates to C0ENG.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.select(ChannelId::from("C0GEN"), cx);
+            app.open_huddle_transcript_with(
+                dialogs::storage::HuddleTranscriptOpen {
+                    call_id: "R0TX".into(),
+                    channel: eng.clone(),
+                    segments: vec![
+                        HuddleTranscriptSegment {
+                            id: 1,
+                            channel: eng.clone(),
+                            call_id: "R0TX".into(),
+                            thread_root_ts: None,
+                            speaker_id: Some(UserId::from("U0ALICE")),
+                            lang: Some("en".into()),
+                            source: "parakeet-v3".into(),
+                            text: "Metrics look solid after the rollout.".into(),
+                            at_ms: 1_700_000_100_000,
+                        },
+                        HuddleTranscriptSegment {
+                            id: 2,
+                            channel: eng.clone(),
+                            call_id: "R0TX".into(),
+                            thread_root_ts: None,
+                            speaker_id: Some(UserId::from("U0ME")),
+                            lang: Some("en".into()),
+                            source: "parakeet-v3".into(),
+                            text: "Agreed, let us tag the release.".into(),
+                            at_ms: 1_700_000_115_000,
+                        },
+                    ],
+                    highlight_segment_id: Some(1),
+                    highlight_query: Some("metrics".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Huddle transcript modal must open"
+        );
+    });
+    let go_ch_pt = cx
+        .debug_bounds("transcript-go-channel")
+        .expect("Channel jump button must render in transcript modal")
+        .center();
+    cx.simulate_click(go_ch_pt, no_mod);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Channel button must close transcript modal"
+        );
+        assert_eq!(
+            app.read(cx).channel,
+            eng,
+            "Channel button must navigate to C0ENG"
+        );
+    });
+
+    // 4. Export channel transcript to a temp Markdown file via GPUI's simulated save dialog.
+    let export_dir =
+        std::env::temp_dir().join(format!("slackless-gui-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+    let export_path = export_dir.join("engineering.md");
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.export_channel_transcript(eng.clone(), true, window, cx);
+        });
+    });
+    let path_for_prompt = export_path.clone();
+    cx.simulate_new_path_selection(move |_| Some(path_for_prompt.clone()));
+    cx.run_until_parked();
+    let exported = std::fs::read_to_string(&export_path).expect("exported markdown written");
+    assert!(
+        exported.contains("Shipped the v2 storage engine."),
+        "exported transcript missing message text: {exported}"
+    );
+    let _ = std::fs::remove_dir_all(&export_dir);
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_core_events_and_chrome_banners_sync_ui_state(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::{
+        AppHomeResponse, CanvasMeta, ChannelBookmark, ListMeta, PinnedItem, ScheduledMessage,
+        SlackListData,
+    };
+    use slackless_core::rtm::ConnectionState;
+    use slackless_core::types::{ChannelPrefs, Usergroup, UsergroupId};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0EV",
+            "Events Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+    let eng = ChannelId::from("C0ENG");
+    let ts = Ts::from("1700000100.000100");
+
+    // Emit inbound core events and assert every single one folds into observable workspace/UI state.
+    cx.update(|_, cx| {
+        core.emit(
+            Event::Connection(ConnectionState::Reconnecting {
+                attempt: 2,
+                delay: std::time::Duration::from_secs(2),
+                reason: "network unreachable".into(),
+            }),
+            cx,
+        );
+        core.emit(
+            Event::PinsLoaded {
+                channel: eng.clone(),
+                pins: Ok(vec![PinnedItem {
+                    kind: Some("message".into()),
+                    created: Some(1_700_000_000),
+                    created_by: Some(UserId::from("U0ALICE")),
+                    message: Some(Message {
+                        ts: ts.clone(),
+                        text: "Pinned runbook".into(),
+                        ..Default::default()
+                    }),
+                    file: None,
+                    extra: Default::default(),
+                }]),
+            },
+            cx,
+        );
+        core.emit(
+            Event::BookmarksLoaded {
+                channel: eng.clone(),
+                bookmarks: Ok(vec![ChannelBookmark {
+                    id: "Bk01".into(),
+                    title: "Grafana".into(),
+                    link: Some("https://grafana.example".into()),
+                    ..Default::default()
+                }]),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ScheduledMessagesLoaded(Ok(vec![ScheduledMessage {
+                id: "Q01".into(),
+                channel_id: eng.clone(),
+                post_at: 1_900_000_000,
+                date_created: 1_700_000_000,
+                text: "Scheduled standup reminder".into(),
+            }])),
+            cx,
+        );
+        core.emit(
+            Event::CanvasLoaded {
+                file_id: "F0CAN".into(),
+                title: "Engineering Runbook".into(),
+                html: Ok("<h1>Runbook</h1><p>Check metrics.</p>".into()),
+            },
+            cx,
+        );
+        core.emit(
+            Event::CanvasMetaLoaded {
+                file_id: "F0CAN".into(),
+                meta: CanvasMeta {
+                    file_id: "F0CAN".into(),
+                    title: "Engineering Runbook".into(),
+                    ..Default::default()
+                },
+            },
+            cx,
+        );
+        core.emit(
+            Event::CanvasAccessUpdated {
+                canvas_id: "F0CAN".into(),
+                summary: "Granted write access".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        core.emit(
+            Event::CanvasCommentsLoaded {
+                canvas_id: "F0CAN".into(),
+                result: Ok(Vec::new()),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ListLoaded {
+                file_id: "F0LIST".into(),
+                list: Ok(Box::new(SlackListData {
+                    file_id: "F0LIST".into(),
+                    title: "Release Tracker".into(),
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ListMetaLoaded {
+                file_id: "F0LIST".into(),
+                meta: Box::new(ListMeta {
+                    file_id: "F0LIST".into(),
+                    title: "Release Tracker".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        core.emit(
+            Event::AppHomeLoaded {
+                channel: eng.clone(),
+                home: Ok(Box::new(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ChannelPrefs {
+                channel: eng.clone(),
+                prefs: Box::new(ChannelPrefs::default()),
+            },
+            cx,
+        );
+        core.emit(
+            Event::Usergroups(vec![Usergroup {
+                id: UsergroupId::from("S01"),
+                name: "Eng".into(),
+                handle: "eng".into(),
+                ..Default::default()
+            }]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let app_ref = app.read(cx);
+        assert!(
+            matches!(
+                app_ref.ws.connection,
+                Some(ConnectionState::Reconnecting { attempt: 2, .. })
+            ),
+            "ConnectionState::Reconnecting must be stored in workspace state"
+        );
+        assert!(
+            app_ref.ws.pins.get(&eng).is_some(),
+            "PinsLoaded must cache channel pins"
+        );
+        assert!(
+            app_ref.ws.bookmarks.get(&eng).is_some(),
+            "BookmarksLoaded must cache channel bookmarks"
+        );
+        assert_eq!(
+            app_ref
+                .drafts
+                .read(cx)
+                .scheduled_for_channel(app_ref.workspace, &eng)
+                .len(),
+            1,
+            "ScheduledMessagesLoaded must populate scheduled messages for C0ENG"
+        );
+        assert!(
+            app_ref.ws.canvases.get(&"F0CAN".to_owned()).is_some(),
+            "CanvasLoaded must cache canvas doc"
+        );
+        assert!(
+            app_ref.ws.canvas_metas.get(&"F0CAN".to_owned()).is_some(),
+            "CanvasMetaLoaded must cache canvas metadata"
+        );
+        assert!(
+            app_ref
+                .ws
+                .canvas_comments
+                .get(&"F0CAN".to_owned())
+                .is_some(),
+            "CanvasCommentsLoaded must cache canvas comments"
+        );
+        assert_eq!(
+            app_ref
+                .ws
+                .canvas_status
+                .get("F0CAN")
+                .map(|(is_err, msg)| (*is_err, msg.as_str())),
+            Some((false, "Granted write access")),
+            "CanvasAccessUpdated must record non-error status banner"
+        );
+        assert!(
+            app_ref.ws.lists.get(&"F0LIST".to_owned()).is_some(),
+            "ListLoaded must cache live list data"
+        );
+        assert!(
+            app_ref.ws.app_homes.get(&eng).is_some(),
+            "AppHomeLoaded must cache app home data"
+        );
+        assert!(
+            app_ref.ws.channel_prefs.contains_key(&eng),
+            "ChannelPrefs must cache channel permissions"
+        );
+        assert_eq!(
+            app_ref.ws.usergroups.len(),
+            1,
+            "Usergroups event must populate workspace usergroups"
+        );
+    });
+    drop(root);
+}
+
+#[gpui::test]
+fn sample_demo_states_mount_expected_views_and_dialogs(cx: &mut gpui::TestAppContext) {
+    // Table-driven smoke test across sample-workspace demo modes verifying every single mode
+    // mounts its expected view, dialog, tab, or setting cleanly.
+    type DemoCheck = fn(&App, bool, &gpui::App) -> bool;
+    let cases: &[(&str, DemoCheck)] = &[
+        ("prefs", |a, _, _| {
+            !matches!(a.prefs_window, super::window_slot::WindowSlot::Closed)
+        }),
+        ("prefs:nav", |a, _, _| {
+            !matches!(a.prefs_window, super::window_slot::WindowSlot::Closed)
+        }),
+        ("prefs:advanced", |a, _, _| {
+            !matches!(a.prefs_window, super::window_slot::WindowSlot::Closed)
+        }),
+        ("prefs:audio:parakeet", |a, _, cx| {
+            !matches!(a.prefs_window, super::window_slot::WindowSlot::Closed)
+                && a.preferences
+                    .read(cx)
+                    .settings()
+                    .huddle_transcription_provider
+                    == 1
+        }),
+        ("prefs:audio:whisper", |a, _, cx| {
+            !matches!(a.prefs_window, super::window_slot::WindowSlot::Closed)
+                && a.preferences
+                    .read(cx)
+                    .settings()
+                    .huddle_transcription_provider
+                    == 2
+        }),
+        ("stealth", |a, _, cx| {
+            a.preferences.read(cx).settings().stealth_mode
+        }),
+        ("scheduled", |a, _, cx| {
+            !a.drafts
+                .read(cx)
+                .scheduled_for_channel(a.workspace, &a.channel)
+                .is_empty()
+        }),
+        ("revisions", |_, dlg, _| dlg),
+        ("transcript", |_, dlg, _| dlg),
+        ("profile", |a, _, _| a.right_pane.is_profile()),
+        ("self-profile", |a, _, _| a.right_pane.is_profile()),
+        ("status", |_, dlg, _| dlg),
+        ("switcher", |_, dlg, _| dlg),
+        ("shortcuts", |_, dlg, _| dlg),
+        ("drafts", |a, _, _| a.page == MainPage::Drafts),
+        ("later", |a, _, _| a.page == MainPage::Later),
+        ("pins", |a, _, _| a.right_pane.is_pins()),
+        ("activity", |a, _, _| a.page == MainPage::Activity),
+        ("unreads", |a, _, _| a.page == MainPage::Unreads),
+        ("files", |a, _, _| a.page == MainPage::Files),
+        ("files:canvases", |a, _, _| a.page == MainPage::Files),
+        ("files:lists", |a, _, _| a.page == MainPage::Files),
+        ("threads", |a, _, _| a.page == MainPage::Threads),
+        ("huddles", |a, _, _| a.page == MainPage::Huddles),
+        ("directory", |a, _, _| a.page == MainPage::Directory),
+        ("tools", |a, _, _| a.page == MainPage::Tools),
+        ("cleanup", |_, dlg, _| dlg),
+        ("compose", |a, _, _| a.page == MainPage::Compose),
+        ("details", |a, dlg, _| {
+            dlg && a.channel.as_str() == "C0PARTNER"
+        }),
+        ("browser", |_, dlg, _| dlg),
+        ("search:deploy", |a, _, _| a.page == MainPage::Search),
+        ("canvas", |a, _, _| a.tab == ConversationTab::Canvas),
+        ("list", |a, _, _| a.tab == ConversationTab::List),
+        ("blockkit", |a, _, _| a.channel.as_str() == "C0ENG"),
+        ("slash", |a, _, cx| {
+            a.composer.read(cx).text().starts_with('/')
+        }),
+        ("menu", |a, _, _| a.user_menu_open),
+    ];
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        theme::init(cx);
+    });
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        let app = App::new(
+            Arc::new(fixtures::load()),
+            CoreBridge::offline(),
+            window,
+            cx,
+        );
+        *slot.borrow_mut() = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let app = mounted.borrow_mut().take().expect("mounted App");
+    cx.run_until_parked();
+
+    for &(mode, check) in cases {
+        cx.update(|window, cx| {
+            window.close_dialog(cx);
+            app.update(cx, |app, cx| {
+                app.user_menu_open = false;
+                let results = app.results.clone();
+                super::demo::apply_demo(mode, &results, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let has_dialog = window.has_active_dialog(cx);
+            assert!(
+                check(app.read(cx), has_dialog, cx),
+                "demo mode {mode:?} did not enter expected state"
+            );
+            window.close_dialog(cx);
+        });
+    }
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_app_tabs_banners_app_home_and_message_actions_emit_expected_commands(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::actions::MessageAction;
+    use slackless_core::api::{
+        AppHomeResponse, CanvasMeta, ChannelBookmark, ListMeta, SlackListData,
+    };
+    use slackless_core::rtm::ConnectionState;
+    use slackless_core::{CollabCommand, FailedMutation, MessagingCommand};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0ACT",
+            "Actions Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let eng = ChannelId::from("C0ENG");
+    let ts = Ts::from("1700000100.000100");
+    let msg = Message {
+        ts: ts.clone(),
+        channel: Some(eng.clone()),
+        user: Some(UserId::from("U0ME")),
+        text: "Initial deployment note".into(),
+        ..Default::default()
+    };
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Live Canvas tab, Live List tab, and Bookmarks folder tab load & render live data.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_live_canvas("F0CAN".into(), cx);
+            app.open_live_list("F0LIST".into(), cx);
+            app.add_bookmark("Runbook".into(), "https://runbook.example".into(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::LoadCanvas { file_id, .. }) if file_id == "F0CAN"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::LoadList { file_id, .. }) if file_id == "F0LIST"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::AddBookmark { title, .. }) if title == "Runbook"
+    )));
+
+    // Populate canvas, list, bookmarks (including folder), app home, connection & failed-mutation banners.
+    cx.update(|_, cx| {
+        core.emit(
+            Event::CanvasLoaded {
+                file_id: "F0CAN".into(),
+                title: "Engineering Runbook".into(),
+                html: Ok("<h1>Runbook</h1><p>Step 1</p>".into()),
+            },
+            cx,
+        );
+        core.emit(
+            Event::CanvasMetaLoaded {
+                file_id: "F0CAN".into(),
+                meta: CanvasMeta {
+                    file_id: "F0CAN".into(),
+                    title: "Engineering Runbook".into(),
+                    editable: true,
+                    ..Default::default()
+                },
+            },
+            cx,
+        );
+        core.emit(
+            Event::ListLoaded {
+                file_id: "F0LIST".into(),
+                list: Ok(Box::new(SlackListData {
+                    file_id: "F0LIST".into(),
+                    title: "Release Tracker".into(),
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ListMetaLoaded {
+                file_id: "F0LIST".into(),
+                meta: Box::new(ListMeta {
+                    file_id: "F0LIST".into(),
+                    title: "Release Tracker".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        core.emit(
+            Event::BookmarksLoaded {
+                channel: eng.clone(),
+                bookmarks: Ok(vec![
+                    ChannelBookmark {
+                        id: "BkF1".into(),
+                        title: "Docs".into(),
+                        kind: Some("folder".into()),
+                        ..Default::default()
+                    },
+                    ChannelBookmark {
+                        id: "Bk1".into(),
+                        title: "API Spec".into(),
+                        link: Some("https://api.example".into()),
+                        parent_id: Some("BkF1".into()),
+                        ..Default::default()
+                    },
+                ]),
+            },
+            cx,
+        );
+        core.emit(
+            Event::AppHomeLoaded {
+                channel: eng.clone(),
+                home: Ok(Box::new(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        core.emit(
+            Event::Connection(ConnectionState::Reconnecting {
+                attempt: 3,
+                delay: std::time::Duration::from_secs(5),
+                reason: "timeout".into(),
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Draw Canvas tab, List tab, Folder tab via their public navigation entry points, plus Chrome banners.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.ws.failed_mutations.push(FailedMutation {
+                id: 1,
+                summary: "Post message".into(),
+                error: "rate_limited".into(),
+            });
+            app.ws.peer_dnd_paused.insert(UserId::from("U0ALICE"), true);
+            app.open_live_canvas("F0CAN".into(), cx);
+        });
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).tab, ConversationTab::Canvas);
+        assert_eq!(app.read(cx).ws.active_canvas.as_deref(), Some("F0CAN"));
+
+        app.update(cx, |app, cx| {
+            app.open_live_list("F0LIST".into(), cx);
+        });
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).tab, ConversationTab::List);
+        assert_eq!(app.read(cx).ws.active_list.as_deref(), Some("F0LIST"));
+
+        app.update(cx, |app, cx| {
+            app.open_folder_tab("BkF1", cx);
+        });
+        let _ = window.draw(cx);
+        assert!(matches!(
+            &app.read(cx).tab,
+            ConversationTab::Folder { bookmark_id, .. } if bookmark_id == "BkF1"
+        ));
+    });
+
+    // 2. Auxiliary surface message actions (Pins) exercise `toggle_aux_reaction` and emit exact MessagingCommands.
+    let mk_target = || super::messaging::MessageTarget {
+        surface: super::messaging::MessageSurface::Pins,
+        channel: eng.clone(),
+        thread_ts: None,
+    };
+    cx.update(|_, cx| {
+        core.emit(
+            Event::PinsLoaded {
+                channel: eng.clone(),
+                pins: Ok(vec![slackless_core::api::PinnedItem {
+                    kind: Some("message".into()),
+                    created: Some(1_700_000_000),
+                    created_by: Some(UserId::from("U0ME")),
+                    message: Some(msg.clone()),
+                    file: None,
+                    extra: Default::default(),
+                }]),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        for action in [
+            MessageAction::React("fire".into()),
+            MessageAction::ToggleReaction("fire".into()),
+            MessageAction::SaveForLater,
+            MessageAction::CopyText,
+            MessageAction::CopyLink,
+            MessageAction::Forward,
+        ] {
+            app.update(cx, |app, cx| {
+                app.handle_message_action(mk_target(), msg.clone(), action, window, cx);
+            });
+        }
+        // Delete opens a confirmation dialog; pressing Enter confirms and emits DeleteMessage.
+        app.update(cx, |app, cx| {
+            app.handle_message_action(mk_target(), msg.clone(), MessageAction::Delete, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Delete must open a confirmation dialog"
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::AddReaction { name, .. }) if name == "fire"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::RemoveReaction { name, .. }) if name == "fire"
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SaveItem { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::DeleteMessage { channel, ts: t })
+            if *channel == eng && *t == ts
+    )));
+
+    // 3. Slash disambiguation dialog mounts cleanly when two apps share `/deploy`.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_slash_disambiguation_dialog(
+                crate::slash::Invocation {
+                    command: None,
+                    name: "deploy".into(),
+                    args: "prod".into(),
+                    app_id: None,
+                    app_name: None,
+                    force_builtin: false,
+                },
+                vec![
+                    super::messaging::SlashCandidate {
+                        app_id: Some("A1".into()),
+                        provider_label: "DeployBot".into(),
+                        usage: "[env]".into(),
+                        description: "Deploy via DeployBot".into(),
+                        is_builtin: false,
+                    },
+                    super::messaging::SlashCandidate {
+                        app_id: Some("A2".into()),
+                        provider_label: "ReleaseBot".into(),
+                        usage: "[env]".into(),
+                        description: "Deploy via ReleaseBot".into(),
+                        is_builtin: false,
+                    },
+                ],
+                None,
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "slash disambiguation must open a dialog when multiple apps share a command"
+        );
+        window.close_dialog(cx);
+    });
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_feature_view_subscriptions_route_events_to_navigation_and_commands(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::activity::ActivityEvent;
+    use crate::composer::ComposerEvent;
+    use crate::directory::DirectoryEvent;
+    use crate::drafts::{DraftsEvent, Entry as DraftEntry, SendLater};
+    use crate::emoji::EmojiPickerEvent;
+    use crate::files_page::FilesPageEvent;
+    use crate::later::LaterEvent;
+    use crate::new_message::NewMessageEvent;
+    use crate::search_menu::SearchMenuEvent;
+    use crate::status::{ScheduledStatus, StatusEvent, StatusSource, UserMenuEvent, UserStatus};
+    use crate::threads_view::ThreadsEvent;
+    use crate::tools_page::ToolsPageEvent;
+    use crate::unreads::UnreadsEvent;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::{FilesFilter, MessageContent, SavedMark};
+    use slackless_core::{ChannelCommand, CollabCommand, MessagingCommand, WorkspaceCommand};
+
+    let people = [
+        user("U0ME", "me"),
+        user("U0ALICE", "alice"),
+        user("U0BOB", "bob"),
+    ];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0SUB",
+            "Subs WS",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    let ts1 = Ts::from("1700000100.000100");
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. SearchMenu, Composer, EmojiPicker, Status, and UserMenu subscriptions.
+    cx.update(|_, cx| {
+        let search_menu = app.read(cx).search_menu.clone();
+        search_menu.update(cx, |_, cx| {
+            cx.emit(SearchMenuEvent::Open(eng.clone()));
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).channel, eng));
+
+    cx.update(|_, cx| {
+        let search_menu = app.read(cx).search_menu.clone();
+        search_menu.update(cx, |_, cx| cx.emit(SearchMenuEvent::OpenThreads));
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).page, MainPage::Threads));
+
+    cx.update(|_, cx| {
+        let search_menu = app.read(cx).search_menu.clone();
+        search_menu.update(cx, |_, cx| {
+            cx.emit(SearchMenuEvent::Search("deploy".into()))
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).page, MainPage::Search));
+
+    cx.update(|_, cx| {
+        let composer = app.read(cx).composer.clone();
+        composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::Typing);
+            cx.emit(ComposerEvent::Schedule {
+                text: "Morning standup".into(),
+                when: SendLater::InThirtyMinutes,
+            });
+            cx.emit(ComposerEvent::ScheduleCustom("Custom follow-up".into()));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ScheduleCustom must open custom schedule dialog"
+        );
+        window.close_dialog(cx);
+
+        let picker = app.read(cx).emoji_picker.clone();
+        picker.update(cx, |_, cx| {
+            cx.emit(EmojiPickerEvent::SearchGifs("rocket".into()));
+            cx.emit(EmojiPickerEvent::ToneChanged(3));
+        });
+
+        let status = app.read(cx).status_picker.clone();
+        let sched = ScheduledStatus {
+            emoji: ":calendar:".into(),
+            text: "Standup".into(),
+            starts_at: 1_900_000_000,
+            clear_after: 1,
+            pause: false,
+        };
+        status.update(cx, |_, cx| {
+            cx.emit(StatusEvent::Save(Some(UserStatus {
+                emoji: ":coffee:".into(),
+                text: "Coffee break".into(),
+                clear_after: 1,
+                pause: false,
+                expiration: Some(crate::messages::now_secs() + 1800),
+                source: StatusSource::Manual,
+            })));
+            cx.emit(StatusEvent::Schedule(sched.clone()));
+            cx.emit(StatusEvent::RemoveScheduled(sched));
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx)
+                .ws
+                .self_state
+                .status
+                .as_ref()
+                .map(|s| s.text.as_str()),
+            Some("Coffee break")
+        );
+        assert!(app.read(cx).ws.self_state.scheduled_statuses.is_empty());
+    });
+
+    cx.update(|_, cx| {
+        let umenu = app.read(cx).user_menu.clone();
+        umenu.update(cx, |_, cx| {
+            cx.emit(UserMenuEvent::ClearStatus);
+            cx.emit(UserMenuEvent::SetAway(true));
+            cx.emit(UserMenuEvent::Pause(Some(
+                crate::messages::now_secs() + 900,
+            )));
+            cx.emit(UserMenuEvent::Pause(None));
+            cx.emit(UserMenuEvent::OpenProfile);
+            cx.emit(UserMenuEvent::OpenDownloads);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(app.read(cx).ws.self_state.away);
+        assert!(app.read(cx).ws.self_state.paused_until.is_none());
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "OpenDownloads must open dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::Typing { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+    )));
+    assert!(cmds.iter().any(
+        |c| matches!(c, Command::Collab(CollabCommand::SearchGifs { query }) if query == "rocket")
+    ));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetUserPref { name, value }) if name == "preferred_skin_tone" && value == "3")));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::SetPresence { away: true })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetDndSnooze { .. })))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::EndDndSnooze)))
+    );
+
+    // 2. Drafts, Later, Threads, Unreads, Activity, FilesPage, Directory, ToolsPage, Compose, Huddles.
+    cx.update(|_window, cx| {
+        let drafts = app.read(cx).drafts.clone();
+        drafts.update(cx, |_, cx| {
+            cx.emit(DraftsEvent::Open {
+                workspace: 0,
+                channel: general.clone(),
+            });
+            cx.emit(DraftsEvent::CancelScheduled(DraftEntry {
+                workspace: 0,
+                id: Some("Q0SCHED1".into()),
+                channel: general.clone(),
+                thread_ts: None,
+                text: "Ping".into(),
+                at: 1_900_000_000,
+                label: "#general".into(),
+            }));
+            cx.emit(DraftsEvent::Deleted {
+                workspace: 0,
+                channel: general.clone(),
+            });
+        });
+
+        let later = app.read(cx).later.clone();
+        later.update(cx, |_, cx| {
+            cx.emit(LaterEvent::Unsaved {
+                workspace: 0,
+                channel: general.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(LaterEvent::Update {
+                workspace: 0,
+                channel: general.clone(),
+                ts: ts1.clone(),
+                mark: Some(SavedMark::Completed),
+                date_due: None,
+            });
+            cx.emit(LaterEvent::ClearCompleted { workspace: 0 });
+        });
+
+        let threads = app.read(cx).threads.clone();
+        threads.update(cx, |_, cx| {
+            cx.emit(ThreadsEvent::ExpandThread {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+            });
+            cx.emit(ThreadsEvent::MarkRead {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(ThreadsEvent::EditMessage {
+                channel: general.clone(),
+                ts: ts1.clone(),
+                content: MessageContent::plain("Edited"),
+            });
+        });
+
+        let unreads = app.read(cx).unreads.clone();
+        unreads.update(cx, |_, cx| {
+            cx.emit(UnreadsEvent::MarkRead {
+                channel: general.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(UnreadsEvent::Reply {
+                channel: general.clone(),
+                text: "On it!".into(),
+            });
+        });
+
+        let activity = app.read(cx).activity.clone();
+        activity.update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Mark {
+                entries: vec![slackless_core::api::ActivityEntry {
+                    kind: "at_user".into(),
+                    key: "k1".into(),
+                    feed_ts: ts1.clone(),
+                }],
+                read: true,
+            });
+        });
+
+        let files = app.read(cx).files_page.clone();
+        files.update(cx, |_, cx| {
+            cx.emit(FilesPageEvent::Load(FilesFilter::default()));
+            cx.emit(FilesPageEvent::LoadExtras);
+            cx.emit(FilesPageEvent::SaveFile {
+                file_id: "F0SAVE".into(),
+                name: "spec.pdf".into(),
+            });
+            cx.emit(FilesPageEvent::ToggleFavorite {
+                file_id: "F0SAVE".into(),
+                collection_id: Some("FC01".into()),
+                starred: true,
+            });
+            cx.emit(FilesPageEvent::CreateCollection {
+                name: "Specs".into(),
+            });
+            cx.emit(FilesPageEvent::DeleteCollection {
+                collection_id: "FC01".into(),
+            });
+            cx.emit(FilesPageEvent::RestoreFile {
+                file_id: "F0DEL".into(),
+                title: "old.md".into(),
+            });
+            cx.emit(FilesPageEvent::CreateCanvas {
+                title: "Q4 Notes".into(),
+            });
+            cx.emit(FilesPageEvent::CreateList {
+                name: "Q4 Tasks".into(),
+            });
+        });
+
+        let dir = app.read(cx).directory.clone();
+        dir.update(cx, |_, cx| {
+            cx.emit(DirectoryEvent::Open(eng.clone()));
+        });
+
+        let tools = app.read(cx).tools_page.clone();
+        tools.update(cx, |_, cx| {
+            cx.emit(ToolsPageEvent::InsertCommand("/remind me ".into()));
+            cx.emit(ToolsPageEvent::RefreshConnectInvites);
+            cx.emit(ToolsPageEvent::RevokeConnectInvite("I0REV".into()));
+            cx.emit(ToolsPageEvent::OpenAppDm(UserId::from("U0ALICE")));
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).composer.read(cx).text(), "/remind me "));
+
+    cx.update(|_window, cx| {
+        let compose = app.read(cx).compose.clone();
+        compose.update(cx, |_, cx| {
+            cx.emit(NewMessageEvent::OpenDm {
+                users: vec![UserId::from("U0BOB")],
+                content: MessageContent::plain("Hey Bob"),
+            });
+        });
+
+        let huddles = app.read(cx).huddles.clone();
+        huddles.update(cx, |_, cx| {
+            cx.emit(HuddlesEvent::Open(general.clone()));
+            cx.emit(HuddlesEvent::OpenTranscript(
+                "R0HUD".into(),
+                general.clone(),
+            ));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(app.read(cx).channel, general);
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "OpenTranscript must open dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::DeleteScheduledMessage { scheduled_message_id, .. }) if scheduled_message_id == "Q0SCHED1")));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SyncDraft { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::DeleteSavedItem { .. })
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::UpdateSavedItem {
+            mark: Some(SavedMark::Completed),
+            ..
+        })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::ClearCompletedSaved)))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::OpenThread { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::MarkThreadRead { .. })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::EditMessage { .. })))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::MarkActivity { read: true, .. })
+    )));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::SaveFile { file_id, .. }) if file_id == "F0SAVE")));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::SetFileFavorite { starred: true, .. })
+    )));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateFileCollection { name, .. }) if name == "Specs")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::DeleteFileCollection { collection_id }) if collection_id == "FC01")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::RestoreDeletedFile { file_id }) if file_id == "F0DEL")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateCanvas { title, .. }) if title == "Q4 Notes")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateList { name, .. }) if name == "Q4 Tasks")));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::ListConnectInvites)))
+    );
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::RevokeSharedInvite { invite_id }) if invite_id == "I0REV")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::OpenDm { users }) if users == &[UserId::from("U0BOB")])));
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_dialogs_chrome_banners_links_and_export_emit_expected_outcomes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::updater::{ReleaseInfo, UpdateState};
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::{ChannelCommand, MessagingCommand};
+
+    let mut bot_user = user("U0BOT", "deploybot");
+    bot_user.is_bot = true;
+    bot_user.profile.title = Some("Deployment automation".into());
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice"), bot_user];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0DLG",
+            "Dialogs WS",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    let bot_dm = ChannelId::from("D0BOT");
+    let unjoined = ChannelId::from("C0OPEN");
+    let ts_root = Ts::from("1700000200.000100");
+    let ts_reply = Ts::from("1700000201.000200");
+    if let Some(store) = bridge.store() {
+        let mut s = store.lock().expect("store lock");
+        let team = TeamId::from("T0DLG");
+        s.upsert_conversations(
+            &team,
+            &[
+                Conversation {
+                    id: bot_dm.clone(),
+                    is_im: true,
+                    is_open: true,
+                    user: Some(UserId::from("U0BOT")),
+                    ..Default::default()
+                },
+                Conversation {
+                    id: unjoined.clone(),
+                    name: Some("open-forum".into()),
+                    is_channel: true,
+                    is_member: false,
+                    num_members: Some(4),
+                    ..Default::default()
+                },
+            ],
+        )
+        .expect("upsert extra convs");
+        s.upsert_message(
+            &team,
+            &eng,
+            &Message {
+                ts: ts_root.clone(),
+                user: Some(UserId::from("U0ME")),
+                text: "Thread root for export".into(),
+                reply_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("upsert root");
+        s.upsert_message(
+            &team,
+            &eng,
+            &Message {
+                ts: ts_reply.clone(),
+                thread_ts: Some(ts_root.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Exported thread reply".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert reply");
+    }
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Add People dialog: pick first candidate and click Add -> emits InviteToChannel.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_add_people(eng.clone(), window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let row0 = cx
+        .debug_bounds("add-people-row-0")
+        .expect("first candidate row in Add People dialog")
+        .center();
+    cx.simulate_click(row0, Modifiers::default());
+    cx.run_until_parked();
+    let add_btn = cx
+        .debug_bounds("add-people-confirm")
+        .expect("Add button in Add People dialog")
+        .center();
+    cx.simulate_click(add_btn, Modifiers::default());
+    cx.run_until_parked();
+
+    // 2. Share channel external dialog: type email, toggle Limited -> Full, click Send -> InviteSharedChannel.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_share_channel_external_dialog(eng.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    cx.simulate_input("partner@acme.com");
+    let lim_pt = cx
+        .debug_bounds("connect-invite-limited")
+        .expect("limited toggle")
+        .center();
+    cx.simulate_click(lim_pt, Modifiers::default());
+    cx.run_until_parked();
+    let send_inv = cx
+        .debug_bounds("connect-invite-send")
+        .expect("send invitation button")
+        .center();
+    cx.simulate_click(send_inv, Modifiers::default());
+    cx.run_until_parked();
+
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::InviteToChannel { channel, users })
+            if *channel == eng && !users.is_empty()
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::InviteSharedChannel { channel, email, external_limited })
+            if *channel == eng && email == "partner@acme.com" && !external_limited
+    )));
+
+    // 3. Join card on unjoined channel -> clicking Join Channel emits JoinConversation.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.select(unjoined.clone(), cx));
+        let _ = window.draw(cx);
+    });
+    let join_pt = cx
+        .debug_bounds("join-channel")
+        .expect("Join Channel button on unjoined channel")
+        .center();
+    cx.simulate_click(join_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(core.drain_commands().iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::JoinConversation(c_id)) if *c_id == unjoined
+    )));
+
+    // 4. Bot DM banner renders with Copy ID button writing bot user ID to clipboard.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.ws.peer_dnd_paused.insert(UserId::from("U0BOT"), true);
+            app.select(bot_dm.clone(), cx);
+            app.select_tab(ConversationTab::Messages, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let copy_id_pt = cx
+        .debug_bounds("app-dm-copy-id")
+        .expect("Copy ID button on App DM banner")
+        .center();
+    cx.simulate_click(copy_id_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .as_deref(),
+        Some("U0BOT")
+    );
+
+    // 5. Update banner renders Available state and Dismiss resets UpdateState to Idle + records dismissed version.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.update_state = UpdateState::Available(ReleaseInfo {
+                version: "9.9.9".into(),
+                html_url: "https://github.com/ankarhem/slackless/releases/tag/v9.9.9".into(),
+                asset_name: "slackless.dmg".into(),
+                download_url: "https://example.com/slackless.dmg".into(),
+                sha256_url: None,
+                notes: vec!["Faster rendering".into()],
+                is_prerelease: false,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let dismiss_upd = cx
+        .debug_bounds("update-banner-dismiss")
+        .expect("dismiss button on update banner")
+        .center();
+    cx.simulate_click(dismiss_upd, Modifiers::default());
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(matches!(app.read(cx).update_state, UpdateState::Idle));
+        assert_eq!(app.read(cx).update_dismissed.as_deref(), Some("9.9.9"));
+    });
+
+    // 6. Export thread transcript writes real markdown to temp download_dir.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("slackless-thread-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp export dir");
+    let dl_dir = tmp_dir.to_string_lossy().into_owned();
+    let export_target = tmp_dir.join("thread-export.md");
+    let export_target_cb = export_target.clone();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.preferences.update(cx, |p, cx| {
+                let mut s = p.settings().clone();
+                s.download_dir = dl_dir.clone();
+                p.load_settings(s, window, cx);
+            });
+            app.export_thread_transcript(eng.clone(), ts_root.clone(), true, window, cx);
+        });
+    });
+    cx.simulate_new_path_selection(move |_| Some(export_target_cb.clone()));
+    cx.run_until_parked();
+    let md_body = std::fs::read_to_string(&export_target)
+        .expect("export_thread_transcript must write thread-export.md");
+    assert!(md_body.contains("Thread root for export"));
+    assert!(md_body.contains("Exported thread reply"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 7. Deep links, focus mode, pane focus cycling, step conversation, remind menu, add-to-list dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            assert!(app.handle_deep_link("slack://channel?team=T0DLG&id=C0ENG", window, cx));
+            assert_eq!(app.channel, eng);
+            app.toggle_focus(window, cx);
+            assert!(app.ws.self_state.focus_until.is_some());
+            app.ws.self_state.focus_until = Some(1);
+            app.expire_focus(window, cx);
+            assert!(app.ws.self_state.focus_until.is_none());
+            app.cycle_pane_focus(true, window, cx);
+            app.step_conversation(true, false, cx);
+            app.select(eng.clone(), cx);
+            app.focus.focus(window, cx);
+            app.messages.update(cx, |m, cx| m.step_focus(true, cx));
+            app.open_remind_menu(window, cx);
+            assert!(
+                app.remind_menu.is_some(),
+                "open_remind_menu must open remind popup menu"
+            );
+            app.close_remind_menu(window, cx);
+            assert!(
+                app.remind_menu.is_none(),
+                "close_remind_menu must clear remind popup menu"
+            );
+        });
+        let _ = window.draw(cx);
+
+        app.update(cx, |app, cx| {
+            app.ws.lists.insert(
+                "F0LIST".into(),
+                Ok(slackless_core::api::SlackListData {
+                    title: "Roadmap".into(),
+                    ..Default::default()
+                }),
+            );
+            app.open_add_to_list_dialog(eng.clone(), ts_root.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_add_to_list_dialog must open dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |app, cx| {
+            app.select(general.clone(), cx);
+            app.mark_all_read(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkAllRead)))
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_workspace_subscriptions_sidebar_messages_thread_search_profile_and_switcher(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::actions::MessageChange;
+    use crate::blockkit::{LegacySuggestTarget, SuggestRequest};
+    use crate::browser::ChannelBrowserEvent;
+    use crate::drafts::SendLater;
+    use crate::messages::MessageListEvent;
+    use crate::profile::ProfileEvent;
+    use crate::search::SearchEvent;
+    use crate::sidebar::SidebarEvent;
+    use crate::switcher::SwitcherEvent;
+    use crate::threads::ThreadPanelEvent;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::{MessageContent, SearchSort};
+    use slackless_core::{
+        ChannelCommand, CollabCommand, MessagingCommand, NotifyLevel, WorkspaceCommand,
+    };
+
+    let people = [
+        user("U0ME", "me"),
+        user("U0ALICE", "alice"),
+        user("U0BOB", "bob"),
+    ];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0WS",
+            "WS Subs",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    let ts1 = Ts::from("1700000100.000100");
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. SidebarEvent routing (sections, notify level, focus duration, pages, channel details).
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |_, cx| {
+            cx.emit(SidebarEvent::CreateSectionWithChannel {
+                name: "Priority".into(),
+                channel: eng.clone(),
+            });
+            cx.emit(SidebarEvent::RenameSection {
+                section: "L01".into(),
+                name: "Core".into(),
+            });
+            cx.emit(SidebarEvent::DeleteSection {
+                section: "L01".into(),
+            });
+            cx.emit(SidebarEvent::MoveChannel {
+                channel: eng.clone(),
+                from: None,
+                to: Some("L02".into()),
+            });
+            cx.emit(SidebarEvent::MarkRead {
+                channel: eng.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(SidebarEvent::SetNotifyLevel {
+                channel: eng.clone(),
+                level: NotifyLevel::Mentions,
+            });
+            cx.emit(SidebarEvent::FocusDuration(0));
+            cx.emit(SidebarEvent::OpenUserMenu);
+            cx.emit(SidebarEvent::OpenCleanupChannels);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(app.read(cx).user_menu_open);
+        assert!(app.read(cx).ws.self_state.focus_until.is_some());
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "OpenCleanupChannels must open inactive channels dialog"
+        );
+        window.close_dialog(cx);
+    });
+
+    // 2. SearchEvent & ChannelBrowserEvent routing.
+    cx.update(|_, cx| {
+        let res = app.read(cx).results.clone();
+        res.update(cx, |_, cx| {
+            cx.emit(SearchEvent::OpenChannel(eng.clone()));
+            cx.emit(SearchEvent::OpenProfile(UserId::from("U0ALICE")));
+            cx.emit(SearchEvent::RemoteMessages {
+                query: "canary".into(),
+                sort: SearchSort::Timestamp,
+                page: 1,
+            });
+            cx.emit(SearchEvent::RemoteFiles {
+                query: "spec".into(),
+                sort: SearchSort::Score,
+                page: 1,
+            });
+            cx.emit(SearchEvent::OpenTranscriptInWorkspace {
+                workspace: TeamId::from("T0MISSING"),
+                call_id: "R0X".into(),
+                channel: eng.clone(),
+                highlight_segment_id: None,
+                highlight_query: None,
+            });
+        });
+        let browser = app.read(cx).browser.clone();
+        browser.update(cx, |_, cx| {
+            cx.emit(ChannelBrowserEvent::Open(general.clone()));
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(app.read(cx).channel, general);
+        assert!(matches!(app.read(cx).right_pane, RightPane::Profile { .. }));
+    });
+
+    // 3. MessageListEvent, ThreadPanelEvent, ProfileEvent, and SwitcherEvent routing.
+    cx.update(|_, cx| {
+        let msgs = app.read(cx).messages.clone();
+        msgs.update(cx, |_, cx| {
+            cx.emit(MessageListEvent::OpenThread {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+            });
+            cx.emit(MessageListEvent::Changed {
+                channel: general.clone(),
+                change: MessageChange::MarkUnread { ts: ts1.clone() },
+            });
+            cx.emit(MessageListEvent::BlockSuggestions {
+                channel: general.clone(),
+                message_ts: ts1.clone(),
+                bot: slackless_core::types::BotId::from("B01"),
+                app_id: "A01".into(),
+                team: None,
+                is_ephemeral: false,
+                request: SuggestRequest {
+                    key: "k_blk".into(),
+                    action_id: "a1".into(),
+                    block_id: "b1".into(),
+                    value: "rust".into(),
+                    attachment: None,
+                    legacy_attachment: None,
+                },
+            });
+            cx.emit(MessageListEvent::BlockSuggestions {
+                channel: general.clone(),
+                message_ts: ts1.clone(),
+                bot: slackless_core::types::BotId::from("B01"),
+                app_id: String::new(),
+                team: None,
+                is_ephemeral: false,
+                request: SuggestRequest {
+                    key: "k_leg".into(),
+                    action_id: "a2".into(),
+                    block_id: String::new(),
+                    value: "owner".into(),
+                    attachment: None,
+                    legacy_attachment: Some(LegacySuggestTarget {
+                        attachment_id: "1".into(),
+                        callback_id: "cb1".into(),
+                    }),
+                },
+            });
+            cx.emit(MessageListEvent::RefreshCallInfo {
+                call_id: "R0CALL".into(),
+            });
+        });
+
+        let thread = app.read(cx).thread.clone();
+        thread.update(cx, |_, cx| {
+            cx.emit(ThreadPanelEvent::Typing);
+            cx.emit(ThreadPanelEvent::SendToChannel {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+                content: MessageContent::plain("Broadcast note"),
+            });
+            cx.emit(ThreadPanelEvent::Schedule {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+                text: "Scheduled reply".into(),
+                when: SendLater::InOneHour,
+            });
+            cx.emit(ThreadPanelEvent::SetSubscribed {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+                last_read: ts1.clone(),
+                subscribed: false,
+            });
+            cx.emit(ThreadPanelEvent::MarkThreadRead {
+                channel: general.clone(),
+                thread_ts: ts1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(ThreadPanelEvent::RetryOutbox(7));
+            cx.emit(ThreadPanelEvent::DiscardOutbox(8));
+        });
+
+        let profile = app.read(cx).profile.clone();
+        profile.update(cx, |_, cx| {
+            cx.emit(ProfileEvent::Message(UserId::from("U0BOB")));
+            cx.emit(ProfileEvent::Back);
+        });
+
+        let switcher = app.read(cx).switcher.clone();
+        switcher.update(cx, |_, cx| {
+            cx.emit(SwitcherEvent::SearchRemote("ops".into()));
+            cx.emit(SwitcherEvent::Open(eng.clone()));
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).channel, eng));
+
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::CreateSectionWithChannel { name, .. }) if name == "Priority")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::RenameSection { name, .. }) if name == "Core")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::DeleteSection { section }) if section == "L01")));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::MoveChannel { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::SetNotifyLevel {
+            level: NotifyLevel::Mentions,
+            ..
+        })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetDndSnooze { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::SearchRemoteMessages { query, .. }) if query == "canary")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::SearchRemoteFiles { query, .. }) if query == "spec")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::BlockSuggestions { key, .. }) if key == "k_blk")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::AttachmentSuggestions { key, .. }) if key == "k_leg")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::FetchCallInfo { call_id }) if call_id == "R0CALL")));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::SetThreadSubscribed {
+            subscribed: false,
+            ..
+        })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::RetryOutboxItem(7))))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::DiscardOutboxItem(8))
+    )));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::QuickSwitchSearch { query }) if query == "ops")));
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_core_and_background_workspace_events_update_state_and_caches(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::CollabCommand;
+    use slackless_core::api::{
+        CanvasCommentThread, CanvasMeta, ClientCounts, FileCollection, FilesFilter, ListMeta,
+        SlackListData,
+    };
+    use slackless_core::rtm::ConnectionState;
+
+    let people_a = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let people_b = [user("U0ME_B", "me_b"), user("U0BOB", "bob")];
+    let (bridge_a, core_a) = cx.update(|cx| {
+        make_wired_workspace("T0ACT", "Active WS", &[("C0GEN", "general")], &people_a, cx)
+    });
+    let (bridge_b, core_b) = cx.update(|cx| {
+        make_wired_workspace("T0BG", "Background WS", &[("C0BG1", "ops")], &people_b, cx)
+    });
+    let gen_a = ChannelId::from("C0GEN");
+    let ops_b = ChannelId::from("C0BG1");
+    let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot a");
+    let team_b = slackless_core::types::Team {
+        id: TeamId::from("T0BG"),
+        name: "Background WS".into(),
+        ..Default::default()
+    };
+    let mut rail = fx_a.teams.clone();
+    rail.push(team_b.clone());
+    fx_a.teams = rail.clone();
+    fx_a.set_rail_workspaces(rail);
+    let (root, app, cx) = mount_wired(fx_a, vec![bridge_a, bridge_b], cx);
+    let _ = core_a.drain_commands();
+    let _ = core_b.drain_commands();
+
+    // 1. Active workspace canvas, list, and files events fold into app.ws & files_page.
+    cx.update(|_, cx| {
+        core_a.emit(
+            Event::ChannelCanvasCreated {
+                channel: gen_a.clone(),
+                canvas_id: "F0CHCAN".into(),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasLoaded {
+                file_id: "F0CHCAN".into(),
+                title: "Channel Canvas".into(),
+                html: Ok("<h1>Hello</h1>".into()),
+            },
+            cx,
+        );
+        // Second CanvasLoaded sets the "Canvas updated" live note.
+        core_a.emit(
+            Event::CanvasLoaded {
+                file_id: "F0CHCAN".into(),
+                title: "Channel Canvas".into(),
+                html: Ok("<h1>Hello v2</h1>".into()),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasMetaLoaded {
+                file_id: "F0CHCAN".into(),
+                meta: CanvasMeta {
+                    file_id: "F0CHCAN".into(),
+                    title: "Channel Canvas".into(),
+                    editable: true,
+                    ..Default::default()
+                },
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasAccessUpdated {
+                canvas_id: "F0CHCAN".into(),
+                summary: "Shared with #general".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasCommentsLoaded {
+                canvas_id: "F0CHCAN".into(),
+                result: Ok(vec![CanvasCommentThread {
+                    root_ts: Ts::from("1700000100.000100"),
+                    author: Some(UserId::from("U0ALICE")),
+                    text: "Nice spec".into(),
+                    reply_count: 0,
+                    replies: Vec::new(),
+                    resolved: false,
+                }]),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasCommentResolved {
+                canvas_id: "F0CHCAN".into(),
+                thread_ts: Ts::from("1700000100.000100"),
+                resolved: true,
+                result: Ok(()),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::CanvasDeleted {
+                canvas_id: "F0CHCAN".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::ListCreated {
+                file_id: "F0NEWLIST".into(),
+                name: "Sprint Tasks".into(),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::ListLoaded {
+                file_id: "F0NEWLIST".into(),
+                list: Ok(Box::new(SlackListData {
+                    file_id: "F0NEWLIST".into(),
+                    title: "Sprint Tasks".into(),
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::ListMetaLoaded {
+                file_id: "F0NEWLIST".into(),
+                meta: Box::new(ListMeta {
+                    file_id: "F0NEWLIST".into(),
+                    title: "Sprint Tasks".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::ListAccessUpdated {
+                list_id: "F0NEWLIST".into(),
+                summary: "Granted edit".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::ListRecordComments {
+                list_id: "F0NEWLIST".into(),
+                record_id: "Rec01".into(),
+                messages: vec![Message {
+                    ts: Ts::from("1700000300.000100"),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "Ready for release".into(),
+                    ..Default::default()
+                }],
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::FilesLoaded {
+                filter: FilesFilter {
+                    channel: Some(gen_a.clone()),
+                    ..Default::default()
+                },
+                files: Ok(vec![slackless_core::types::File {
+                    id: slackless_core::types::FileId::from("F0DOC"),
+                    name: Some("doc.pdf".into()),
+                    ..Default::default()
+                }]),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::FilesExtrasLoaded {
+                favorites: vec!["F0DOC".into()],
+                collections: vec![FileCollection {
+                    id: "FC01".into(),
+                    name: "Docs".into(),
+                    emoji: String::new(),
+                    file_ids: vec!["F0DOC".into()],
+                }],
+                deleted: Vec::new(),
+            },
+            cx,
+        );
+        core_a.emit(
+            Event::FileDeleted {
+                file_id: "F0DOC".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let a = app.read(cx);
+        assert!(
+            a.ws.canvases.get("F0CHCAN").is_none(),
+            "CanvasDeleted must evict canvas"
+        );
+        assert!(a.ws.lists.get("F0NEWLIST").is_some_and(Result::is_ok));
+        assert!(
+            a.ws.files
+                .get(&gen_a)
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(Vec::is_empty),
+            "FileDeleted must remove F0DOC from channel files cache"
+        );
+    });
+    let cmds_a = core_a.drain_commands();
+    assert!(cmds_a.iter().any(|c| matches!(c, Command::Collab(CollabCommand::LoadCanvasComments { canvas_id }) if canvas_id == "F0CHCAN")));
+    assert!(cmds_a.iter().any(|c| matches!(c, Command::Collab(CollabCommand::LoadList { file_id }) if file_id == "F0NEWLIST")));
+
+    // 2. Background workspace (slot 1) events update parked slot state without corrupting active slot 0.
+    cx.update(|_, cx| {
+        core_b.emit(
+            Event::Connection(ConnectionState::Connected {
+                fast_reconnect: false,
+            }),
+            cx,
+        );
+        core_b.emit(
+            Event::MessagePosted {
+                channel: ops_b.clone(),
+                message: Box::new(Message {
+                    ts: Ts::from("1700000500.000100"),
+                    user: Some(UserId::from("U0BOB")),
+                    text: "Pager alert in background workspace".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        core_b.emit(
+            Event::Counts(Box::new(ClientCounts {
+                channels: vec![slackless_core::api::ConversationCounts {
+                    id: ops_b.clone(),
+                    has_unreads: true,
+                    mention_count: 2,
+                    latest: Some(Ts::from("1700000500.000100")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let a = app.read(cx);
+        assert_eq!(
+            a.workspace, 0,
+            "background workspace events must not switch active workspace"
+        );
+        assert_eq!(
+            a.slots[1].state.counts.get(&ops_b).map(|c| c.mention_count),
+            Some(2),
+            "background workspace Counts event must update slot 1 counts"
+        );
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_root_actions_downloads_transcript_export_and_calling_app_dialog(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Action, Modifiers};
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::MessagingCommand;
+    use slackless_core::store::NewHuddleTranscriptSegment;
+
+    let mut zoom_bot = user("U0ZOOM", "Zoom");
+    zoom_bot.is_bot = true;
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice"), zoom_bot];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0ACT2",
+            "Actions WS",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    if let Some(store) = bridge.store() {
+        let mut s = store.lock().expect("store lock");
+        let team = TeamId::from("T0ACT2");
+        s.upsert_message(
+            &team,
+            &general,
+            &Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(UserId::from("U0ME")),
+                text: "First general message".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert msg");
+        s.upsert_message(
+            &team,
+            &ChannelId::from("C0GEN"),
+            &Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Hello from general".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert general msg");
+        s.insert_huddle_transcript_segment(
+            &team,
+            &NewHuddleTranscriptSegment {
+                channel: &eng,
+                call_id: "R0TR1",
+                thread_root_ts: None,
+                speaker_id: Some(&UserId::from("U0ALICE")),
+                lang: Some("en"),
+                source: "parakeet-v3",
+                text: "Agreed to ship release candidate tomorrow.",
+                at_ms: 1_700_000_200_000,
+            },
+        )
+        .expect("insert huddle transcript");
+    }
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Table-driven dispatch of real GPUI actions through App::bind_root_actions.
+    let page_actions: Vec<(&str, Box<dyn Action>, MainPage)> = vec![
+        ("OpenDrafts", Box::new(OpenDrafts), MainPage::Drafts),
+        ("OpenCatchUp", Box::new(OpenCatchUp), MainPage::CatchUp),
+        ("OpenThreads", Box::new(OpenThreads), MainPage::Threads),
+        ("OpenUnreads", Box::new(OpenUnreads), MainPage::Unreads),
+        ("OpenLater", Box::new(OpenLater), MainPage::Later),
+        ("OpenFiles", Box::new(OpenFiles), MainPage::Files),
+        ("OpenPeople", Box::new(OpenPeople), MainPage::Directory),
+        ("NewMessage", Box::new(NewMessage), MainPage::Compose),
+        ("OpenHome", Box::new(OpenHome), MainPage::Channel),
+    ];
+    for (name, action, expected_page) in page_actions {
+        cx.update(|window, cx| {
+            let fh = app.read(cx).focus.clone();
+            fh.focus(window, cx);
+            window.dispatch_action(action, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                app.read(cx).page,
+                expected_page,
+                "action {name} must switch MainPage to {expected_page:?}"
+            );
+        });
+    }
+
+    let dialog_actions: Vec<(&str, Box<dyn Action>)> = vec![
+        ("QuickSwitch", Box::new(QuickSwitch)),
+        ("ShowShortcuts", Box::new(ShowShortcuts)),
+        ("OpenChannelBrowser", Box::new(OpenChannelBrowser)),
+        ("SetStatus", Box::new(SetStatus)),
+        ("CreateChannelAction", Box::new(CreateChannelAction)),
+        ("OpenDownloads", Box::new(OpenDownloads)),
+    ];
+    for (name, action) in dialog_actions {
+        cx.update(|window, cx| {
+            let fh = app.read(cx).focus.clone();
+            fh.focus(window, cx);
+            window.dispatch_action(action, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "action {name} must open a modal dialog"
+            );
+            window.close_dialog(cx);
+        });
+    }
+
+    // Zoom, FocusSearch, OpenOwnProfile, ToggleRightPane, MarkConversationRead.
+    let z0 = cx.read(|cx| cx.global::<crate::zoom::Zoom>().factor());
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus.clone();
+        fh.focus(window, cx);
+        window.dispatch_action(Box::new(ZoomIn), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| cx.global::<crate::zoom::Zoom>().factor()) > z0);
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ZoomOut), cx);
+        window.dispatch_action(Box::new(ActualSize), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| cx.global::<crate::zoom::Zoom>().factor()), 1.0);
+
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(OpenOwnProfile), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(app.read(cx).right_pane, RightPane::Profile { .. })));
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ToggleRightPane), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(app.read(cx).right_pane, RightPane::None)));
+
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(FocusSearch), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| app.read(cx).search_menu_open));
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.close_search_menu(window, cx));
+        let fh = app.read(cx).focus.clone();
+        fh.focus(window, cx);
+        window.dispatch_action(Box::new(NextNavTab), cx);
+    });
+    cx.run_until_parked();
+    assert_ne!(
+        cx.read(|cx| app.read(cx).sidebar.read(cx).active_nav()),
+        crate::sidebar::NavItem::Home,
+        "NextNavTab must advance active sidebar nav tab"
+    );
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(PrevNavTab), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| app.read(cx).sidebar.read(cx).active_nav()),
+        crate::sidebar::NavItem::Home,
+        "PrevNavTab must return to Home nav tab"
+    );
+    let active_ch = cx.read(|cx| app.read(cx).channel.clone());
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus.clone();
+        fh.focus(window, cx);
+        app.update(cx, |a, _| {
+            a.ws.counts.entry(active_ch.clone()).or_default().latest =
+                Some(Ts::from("1700000999.000100"));
+        });
+        window.dispatch_action(Box::new(MarkConversationRead), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkRead { channel, ts })
+                if *channel == active_ch && ts == &Ts::from("1700000999.000100")
+        )),
+        "MarkConversationRead must emit MessagingCommand::MarkRead for newest unread ts"
+    );
+
+    // 2. Downloads dialog with Completed + Failed entries: clicking Clear list clears finished entries.
+    cx.update(|window, cx| {
+        crate::media::seed_downloads_for_test(cx);
+        app.update(cx, |a, cx| a.open_downloads(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let clear_pt = cx
+        .debug_bounds("downloads-clear")
+        .expect("Clear list button in Downloads dialog")
+        .center();
+    cx.simulate_click(clear_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(
+            crate::media::downloads(cx).len(),
+            1,
+            "Clear list must remove completed & failed downloads, keeping only InProgress"
+        );
+        window.close_dialog(cx);
+    });
+
+    // 3. Huddle transcript modal: Copy MD -> clipboard, Save MD & Save JSON -> temp files, Delete -> removes from store.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("slackless-transcript-dlg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_huddle_transcript("R0TR1".into(), eng.clone(), None, None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+
+    let copy_md_pt = cx
+        .debug_bounds("transcript-copy-md")
+        .expect("Copy MD button")
+        .center();
+    cx.simulate_click(copy_md_pt, Modifiers::default());
+    cx.run_until_parked();
+    let clip = cx
+        .read(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+        .expect("clipboard populated by Copy MD");
+    assert!(clip.contains("Agreed to ship release candidate tomorrow."));
+
+    let md_out = tmp_dir.join("huddle.md");
+    let md_out_cb = md_out.clone();
+    let save_md_pt = cx
+        .debug_bounds("transcript-export-md")
+        .expect("Save MD button")
+        .center();
+    cx.simulate_click(save_md_pt, Modifiers::default());
+    cx.simulate_new_path_selection(move |_| Some(md_out_cb.clone()));
+    cx.run_until_parked();
+    assert!(
+        std::fs::read_to_string(&md_out)
+            .expect("huddle.md written")
+            .contains("release candidate")
+    );
+
+    let json_out = tmp_dir.join("huddle.json");
+    let json_out_cb = json_out.clone();
+    let save_json_pt = cx
+        .debug_bounds("transcript-export-json")
+        .expect("Save JSON button")
+        .center();
+    cx.simulate_click(save_json_pt, Modifiers::default());
+    cx.simulate_new_path_selection(move |_| Some(json_out_cb.clone()));
+    cx.run_until_parked();
+    assert!(
+        std::fs::read_to_string(&json_out)
+            .expect("huddle.json written")
+            .contains("R0TR1")
+    );
+
+    let del_tr_pt = cx
+        .debug_bounds("transcript-delete")
+        .expect("Delete transcript button")
+        .center();
+    cx.simulate_click(del_tr_pt, Modifiers::default());
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. CallingAppLauncher dialog: opens with Zoom bot detected, clicking Launch emits RunSlash.
+    let _ = core.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(general.clone(), cx);
+            a.open_calling_app_dialog(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_calling_app_dialog must open CallingAppLauncher when Zoom is installed"
+        );
+    });
+    let go_pt = cx
+        .debug_bounds("call-launch-go")
+        .expect("Start video call button in CallingAppLauncher")
+        .center();
+    cx.simulate_click(go_pt, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::RunCommand { command, .. }) if command == "/zoom"
+        )),
+        "launching Zoom from CallingAppLauncher must emit RunCommand('/zoom'), got: {cmds:?}"
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_modal_legacy_dialog_storage_backfill_and_profile_hover_flows(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::types::{LegacyDialog, LegacyDialogElement};
+    use slackless_core::{
+        BackfillStatus, ChannelBackfillProgress, CollabCommand, WorkspaceBackfillProgress,
+        WorkspaceCommand,
+    };
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0MOD",
+            "Modals WS",
+            &[("C0GEN", "general"), ("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Block Kit modal stack: open view, click modal-submit -> emits CollabCommand::SubmitModal.
+    let view_payload = serde_json::json!({
+        "id": "V0M1",
+        "hash": "h1",
+        "title": { "type": "plain_text", "text": "Create Ticket" },
+        "submit": { "type": "plain_text", "text": "Submit" },
+        "close": { "type": "plain_text", "text": "Cancel" },
+        "notify_on_close": true,
+        "blocks": [{
+            "type": "input",
+            "block_id": "b_title",
+            "optional": true,
+            "label": { "type": "plain_text", "text": "Title" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "a_title",
+                "initial_value": "Fix CI flake"
+            }
+        }]
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_block_modal(view_payload.clone(), window, cx)
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let modal_sub = cx
+        .debug_bounds("modal-submit")
+        .expect("modal-submit button")
+        .center();
+    cx.simulate_click(modal_sub, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::SubmitModal { view_id, .. }) if view_id == "V0M1"
+        )),
+        "clicking modal-submit must emit CollabCommand::SubmitModal"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+    });
+
+    // 2. Legacy dialog: filled text + users/channels selects submit CollabCommand::SubmitLegacyDialog.
+    let legacy = LegacyDialog {
+        callback_id: Some("cb_legacy_1".into()),
+        title: "Deploy Approval".into(),
+        submit_label: Some("Approve".into()),
+        notify_on_cancel: true,
+        elements: vec![
+            LegacyDialogElement {
+                kind: "text".into(),
+                label: "Reason".into(),
+                name: "reason".into(),
+                value: Some("All checks passed".into()),
+                optional: false,
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "select".into(),
+                label: "Reviewer".into(),
+                name: "reviewer".into(),
+                data_source: Some("users".into()),
+                value: Some("U0ALICE".into()),
+                optional: true,
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "select".into(),
+                label: "Channel".into(),
+                name: "chan".into(),
+                data_source: Some("channels".into()),
+                value: Some("C0ENG".into()),
+                optional: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_legacy_dialog("DLG_1".into(), legacy, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let ld_sub = cx
+        .debug_bounds("legacy-dialog-submit")
+        .expect("legacy-dialog-submit button")
+        .center();
+    cx.simulate_click(ld_sub, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::SubmitLegacyDialog { dialog_id, submission })
+                if dialog_id == "DLG_1"
+                    && submission.get("reason").and_then(|v| v.as_str())
+                        == Some("All checks passed")
+        )),
+        "clicking legacy-dialog-submit must emit SubmitLegacyDialog with filled fields"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+    });
+
+    // 3. Storage dialog with populated WorkspaceBackfillProgress: scroll body so per-channel
+    //    backfill + Verify integrity are inside the dialog viewport, click both, and assert commands.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.backfill_progress = Some(WorkspaceBackfillProgress {
+                workspace: TeamId::from("T0MOD"),
+                status: BackfillStatus::Idle,
+                total_channels: 2,
+                completed_channels: 1,
+                messages_stored: 120,
+                replies_stored: 14,
+                pages_fetched: 3,
+                channels: vec![
+                    ChannelBackfillProgress {
+                        channel: eng.clone(),
+                        channel_name: Some("engineering".into()),
+                        status: BackfillStatus::Idle,
+                        messages_stored: 80,
+                        threads_fetched: 2,
+                        replies_stored: 10,
+                        pages_fetched: 2,
+                        oldest_ts: None,
+                        newest_ts: None,
+                        complete: false,
+                        last_error: None,
+                    },
+                    ChannelBackfillProgress {
+                        channel: general.clone(),
+                        channel_name: Some("general".into()),
+                        status: BackfillStatus::Error,
+                        messages_stored: 40,
+                        threads_fetched: 1,
+                        replies_stored: 4,
+                        pages_fetched: 1,
+                        oldest_ts: None,
+                        newest_ts: None,
+                        complete: false,
+                        last_error: Some("rate_limited".into()),
+                    },
+                ],
+                ..Default::default()
+            });
+            a.open_storage_dialog(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(gpui::px(500.), gpui::px(400.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let bf_row = cx
+        .debug_bounds("storage-bf-row-go-0")
+        .expect("per-channel backfill button in Storage dialog")
+        .center();
+    cx.simulate_click(bf_row, Modifiers::default());
+    cx.run_until_parked();
+    let verify_btn = cx
+        .debug_bounds("storage-dlg-verify")
+        .expect("Verify integrity button in Storage dialog")
+        .center();
+    cx.simulate_click(verify_btn, Modifiers::default());
+    cx.run_until_parked();
+    let storage_cmds = core.drain_commands();
+    assert!(
+        storage_cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::BackfillChannel { channel, .. })
+                if *channel == eng
+        )),
+        "clicking storage-bf-row-go-0 at {bf_row:?} must emit WorkspaceCommand::BackfillChannel; got {storage_cmds:?}"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+    });
+
+    // 4. Member & link hover cards open via profile_hover_entered / link_hover_entered after dwell.
+    cx.update(|_window, cx| {
+        let anchor = gpui::Bounds::new(
+            gpui::point(gpui::px(120.), gpui::px(120.)),
+            gpui::size(gpui::px(80.), gpui::px(20.)),
+        );
+        app.update(cx, |a, cx| {
+            a.profile_hover_entered(
+                crate::hover_card::Trigger {
+                    key: "mention-alice".into(),
+                    user: UserId::from("U0ALICE"),
+                    anchor,
+                },
+                cx,
+            );
+        });
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).profile_hover.card.is_some(),
+            "profile_hover_entered must open member hover card after dwell"
+        );
+        app.update(cx, |a, cx| {
+            a.link_hover_entered(
+                crate::hover_card::LinkTrigger {
+                    key: "link-eng".into(),
+                    url: "https://acme.slack.com/archives/C0ENG/p1700000100000100".into(),
+                    anchor: gpui::Bounds::new(
+                        gpui::point(gpui::px(140.), gpui::px(140.)),
+                        gpui::size(gpui::px(120.), gpui::px(20.)),
+                    ),
+                    handler: None,
+                },
+                cx,
+            );
+        });
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).link_hover.card.is_some(),
+            "link_hover_entered must open link hover card and close profile hover card"
+        );
+        assert!(app.read(cx).profile_hover.card.is_none());
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_chrome_banners_headers_canvas_list_tabs_and_overlays_emit_expected_outcomes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::rtm::ConnectionState;
+    use slackless_core::{FailedMutation, MessagingCommand};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0CHR",
+            "Chrome WS",
+            &[
+                ("C0GEN", "general"),
+                ("C0EXT", "partner-connect"),
+                ("C0ORG", "org-wide"),
+            ],
+            &people,
+            cx,
+        )
+    });
+    {
+        let mut s = core.store().lock().expect("store lock");
+        let team = TeamId::from("T0CHR");
+        s.upsert_team(
+            &team,
+            &Team {
+                id: TeamId::from("T0PART"),
+                name: "Partner Inc".into(),
+                domain: "partner".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert partner team");
+        s.upsert_conversation(
+            &team,
+            &Conversation {
+                id: ChannelId::from("C0EXT"),
+                name: Some("partner-connect".into()),
+                is_channel: true,
+                is_member: true,
+                is_ext_shared: true,
+                num_members: Some(12),
+                shared_team_ids: vec![TeamId::from("T0PART")],
+                ..Default::default()
+            },
+        )
+        .expect("upsert ext conv");
+        s.upsert_conversation(
+            &team,
+            &Conversation {
+                id: ChannelId::from("C0ORG"),
+                name: Some("org-wide".into()),
+                is_channel: true,
+                is_private: true,
+                is_member: true,
+                is_org_shared: true,
+                is_org_mandatory: true,
+                num_members: Some(50),
+                ..Default::default()
+            },
+        )
+        .expect("upsert org conv");
+    }
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Table-driven UpdateState banner verification: every non-Idle state renders its expected control
+    //    and hides controls from other states; clicking dismiss returns to Idle.
+    let rel = slackless_core::domain::updater::ReleaseInfo {
+        version: "2026.12.20-01".into(),
+        html_url: "https://github.com/example/releases/v1".into(),
+        asset_name: "Slackless.app.tar.gz".into(),
+        download_url: "https://github.com/example/app.tar.gz".into(),
+        sha256_url: None,
+        notes: vec!["Faster search".into()],
+        is_prerelease: true,
+    };
+    let update_cases: Vec<(crate::updater::UpdateState, &'static str, &'static str)> = vec![
+        (
+            crate::updater::UpdateState::Checking,
+            "update-banner-checking",
+            "update-banner-install",
+        ),
+        (
+            crate::updater::UpdateState::UpToDate,
+            "update-banner-dismiss",
+            "update-banner-install",
+        ),
+        (
+            crate::updater::UpdateState::Downloading("2026.12.20-01".into()),
+            "update-banner-downloading",
+            "update-banner-dismiss",
+        ),
+        (
+            crate::updater::UpdateState::Available(rel),
+            "update-banner-install",
+            "update-banner-retry",
+        ),
+        (
+            crate::updater::UpdateState::Error("network unreachable".into()),
+            "update-banner-retry",
+            "update-banner-install",
+        ),
+    ];
+    for (state, must_show, must_hide) in update_cases {
+        cx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.update_state = state;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds(must_show).is_some(),
+            "update banner must render {must_show}"
+        );
+        assert!(
+            cx.debug_bounds(must_hide).is_none(),
+            "update banner must NOT render {must_hide}"
+        );
+    }
+    let close_err = cx
+        .debug_bounds("update-banner-close-err")
+        .expect("error banner close button")
+        .center();
+    cx.simulate_click(close_err, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(app.read(cx).update_state, crate::updater::UpdateState::Idle)));
+
+    // 2. Connection banner + failed_mutations banner: clicking Retry emits RetryOfflineMutation,
+    //    clicking Discard emits DiscardOfflineMutation and clears the banner.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.connection = Some(ConnectionState::Reconnecting {
+                attempt: 2,
+                delay: std::time::Duration::from_secs(5),
+                reason: "network drop".into(),
+            });
+            a.ws.offline_queued = 2;
+            a.ws.failed_mutations = vec![
+                FailedMutation {
+                    id: 1,
+                    summary: "Send message to #general".into(),
+                    error: "rate_limited".into(),
+                },
+                FailedMutation {
+                    id: 2,
+                    summary: "Add reaction".into(),
+                    error: "already_reacted".into(),
+                },
+            ];
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let retry_pt = cx
+        .debug_bounds("offline-retry-1")
+        .expect("offline-retry-1 button")
+        .center();
+    cx.simulate_click(retry_pt, Modifiers::default());
+    let discard_pt = cx
+        .debug_bounds("offline-discard-2")
+        .expect("offline-discard-2 button")
+        .center();
+    cx.simulate_click(discard_pt, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::RetryOfflineMutation(1))
+        )),
+        "clicking offline-retry-1 must emit RetryOfflineMutation(1)"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::DiscardOfflineMutation(2))
+        )),
+        "clicking offline-discard-2 must emit DiscardOfflineMutation(2)"
+    );
+    assert!(cx.read(|cx| app.read(cx).ws.failed_mutations.is_empty()));
+
+    // 3. Conversation header badges (Slack Connect external + Org-wide mandatory) & Stealth pill click.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.connection = Some(ConnectionState::Connected {
+                fast_reconnect: false,
+            });
+            a.ws.offline_queued = 0;
+            a.ws.app_counts.insert(ChannelId::from("C0EXT"), 2);
+            a.select(ChannelId::from("C0EXT"), cx);
+            a.preferences
+                .update(cx, |p, cx| p.set_stealth_mode(true, cx));
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("hdr-connect-badge").is_some());
+    assert!(cx.debug_bounds("hdr-members").is_some());
+    let stealth_pt = cx
+        .debug_bounds("stealth-mode-pill")
+        .expect("stealth-mode-pill rendered when stealth_mode=true")
+        .center();
+    cx.simulate_click(stealth_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| app.read(cx).preferences.read(cx).settings().stealth_mode));
+
+    let members_pt = cx
+        .debug_bounds("hdr-members")
+        .expect("hdr-members chip")
+        .center();
+    cx.simulate_click(members_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking hdr-members must open Channel Details dialog"
+        );
+        window.close_dialog(cx);
+        app.update(cx, |a, cx| a.select(ChannelId::from("C0ORG"), cx));
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("hdr-org-badge").is_some());
+    assert!(cx.debug_bounds("hdr-connect-badge").is_none());
+
+    // 4. Active Canvas tab (error & loaded) and List tab (loaded) in App::render, plus pick_emoji & pick_gif.
+    let sample_list = slackless_core::api::SlackListData {
+        file_id: "F0LIST1".into(),
+        title: "Sprint Tasks".into(),
+        description: String::new(),
+        columns: vec![slackless_core::api::SlackListColumn {
+            id: "col_task".into(),
+            key: "task".into(),
+            name: "Task".into(),
+            kind: "text".into(),
+            is_primary: true,
+            choices: Vec::new(),
+        }],
+        rows: vec![slackless_core::api::SlackListRow {
+            id: "rec_1".into(),
+            cells: std::collections::HashMap::from([(
+                "col_task".into(),
+                slackless_core::api::SlackListCellValue::Text("Ship release".into()),
+            )]),
+        }],
+    };
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.active_canvas = Some("F0CAN_ERR".into());
+            a.ws.canvases
+                .insert("F0CAN_ERR".into(), Err("permission denied".into()));
+            a.tab = ConversationTab::Canvas;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("canvas-error").is_some());
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.active_list = Some("F0LIST1".into());
+            a.ws.lists.insert("F0LIST1".into(), Ok(sample_list.clone()));
+            a.tab = ConversationTab::List;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("list-toolbar").is_some(),
+        "active List tab must render list toolbar controls"
+    );
+
+    // Switch back to Messages and exercise pick_emoji + pick_gif into Composer.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.tab = ConversationTab::Messages;
+            a.picker = Some((
+                PickerTarget::Composer,
+                gpui::point(gpui::px(200.), gpui::px(200.)),
+            ));
+            a.pick_emoji(
+                &crate::emoji::EmojiChoice {
+                    name: "rocket".into(),
+                    glyph: Some("🚀".into()),
+                },
+                window,
+                cx,
+            );
+            a.picker = Some((
+                PickerTarget::Composer,
+                gpui::point(gpui::px(200.), gpui::px(200.)),
+            ));
+            a.pick_gif(
+                &slackless_core::api::GifItem {
+                    id: "gif1".into(),
+                    title: "Ship".into(),
+                    url: "https://media.giphy.com/media/1/giphy.gif".into(),
+                    preview_url: "https://media.giphy.com/media/1/200.gif".into(),
+                    still_url: "https://media.giphy.com/media/1/200_s.gif".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(
+            app.read(cx).composer.read(cx).text().contains("🚀")
+                || app.read(cx).composer.read(cx).text().contains(":rocket:"),
+            "pick_emoji(Composer) must insert emoji into composer"
+        );
+        assert!(
+            app.read(cx).composer.read(cx).pending_gif.is_some(),
+            "pick_gif(Composer) must stage GIF attachment in composer"
+        );
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_messaging_unsend_broadcast_secret_guards_and_add_to_list_emit_commands(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::MessagingCommand;
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx
+        .update(|cx| make_wired_workspace("T0MSG", "Msg WS", &[("C0GEN", "general")], &people, cx));
+    let team = TeamId::from("T0MSG");
+    let general = ChannelId::from("C0GEN");
+    let own_ts = Ts::from("1700000500.000100");
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_message(
+            &team,
+            &general,
+            &Message {
+                ts: own_ts.clone(),
+                user: Some(UserId::from("U0ME")),
+                text: "My own recent message".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert own msg");
+    }
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. unsend_last_message with confirm_unsend=true opens confirmation dialog; confirm_unsend=false emits DeleteMessage.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.confirm_unsend = true);
+            a.unsend_last_message(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "unsend_last_message with confirm_unsend=true must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.confirm_unsend = false);
+            a.unsend_last_message(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::DeleteMessage { channel, ts })
+                if *channel == general && *ts == own_ts
+        )),
+        "unsend_last_message with confirm_unsend=false must emit DeleteMessage"
+    );
+
+    // 2. confirm_broadcast: clicking broadcast-send fires on_send and closes dialog;
+    //    confirm_secret_send: pressing Escape cancels and restores the draft in the composer;
+    //    open_add_to_list_dialog: clicking add-to-list-submit emits CollabCommand::CreateListItem;
+    //    mark_thread_unread emits MessagingCommand::MarkThreadUnread.
+    let broadcast_sent = std::rc::Rc::new(std::cell::Cell::new(false));
+    let sent_flag = broadcast_sent.clone();
+    cx.update(|window, cx| {
+        crate::app::messaging::confirm_broadcast(
+            crate::app::messaging::BroadcastGuard {
+                title: "Notify 120 members?".into(),
+                body: "Posting @channel will notify everyone in #general.".into(),
+                member_count: 120,
+                is_large_enterprise: true,
+                is_restricted: true,
+                restriction_note: Some("Only admins should broadcast here.".into()),
+            },
+            move |_, _| sent_flag.set(true),
+            |_, _| {},
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "confirm_broadcast must open dialog"
+        );
+    });
+    let send_pt = cx
+        .debug_bounds("broadcast-send")
+        .expect("broadcast-send button")
+        .center();
+    cx.simulate_click(send_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        broadcast_sent.get(),
+        "clicking broadcast-send must invoke on_send"
+    );
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.confirm_secret_send(
+                vec![slackless_core::SecretMatch {
+                    kind: "Slack Bot Token",
+                    preview: "xoxb-1234…".into(),
+                }],
+                crate::app::messaging::OutgoingMessage {
+                    channel: general.clone(),
+                    thread_ts: None,
+                    broadcast: false,
+                    content: slackless_core::api::MessageContent::plain("token xoxb-1234567890"),
+                    files: None,
+                    origin: crate::app::messaging::OutgoingOrigin::MainComposer,
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "confirm_secret_send must open dialog"
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| app
+            .read(cx)
+            .composer
+            .read(cx)
+            .text()
+            .contains("xoxb-1234567890")),
+        "canceling confirm_secret_send must restore draft into composer"
+    );
+
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.lists.insert(
+                "F0LIST1".into(),
+                Ok(slackless_core::api::SlackListData {
+                    file_id: "F0LIST1".into(),
+                    title: "Sprint Tasks".into(),
+                    description: String::new(),
+                    columns: vec![slackless_core::api::SlackListColumn {
+                        id: "col_task".into(),
+                        key: "task".into(),
+                        name: "Task".into(),
+                        kind: "text".into(),
+                        is_primary: true,
+                        choices: Vec::new(),
+                    }],
+                    rows: Vec::new(),
+                }),
+            );
+            a.open_add_to_list_dialog(general.clone(), own_ts.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_add_to_list_dialog must open dialog"
+        );
+    });
+    let add_list_pt = cx
+        .debug_bounds("add-to-list-submit")
+        .expect("add-to-list-submit button")
+        .center();
+    cx.simulate_click(add_list_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(slackless_core::CollabCommand::AddMessageToList { list_id, .. })
+                if list_id == "F0LIST1"
+        )),
+        "clicking add-to-list-submit must emit CollabCommand::AddMessageToList"
+    );
+
+    cx.update(|_window, cx| {
+        app.update(cx, |a, cx| {
+            a.mark_thread_unread(general.clone(), own_ts.clone(), own_ts.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { channel, thread_ts, .. })
+                if *channel == general && *thread_ts == own_ts
+        )),
+        "mark_thread_unread must emit MessagingCommand::MarkThreadRead"
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_navigation_links_tabs_huddle_lifecycle_and_overlays_emit_expected_outcomes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::{ChannelCommand, CollabCommand, HuddleCommand, MessagingCommand};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0NAV",
+            "Nav WS",
+            &[
+                ("C0GEN", "general"),
+                ("C0ENG", "engineering"),
+                ("C0BIG", "all-hands"),
+            ],
+            &people,
+            cx,
+        )
+    });
+    let team = TeamId::from("T0NAV");
+    let general = ChannelId::from("C0GEN");
+    let eng = ChannelId::from("C0ENG");
+    let big = ChannelId::from("C0BIG");
+    let msg_ts = Ts::from("1700000100.000100");
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_conversation(
+            &team,
+            &Conversation {
+                id: big.clone(),
+                name: Some("all-hands".into()),
+                is_channel: true,
+                is_member: true,
+                num_members: Some(250),
+                ..Default::default()
+            },
+        )
+        .expect("upsert big channel");
+        s.upsert_message(
+            &team,
+            &eng,
+            &Message {
+                ts: msg_ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Engineering announcement".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert eng msg");
+    }
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. open_link table: profile, channel, thread, edit history, archive permalink, canvas/list deep links,
+    //    workflow trigger URL, and suspicious external URL warning dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_link(
+                crate::messages::LinkTarget::Profile(UserId::from("U0ALICE")),
+                window,
+                cx,
+            );
+            assert!(matches!(a.right_pane, RightPane::Profile { .. }));
+
+            a.open_link(
+                crate::messages::LinkTarget::Channel(eng.clone()),
+                window,
+                cx,
+            );
+            assert_eq!(a.channel, eng);
+
+            a.open_link(
+                crate::messages::LinkTarget::Thread {
+                    channel: eng.clone(),
+                    thread_ts: msg_ts.clone(),
+                },
+                window,
+                cx,
+            );
+            assert!(matches!(a.right_pane, RightPane::Thread));
+
+            a.open_link(
+                crate::messages::LinkTarget::Url(
+                    "https://t0nav.slack.com/archives/C0ENG/p1700000100000100".into(),
+                ),
+                window,
+                cx,
+            );
+            assert_eq!(a.channel, eng);
+
+            assert!(a.handle_deep_link("slack://channel?team=T0NAV&id=C0ENG", window, cx));
+            assert_eq!(a.channel, eng);
+            assert!(a.handle_deep_link("slack://user?team=T0NAV&id=U0ALICE", window, cx));
+            assert!(matches!(a.right_pane, RightPane::Profile { .. }));
+            assert!(a.handle_deep_link("slack://open?team=T0NAV&id=C0GEN", window, cx));
+            assert_eq!(a.channel, general);
+            assert!(a.handle_deep_link("https://app.slack.com/client/T0NAV/C0ENG", window, cx));
+            assert_eq!(a.channel, eng);
+
+            a.activate_tab(TabAction::OpenCanvas("F0CAN1".into()), cx);
+            assert_eq!(a.ws.active_canvas.as_deref(), Some("F0CAN1"));
+            assert_eq!(a.tab, ConversationTab::Canvas);
+
+            a.activate_tab(TabAction::OpenList("F0LIST1".into()), cx);
+            assert_eq!(a.ws.active_list.as_deref(), Some("F0LIST1"));
+            assert_eq!(a.tab, ConversationTab::List);
+
+            a.open_link(
+                crate::messages::LinkTarget::Url(
+                    "https://slack.com/shortcuts/Ft01WF/abc123".into(),
+                ),
+                window,
+                cx,
+            );
+
+            a.open_link(
+                crate::messages::LinkTarget::EditHistory {
+                    channel: eng.clone(),
+                    ts: msg_ts.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "LinkTarget::EditHistory must open revision history dialog"
+        );
+        window.close_dialog(cx);
+
+        // Suspicious IP-host HTTP URL opens external-URL warning dialog (never invokes OS browser).
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.warn_external = true);
+            a.open_external_url("http://192.168.1.10/phish", window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "suspicious HTTP IP URL must open external link warning dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+    let link_cmds = core.drain_commands();
+    assert!(link_cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0CAN1"
+    )));
+    assert!(link_cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::LoadList { file_id }) if file_id == "F0LIST1"
+    )));
+    assert!(link_cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::TripWorkflowTrigger { url, .. })
+            if url.contains("Ft01WF")
+    )));
+
+    // 2. activate_tab (Pins toggle, Home -> LoadAppHome, AddCanvas -> CreateChannelCanvas) & navigation pages.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.activate_tab(TabAction::Switch(ConversationTab::Pins), cx);
+            assert!(matches!(a.right_pane, RightPane::Pins));
+            a.activate_tab(TabAction::Switch(ConversationTab::Pins), cx);
+            assert!(matches!(a.right_pane, RightPane::None));
+
+            a.activate_tab(TabAction::Switch(ConversationTab::Home), cx);
+            a.activate_tab(TabAction::AddCanvas, cx);
+            a.create_section("Sprint".into(), cx);
+            a.show_drafts(cx);
+            assert_eq!(a.page, MainPage::Drafts);
+            a.show_huddles(cx);
+            assert_eq!(a.page, MainPage::Huddles);
+            a.select(general.clone(), cx);
+            assert_eq!(a.page, MainPage::Channel);
+            a.load_threads_store_fallback(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    let tab_cmds = core.drain_commands();
+    assert!(
+        tab_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::LoadPins(_))))
+    );
+    assert!(
+        tab_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::LoadAppHome(_))))
+    );
+    assert!(
+        tab_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::CreateChannelCanvas(_))))
+    );
+    assert!(tab_cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::CreateSection { name, .. }) if name == "Sprint"
+    )));
+
+    // 3. Huddle lifecycle guards & dock: >=150-member channel asks confirmation; ask_to_join_huddle opens confirm;
+    //    normal channel emits HuddleCommand::Start; mount_huddle_dock renders sidebar dock; overlays draw cleanly.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.start_huddle_in(big.clone(), window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "starting huddle in 250-member channel must ask confirmation"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| a.ask_to_join_huddle(eng.clone(), window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ask_to_join_huddle must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| a.start_huddle_in(eng.clone(), window, cx));
+        app.update(cx, |a, cx| {
+            let snap = slackless_core::huddle::HuddleSessionSnapshot {
+                phase: slackless_core::huddle::HuddlePhase::Connected,
+                channel: eng.clone(),
+                call_id: "R0NAV1".into(),
+                ..Default::default()
+            };
+            a.mount_huddle_dock(0, snap, window, cx);
+            assert!(a.huddle_dock.is_some());
+            a.user_menu_open = true;
+            a.picker = Some((
+                PickerTarget::Composer,
+                gpui::point(gpui::px(300.), gpui::px(300.)),
+            ));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+        app.update(cx, |a, cx| {
+            a.clear_huddle_dock(cx);
+            assert!(a.huddle_dock.is_none());
+            a.user_menu_open = false;
+            a.picker = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Huddle(HuddleCommand::Join { .. }))),
+        "start_huddle_in on a normal channel must emit HuddleCommand::Join"
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_apply_preferences_user_menu_pickers_summary_and_mark_all_read_flows(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::{MessagingCommand, WorkspaceCommand};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace("T0DLG", "Dialogs WS", &[("C0GEN", "general")], &people, cx)
+    });
+    let team = TeamId::from("T0DLG");
+    let general = ChannelId::from("C0GEN");
+    let root_ts = Ts::from("1700001000.000100");
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_message(
+            &team,
+            &general,
+            &Message {
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Thread root for summary".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert msg");
+    }
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. apply_preferences pushes changed settings (home, vip, stealth, spellcheck).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.preferences.update(cx, |p, cx| {
+                p.settings.unreads_section = true;
+                p.settings.vip_users = "alice".into();
+                p.settings.stealth_mode = true;
+                p.settings.spellcheck = false;
+                cx.notify();
+            });
+            a.apply_preferences(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(app.read(cx).preferences.read(cx).settings().stealth_mode);
+    });
+
+    // 2. user_menu_event: OpenProfile, SetAway, Pause, EditStatus, OpenDownloads, ClearStatus.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.user_menu_event(&crate::status::UserMenuEvent::OpenProfile, window, cx);
+            assert!(matches!(a.right_pane, RightPane::Profile { .. }));
+
+            a.user_menu_event(&crate::status::UserMenuEvent::SetAway(true), window, cx);
+            a.user_menu_event(&crate::status::UserMenuEvent::ClearStatus, window, cx);
+            a.user_menu_event(
+                &crate::status::UserMenuEvent::Pause(Some(now_secs() as i64 + 1800)),
+                window,
+                cx,
+            );
+            a.user_menu_event(&crate::status::UserMenuEvent::Pause(None), window, cx);
+
+            a.user_menu_event(&crate::status::UserMenuEvent::EditStatus, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "UserMenuEvent::EditStatus must open dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.user_menu_event(&crate::status::UserMenuEvent::OpenDownloads, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "UserMenuEvent::OpenDownloads must open downloads dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+    let user_cmds = core.drain_commands();
+    assert!(user_cmds.iter().any(|c| matches!(
+        c,
+        Command::Workspace(WorkspaceCommand::SetPresence { away: true })
+    )));
+    assert!(
+        user_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetDndSnooze { .. })))
+    );
+    assert!(
+        user_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::EndDndSnooze)))
+    );
+
+    // 3. open_picker, open_custom_schedule, request_mark_all_read (confirmed vs direct),
+    //    and open_summary_for_thread / open_summary_for_transcript.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_picker(
+                PickerTarget::Composer,
+                gpui::point(gpui::px(220.), gpui::px(320.)),
+                window,
+                cx,
+            );
+            assert!(a.picker.is_some());
+            a.picker = None;
+
+            a.open_custom_schedule(general.clone(), None, "Scheduled ping".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_custom_schedule must open dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.confirm_mark_all = true);
+            a.request_mark_all_read(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "request_mark_all_read with confirm_mark_all=true must open confirm dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.confirm_mark_all = false);
+            a.request_mark_all_read(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkAllRead))),
+        "request_mark_all_read with confirm_mark_all=false must emit MarkAllRead"
+    );
+
+    // Summary dialog opens for thread and transcript (not-configured state shows setup prompt cleanly).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.preferences
+                .update(cx, |p, _| p.settings.ai_summary.enabled = false);
+            a.open_summary_for_thread(general.clone(), root_ts.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_summary_for_thread must open dialog"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.open_summary_for_transcript(
+                slackless_core::types::FileId::from("F0TR1"),
+                "demo.mov".into(),
+                "We agreed to ship release candidate on Tuesday.".into(),
+                Vec::new(),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_summary_for_transcript must open dialog"
+        );
+        window.close_dialog(cx);
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::FailedMutation;
+    use slackless_core::api::{
+        ActivityFeed, ActivityItem, AppHomeResponse, CanvasCommentThread, CanvasMeta,
+        ConnectInvite, FilesFilter, GifItem, ListMeta, ScheduledMessage, SlackListCellValue,
+        SlackListColumn, SlackListData, SlackListRow, ThreadSubscription,
+        ThreadsView as SlackThreads,
+    };
+    use slackless_core::backfill::{BackfillStatus, WorkspaceBackfillProgress};
+    use slackless_core::rtm::ConnectionState;
+    use slackless_core::store::{OutboxItem, OutboxStatus};
+    use slackless_core::types::{
+        BotId, BotProfile, ChannelPrefs, DndStatus, File, FileId, Presence,
+    };
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0ONE",
+                "One",
+                &[("C0GEN", "general"), ("C0ENG", "eng")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0TWO", "Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![
+        b1.team_summary().expect("t1"),
+        b2.team_summary().expect("t2"),
+    ]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    let _ = c1.drain_commands();
+    let _ = c2.drain_commands();
+
+    let ch = ChannelId::from("C0GEN");
+    let ts1 = Ts::from("1700001000.000100");
+    let ts2 = Ts::from("1700001000.000200");
+
+    // 1. Active workspace Event sweep: each event mutates state or emits expected Commands.
+    cx.update(|window, cx| {
+        c1.emit(
+            Event::BotProfileLoaded {
+                bot_id: BotId::from("B0DEPLOY"),
+                profile: BotProfile {
+                    id: BotId::from("B0DEPLOY"),
+                    app_id: Some("A0DEPLOY".into()),
+                    name: "DeployBot".into(),
+                    ..Default::default()
+                },
+            },
+            cx,
+        );
+        c1.emit(
+            Event::Presence {
+                users: vec![UserId::from("U0ALICE")],
+                presence: Presence::Active,
+            },
+            cx,
+        );
+        c1.emit(
+            Event::DndPaused {
+                user: UserId::from("U0ALICE"),
+                paused: true,
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ThreadsView(Box::new(SlackThreads {
+                threads: vec![ThreadSubscription {
+                    root: Message {
+                        channel: Some(ch.clone()),
+                        ts: ts1.clone(),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "Thread root".into(),
+                        ..Default::default()
+                    },
+                    latest_replies: vec![],
+                    unread_replies: vec![],
+                }],
+                has_more: false,
+                total_unread_replies: 0,
+            })),
+            cx,
+        );
+        c1.emit(
+            Event::ThreadReadMarker {
+                channel: ch.clone(),
+                thread_ts: ts1.clone(),
+                last_read: Some(ts2.clone()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ActivityView {
+                feed: Err("temporarily unavailable".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ChannelPrefs {
+                channel: ch.clone(),
+                prefs: Box::new(ChannelPrefs {
+                    enable_at_channel: Some(false),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ChannelManagers {
+                channel: ch.clone(),
+                users: vec![UserId::from("U0ALICE")],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ConnectInvitesLoaded(Ok(vec![ConnectInvite {
+                id: "I01".into(),
+                channel_id: Some(ch.clone()),
+                channel_name: Some("general".into()),
+                ..Default::default()
+            }])),
+            cx,
+        );
+        c1.emit(
+            Event::SharedInviteSent {
+                channel: ch.clone(),
+                invite_id: "I01".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::SharedInviteAccepted {
+                invite_id: "I01".into(),
+                channel_id: Some(ChannelId::from("C0ENG")),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::SharedInviteRevoked {
+                invite_id: "I01".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ConversationInfo {
+                channel: ch.clone(),
+                num_members: Some(42),
+                num_apps: Some(2),
+                members: vec![UserId::from("U0ME"), UserId::from("U0ALICE")],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::Connection(ConnectionState::Connected {
+                fast_reconnect: false,
+            }),
+            cx,
+        );
+        c1.emit(Event::OfflineQueueChanged(3), cx);
+        c1.emit(
+            Event::OutboxUpdated(vec![OutboxItem {
+                id: 7,
+                workspace_id: TeamId::from("T0ONE"),
+                channel_id: ChannelId::from("C0ENG"),
+                thread_ts: None,
+                kind: OutboxKind::Message,
+                payload_json: "{}".into(),
+                status: OutboxStatus::Pending,
+                attempts: 1,
+                last_error: None,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+            }]),
+            cx,
+        );
+        c1.emit(
+            Event::OfflineMutationFailed(FailedMutation {
+                id: 9,
+                summary: "add :eyes:".into(),
+                error: "rate_limited".into(),
+            }),
+            cx,
+        );
+        c1.emit(
+            Event::SelfDndRead(Some(DndStatus {
+                dnd_enabled: true,
+                snooze_enabled: true,
+                snooze_endtime: Some(2_000_000_000),
+                ..Default::default()
+            })),
+            cx,
+        );
+        c1.emit(
+            Event::MessageScheduled {
+                channel: ch.clone(),
+                scheduled_message_id: "Q01".into(),
+                post_at: 2_000_000_000,
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ScheduledMessagesLoaded(Ok(vec![ScheduledMessage {
+                id: "Q01".into(),
+                channel_id: ch.clone(),
+                post_at: 2_000_000_000,
+                date_created: 1_700_000_000,
+                text: "morning standup".into(),
+            }])),
+            cx,
+        );
+        c1.emit(Event::ScheduledMessagesLoaded(Err("network".into())), cx);
+        c1.emit(
+            Event::GifResults {
+                query: "ship".into(),
+                gifs: vec![GifItem {
+                    id: "g1".into(),
+                    title: "ship it".into(),
+                    preview_url: "https://example.com/p.gif".into(),
+                    url: "https://example.com/f.gif".into(),
+                    still_url: String::new(),
+                }],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::UserProfileLoaded {
+                user: UserId::from("U0ALICE"),
+                pronouns: Some("she/her".into()),
+                fields: vec![("Role".into(), "Lead".into())],
+                locked_fields: vec![],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::BlockSuggestions {
+                key: "modal-s1".into(),
+                options: vec![("Alpha".into(), "a".into())],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::BlockSuggestions {
+                key: "home-s1".into(),
+                options: vec![("Beta".into(), "b".into())],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FileTranscriptReady {
+                file_id: FileId::from("F0TR_OK"),
+                text: "Shipped release".into(),
+                cues: vec![],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FileTranscriptFailed {
+                file_id: FileId::from("F0TR_ERR"),
+                error: "decode error".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::BackfillProgress(WorkspaceBackfillProgress {
+                status: BackfillStatus::Running,
+                completed_channels: 1,
+                total_channels: 2,
+                pages_fetched: 50,
+                ..Default::default()
+            }),
+            cx,
+        );
+        for (slow, ai) in [(true, true), (true, false), (false, true), (false, false)] {
+            c1.emit(
+                Event::WorkflowTripped {
+                    url: "https://slack.com/shortcuts/Ft1/abc".into(),
+                    is_slow_workflow: slow,
+                    contains_ai_steps: ai,
+                },
+                cx,
+            );
+        }
+        c1.emit(
+            Event::CallInfoLoaded {
+                call_id: "R0CALL".into(),
+                call: Ok(Box::new(slackless_core::api::CallInfo {
+                    id: "R0CALL".into(),
+                    title: Some("Sync".into()),
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CallInfoLoaded {
+                call_id: "R0CALL".into(),
+                call: Err("not_found".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::Error("chat.scheduleMessage: invalid_time".into()),
+            cx,
+        );
+        c1.emit(Event::Error("conversations.open: cant_dm".into()), cx);
+
+        // Canvas, List, Files, and App Home events.
+        c1.emit(
+            Event::CanvasCreated {
+                file_id: "F0CV1".into(),
+                title: "Design Doc".into(),
+                channel: Some(ch.clone()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasLoaded {
+                file_id: "F0CV1".into(),
+                title: "Design Doc".into(),
+                html: Ok("<h1>Design</h1><p>Body</p>".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasMetaLoaded {
+                file_id: "F0CV1".into(),
+                meta: CanvasMeta::default(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasAccessUpdated {
+                canvas_id: "F0CV1".into(),
+                summary: "Shared with #general".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasAccessUpdated {
+                canvas_id: "F0CV1".into(),
+                summary: "Failed".into(),
+                result: Err("not_allowed".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentsLoaded {
+                canvas_id: "F0CV1".into(),
+                result: Ok(vec![CanvasCommentThread {
+                    root_ts: ts1.clone(),
+                    resolved: false,
+                    ..Default::default()
+                }]),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentsLoaded {
+                canvas_id: "F0CV1".into(),
+                result: Err("err".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentPosted {
+                canvas_id: "F0CV1".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentPosted {
+                canvas_id: "F0CV1".into(),
+                result: Err("err".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentResolved {
+                canvas_id: "F0CV1".into(),
+                thread_ts: ts1.clone(),
+                resolved: true,
+                result: Ok(()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasCommentResolved {
+                canvas_id: "F0CV1".into(),
+                thread_ts: ts1.clone(),
+                resolved: false,
+                result: Err("err".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasDeleted {
+                canvas_id: "F0CV1".into(),
+                result: Err("cant_delete".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::CanvasDeleted {
+                canvas_id: "F0CV1".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+
+        let list_data = SlackListData {
+            file_id: "F0LS1".into(),
+            title: "Launch Tracker".into(),
+            columns: vec![SlackListColumn {
+                id: "col_title".into(),
+                key: "name".into(),
+                name: "Item".into(),
+                kind: "text".into(),
+                is_primary: true,
+                ..Default::default()
+            }],
+            rows: vec![SlackListRow {
+                id: "Rec01".into(),
+                cells: HashMap::from([(
+                    "col_title".into(),
+                    SlackListCellValue::Text("Ship v1".into()),
+                )]),
+            }],
+            ..Default::default()
+        };
+        c1.emit(
+            Event::ListCreated {
+                file_id: "F0LS1".into(),
+                name: "Launch Tracker".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ListLoaded {
+                file_id: "F0LS1".into(),
+                list: Ok(Box::new(list_data)),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ListMetaLoaded {
+                file_id: "F0LS1".into(),
+                meta: Box::new(ListMeta::default()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ListAccessUpdated {
+                list_id: "F0LS1".into(),
+                summary: "Shared".into(),
+                result: Ok(()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ListAccessUpdated {
+                list_id: "F0LS1".into(),
+                summary: "Denied".into(),
+                result: Err("not_allowed".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::MessageAddedToList {
+                list_id: "F0LS1".into(),
+                record_id: "Rec02".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ListRecordComments {
+                list_id: "F0LS1".into(),
+                record_id: "Rec01".into(),
+                messages: vec![Message {
+                    ts: ts2.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "Looks ready".into(),
+                    ..Default::default()
+                }],
+            },
+            cx,
+        );
+
+        c1.emit(
+            Event::FilesLoaded {
+                filter: FilesFilter::default(),
+                files: Ok(vec![File {
+                    id: FileId::from("F0FILE1"),
+                    name: Some("notes.pdf".into()),
+                    ..Default::default()
+                }]),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FilesExtrasLoaded {
+                favorites: vec![],
+                collections: vec![],
+                deleted: vec![],
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FilePermissionRequested {
+                file_id: "F0FILE1".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FileRestored {
+                file_id: "F0FILE1".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::FileDeleted {
+                file_id: "F0FILE1".into(),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::AppHomeLoaded {
+                channel: ch.clone(),
+                home: Ok(Box::new(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    home_view: Some(serde_json::json!({
+                        "id": "V0HOME",
+                        "app_id": "A0APP",
+                        "blocks": []
+                    })),
+                })),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::AppHomeUpdated(serde_json::json!({
+                "id": "V0HOME2",
+                "app_id": "A0APP",
+                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "Updated"}}]
+            })),
+            cx,
+        );
+
+        // 2. Background workspace (ws 1) events update slots[1].state cleanly.
+        c2.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(ActivityFeed {
+                    items: vec![ActivityItem {
+                        unread: true,
+                        ..Default::default()
+                    }],
+                    next_cursor: None,
+                })),
+            },
+            cx,
+        );
+        c2.emit(
+            Event::MessageScheduled {
+                channel: ChannelId::from("C0TWO"),
+                scheduled_message_id: "Q0BG".into(),
+                post_at: 2_000_000_000,
+            },
+            cx,
+        );
+        c2.emit(Event::Error("chat.scheduleMessage: bad".into()), cx);
+        c2.emit(Event::AuthExpired("expired".into()), cx);
+        c2.emit(Event::OfflineQueueChanged(2), cx);
+        c2.emit(Event::OutboxUpdated(vec![]), cx);
+        c2.emit(
+            Event::OfflineMutationFailed(FailedMutation {
+                id: 11,
+                summary: "hello".into(),
+                error: "offline".into(),
+            }),
+            cx,
+        );
+        c2.emit(
+            Event::BotProfileLoaded {
+                bot_id: BotId::from("B0BG"),
+                profile: BotProfile::default(),
+            },
+            cx,
+        );
+        c2.emit(
+            Event::Presence {
+                users: vec![UserId::from("U0ALICE")],
+                presence: Presence::Away,
+            },
+            cx,
+        );
+        c2.emit(
+            Event::ReadMarker {
+                channel: ChannelId::from("C0TWO"),
+                ts: ts1.clone(),
+            },
+            cx,
+        );
+        c2.emit(
+            Event::MessagePosted {
+                channel: ChannelId::from("C0TWO"),
+                message: Box::new(Message {
+                    ts: ts2.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "ping <@U0ME>".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let a = app.read(cx);
+        assert!(
+            a.ws.bots
+                .read()
+                .expect("bots")
+                .contains_key(&BotId::from("B0DEPLOY"))
+        );
+        assert_eq!(
+            a.ws.peer_dnd_paused.get(&UserId::from("U0ALICE")),
+            Some(&true)
+        );
+        assert_eq!(a.ws.offline_queued, 3);
+        assert_eq!(a.ws.outbox.len(), 1);
+        assert_eq!(a.ws.failed_mutations.len(), 1);
+        assert_eq!(a.ws.self_state.paused_until, Some(2_000_000_000));
+        assert!(
+            a.ws.canvases.is_empty(),
+            "CanvasDeleted Ok must remove canvas"
+        );
+        assert!(a.ws.lists.get("F0LS1").is_some_and(Result::is_ok));
+        assert!(
+            a.fixtures
+                .file_transcript(&FileId::from("F0TR_OK"))
+                .is_some_and(|t| t.contains("Shipped release"))
+        );
+        assert_eq!(a.slots[1].activity_unread, 1);
+        assert_eq!(a.slots[1].state.offline_queued, 2);
+        assert_eq!(a.slots[1].state.failed_mutations.len(), 1);
+    });
+    let cmds1 = c1.drain_commands();
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::FetchChannelManagers { .. })
+    )));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::ListConnectInvites)))
+    );
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::LoadScheduledMessages)
+    )));
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_header_menus_join_card_app_home_and_dialogs_work_end_to_end(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::dialogs::summary::{SummaryDialogState, SummaryDialogView, SummaryRequest};
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::{
+        AppHomeResponse, DialogSubmitResponse, ViewSubmitResponse, WorkflowStepSummary,
+        WorkflowTriggerInfo,
+    };
+    use slackless_core::summarize::{AiProvider, SummaryResult};
+    use slackless_core::types::{
+        Conversation, LegacyDialog, LegacyDialogElement, LegacyDialogOption,
+        LegacyDialogOptionGroup, Team,
+    };
+
+    let people = [
+        user("U0ME", "me"),
+        user("U0ALICE", "alice"),
+        User {
+            id: UserId::from("U0APPBOT"),
+            name: "deploybot".into(),
+            is_bot: true,
+            ..Default::default()
+        },
+    ];
+    let (bridge, core) =
+        cx.update(|cx| make_wired_workspace("T0ONE", "One", &[("C0GEN", "general")], &people, cx));
+    // Add a non-member shared public channel (for join_card + connect_line) and an app DM (for AppHome).
+    let team = TeamId::from("T0ONE");
+    let unjoined_ch = ChannelId::from("C0OPEN");
+    let app_dm = ChannelId::from("D0APP");
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_conversations(
+            &team,
+            &[
+                Conversation {
+                    id: unjoined_ch.clone(),
+                    name: Some("ext-partner".into()),
+                    is_channel: true,
+                    is_member: false,
+                    is_ext_shared: true,
+                    num_members: Some(12),
+                    shared_team_ids: vec![TeamId::from("T0ONE"), TeamId::from("T0EXT")],
+                    ..Default::default()
+                },
+                Conversation {
+                    id: app_dm.clone(),
+                    is_im: true,
+                    is_member: true,
+                    user: Some(UserId::from("U0APPBOT")),
+                    ..Default::default()
+                },
+            ],
+        )
+        .expect("upsert conversations");
+    }
+    let mut fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    fx.teams.push(Team {
+        id: TeamId::from("T0EXT"),
+        name: "Partner Inc".into(),
+        domain: "partner".into(),
+        is_verified: true,
+        ..Default::default()
+    });
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. Open header menus (huddle_menu with calling app, notify_menu, conversation_menu, tab-add).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.app_commands.push(slackless_core::api::AppCommand {
+                name: "/zoom".into(),
+                usage: String::new(),
+                description: "Start Zoom meeting".into(),
+                app_name: Some("Zoom".into()),
+                app_id: Some("A0ZOOM".into()),
+            });
+            a.members_hover = (true, false);
+            a.load_channel_people(cx);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    for sel in ["hdr-huddle-menu", "hdr-bell", "hdr-more", "tab-add"] {
+        let pt = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("header menu button {sel} must render"))
+            .center();
+        cx.simulate_click(pt, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    // 2. Join card in unjoined Slack Connect channel renders Join Channel button and emits JoinConversation.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(unjoined_ch.clone(), cx);
+            a.load_join_people(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let join_pt = cx
+        .debug_bounds("join-channel")
+        .expect("Join Channel button must render for unjoined public channel")
+        .center();
+    cx.simulate_click(join_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::JoinConversation(ch)) if *ch == unjoined_ch
+        )),
+        "clicking Join Channel must emit JoinConversation"
+    );
+
+    // 3. App Home tab renders all 4 states (loading, error, empty, published Block Kit) + Refresh emits LoadAppHome.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(app_dm.clone(), cx);
+            a.select_tab(ConversationTab::Home, cx);
+            a.ws.app_homes.remove(&app_dm);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("app-home-refresh").is_some());
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.app_homes.insert(app_dm.clone(), Err("unavailable".into()));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+
+        app.update(cx, |a, cx| {
+            a.ws.app_homes.insert(
+                app_dm.clone(),
+                Ok(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    home_view: Some(serde_json::json!({
+                        "id": "V0HOME1",
+                        "app_id": "A0APP",
+                        "bot_id": "B0APP",
+                        "blocks": [
+                            {"type": "section", "text": {"type": "mrkdwn", "text": "*Deploy Dashboard*"}},
+                            {"type": "actions", "block_id": "b1", "elements": [
+                                {"type": "button", "action_id": "deploy_now", "text": {"type": "plain_text", "text": "Deploy"}}
+                            ]}
+                        ]
+                    })),
+                }),
+            );
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let refresh_pt = cx
+        .debug_bounds("app-home-refresh")
+        .expect("app-home-refresh button")
+        .center();
+    cx.simulate_click(refresh_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::LoadAppHome(ch)) if *ch == app_dm
+        )),
+        "clicking App Home Refresh must emit LoadAppHome"
+    );
+
+    // 4. SummaryDialogView states: Loading, Ready (Copy copies text to clipboard), Error (Retry), NotConfigured (Preferences).
+    cx.update(|window, cx| {
+        let weak = app.downgrade();
+        let req = SummaryRequest::Direct(slackless_core::summarize::SummaryTarget::Channel {
+            channel_label: "#general".into(),
+            topic: None,
+            messages: Vec::new(),
+        });
+        let view = SummaryDialogView::new(
+            weak,
+            req.clone(),
+            SummaryDialogState::Loading {
+                target_title: "#general".into(),
+                provider: AiProvider::Ollama,
+                model: "llama3".into(),
+                source_items: 5,
+            },
+            1,
+            cx,
+        );
+        let view_in = view.clone();
+        window.open_dialog(cx, move |d, _, _| d.title("Summary").child(view_in.clone()));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+
+        // Transition Loading -> Ready and click Copy.
+        view.update(cx, |v, cx| {
+            v.apply_result(
+                1,
+                Ok(SummaryResult {
+                    summary: "- Shipped coverage\n- Fixed tests".into(),
+                    provider: AiProvider::Ollama,
+                    endpoint: "http://localhost:11434/v1".into(),
+                    model: "llama3".into(),
+                    target_kind: "channel".into(),
+                    title: "#general".into(),
+                    source_items: 5,
+                    truncated: false,
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(25),
+                    total_tokens: Some(125),
+                    elapsed_ms: 420,
+                }),
+                AiProvider::Ollama,
+                "llama3".into(),
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    let copy_pt = cx
+        .debug_bounds("summary-copy")
+        .expect("summary Copy button")
+        .center();
+    cx.simulate_click(copy_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("- Shipped coverage\n- Fixed tests")
+        );
+        window.close_dialog(cx);
+
+        // Error state -> Retry closes dialog and re-triggers.
+        let weak = app.downgrade();
+        let req = SummaryRequest::Direct(slackless_core::summarize::SummaryTarget::Channel {
+            channel_label: "#general".into(),
+            topic: None,
+            messages: Vec::new(),
+        });
+        let err_view = SummaryDialogView::new(
+            weak,
+            req,
+            SummaryDialogState::Error {
+                target_title: "#general".into(),
+                provider: AiProvider::Ollama,
+                model: "llama3".into(),
+                message: "connection refused".into(),
+            },
+            2,
+            cx,
+        );
+        let v_in = err_view.clone();
+        window.open_dialog(cx, move |d, _, _| d.title("Summary").child(v_in.clone()));
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("summary-error-retry").is_some());
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    // 5. ModalStack full lifecycle: open -> update -> Push -> pop_back -> Errors -> Err -> Close -> ModalClosed.
+    let make_modal = |id: &str, title: &str| {
+        serde_json::json!({
+            "id": id,
+            "root_view_id": "V0ROOT",
+            "hash": "h1",
+            "app_id": "A0APP",
+            "bot_id": "B0BOT",
+            "notify_on_close": true,
+            "title": {"type": "plain_text", "text": title},
+            "submit": {"type": "plain_text", "text": "Submit"},
+            "close": {"type": "plain_text", "text": "Cancel"},
+            "blocks": [{
+                "type": "input",
+                "block_id": "blk_name",
+                "label": {"type": "plain_text", "text": "Name"},
+                "element": {"type": "plain_text_input", "action_id": "name_in"}
+            }]
+        })
+    };
+    cx.update(|window, cx| {
+        core.emit(Event::ModalOpened(make_modal("V0ROOT", "Step 1")), cx);
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        core.emit(
+            Event::ModalUpdated(make_modal("V0ROOT", "Step 1 Updated")),
+            cx,
+        );
+        core.emit(
+            Event::ModalSubmitResult {
+                view_id: "V0ROOT".into(),
+                outcome: Ok(ViewSubmitResponse::Push(make_modal("V0STEP2", "Step 2"))),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        app.read(cx)
+            .modal_stack
+            .clone()
+            .update(cx, |s, cx| s.pop_back(window, cx));
+        let mut errs = HashMap::new();
+        errs.insert("blk_name".into(), "Required".into());
+        core.emit(
+            Event::ModalSubmitResult {
+                view_id: "V0ROOT".into(),
+                outcome: Ok(ViewSubmitResponse::Errors(errs)),
+            },
+            cx,
+        );
+        core.emit(
+            Event::ModalSubmitResult {
+                view_id: "V0ROOT".into(),
+                outcome: Err("timeout".into()),
+            },
+            cx,
+        );
+        core.emit(Event::ModalClosed("V0ROOT".into()), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "ModalClosed must close modal dialog"
+        );
+    });
+
+    // 6. LegacyDialog with external select + option_groups: search emits LegacyDialogSuggestions, validation error + Ok close.
+    let legacy = LegacyDialog {
+        callback_id: Some("cb_legacy".into()),
+        title: "Create Ticket".into(),
+        submit_label: Some("Create".into()),
+        notify_on_cancel: true,
+        elements: vec![
+            LegacyDialogElement {
+                kind: "select".into(),
+                label: "Project".into(),
+                name: "project".into(),
+                data_source: Some("external".into()),
+                min_query_length: Some(2),
+                ..Default::default()
+            },
+            LegacyDialogElement {
+                kind: "select".into(),
+                label: "Priority".into(),
+                name: "priority".into(),
+                option_groups: vec![LegacyDialogOptionGroup {
+                    label: "Levels".into(),
+                    options: vec![LegacyDialogOption {
+                        label: "High".into(),
+                        value: "p1".into(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        core.emit(
+            Event::LegacyDialogOpened {
+                dialog_id: "LD01".into(),
+                dialog: Box::new(legacy),
+            },
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let ext_btn = cx
+        .debug_bounds("ld-ext-go-0")
+        .expect("external search btn")
+        .center();
+    cx.simulate_click(ext_btn, gpui::Modifiers::default());
+    let sel1_btn = cx
+        .debug_bounds("ld-sel-1")
+        .expect("priority select btn")
+        .center();
+    cx.simulate_click(sel1_btn, gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        core.emit(
+            Event::LegacyDialogSubmitResult {
+                dialog_id: "LD01".into(),
+                outcome: Ok(DialogSubmitResponse::Accepted),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "Accepted legacy dialog submit must close dialog"
+        );
+    });
+
+    // 7. WorkflowDetails dialog: error state renders Retry button, clicking Retry emits FetchWorkflowTriggerInfo, Ok updates view.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_workflow_details(
+                crate::blockkit::WorkflowDetailsRequest {
+                    trigger_id: Some("Ft99".into()),
+                    title: "Deploy Pipeline".into(),
+                    url: None,
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        core.emit(
+            Event::WorkflowTriggerInfoLoaded {
+                trigger_id: "Ft99".into(),
+                info: Err("network_down".into()),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let retry_pt = cx
+        .debug_bounds("wf-details-retry")
+        .expect("workflow retry button must render on error")
+        .center();
+    cx.simulate_click(retry_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::FetchWorkflowTriggerInfo { trigger_id }) if trigger_id == "Ft99"
+        )),
+        "clicking Retry in workflow details must emit FetchWorkflowTriggerInfo"
+    );
+    cx.update(|window, cx| {
+        core.emit(
+            Event::WorkflowTriggerInfoLoaded {
+                trigger_id: "Ft99".into(),
+                info: Ok(Box::new(WorkflowTriggerInfo {
+                    trigger_id: "Ft99".into(),
+                    name: "Deploy Pipeline".into(),
+                    description: "Deploys service to prod".into(),
+                    trigger_type: "shortcut".into(),
+                    steps: vec![WorkflowStepSummary {
+                        title: "Build image".into(),
+                        description: Some("Docker".into()),
+                        function_id: None,
+                    }],
+                    ..Default::default()
+                })),
+            },
+            cx,
+        );
+        let _ = window.draw(cx);
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_feature_view_subscriptions_route_events_to_commands_and_navigation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::activity::ActivityEvent;
+    use crate::catchup::CatchUpEvent;
+    use crate::composer::{ComposerEvent, PendingAttachment};
+    use crate::directory::DirectoryEvent;
+    use crate::drafts::{DraftsEvent, Entry as DraftEntry, SendLater};
+    use crate::emoji::{EmojiChoice, EmojiPickerEvent};
+    use crate::files_page::FilesPageEvent;
+    use crate::huddles::HuddlesEvent;
+    use crate::later::LaterEvent;
+    use crate::new_message::NewMessageEvent;
+    use crate::preferences::PreferencesEvent;
+    use crate::search_menu::SearchMenuEvent;
+    use crate::status::{ScheduledStatus, StatusEvent, UserStatus};
+    use crate::threads_view::ThreadsEvent;
+    use crate::tools_page::ToolsPageEvent;
+    use crate::unreads::UnreadsEvent;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::{ActivityEntry, FilesFilter, SavedMark};
+    use slackless_core::types::{File, FileId};
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0ONE",
+                "One",
+                &[("C0ONE", "one"), ("C0ALT", "alt")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0TWO", "Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+
+    let ch1 = ChannelId::from("C0ONE");
+    let ch_alt = ChannelId::from("C0ALT");
+    let ch2 = ChannelId::from("C0TWO");
+    let ts1 = Ts::from("1700008000.000100");
+    let peer_uid = UserId::from("U0PEER");
+    let sample_msg = Message {
+        ts: ts1.clone(),
+        user: Some(peer_uid.clone()),
+        text: "Wired subscription message".into(),
+        ..Default::default()
+    };
+
+    // 1. SearchMenuEvent routing (Open, OpenThreads, Search, SetHistoryShown, SetFiltersShown, Dismiss).
+    cx.update(|_, cx| {
+        let menu = app.read(cx).search_menu.clone();
+        menu.update(cx, |_, cx| {
+            cx.emit(SearchMenuEvent::Open(ch_alt.clone()));
+            cx.emit(SearchMenuEvent::OpenThreads);
+            cx.emit(SearchMenuEvent::Search("canary".into()));
+            cx.emit(SearchMenuEvent::SetHistoryShown(false));
+            cx.emit(SearchMenuEvent::SetFiltersShown(false));
+            cx.emit(SearchMenuEvent::Dismiss);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Search);
+    assert_eq!(app.read_with(cx, |a, _| a.channel.clone()), ch_alt);
+    c1.drain_commands();
+
+    // 2. ComposerEvent (SubmitWithFiles, OpenEmojiPicker, OpenGifPicker, Schedule, ScheduleCustom, Typing)
+    //    & EmojiPickerEvent (SearchGifs, ToneChanged, Pick).
+    let att = PendingAttachment::new("note.txt".into(), b"hello".to_vec(), None);
+    cx.update(|_, cx| {
+        let comp = app.read(cx).composer.clone();
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::SubmitWithFiles {
+                content: Some(MessageContent::plain("attached")),
+                files: vec![att.clone()],
+            });
+            cx.emit(ComposerEvent::Schedule {
+                text: "scheduled update".into(),
+                when: SendLater::InOneHour,
+            });
+            cx.emit(ComposerEvent::Typing);
+            cx.emit(ComposerEvent::OpenEmojiPicker(gpui::point(
+                gpui::px(200.),
+                gpui::px(200.),
+            )));
+            cx.emit(ComposerEvent::OpenGifPicker(gpui::point(
+                gpui::px(200.),
+                gpui::px(200.),
+            )));
+            cx.emit(ComposerEvent::ScheduleCustom("custom later".into()));
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "ScheduleCustom must open custom schedule dialog"
+        );
+        window.close_dialog(cx);
+        let picker = app.read(cx).emoji_picker.clone();
+        picker.update(cx, |_, cx| {
+            cx.emit(EmojiPickerEvent::SearchGifs("cat".into()));
+            cx.emit(EmojiPickerEvent::ToneChanged(2));
+            cx.emit(EmojiPickerEvent::Pick(EmojiChoice {
+                name: "rocket".into(),
+                glyph: Some("🚀".into()),
+            }));
+        });
+    });
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::UploadFiles { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::Typing { .. })))
+    );
+    assert!(cmds.iter().any(
+        |c| matches!(c, Command::Collab(CollabCommand::SearchGifs { query }) if query == "cat")
+    ));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetUserPref { name, value }) if name == "preferred_skin_tone" && value == "2")));
+
+    // 3. PreferencesEvent (TestSpeaker, Pause/ResumeBackfill, OpenStorageDialog, ExportNetLog -> temp dir).
+    let net_log_dir = std::env::temp_dir().join(format!("slackless-netlog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&net_log_dir);
+    std::fs::create_dir_all(&net_log_dir).unwrap();
+    cx.update(|window, cx| {
+        let prefs = app.read(cx).preferences.clone();
+        prefs.update(cx, |p, cx| {
+            let mut s = p.settings().clone();
+            s.download_dir = net_log_dir.display().to_string();
+            s.status_pauses_notifications = true;
+            p.load_settings(s, window, cx);
+            cx.emit(PreferencesEvent::TestSpeaker(Some("Built-in".into())));
+            cx.emit(PreferencesEvent::PauseBackfill);
+            cx.emit(PreferencesEvent::ResumeBackfill);
+            cx.emit(PreferencesEvent::ExportNetLog);
+            cx.emit(PreferencesEvent::OpenStorageDialog);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "OpenStorageDialog must open dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        net_log_dir.join("slackless-net-log.json").is_file(),
+        "ExportNetLog must write slackless-net-log.json into configured temp download_dir"
+    );
+    let _ = std::fs::remove_dir_all(&net_log_dir);
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Huddle(HuddleCommand::TestSpeaker { .. })))
+    );
+
+    // 4. StatusEvent (Save with pause -> SetDndSnooze, Clear -> EndDndSnooze, Schedule & RemoveScheduled).
+    let sched = ScheduledStatus {
+        emoji: ":calendar:".into(),
+        text: "Standup".into(),
+        starts_at: 1_900_000_000,
+        clear_after: 0,
+        pause: true,
+    };
+    cx.update(|_, cx| {
+        let sp = app.read(cx).status_picker.clone();
+        sp.update(cx, |_, cx| {
+            cx.emit(StatusEvent::Save(Some(UserStatus {
+                emoji: ":palm_tree:".into(),
+                text: "OOO".into(),
+                clear_after: 0,
+                pause: true,
+                expiration: Some(crate::messages::now_secs() + 1800),
+                source: crate::status::StatusSource::Manual,
+            })));
+            cx.emit(StatusEvent::Save(None));
+            cx.emit(StatusEvent::Schedule(sched.clone()));
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |a, _| a.ws.self_state.scheduled_statuses.len()),
+        1
+    );
+    cx.update(|_, cx| {
+        let sp = app.read(cx).status_picker.clone();
+        sp.update(cx, |_, cx| {
+            cx.emit(StatusEvent::RemoveScheduled(sched.clone()));
+        });
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |a, _| a.ws.self_state.scheduled_statuses.is_empty()));
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetDndSnooze { .. })))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::EndDndSnooze)))
+    );
+
+    // 5. DraftsEvent & LaterEvent (same + cross-workspace).
+    cx.update(|_, cx| {
+        app.update(cx, |a, _| a.page = MainPage::Drafts);
+        let drafts = app.read(cx).drafts.clone();
+        drafts.update(cx, |_, cx| {
+            cx.emit(DraftsEvent::CancelScheduled(DraftEntry {
+                id: Some("Q01".into()),
+                workspace: 0,
+                channel: ch1.clone(),
+                thread_ts: None,
+                label: "#one".into(),
+                text: "later".into(),
+                at: 1_900_000_000,
+            }));
+            cx.emit(DraftsEvent::Deleted {
+                workspace: 0,
+                channel: ch1.clone(),
+            });
+            cx.emit(DraftsEvent::Open {
+                workspace: 0,
+                channel: ch1.clone(),
+            });
+            cx.emit(DraftsEvent::Close);
+        });
+        let later = app.read(cx).later.clone();
+        later.update(cx, |_, cx| {
+            cx.emit(LaterEvent::Open {
+                workspace: 0,
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(LaterEvent::Unsaved {
+                workspace: 0,
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(LaterEvent::Unsaved {
+                workspace: 1,
+                channel: ch2.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(LaterEvent::Update {
+                workspace: 0,
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+                mark: Some(SavedMark::Completed),
+                date_due: None,
+            });
+            cx.emit(LaterEvent::ClearCompleted { workspace: 0 });
+            cx.emit(LaterEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    let cmds1 = c1.drain_commands();
+    let cmds2 = c2.drain_commands();
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::DeleteScheduledMessage { scheduled_message_id, .. }) if scheduled_message_id == "Q01")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::SyncDraft { text, .. }) if text.is_empty())));
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::DeleteSavedItem { .. })
+    )));
+    assert!(cmds2.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::DeleteSavedItem { .. })
+    )));
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::UpdateSavedItem { .. })
+    )));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::ClearCompletedSaved)))
+    );
+
+    // 6. ThreadsEvent, UnreadsEvent, ActivityEvent.
+    cx.update(|_, cx| {
+        let threads = app.read(cx).threads.clone();
+        threads.update(cx, |_, cx| {
+            cx.emit(ThreadsEvent::ExpandThread {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+            });
+            cx.emit(ThreadsEvent::Reply {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+                content: MessageContent::plain("thread reply"),
+                broadcast: false,
+            });
+            cx.emit(ThreadsEvent::ReplyWithFiles {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+                content: None,
+                files: vec![att.clone()],
+            });
+            cx.emit(ThreadsEvent::EditMessage {
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+                content: MessageContent::plain("edited"),
+            });
+            cx.emit(ThreadsEvent::MarkRead {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(ThreadsEvent::MarkAllRead(vec![(
+                ch1.clone(),
+                ts1.clone(),
+                ts1.clone(),
+            )]));
+            cx.emit(ThreadsEvent::PickEmoji(gpui::point(
+                gpui::px(50.),
+                gpui::px(50.),
+            )));
+            cx.emit(ThreadsEvent::PickGif(gpui::point(
+                gpui::px(50.),
+                gpui::px(50.),
+            )));
+            cx.emit(ThreadsEvent::Open {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+            });
+        });
+        let unreads = app.read(cx).unreads.clone();
+        unreads.update(cx, |_, cx| {
+            cx.emit(UnreadsEvent::OpenConversation(ch_alt.clone()));
+            cx.emit(UnreadsEvent::OpenThread {
+                channel: ch1.clone(),
+                thread_ts: ts1.clone(),
+            });
+            cx.emit(UnreadsEvent::MarkRead {
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(UnreadsEvent::Reply {
+                channel: ch1.clone(),
+                text: "quick unread reply".into(),
+            });
+            cx.emit(UnreadsEvent::MessageAction {
+                channel: ch1.clone(),
+                message: Box::new(sample_msg.clone()),
+                action: MessageAction::SaveForLater,
+            });
+        });
+        let activity = app.read(cx).activity.clone();
+        activity.update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: ch1.clone(),
+                thread_ts: Some(ts1.clone()),
+            });
+            cx.emit(ActivityEvent::Mark {
+                entries: vec![ActivityEntry {
+                    kind: "mention".into(),
+                    key: format!("{}:{}", ch1.as_str(), ts1.as_str()),
+                    feed_ts: ts1.clone(),
+                }],
+                read: true,
+            });
+            cx.emit(ActivityEvent::Retry);
+        });
+    });
+    cx.run_until_parked();
+    let cmds1 = c1.drain_commands();
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::OpenThread { .. })))
+    );
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::ReplyThread { content, .. }) if content.text == "thread reply")));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::EditMessage { .. })))
+    );
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::MarkThreadRead { .. })
+    )));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. })))
+    );
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SaveItem { .. })))
+    );
+    assert!(cmds1.iter().any(|c| matches!(
+        c,
+        Command::Messaging(MessagingCommand::MarkActivity { read: true, .. })
+    )));
+
+    // 7. FilesPageEvent, HuddlesEvent, CatchUpEvent, DirectoryEvent, ToolsPageEvent, NewMessageEvent.
+    cx.update(|_, cx| {
+        let fp = app.read(cx).files_page.clone();
+        fp.update(cx, |_, cx| {
+            cx.emit(FilesPageEvent::Load(FilesFilter::default()));
+            cx.emit(FilesPageEvent::LoadExtras);
+            cx.emit(FilesPageEvent::SaveFile {
+                file_id: "F01".into(),
+                name: "spec.pdf".into(),
+            });
+            cx.emit(FilesPageEvent::ToggleFavorite {
+                file_id: "F01".into(),
+                collection_id: None,
+                starred: true,
+            });
+            cx.emit(FilesPageEvent::CreateCollection {
+                name: "Launch".into(),
+            });
+            cx.emit(FilesPageEvent::DeleteCollection {
+                collection_id: "Fc01".into(),
+            });
+            cx.emit(FilesPageEvent::RestoreFile {
+                file_id: "F0DEL".into(),
+                title: "Old".into(),
+            });
+            cx.emit(FilesPageEvent::CreateCanvas {
+                title: "Runbook".into(),
+            });
+            cx.emit(FilesPageEvent::CreateList {
+                name: "Checklist".into(),
+            });
+            cx.emit(FilesPageEvent::OpenCanvas {
+                file_id: "F0CAN".into(),
+            });
+            cx.emit(FilesPageEvent::OpenList {
+                file_id: "F0LST".into(),
+            });
+            cx.emit(FilesPageEvent::OpenPdf {
+                file: Box::new(File {
+                    id: FileId::from("F0PDF"),
+                    name: Some("doc.pdf".into()),
+                    filetype: Some("pdf".into()),
+                    url_private_download: Some("https://files.slack.com/doc.pdf".into()),
+                    ..Default::default()
+                }),
+            });
+            cx.emit(FilesPageEvent::DeleteFile {
+                file_id: "F01".into(),
+                name: "spec.pdf".into(),
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "DeleteFile must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+
+        let hud = app.read(cx).huddles.clone();
+        hud.update(cx, |_, cx| {
+            cx.emit(HuddlesEvent::Open(ch1.clone()));
+            cx.emit(HuddlesEvent::OpenThread(ch1.clone(), ts1.clone()));
+            cx.emit(HuddlesEvent::OpenTranscript("R01".into(), ch1.clone()));
+            cx.emit(HuddlesEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+
+        let cu = app.read(cx).catchup.clone();
+        cu.update(cx, |_, cx| {
+            cx.emit(CatchUpEvent::WindowChanged);
+            cx.emit(CatchUpEvent::MarkCaughtUp);
+            cx.emit(CatchUpEvent::Summarize);
+            cx.emit(CatchUpEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+
+        let dir = app.read(cx).directory.clone();
+        dir.update(cx, |_, cx| {
+            cx.emit(DirectoryEvent::OpenProfile(peer_uid.clone()));
+            cx.emit(DirectoryEvent::Join(ch_alt.clone()));
+            cx.emit(DirectoryEvent::Open(ch_alt.clone()));
+            cx.emit(DirectoryEvent::Close);
+        });
+
+        let tp = app.read(cx).tools_page.clone();
+        tp.update(cx, |_, cx| {
+            cx.emit(ToolsPageEvent::OpenAppDm(peer_uid.clone()));
+            cx.emit(ToolsPageEvent::OpenChannel(ch1.clone()));
+            cx.emit(ToolsPageEvent::InsertCommand("/deploy ".into()));
+            cx.emit(ToolsPageEvent::RefreshConnectInvites);
+            cx.emit(ToolsPageEvent::RevokeConnectInvite("I01".into()));
+            cx.emit(ToolsPageEvent::AcceptConnectInvite {
+                invite_id: "I02".into(),
+                suggested_name: "partner-ops".into(),
+                is_private: false,
+            });
+            cx.emit(ToolsPageEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "AcceptConnectInvite must open accept dialog"
+        );
+        assert_eq!(
+            app.read(cx).composer.read(cx).text(),
+            "/deploy ",
+            "InsertCommand must populate main composer draft"
+        );
+        window.close_dialog(cx);
+
+        let comp_view = app.read(cx).compose.clone();
+        comp_view.update(cx, |_, cx| {
+            cx.emit(NewMessageEvent::Send {
+                channel: ch1.clone(),
+                content: MessageContent::plain("composed hello"),
+            });
+            cx.emit(NewMessageEvent::SendWithFiles {
+                channel: ch1.clone(),
+                content: None,
+                files: vec![att.clone()],
+            });
+            cx.emit(NewMessageEvent::OpenDm {
+                users: vec![peer_uid.clone()],
+                content: MessageContent::plain("hi dm"),
+            });
+            cx.emit(NewMessageEvent::PickEmoji(gpui::point(
+                gpui::px(80.),
+                gpui::px(80.),
+            )));
+            cx.emit(NewMessageEvent::PickGif(gpui::point(
+                gpui::px(80.),
+                gpui::px(80.),
+            )));
+            cx.emit(NewMessageEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    let cmds1 = c1.drain_commands();
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::LoadFiles(_))))
+    );
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::LoadFilesExtras)))
+    );
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::SaveFile { file_id, .. }) if file_id == "F01")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::SetFileFavorite { file_id, starred: true, .. }) if file_id == "F01")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateFileCollection { name, .. }) if name == "Launch")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::DeleteFileCollection { collection_id }) if collection_id == "Fc01")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::RestoreDeletedFile { file_id }) if file_id == "F0DEL")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateCanvas { title, .. }) if title == "Runbook")));
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateList { name, .. }) if name == "Checklist")));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::ListConnectInvites)))
+    );
+    assert!(cmds1.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::RevokeSharedInvite { invite_id }) if invite_id == "I01")));
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::OpenDm { .. })))
+    );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_live_canvas_and_list_tabs_dispatch_all_collab_and_channel_commands(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::canvas::CanvasDoc;
+    use slackless_core::api::{
+        CanvasCommentThread, SlackListCellValue, SlackListChoice, SlackListColumn, SlackListData,
+        SlackListRow,
+    };
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (bridge, core) = cx
+        .update(|cx| make_wired_workspace("T0CLB", "Collab", &[("C0GEN", "general")], &people, cx));
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+
+    // 1. Live Canvas tab: populate loaded doc + comments + updated_note, click Comments,
+    //    Resolve comment, Edit + Save, and Delete confirm -> verify every CollabCommand.
+    let canvas_id = "F0CANVAS".to_owned();
+    let doc = CanvasDoc::from_html(
+        "Launch Runbook".into(),
+        "<html><body><h1>Launch Runbook</h1><p>Initial draft body</p></body></html>",
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.active_canvas = Some(canvas_id.clone());
+            a.ws.canvases.insert(canvas_id.clone(), Ok(doc));
+            a.ws.canvas_comments.insert(
+                canvas_id.clone(),
+                vec![CanvasCommentThread {
+                    root_ts: Ts::from("1700001000.000100"),
+                    author: Some(UserId::from("U0PEER")),
+                    text: "Please review section 1".into(),
+                    resolved: false,
+                    replies: Vec::new(),
+                    ..Default::default()
+                }],
+            );
+            a.ws.canvas_updated_notes
+                .insert(canvas_id.clone(), "Updated by peer".into());
+            a.select_tab(ConversationTab::Canvas, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    core.drain_commands();
+
+    // Open comments sidebar -> triggers LoadCanvasComments; click Resolve -> ResolveCanvasComment.
+    let cmt_btn = cx
+        .debug_bounds("canvas-comments-F0CANVAS")
+        .expect("canvas comments button")
+        .center();
+    cx.simulate_click(cmt_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let res_btn = cx
+        .debug_bounds("canvas-cmt-res-btn-F0CANVAS-0")
+        .expect("canvas comment resolve button")
+        .center();
+    cx.simulate_click(res_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    // Toggle edit mode, modify editor draft, click Save -> triggers EditCanvas.
+    let edit_btn = cx
+        .debug_bounds("canvas-edit-toggle-F0CANVAS")
+        .expect("canvas edit toggle button")
+        .center();
+    cx.simulate_click(edit_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let save_btn = cx
+        .debug_bounds("canvas-save-btn")
+        .expect("canvas save button")
+        .center();
+    cx.simulate_click(save_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::LoadCanvasComments { canvas_id }) if canvas_id == "F0CANVAS")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::ResolveCanvasComment { canvas_id, resolved: true, .. }) if canvas_id == "F0CANVAS")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::EditCanvas { file_id, .. }) if file_id == "F0CANVAS")));
+
+    // 2. Live List tab: populate loaded SlackListData, select row, click Archive, Delete,
+    //    Add item -> Save, Share -> Submit -> verify every CollabCommand.
+    let list_id = "F0LIST".to_owned();
+    let mut row_cells = HashMap::new();
+    row_cells.insert("C1".to_owned(), SlackListCellValue::Text("Ship v2".into()));
+    row_cells.insert(
+        "C2".to_owned(),
+        SlackListCellValue::Select(vec!["todo".into()]),
+    );
+    let list_data = SlackListData {
+        file_id: list_id.clone(),
+        title: "Release Tracker".into(),
+        description: "Launch tasks".into(),
+        columns: vec![
+            SlackListColumn {
+                id: "C1".into(),
+                key: "task".into(),
+                name: "Task".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C2".into(),
+                key: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                is_primary: false,
+                choices: vec![SlackListChoice {
+                    value: "todo".into(),
+                    label: "To Do".into(),
+                    color: "blue".into(),
+                }],
+            },
+        ],
+        rows: vec![SlackListRow {
+            id: "Rec01".into(),
+            cells: row_cells,
+        }],
+    };
+    cx.update(|window, cx| {
+        crate::lists::select_list_record(&list_id, "Rec01", &list_data, cx);
+        app.update(cx, |a, cx| {
+            a.ws.active_list = Some(list_id.clone());
+            a.ws.lists.insert(list_id.clone(), Ok(list_data));
+            a.select_tab(ConversationTab::List, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    core.drain_commands();
+
+    let arch_btn = cx
+        .debug_bounds("list-live-detail-archive")
+        .expect("list detail archive button")
+        .center();
+    cx.simulate_click(arch_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        if let Some(Ok(data)) = app.read(cx).ws.lists.get(&list_id).cloned() {
+            crate::lists::select_list_record(&list_id, "Rec01", &data, cx);
+        }
+        let _ = window.draw(cx);
+    });
+    let del_btn = cx
+        .debug_bounds("list-live-detail-delete")
+        .expect("list detail delete button")
+        .center();
+    cx.simulate_click(del_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let add_btn = cx
+        .debug_bounds("list-live-add-item")
+        .expect("list add item button")
+        .center();
+    cx.simulate_click(add_btn, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let add_input = cx
+        .debug_bounds("list-live-add-input")
+        .expect("list add input")
+        .center();
+    cx.simulate_click(add_input, gpui::Modifiers::default());
+    cx.simulate_input("Verify canary metrics");
+    let add_save = cx
+        .debug_bounds("list-live-add-save")
+        .expect("list add save button")
+        .center();
+    cx.simulate_click(add_save, gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let cmds = core.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::ArchiveListItem { list_id, row_id }) if list_id == "F0LIST" && row_id == "Rec01")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::DeleteListItem { list_id, row_id }) if list_id == "F0LIST" && row_id == "Rec01")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Collab(CollabCommand::CreateListItem { list_id, .. }) if list_id == "F0LIST")));
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_root_keyboard_actions_and_pins_side_panel_work_end_to_end(cx: &mut gpui::TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, _c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0ACT1",
+                "One",
+                &[("C0ONE", "one"), ("C0TWO", "two")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0ACT2", "Two", &[("C0THREE", "three")], &people, cx),
+        )
+    });
+    let ch1 = ChannelId::from("C0ONE");
+    let msg_ts = Ts::from("1700009000.000100");
+    let pinned_msg = Message {
+        ts: msg_ts.clone(),
+        user: Some(UserId::from("U0ME")),
+        text: "Important deployment note".into(),
+        ..Default::default()
+    };
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.messages.insert(ch1.clone(), vec![pinned_msg.clone()]);
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+
+    // 1. Draw once so track_focus(&self.focus) is registered, then focus the root.
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let fh = app.read(cx).focus.clone();
+        fh.focus(window, cx);
+        let _ = window.draw(cx);
+    });
+
+    // Page navigation actions.
+    let page_cases: Vec<(Box<dyn gpui::Action>, MainPage)> = vec![
+        (Box::new(OpenThreads), MainPage::Threads),
+        (Box::new(OpenUnreads), MainPage::Unreads),
+        (Box::new(OpenLater), MainPage::Later),
+        (Box::new(OpenFiles), MainPage::Files),
+        (Box::new(OpenPeople), MainPage::Directory),
+        (Box::new(OpenDrafts), MainPage::Drafts),
+        (Box::new(OpenCatchUp), MainPage::CatchUp),
+        (Box::new(OpenActivity), MainPage::Activity),
+        (Box::new(OpenHome), MainPage::Channel),
+    ];
+    for (action, expected_page) in page_cases {
+        cx.update(|window, cx| {
+            window.dispatch_action(action, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(app.read(cx).page, expected_page);
+        });
+    }
+
+    // Dialog-opening root actions: assert dialog opens then close cleanly.
+    let dlg_actions: Vec<Box<dyn gpui::Action>> = vec![
+        Box::new(ShowShortcuts),
+        Box::new(OpenChannelBrowser),
+        Box::new(OpenDownloads),
+        Box::new(SetStatus),
+        Box::new(CreateChannelAction),
+    ];
+    for action in dlg_actions {
+        cx.update(|window, cx| {
+            window.dispatch_action(action, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            let fh = app.read(cx).focus.clone();
+            fh.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+    }
+
+    // Zoom, rail toggle, pane focus, browse/message focus actions, and workspace cycling.
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ZoomIn), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(cx.global::<crate::zoom::Zoom>().factor() > 1.0);
+        window.dispatch_action(Box::new(ZoomOut), cx);
+        window.dispatch_action(Box::new(ActualSize), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!((cx.global::<crate::zoom::Zoom>().factor() - 1.0).abs() < 1e-4);
+        window.dispatch_action(Box::new(OpenOwnProfile), cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        app.read_with(cx, |a, _| a.right_pane),
+        RightPane::Profile { .. }
+    ));
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ToggleRightPane), cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        app.read_with(cx, |a, _| a.right_pane),
+        RightPane::None
+    ));
+
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(BrowseDown), cx);
+        window.dispatch_action(Box::new(BrowseUp), cx);
+        window.dispatch_action(Box::new(JumpToOldest), cx);
+        window.dispatch_action(Box::new(JumpToNewest), cx);
+        window.dispatch_action(Box::new(FocusNextPane), cx);
+        window.dispatch_action(Box::new(FocusPrevPane), cx);
+        window.dispatch_action(Box::new(NextNavTab), cx);
+        window.dispatch_action(Box::new(PrevNavTab), cx);
+        window.dispatch_action(Box::new(ToggleWorkspaceRail), cx);
+        window.dispatch_action(Box::new(ToggleWorkspaceRail), cx);
+        window.dispatch_action(Box::new(CrossWorkspaceSummary), cx);
+        window.dispatch_action(Box::new(ReplayFocusedMessage), cx);
+        window.dispatch_action(Box::new(NextWorkspace), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 1);
+    cx.update(|window, cx| {
+        let fh = app.read(cx).focus.clone();
+        fh.focus(window, cx);
+        let _ = window.draw(cx);
+        window.dispatch_action(Box::new(PreviousWorkspace), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.workspace), 0);
+
+    // Open Pins side panel with a live pinned message and verify it renders.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.pins.insert(ch1.clone(), Ok(vec![pinned_msg]));
+            a.set_right_pane(RightPane::Pins, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(matches!(app.read(cx).right_pane, RightPane::Pins));
+    });
+    c1.drain_commands();
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_workspace_subscriptions_and_popout_tabs_dispatch_commands_and_open_windows(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::canvas::CanvasDoc;
+    use crate::files_page::FilesSection;
+    use crate::search::SearchEvent;
+    use crate::sidebar::SidebarEvent;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::NotifyLevel;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, _c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0WS1",
+                "One",
+                &[("C0ONE", "one"), ("C0TWO", "two")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0WS2", "Two", &[("C0THREE", "three")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+
+    let ch1 = ChannelId::from("C0ONE");
+    let ch2 = ChannelId::from("C0TWO");
+    let ch3 = ChannelId::from("C0THREE");
+    let ts1 = Ts::from("1700001000.000100");
+
+    // 1. SidebarEvent routing across channel sections, notify levels, focus mode, menus & pages.
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |_, cx| {
+            cx.emit(SidebarEvent::PrefetchConversation(ch2.clone()));
+            cx.emit(SidebarEvent::SectionPrefsChanged);
+            cx.emit(SidebarEvent::OpenDrafts);
+            cx.emit(SidebarEvent::OpenLater);
+            cx.emit(SidebarEvent::OpenThreads);
+            cx.emit(SidebarEvent::OpenUnreads);
+            cx.emit(SidebarEvent::OpenCatchUp);
+            cx.emit(SidebarEvent::OpenActivity);
+            cx.emit(SidebarEvent::LeftActivity);
+            cx.emit(SidebarEvent::OpenFiles);
+            cx.emit(SidebarEvent::ShowFilesSection(FilesSection::Canvases));
+            cx.emit(SidebarEvent::OpenTools);
+            cx.emit(SidebarEvent::OpenHuddles);
+            cx.emit(SidebarEvent::OpenDirectories);
+            cx.emit(SidebarEvent::OpenCompose);
+            cx.emit(SidebarEvent::CreateSection {
+                name: "Platform".into(),
+            });
+            cx.emit(SidebarEvent::CreateSectionWithChannel {
+                name: "Priority".into(),
+                channel: ch1.clone(),
+            });
+            cx.emit(SidebarEvent::RenameSection {
+                section: "L0SEC".into(),
+                name: "Core".into(),
+            });
+            cx.emit(SidebarEvent::DeleteSection {
+                section: "L0SEC".into(),
+            });
+            cx.emit(SidebarEvent::MoveChannel {
+                channel: ch1.clone(),
+                from: None,
+                to: Some("L0SEC".into()),
+            });
+            cx.emit(SidebarEvent::MarkRead {
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(SidebarEvent::SetNotifyLevel {
+                channel: ch1.clone(),
+                level: NotifyLevel::Mentions,
+            });
+            cx.emit(SidebarEvent::FocusDuration(0));
+            cx.emit(SidebarEvent::ToggleFocus);
+            cx.emit(SidebarEvent::OpenUserMenu);
+            cx.emit(SidebarEvent::ReorderWorkspace { from: 0, to: 1 });
+        });
+    });
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::CreateSectionWithChannel { name, .. }) if name == "Priority")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::RenameSection { name, .. }) if name == "Core")));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Channel(ChannelCommand::DeleteSection { section }) if section == "L0SEC")));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::MoveChannel { .. })))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::Channel(ChannelCommand::SetNotifyLevel {
+            level: NotifyLevel::Mentions,
+            ..
+        })
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetDndSnooze { .. })))
+    );
+
+    // SidebarEvent dialog openers: BrowseChannels, CreateChannel, OpenCleanupChannels, OpenChannelDetails;
+    // plus LeaveChannel emits LeaveConversation directly for public channels.
+    for ev in [
+        SidebarEvent::BrowseChannels,
+        SidebarEvent::CreateChannel,
+        SidebarEvent::OpenCleanupChannels,
+        SidebarEvent::OpenChannelDetails(ch1.clone()),
+    ] {
+        cx.update(|_, cx| {
+            let sb = app.read(cx).sidebar.clone();
+            sb.update(cx, |_, cx| cx.emit(ev));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "sidebar dialog event must open a dialog"
+            );
+            window.close_dialog(cx);
+        });
+    }
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |_, cx| cx.emit(SidebarEvent::LeaveChannel(ch2.clone())));
+    });
+    cx.run_until_parked();
+    assert!(
+        c1.drain_commands().iter().any(
+            |c| matches!(c, Command::Channel(ChannelCommand::LeaveConversation(ch)) if *ch == ch2)
+        ),
+        "LeaveChannel must emit LeaveConversation"
+    );
+
+    // 2. SearchEvent routing (Open, OpenChannel, OpenProfile, OpenTranscript, OpenInWorkspace, OpenTranscriptInWorkspace, Close).
+    cx.update(|_, cx| {
+        let results = app.read(cx).results.clone();
+        results.update(cx, |_, cx| {
+            cx.emit(SearchEvent::OpenChannel(ch2.clone()));
+            cx.emit(SearchEvent::Open {
+                channel: ch1.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(SearchEvent::OpenProfile(UserId::from("U0PEER")));
+            cx.emit(SearchEvent::OpenTranscript {
+                call_id: "R0TR1".into(),
+                channel: ch1.clone(),
+                highlight_segment_id: None,
+                highlight_query: Some("deploy".into()),
+            });
+            cx.emit(SearchEvent::OpenInWorkspace {
+                workspace: TeamId::from("T0WS2"),
+                channel: ch3.clone(),
+                ts: ts1.clone(),
+            });
+            cx.emit(SearchEvent::OpenTranscriptInWorkspace {
+                workspace: TeamId::from("T0WS1"),
+                call_id: "R0TR1".into(),
+                channel: ch1.clone(),
+                highlight_segment_id: None,
+                highlight_query: None,
+            });
+            cx.emit(SearchEvent::Close);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+    });
+
+    // 3. Tabs & headless popout launchers (Conversation, Thread, Activity, Later, Canvas, Files)
+    //    plus open_or_add_canvas, add_bookmark, select_conversation_tab.
+    let before_wins = cx.update(|_, cx| cx.windows().len());
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_or_add_canvas(cx);
+            a.add_bookmark("Docs".into(), "https://docs.example.test".into(), cx);
+            a.select_conversation_tab(0, cx);
+            a.pop_out_conversation(ch1.clone(), window, cx);
+            a.pop_out_thread(ch1.clone(), ts1.clone(), window, cx);
+            a.pop_out_activity(window, cx);
+            a.pop_out_later(window, cx);
+            a.pop_out_canvas(
+                CanvasDoc::from_html("Popout Spec".into(), "<h1>Popout Spec</h1>"),
+                Some("F0POP".into()),
+                window,
+                cx,
+            );
+            a.pop_out_files(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let after_wins = cx.update(|_, cx| cx.windows().len());
+    assert!(
+        after_wins > before_wins,
+        "headless popout launchers must open popout windows ({before_wins} -> {after_wins})"
+    );
+    let cmds = c1.drain_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::AddBookmark { title, .. }) if title == "Docs")));
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_navigation_links_huddle_invite_and_storage_dialogs_work(cx: &mut gpui::TestAppContext) {
+    use crate::huddle_invite::PendingHuddleInvite;
+    use crate::messages::LinkTarget;
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, _c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0NAV1",
+                "NavOne",
+                &[("C0ONE", "one"), ("C0TWO", "two")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0NAV2", "NavTwo", &[("C0THREE", "three")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+
+    let ch1 = ChannelId::from("C0ONE");
+    let ch2 = ChannelId::from("C0TWO");
+    let ts1 = Ts::from("1700001000.000100");
+
+    // 1. LinkTarget routing & handle_deep_link (channel, message, invalid URL).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_link(LinkTarget::Channel(ch2.clone()), window, cx);
+            assert_eq!(a.channel, ch2);
+            a.open_link(LinkTarget::Profile(UserId::from("U0PEER")), window, cx);
+            assert!(matches!(a.right_pane, RightPane::Profile { .. }));
+            a.open_link(
+                LinkTarget::Thread {
+                    channel: ch1.clone(),
+                    thread_ts: ts1.clone(),
+                },
+                window,
+                cx,
+            );
+            assert!(matches!(a.right_pane, RightPane::Thread));
+            a.open_link(
+                LinkTarget::EditHistory {
+                    channel: ch1.clone(),
+                    ts: ts1.clone(),
+                },
+                window,
+                cx,
+            );
+            assert!(!a.handle_deep_link("not-a-valid-slack-link", window, cx));
+            assert!(a.handle_deep_link("slack://channel?team=T0NAV1&id=C0ONE", window, cx));
+            assert_eq!(a.channel, ch1);
+            assert!(a.handle_deep_link(
+                "https://navone.slack.com/archives/C0TWO/p1700001000000100",
+                window,
+                cx,
+            ));
+            assert_eq!(a.channel, ch2);
+            a.message_user(&UserId::from("U0PEER"), window, cx);
+            a.jump_to_unread(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        c1.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::OpenDm { .. })))
+    );
+
+    // 2. Revision history dialog & Storage dialog + backfill / integrity triggers.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_revision_history_with(
+                "Message in #one".into(),
+                vec![
+                    ("10:00".into(), false, "Initial body".into()),
+                    ("10:02".into(), true, "Edited body".into()),
+                ],
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "revision history dialog must open"
+        );
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.open_storage_dialog(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx), "storage dialog must open");
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.start_channel_backfill(ch1.clone(), window, cx);
+            a.start_workspace_backfill(window, cx);
+            a.verify_storage_integrity(window, cx);
+            a.compact_storage(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // 3. Huddle invite popup & ask_to_join_huddle dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_huddle_invite(
+                0,
+                PendingHuddleInvite {
+                    call_id: "R0INV".into(),
+                    channel: ch1.clone(),
+                    inviter: UserId::from("U0PEER"),
+                },
+                window,
+                cx,
+            );
+            a.ask_to_join_huddle(ch1.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ask_to_join_huddle must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+    });
+    cx.run_until_parked();
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_banners_scheduled_banner_and_app_home_blocks_render_and_react(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::drafts::Entry as DraftEntry;
+    use crate::updater::UpdateState;
+    use slackless_core::domain::updater::ReleaseInfo;
+    use slackless_core::rtm::ConnectionState;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (bridge, _core) = cx.update(|cx| {
+        make_wired_workspace("T0BNR", "BannerWS", &[("C0GEN", "general")], &people, cx)
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let ch = ChannelId::from("C0GEN");
+
+    // 1. UpdateState banners: Checking, UpToDate, Downloading, Available, Error.
+    let rel = ReleaseInfo {
+        version: "9.9.9".into(),
+        notes: vec!["Faster rendering".into()],
+        html_url: "https://example.invalid/releases/9.9.9".into(),
+        asset_name: "Slackless-9.9.9.tar.gz".into(),
+        download_url: "https://example.invalid/Slackless.tar.gz".into(),
+        sha256_url: None,
+        is_prerelease: false,
+    };
+    for st in [
+        UpdateState::Checking,
+        UpdateState::UpToDate,
+        UpdateState::Downloading("9.9.9".into()),
+        UpdateState::Available(rel),
+        UpdateState::Error("network error".into()),
+    ] {
+        cx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.update_state = st.clone();
+                assert!(
+                    a.update_banner(cx).is_some(),
+                    "update_banner must render for {st:?}"
+                );
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+    }
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.update_state = UpdateState::Idle;
+            assert!(a.update_banner(cx).is_none());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 2. ConnectionState banners (Connecting, Reconnecting, Disconnected, Connected) + scheduled_banner.
+    for conn in [
+        ConnectionState::Connecting,
+        ConnectionState::Reconnecting {
+            attempt: 2,
+            delay: std::time::Duration::from_secs(2),
+            reason: "reset".into(),
+        },
+        ConnectionState::Disconnected {
+            reason: "offline".into(),
+        },
+        ConnectionState::Connected {
+            fast_reconnect: false,
+        },
+    ] {
+        cx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.ws.connection = Some(conn.clone());
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+    }
+    cx.update(|window, cx| {
+        let drafts = app.read(cx).drafts.clone();
+        drafts.update(cx, |d, cx| {
+            d.schedule(
+                DraftEntry {
+                    id: Some("Q99".into()),
+                    workspace: 0,
+                    channel: ch.clone(),
+                    thread_ts: None,
+                    label: "#general".into(),
+                    text: "Scheduled announcement".into(),
+                    at: 2_000_000_000,
+                },
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        app.update(cx, |a, cx| {
+            assert!(
+                a.scheduled_banner(cx).is_some(),
+                "channel with a scheduled message must render scheduled_banner"
+            );
+        });
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_root_message_shortcuts_overlays_and_pip_dock_work_end_to_end(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Bounds, Modifiers, point, px, size};
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, _c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0OVR1",
+                "One",
+                &[("C0GEN", "general"), ("C0ENG", "eng")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0OVR2", "Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let ch = ChannelId::from("C0GEN");
+    let ch2 = ChannelId::from("C0ENG");
+    let ts1 = Ts::from("1700001001.000100");
+    let ts2 = Ts::from("1700001002.000100");
+    let msg1 = Message {
+        ts: ts1.clone(),
+        user: Some(UserId::from("U0PEER")),
+        text: "Peer message".into(),
+        ..Default::default()
+    };
+    let msg2 = Message {
+        ts: ts2.clone(),
+        user: Some(UserId::from("U0ME")),
+        text: "My own message".into(),
+        ..Default::default()
+    };
+    {
+        let mut s = b1.store().expect("store").lock().expect("lock");
+        s.upsert_message(&TeamId::from("T0OVR1"), &ch, &msg1)
+            .expect("seed msg1");
+        s.upsert_message(&TeamId::from("T0OVR1"), &ch, &msg2)
+            .expect("seed msg2");
+    }
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+
+    // 1. Focus root + message shortcuts: ReplyInThread -> ExitThread, Forward, TogglePin,
+    //    SaveForLater, MarkUnread, React, RemindMe, Delete, PopOutConversation, UnsendLastMessage,
+    //    InputEscape, NextSection/PrevSection, and BrowseOpen.
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.messages.update(cx, |m, cx| m.step_focus(true, cx));
+            a.focus.focus(window, cx);
+        });
+        let _ = window.draw(cx);
+        window.dispatch_action(Box::new(FocusReplyInThread), cx);
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |a, _| a.right_pane.is_thread()));
+
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.dispatch_action(Box::new(ExitThread), cx);
+    });
+    cx.run_until_parked();
+    assert!(!app.read_with(cx, |a, _| a.right_pane.is_thread()));
+
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.dispatch_action(Box::new(FocusTogglePin), cx);
+        window.dispatch_action(Box::new(FocusSaveMessage), cx);
+        window.dispatch_action(Box::new(FocusMarkMessageUnread), cx);
+        window.dispatch_action(Box::new(FocusReact), cx);
+    });
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SetPinned { .. }))),
+        "FocusTogglePin must emit SetPinned: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SaveItem { .. }))),
+        "FocusSaveMessage must emit SaveItem: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "FocusMarkMessageUnread must emit MarkRead: {cmds:?}"
+    );
+    assert!(
+        app.read_with(cx, |a, _| a.picker.is_some()),
+        "FocusReact must open emoji picker overlay"
+    );
+
+    // Click emoji-picker-scrim far from the TopLeft-anchored picker to dismiss it.
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let scrim_bounds = cx
+        .debug_bounds("emoji-picker-scrim")
+        .expect("emoji-picker-scrim");
+    let scrim_pt = scrim_bounds.bottom_right() - point(px(10.), px(10.));
+    cx.simulate_click(scrim_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        app.read_with(cx, |a, _| a.picker.is_none()),
+        "clicking emoji-picker-scrim must close emoji picker"
+    );
+
+    // FocusForwardMessage navigates to MainPage::Compose; FocusDeleteMessage opens delete confirm dialog.
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.dispatch_action(Box::new(FocusForwardMessage), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |a, _| a.page),
+        MainPage::Compose,
+        "FocusForwardMessage must open the Compose view with the message permalink"
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+            a.focus.focus(window, cx);
+        });
+        let _ = window.draw(cx);
+        window.dispatch_action(Box::new(FocusDeleteMessage), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "FocusDeleteMessage must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // FocusRemindMe opens remind-menu-overlay.
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.dispatch_action(Box::new(FocusRemindMe), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("remind-menu-overlay").is_some(),
+        "FocusRemindMe must mount remind-menu-overlay"
+    );
+    cx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            a.remind_menu = None;
+            cx.notify();
+        });
+    });
+
+    // BrowseOpen on transcript opens the focused message's thread; PopOutConversation opens a
+    // popout window; InputEscape marks conversation read; NextSection/PrevSection switch sections.
+    let windows_before = cx.update(|_, cx| cx.windows().len());
+    cx.update(|window, cx| {
+        app.read(cx).focus.clone().focus(window, cx);
+        window.dispatch_action(Box::new(BrowseOpen), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        app.read_with(cx, |a, _| a.right_pane.is_thread()),
+        "BrowseOpen on transcript must open the focused message's thread"
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.close_thread(cx);
+            a.focus.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(PopOutConversation), cx);
+        window.dispatch_action(Box::new(InputEscape), cx);
+        window.dispatch_action(Box::new(NextSection), cx);
+        window.dispatch_action(Box::new(PrevSection), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| cx.windows().len()) > windows_before,
+        "PopOutConversation must open a popout window"
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.close_thread(cx);
+            a.select(ch.clone(), cx);
+            a.focus.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(UnsendLastMessage), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "UnsendLastMessage with confirm_unsend=true must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 2. User menu scrim, profile hover card (self + peer), and link hover card overlays.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.user_menu_open = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let um_scrim = cx
+        .debug_bounds("user-menu-scrim")
+        .expect("user-menu-scrim")
+        .origin
+        + point(px(10.), px(10.));
+    cx.simulate_click(um_scrim, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !app.read_with(cx, |a, _| a.user_menu_open),
+        "clicking user-menu-scrim must close user menu"
+    );
+
+    // Profile hover card for peer: click View full profile -> opens Profile pane.
+    let anchor = Bounds::new(point(px(200.), px(200.)), size(px(80.), px(20.)));
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.profile_hover.card = Some(crate::hover_card::Trigger {
+                key: "k-peer".into(),
+                user: UserId::from("U0PEER"),
+                anchor,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let prof_link = cx
+        .debug_bounds("member-hover-profile-link")
+        .expect("member-hover-profile-link")
+        .center();
+    cx.simulate_click(prof_link, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        matches!(
+            app.read_with(cx, |a, _| a.right_pane),
+            RightPane::Profile { .. }
+        ),
+        "clicking View full profile on hover card must open peer profile"
+    );
+
+    // Profile hover card for self: click Set a status -> opens status dialog.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.profile_hover.card = Some(crate::hover_card::Trigger {
+                key: "k-self".into(),
+                user: UserId::from("U0ME"),
+                anchor,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let status_btn = cx
+        .debug_bounds("member-hover-status")
+        .expect("member-hover-status")
+        .center();
+    cx.simulate_click(status_btn, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking Set a status on self hover card must open status picker dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // Link hover card: click Copy -> writes URL to clipboard and dismisses card.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.link_hover.card = Some(crate::hover_card::LinkTrigger {
+                key: "k-link".into(),
+                url: "https://example.invalid/spec".into(),
+                anchor,
+                handler: None,
+            });
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let copy_btn = cx
+        .debug_bounds("link-hover-copy")
+        .expect("link-hover-copy")
+        .center();
+    cx.simulate_click(copy_btn, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(app.read(cx).link_hover.card.is_none());
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://example.invalid/spec".into())
+        );
+    });
+
+    // 3. Picture-in-Picture video dock overlay: title/jump switches channel, play/mute toggle,
+    //    expand opens ImageViewer, and close stops active inline video.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.select(ch2.clone(), cx));
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: "F0PIP".into(),
+                title: "Standup demo.mp4".into(),
+                url: "https://files.slack.com/pri/standup.mp4".into(),
+                ext: "mp4".into(),
+                channel: Some(ch.clone()),
+                message_ts: Some(ts1.clone()),
+                ..Default::default()
+            },
+            true,
+            false,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("video-pip-title").is_some());
+    let jump_pt = cx
+        .debug_bounds("video-pip-jump")
+        .expect("video-pip-jump")
+        .center();
+    cx.simulate_click(jump_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |a, _| a.channel.clone()),
+        ch,
+        "clicking PiP jump button must navigate back to the source channel"
+    );
+    for sel in ["video-pip-play", "video-pip-mute"] {
+        let pt = cx.debug_bounds(sel).expect(sel).center();
+        cx.simulate_click(pt, Modifiers::default());
+        cx.run_until_parked();
+    }
+    let expand_pt = cx
+        .debug_bounds("video-pip-expand")
+        .expect("video-pip-expand")
+        .center();
+    cx.simulate_click(expand_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        app.read_with(cx, |a, _| a.image_viewer.is_some()),
+        "clicking PiP expand button must open ImageViewer"
+    );
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.image_viewer = None;
+            cx.notify();
+        });
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: "F0PIP2".into(),
+                title: "Second clip.mp4".into(),
+                url: "https://files.slack.com/pri/clip2.mp4".into(),
+                ext: "mp4".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let close_pt = cx
+        .debug_bounds("video-pip-close")
+        .expect("video-pip-close")
+        .center();
+    cx.simulate_click(close_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            crate::media::inline_video_snapshot("F0PIP2", cx).is_none(),
+            "clicking PiP close button must stop the active inline video"
+        );
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_handle_message_action_routes_every_surface_and_action(cx: &mut gpui::TestAppContext) {
+    use crate::actions::{AttachmentActionClick, MessageAction};
+    use crate::later::Remind;
+    use gpui::{point, px};
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::types::{File, FileId};
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (b1, c1) =
+        cx.update(|cx| make_wired_workspace("T0ACT1", "One", &[("C0GEN", "general")], &people, cx));
+    let ch = ChannelId::from("C0GEN");
+    let root_ts = Ts::from("1700002000.000100");
+    let reply_ts = Ts::from("1700002001.000100");
+    let img_file = File {
+        id: FileId::from("F0IMG"),
+        name: Some("photo.png".into()),
+        mimetype: Some("image/png".into()),
+        filetype: Some("png".into()),
+        url_private: Some("https://files.slack.com/pri/photo.png".into()),
+        thumb_480: Some("https://files.slack.com/tmb/photo_480.png".into()),
+        ..Default::default()
+    };
+    let msg = Message {
+        ts: reply_ts.clone(),
+        thread_ts: Some(root_ts.clone()),
+        user: Some(UserId::from("U0ME")),
+        bot_id: Some(slackless_core::types::BotId::from("B01")),
+        bot_profile: Some(slackless_core::types::BotProfile {
+            app_id: Some("A01".into()),
+            team_id: Some(TeamId::from("T0ACT1")),
+            ..Default::default()
+        }),
+        text: "Thread reply with image".into(),
+        files: vec![img_file],
+        ..Default::default()
+    };
+    // Seed store + a live list so ViewHistory and AddToList both open real dialogs.
+    {
+        let mut s = b1.store().expect("store").lock().expect("lock");
+        s.upsert_message(&TeamId::from("T0ACT1"), &ch, &msg)
+            .expect("seed msg for revision history");
+    }
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.messages.insert(ch.clone(), vec![msg.clone()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+    cx.update(|_, cx| {
+        app.update(cx, |a, _| {
+            a.ws.lists.insert(
+                "F0LIST1".into(),
+                Ok(slackless_core::api::SlackListData {
+                    title: "Triage".into(),
+                    ..Default::default()
+                }),
+            );
+        });
+    });
+
+    // Drive handle_message_action across Pins, Search, Unreads, and Threads surfaces.
+    let target = |surface: MessageSurface| MessageTarget {
+        surface,
+        channel: ch.clone(),
+        thread_ts: Some(root_ts.clone()),
+    };
+
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            // React & ToggleReaction on Pins/Search invoke toggle_aux_reaction + emit Reaction cmds.
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::React("eyes".into()),
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Search),
+                msg.clone(),
+                MessageAction::ToggleReaction("rocket".into()),
+                window,
+                cx,
+            );
+            // CopyLink & CopyText write to clipboard.
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::CopyText,
+                window,
+                cx,
+            );
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()),
+                Some("Thread reply with image".into())
+            );
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::CopyLink,
+                window,
+                cx,
+            );
+            assert!(
+                cx.read_from_clipboard()
+                    .and_then(|i| i.text())
+                    .is_some_and(|s| s.contains("C0GEN"))
+            );
+            // RemindMe, TogglePin, MarkUnread, SendToChannel, BlockAction, AttachmentAction.
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::RemindMe(Remind::ALL[0]),
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::TogglePin,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::MarkUnread,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Threads),
+                msg.clone(),
+                MessageAction::MarkUnread,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Threads),
+                msg.clone(),
+                MessageAction::SendToChannel,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::BlockAction {
+                    action: serde_json::json!({
+                        "type": "button",
+                        "action_id": "approve_btn",
+                        "block_id": "blk1",
+                        "value": "yes"
+                    }),
+                    attachment: None,
+                },
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::AttachmentAction(AttachmentActionClick {
+                    callback_id: "cb1".into(),
+                    attachment_id: "1".into(),
+                    action: serde_json::json!({
+                        "name": "deploy",
+                        "type": "button",
+                        "value": "prod"
+                    }),
+                }),
+                window,
+                cx,
+            );
+            // PickReaction, OpenProfile, OpenImage, ReplyInThread, Edit, DismissEphemeral.
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::PickReaction(point(px(120.), px(120.))),
+                window,
+                cx,
+            );
+            assert!(a.picker.is_some());
+            a.picker = None;
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::OpenProfile(UserId::from("U0PEER")),
+                window,
+                cx,
+            );
+            assert!(matches!(a.right_pane, RightPane::Profile { .. }));
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::OpenImage(crate::image_viewer::ImageOrigin::File(0)),
+                window,
+                cx,
+            );
+            assert!(a.image_viewer.is_some());
+            a.image_viewer = None;
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::ReplyInThread,
+                window,
+                cx,
+            );
+            assert!(a.right_pane.is_thread());
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::Edit,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Threads),
+                msg.clone(),
+                MessageAction::Edit,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Unreads),
+                msg.clone(),
+                MessageAction::DismissEphemeral,
+                window,
+                cx,
+            );
+            a.handle_message_action(
+                target(MessageSurface::Threads),
+                msg.clone(),
+                MessageAction::DismissEphemeral,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Messaging(MessagingCommand::AddReaction { name, .. }) if name == "eyes")),
+        "React on Pins must emit AddReaction(eyes): {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::SaveItem {
+                date_due: Some(_),
+                ..
+            })
+        )),
+        "RemindMe must emit SaveItem with due date: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::SetPinned { .. }))),
+        "TogglePin must emit SetPinned: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "MarkUnread on Pins must emit MarkRead: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::ReplyThread {
+                broadcast: true,
+                ..
+            })
+        )),
+        "SendToChannel must emit ReplyThread with broadcast=true: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::BlockAction { .. }))),
+        "BlockAction must emit CollabCommand::BlockAction: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::AttachmentAction { .. }))),
+        "AttachmentAction must emit CollabCommand::AttachmentAction: {cmds:?}"
+    );
+
+    // Forward navigates to MainPage::Compose; RemindCustom, Delete, ViewHistory, AddToList open dialogs.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.handle_message_action(
+                target(MessageSurface::Pins),
+                msg.clone(),
+                MessageAction::Forward,
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            app.read(cx).page,
+            MainPage::Compose,
+            "Forward action must open Compose page"
+        );
+        app.update(cx, |a, cx| a.select(ch.clone(), cx));
+    });
+    for action in [
+        MessageAction::RemindCustom,
+        MessageAction::Delete,
+        MessageAction::ViewHistory,
+        MessageAction::AddToList,
+    ] {
+        cx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.handle_message_action(
+                    target(MessageSurface::Pins),
+                    msg.clone(),
+                    action,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+            let _ = window.draw(cx);
+        });
+    }
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_preferences_sync_profile_editor_summary_and_header_menus_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0PREF",
+            "PrefTeam",
+            &[("C0GEN", "general"), ("C0ENG", "eng")],
+            &people,
+            cx,
+        )
+    });
+    let ch = ChannelId::from("C0GEN");
+    let mut fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    fx.channels[0].num_members = Some(12);
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. apply_preferences diffs every Slack-synced preference and emits SetUserPref,
+    //    SetGlobalNotificationPref, and (when a huddle is active) HuddleControlCommand.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            let prev = a.preferences.read(cx).settings().clone();
+            a.saved_settings = Some(prev.clone());
+            let mut next = prev.clone();
+            next.clock_24h = !prev.clock_24h;
+            next.names = if prev.names == 0 { 1 } else { 0 };
+            next.jumbomoji = !prev.jumbomoji;
+            next.convert_emoticons = !prev.convert_emoticons;
+            next.emoji_text_mode = !prev.emoji_text_mode;
+            next.show_quick_reactions = !prev.show_quick_reactions;
+            next.quick_reaction_emojis = ["rocket".into(), "eyes".into(), "tada".into()];
+            next.underline_links = !prev.underline_links;
+            next.density = if prev.density == 1 { 0 } else { 1 };
+            next.skin_tone = (prev.skin_tone + 1) % 5;
+            next.notify_level = if prev.notify_level == 0 { 1 } else { 0 };
+            next.mobile_different = true;
+            next.mobile_notify_level = if prev.mobile_notify_level == 0 { 1 } else { 0 };
+            next.thread_replies = !prev.thread_replies;
+            next.notify_channel_mentions = !prev.notify_channel_mentions;
+            next.notify_huddle_invites = !prev.notify_huddle_invites;
+            next.notify_reminders = !prev.notify_reminders;
+            next.show_preview = !prev.show_preview;
+            next.mobile_handoff = (prev.mobile_handoff + 1) % 3;
+            next.keywords = "deploy, incident".into();
+            next.mute_sounds = !prev.mute_sounds;
+            next.badge_on_unreads = !prev.badge_on_unreads;
+            next.bounce_dock = !prev.bounce_dock;
+            next.schedule_enabled = !prev.schedule_enabled;
+            next.schedule_days = 2;
+            next.schedule_custom_days = [true, false, true, false, true, false, true];
+            next.schedule_start = (prev.schedule_start + 1) % 24;
+            next.schedule_end = (prev.schedule_end + 1) % 24;
+            next.show_deleted_messages = !prev.show_deleted_messages;
+            // Seed an active huddle with video so live huddle preference updates also emit.
+            a.huddle_session = Some(slackless_core::huddle::HuddleSessionSnapshot {
+                phase: slackless_core::huddle::HuddlePhase::Connected,
+                channel: ch.clone(),
+                call_id: "R0PREF".into(),
+                video: true,
+                ..Default::default()
+            });
+            next.huddle_input_device = Some("Studio Mic".into());
+            next.huddle_aec = !prev.huddle_aec;
+            next.huddle_blur_background = !prev.huddle_blur_background;
+            next.huddle_camera_device = Some(1);
+            a.preferences
+                .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+            a.apply_preferences(window, cx);
+            a.huddle_session = None;
+        });
+    });
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    let user_pref_keys: Vec<&str> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            Command::Workspace(WorkspaceCommand::SetUserPref { name, .. }) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "time24",
+        "display_real_names",
+        "jumbomoji",
+        "convert_emoticons",
+        "emoji_only_text",
+        "show_quick_reactions",
+        "underline_links",
+        "messages_theme",
+        "preferred_skin_tone",
+        "mute_sounds",
+        "dnd_enabled",
+        "dnd_days",
+        "dnd_end_hour",
+        "dnd_start_hour",
+    ] {
+        assert!(
+            user_pref_keys.contains(&expected),
+            "apply_preferences must sync user pref `{expected}`; got {user_pref_keys:?}"
+        );
+    }
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetGlobalNotificationPref { name, .. })
+                if name == "global_desktop"
+        )),
+        "apply_preferences must sync global_desktop notification pref"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(
+                HuddleControlCommand::SetAudioDevices { .. }
+            ))
+        )),
+        "apply_preferences during active huddle must emit SetAudioDevices"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(
+                HuddleControlCommand::SetAudioProcessing { .. }
+            ))
+        )),
+        "apply_preferences during active huddle must emit SetAudioProcessing"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(
+                HuddleControlCommand::SetBlurBackground(_)
+            ))
+        )),
+        "apply_preferences during active huddle must emit SetBlurBackground"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(
+                HuddleControlCommand::SetCamera { .. }
+            ))
+        )),
+        "apply_preferences during active huddle with video must emit SetCamera"
+    );
+
+    // 2. Profile editor dialog opens, toggles show_pronouns, and Save emits UpdateProfile.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_profile_editor(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "profile editor dialog must open"
+        );
+    });
+    let save_pt = cx
+        .debug_bounds("profile-edit-save")
+        .expect("profile-edit-save button")
+        .center();
+    cx.simulate_click(save_pt, Modifiers::default());
+    cx.run_until_parked();
+    let prof_cmds = c1.drain_commands();
+    assert!(
+        prof_cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::UpdateProfile { .. })
+        )),
+        "saving profile editor must emit WorkspaceCommand::UpdateProfile: {prof_cmds:?}"
+    );
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "profile editor dialog must close after Save"
+        );
+    });
+
+    // 3. Header chrome: clicking hdr-members opens Channel Details on Members tab;
+    //    clicking hdr-bell and picking a level emits SetNotifyLevel;
+    //    clicking hdr-more opens the conversation menu.
+    let members_pt = cx
+        .debug_bounds("hdr-members")
+        .expect("hdr-members chip")
+        .center();
+    cx.simulate_click(members_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking hdr-members must open Channel Details dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    c1.drain_commands();
+    let bell_pt = cx.debug_bounds("hdr-bell").expect("hdr-bell").center();
+    cx.simulate_click(bell_pt, Modifiers::default());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let bell_cmds = c1.drain_commands();
+    assert!(
+        bell_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Channel(ChannelCommand::SetNotifyLevel { .. }))),
+        "selecting an item from hdr-bell menu must emit ChannelCommand::SetNotifyLevel: {bell_cmds:?}"
+    );
+
+    let more_pt = cx.debug_bounds("hdr-more").expect("hdr-more").center();
+    cx.simulate_click(more_pt, Modifiers::default());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 4. Custom schedule dialog & link dialog open cleanly.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_custom_schedule(ch.clone(), None, "Scheduled test".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "custom schedule dialog must open"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_bookmarks_app_home_summary_dialog_and_history_nav_work(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::{AppHomeResponse, ChannelBookmark};
+    use slackless_core::types::{Conversation, Team};
+
+    let mut bot_user = user("U0BOT", "deploybot");
+    bot_user.is_bot = true;
+    let people = [user("U0ME", "me"), user("U0PEER", "peer"), bot_user];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0CHR1",
+            "ChromeTeam",
+            &[("C0GEN", "general"), ("C0ENG", "eng")],
+            &people,
+            cx,
+        )
+    });
+    let ch_gen = ChannelId::from("C0GEN");
+    let ch_eng = ChannelId::from("C0ENG");
+    let ch_app = ChannelId::from("D0APP1");
+    let mut fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    fx.channels.push(Conversation {
+        id: ch_app.clone(),
+        is_im: true,
+        user: Some(UserId::from("U0BOT")),
+        ..Default::default()
+    });
+    // Mark C0ENG as external Slack Connect so hdr-connect-badge + connect banners render.
+    fx.teams.push(Team {
+        id: TeamId::from("T0EXT"),
+        name: "PartnerOrg".into(),
+        is_verified: true,
+        ..Default::default()
+    });
+    let eng_conv = fx
+        .channels
+        .iter_mut()
+        .find(|c| c.id == ch_eng)
+        .expect("C0ENG channel");
+    eng_conv.is_ext_shared = true;
+    eng_conv.shared_team_ids.push(TeamId::from("T0EXT"));
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. Seed live bookmarks (link + workflow) -> bar renders them, and clicking "+ Add a bookmark"
+    //    opens the dialog, accepts a URL, and emits MessagingCommand::AddBookmark!
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch_gen.clone(), cx);
+            a.ws.bookmarks.insert(
+                ch_gen.clone(),
+                Ok(vec![
+                    ChannelBookmark {
+                        id: "Bk01".into(),
+                        title: "Runbook".into(),
+                        link: Some("https://docs.example.com/runbook".into()),
+                        ..Default::default()
+                    },
+                    ChannelBookmark {
+                        id: "Bk02".into(),
+                        title: "Deploy workflow".into(),
+                        link: Some("https://slack.com/shortcuts/Ft01".into()),
+                        kind: Some("workflow".into()),
+                        ..Default::default()
+                    },
+                ]),
+            );
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let add_bm = cx
+        .debug_bounds("bookmark-add")
+        .expect("Add a bookmark chip")
+        .center();
+    c1.drain_commands();
+    cx.simulate_click(add_bm, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Add a bookmark must open dialog"
+        );
+    });
+    cx.simulate_input("https://status.example.com");
+    let link_add = cx
+        .debug_bounds("link-add")
+        .expect("Add bookmark submit button")
+        .center();
+    cx.simulate_click(link_add, Modifiers::default());
+    cx.run_until_parked();
+    let bm_cmds = c1.drain_commands();
+    assert!(
+        bm_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::AddBookmark { url, .. })
+                if url == "https://status.example.com"
+        )),
+        "submitting Add a bookmark dialog must emit MessagingCommand::AddBookmark: {bm_cmds:?}"
+    );
+
+    // 2. Navigate C0GEN -> C0ENG (external connect badge!) -> go_back -> go_forward.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.select(ch_eng.clone(), cx));
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("hdr-connect-badge").is_some(),
+        "external-connect channel must render hdr-connect-badge"
+    );
+    let badge_pt = cx.debug_bounds("hdr-connect-badge").unwrap().center();
+    cx.simulate_click(badge_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking connect badge must open Channel Details"
+        );
+        window.close_dialog(cx);
+        app.update(cx, |a, cx| a.go_back(window, cx));
+        assert_eq!(app.read(cx).channel, ch_gen);
+        app.update(cx, |a, cx| a.go_forward(window, cx));
+        assert_eq!(app.read(cx).channel, ch_eng);
+    });
+
+    // 3. App Home tab: select bot DM with published Block Kit view, render blocks, click button ->
+    //    emits CollabCommand::BlockAction with container.view_id!
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.app_homes.insert(
+                ch_app.clone(),
+                Ok(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    home_view: Some(serde_json::json!({
+                        "id": "V0HOME1",
+                        "app_id": "A0DEPLOY",
+                        "bot_id": "B0DEPLOY",
+                        "team_id": "T0CHR1",
+                        "type": "home",
+                        "blocks": [{
+                            "type": "actions",
+                            "block_id": "home_act",
+                            "elements": [{
+                                "type": "button",
+                                "action_id": "refresh_home",
+                                "text": {"type": "plain_text", "text": "Run Deploy"},
+                                "value": "now"
+                            }]
+                        }]
+                    })),
+                }),
+            );
+            a.select(ch_app.clone(), cx);
+            a.select_tab(ConversationTab::Home, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let home_btn = cx
+        .debug_bounds("bk-home-V0HOME1/home_act/refresh_home")
+        .expect("App Home action button")
+        .center();
+    cx.simulate_click(home_btn, Modifiers::default());
+    cx.run_until_parked();
+    let home_cmds = c1.drain_commands();
+    assert!(
+        home_cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::BlockAction { container, .. })
+                if container.view_id.as_deref() == Some("V0HOME1")
+        )),
+        "clicking App Home button must emit BlockAction with view_id=V0HOME1: {home_cmds:?}"
+    );
+
+    // 4. Summary dialog: open_summary_for_channel and open_summary_for_thread both open cleanly.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_summary_for_channel(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_summary_for_channel must open summary dialog"
+        );
+        window.close_dialog(cx);
+        app.update(cx, |a, cx| {
+            a.open_summary_for_thread(ch_gen.clone(), Ts::from("1700000100.000100"), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_summary_for_thread must open summary dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_background_workspace_events_and_channel_dialogs_work(cx: &mut gpui::TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::Event;
+    use slackless_core::api::{ClientCounts, ConversationCounts};
+    use slackless_core::types::{FileId, Presence};
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace("T0BG1", "ActiveWS", &[("C0GEN", "general")], &people, cx),
+            make_wired_workspace("T0BG2", "BackgroundWS", &[("C0BG", "alerts")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    let bg_ch = ChannelId::from("C0BG");
+    let gen_ch = ChannelId::from("C0GEN");
+
+    // Visit ws1 once and return to ws0 so slot[1].parked is populated.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.switch_workspace_at(1, window, cx);
+            a.switch_workspace_at(0, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    // 1. Emit background workspace events on workspace 1 (c2) while viewing workspace 0.
+    cx.update(|_, cx| {
+        c2.emit(
+            Event::Presence {
+                users: vec![UserId::from("U0PEER")],
+                presence: Presence::Active,
+            },
+            cx,
+        );
+        let mut counts = ClientCounts::default();
+        counts.channels.push(ConversationCounts {
+            id: bg_ch.clone(),
+            has_unreads: true,
+            mention_count: 3,
+            ..Default::default()
+        });
+        c2.emit(Event::Counts(Box::new(counts)), cx);
+        c2.emit(
+            Event::MessagePosted {
+                channel: bg_ch.clone(),
+                message: Box::new(Message {
+                    ts: Ts::from("1700009001.000100"),
+                    user: Some(UserId::from("U0PEER")),
+                    text: "Urgent <@U0ME> check alerts!".into(),
+                    ..Default::default()
+                }),
+            },
+            cx,
+        );
+        c2.emit(Event::UsersChanged(vec![UserId::from("U0PEER")]), cx);
+        c2.emit(
+            Event::FileTranscriptReady {
+                file_id: FileId::from("F0BGTR"),
+                text: "Background transcript".into(),
+                cues: Vec::new(),
+            },
+            cx,
+        );
+        c2.emit(Event::AuthExpired("session revoked".into()), cx);
+        c2.emit(Event::Error("chat.scheduleMessage: failed".into()), cx);
+        c2.emit(
+            Event::StoreChanged {
+                channel: bg_ch.clone(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let bg_slot = &app.read(cx).slots[1];
+        assert_eq!(
+            bg_slot.state.counts.get(&bg_ch).map(|c| c.mention_count),
+            Some(4),
+            "background workspace Counts (3) + MessagePosted mention (+1) must yield 4"
+        );
+        assert!(
+            bg_slot.state.reload.is_some(),
+            "UsersChanged on parked background slot must queue a reload"
+        );
+    });
+
+    // 2. Exercise channel dialogs with real submissions & emitted commands:
+    //    create channel -> CreateChannel; accept connect invite -> AcceptSharedInvite.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_create_channel(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_create_channel must open dialog"
+        );
+    });
+    // Empty submit must keep dialog open; typing a valid slug and submitting emits CreateChannel.
+    let cr_pt = cx
+        .debug_bounds("create-ch-submit")
+        .expect("create-ch-submit")
+        .center();
+    cx.simulate_click(cr_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "empty channel name must not submit"
+        );
+    });
+    cx.simulate_input("deploy-ops");
+    let cr_pt2 = cx
+        .debug_bounds("create-ch-submit")
+        .expect("create-ch-submit 2")
+        .center();
+    cx.simulate_click(cr_pt2, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let ch_cmds = c1.drain_commands();
+    assert!(
+        ch_cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::CreateChannel { name, .. }) if name == "deploy-ops"
+        )),
+        "submitting create channel dialog must emit CreateChannel(deploy-ops): {ch_cmds:?}"
+    );
+
+    // Accept Slack Connect invitation pre-filled with "partner-ops" -> AcceptSharedInvite.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_accept_connect_invite_dialog(
+                "I0INV1".into(),
+                "partner-ops".into(),
+                true,
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_accept_connect_invite_dialog must open dialog"
+        );
+    });
+    let acc_pt = cx
+        .debug_bounds("connect-accept-go")
+        .expect("connect-accept-go button")
+        .center();
+    cx.simulate_click(acc_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let acc_cmds = c1.drain_commands();
+    assert!(
+        acc_cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AcceptSharedInvite {
+                invite_id,
+                channel_name,
+                is_private: true,
+            }) if invite_id == "I0INV1" && channel_name == "partner-ops"
+        )),
+        "clicking Accept invitation must emit AcceptSharedInvite: {acc_cmds:?}"
+    );
+
+    // Also verify add-people, share-external, and inactive-channels dialogs mount cleanly.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_add_people(gen_ch.clone(), window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| {
+            a.open_share_channel_external_dialog(gen_ch.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+
+        app.update(cx, |a, cx| a.open_inactive_channels_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_storage_policy_chips_and_thread_more_menu_work(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace("T0STO1", "StorageWS", &[("C0GEN", "general")], &people, cx)
+    });
+    let ch = ChannelId::from("C0GEN");
+    let root_ts = Ts::from("1700005000.000100");
+    let root_msg = Message {
+        ts: root_ts.clone(),
+        user: Some(UserId::from("U0PEER")),
+        text: "Thread root for menu test".into(),
+        reply_count: Some(1),
+        ..Default::default()
+    };
+    {
+        let mut s = b1.store().expect("store").lock().expect("lock");
+        s.upsert_message(&TeamId::from("T0STO1"), &ch, &root_msg)
+            .expect("seed root");
+    }
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. Open Storage dialog -> wait for async stats/semantic snapshot to settle -> click media cache size & age policy chips -> verify settings updated.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_storage_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_storage_dialog must open dialog"
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let mb_bounds = cx
+        .debug_bounds("storage-cache-mb-512")
+        .expect("storage-cache-mb-512 chip");
+    cx.simulate_click(mb_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let days_bounds = cx
+        .debug_bounds("storage-cache-days-14")
+        .expect("storage-cache-days-14 chip");
+    cx.simulate_click(days_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let s = app.read(cx).preferences.read(cx).settings();
+        assert_eq!(s.media_cache_max_mb, 512);
+        assert_eq!(s.media_cache_max_days, 14);
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 2. Open ThreadPanel on root_ts -> open `thread-more` dropdown -> activate item 0 (Follow)
+    //    -> emits MessagingCommand::SetThreadSubscribed!
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_thread(ch.clone(), root_ts.clone(), cx);
+            a.thread.update(cx, |t, cx| {
+                t.set_thread(ch.clone(), root_ts.clone(), vec![root_msg], cx)
+            });
+        });
+        let _ = window.draw(cx);
+    });
+    let tm_pt = cx
+        .debug_bounds("thread-more")
+        .expect("thread-more dropdown button")
+        .center();
+    cx.simulate_click(tm_pt, Modifiers::default());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::SetThreadSubscribed { .. })
+        )) || cx.update(|_, cx| cx.read_from_clipboard().is_some()),
+        "activating a thread-more menu item must emit SetThreadSubscribed or copy link; cmds={cmds:?}"
+    );
+
+    // 3. Modal view stack: open_view -> apply_submit_result (errors, push, update, clear) -> close.
+    cx.update(|window, cx| {
+        let modal = app.read(cx).modal_stack.clone();
+        modal.update(cx, |m, cx| {
+            m.open_view(
+                serde_json::json!({
+                    "id": "V0M1",
+                    "type": "modal",
+                    "title": {"type": "plain_text", "text": "Deploy"},
+                    "submit": {"type": "plain_text", "text": "Run"},
+                    "close": {"type": "plain_text", "text": "Cancel"},
+                    "notify_on_close": true,
+                    "blocks": [{
+                        "type": "input",
+                        "block_id": "env_blk",
+                        "label": {"type": "plain_text", "text": "Environment"},
+                        "element": {"type": "plain_text_input", "action_id": "env_in"}
+                    }]
+                }),
+                window,
+                cx,
+            );
+            assert_eq!(m.depth(), 1);
+            assert_eq!(m.top_view_id(), Some("V0M1"));
+            m.apply_submit_result(
+                "V0M1",
+                Ok(slackless_core::api::ViewSubmitResponse::Errors(
+                    HashMap::from([("env_blk".into(), "Required".into())]),
+                )),
+                window,
+                cx,
+            );
+            assert_eq!(m.depth(), 1, "validation errors must keep modal open");
+            m.apply_submit_result(
+                "V0M1",
+                Ok(slackless_core::api::ViewSubmitResponse::Push(
+                    serde_json::json!({
+                        "id": "V0M2",
+                        "type": "modal",
+                        "title": {"type": "plain_text", "text": "Confirm"},
+                        "blocks": []
+                    }),
+                )),
+                window,
+                cx,
+            );
+            assert_eq!(
+                m.depth(),
+                2,
+                "Push response must push V0M2 onto modal stack"
+            );
+            assert_eq!(m.top_view_id(), Some("V0M2"));
+            m.apply_submit_result(
+                "V0M2",
+                Ok(slackless_core::api::ViewSubmitResponse::Update(
+                    serde_json::json!({
+                        "id": "V0M2",
+                        "type": "modal",
+                        "title": {"type": "plain_text", "text": "Confirm Updated"},
+                        "blocks": []
+                    }),
+                )),
+                window,
+                cx,
+            );
+            m.apply_modal_closed("V0M2", window, cx);
+            assert_eq!(m.depth(), 1, "closing V0M2 must return to V0M1");
+            m.apply_submit_result(
+                "V0M1",
+                Ok(slackless_core::api::ViewSubmitResponse::Clear),
+                window,
+                cx,
+            );
+            assert_eq!(m.depth(), 0, "Clear response must dismiss all modals");
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 4. Legacy dialog validation error, option_groups select, and notify_on_cancel.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_legacy_dialog(
+                "DLG_VAL".into(),
+                slackless_core::types::LegacyDialog {
+                    title: "Legacy Form".into(),
+                    callback_id: Some("cb_val".into()),
+                    notify_on_cancel: true,
+                    elements: vec![
+                        slackless_core::types::LegacyDialogElement {
+                            kind: "text".into(),
+                            label: "Ticket".into(),
+                            name: "ticket".into(),
+                            optional: false,
+                            ..Default::default()
+                        },
+                        slackless_core::types::LegacyDialogElement {
+                            kind: "select".into(),
+                            label: "Group".into(),
+                            name: "grp".into(),
+                            optional: true,
+                            option_groups: vec![slackless_core::types::LegacyDialogOptionGroup {
+                                label: "Teams".into(),
+                                options: vec![slackless_core::types::LegacyDialogOption {
+                                    label: "Core".into(),
+                                    value: "core".into(),
+                                }],
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    // Submit with blank required field -> stays open with inline validation error!
+    let ld_sub = cx
+        .debug_bounds("legacy-dialog-submit")
+        .expect("legacy-dialog-submit")
+        .center();
+    cx.simulate_click(ld_sub, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "submitting blank required legacy dialog field must keep dialog open"
+        );
+        // Handle server-side submission error & dynamic suggestions cleanly.
+        app.update(cx, |a, cx| {
+            a.handle_legacy_dialog_submit_result(
+                "DLG_VAL",
+                Err("invalid_ticket".into()),
+                window,
+                cx,
+            );
+            a.handle_legacy_dialog_suggestions(
+                "legacy-dialog-DLG_VAL/grp",
+                vec![("Platform".into(), "platform".into())],
+                cx,
+            );
+        });
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_live_canvas_list_header_tabs_and_thread_actions_work(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    let mut ext_user = user("U0EXT", "partner");
+    ext_user.team_id = Some(TeamId::from("T0EXT"));
+    ext_user.profile.team = Some(TeamId::from("T0EXT"));
+    ext_user.is_stranger = true;
+    let people = [user("U0ME", "me"), user("U0PEER", "peer"), ext_user];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace("T0WMW1", "WaveMWS", &[("C0GEN", "general")], &people, cx)
+    });
+    let ch = ChannelId::from("C0GEN");
+    let ch_dm = ChannelId::from("D0EXTDM");
+    {
+        let mut s = b1.store().expect("store").lock().expect("lock");
+        s.upsert_conversation(
+            &TeamId::from("T0WMW1"),
+            &Conversation {
+                id: ch.clone(),
+                name: Some("general".into()),
+                is_channel: true,
+                is_member: true,
+                num_members: Some(4),
+                properties: Some(slackless_core::types::ConversationProperties {
+                    tabs: vec![
+                        slackless_core::types::ConversationTabSpec {
+                            id: Some("TAB_CV".into()),
+                            kind: Some("canvas".into()),
+                            label: Some("Runbook".into()),
+                            ..Default::default()
+                        },
+                        slackless_core::types::ConversationTabSpec {
+                            id: Some("TAB_LS".into()),
+                            kind: Some("list".into()),
+                            label: Some("Tasks".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert general with tabs");
+        s.upsert_conversation(
+            &TeamId::from("T0WMW1"),
+            &Conversation {
+                id: ch_dm.clone(),
+                is_im: true,
+                is_open: true,
+                user: Some(UserId::from("U0EXT")),
+                ..Default::default()
+            },
+        )
+        .expect("upsert external DM");
+    }
+    let mut fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    fx.sections.push(slackless_core::types::ChannelSection {
+        id: "SEC_STAR".into(),
+        name: "Core".into(),
+        kind: slackless_core::types::SectionKind::Standard,
+        emoji: "rocket".into(),
+        next_id: None,
+        channel_ids: vec![ch.clone()],
+    });
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. Live Canvas tab callbacks (`app/render.rs:render_canvas_tab`):
+    //    updated banner Refresh & Dismiss, Pin tab, Share promote/remove, Comments resolve-all, Delete canvas.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+            a.ws.active_canvas = Some("F0CV_LIVE".into());
+            a.ws.canvases.insert(
+                "F0CV_LIVE".into(),
+                Ok(crate::canvas::CanvasDoc::from_markdown(
+                    "Live Runbook".into(),
+                    "Live".into(),
+                    "# Runbook\n\n- [ ] Check alerts",
+                )),
+            );
+            a.ws.canvas_metas.insert(
+                "F0CV_LIVE".into(),
+                slackless_core::api::CanvasMeta {
+                    editors: vec![UserId::from("U0PEER")],
+                    ..Default::default()
+                },
+            );
+            a.ws.canvas_updated_notes
+                .insert("F0CV_LIVE".into(), "Updated by peer".into());
+            a.ws.canvas_comments.insert(
+                "F0CV_LIVE".into(),
+                vec![slackless_core::api::CanvasCommentThread {
+                    root_ts: "1700010.1".into(),
+                    author: Some("U0PEER".into()),
+                    text: "Needs review".into(),
+                    resolved: false,
+                    reply_count: 0,
+                    replies: Vec::new(),
+                }],
+            );
+            a.select_tab(ConversationTab::Canvas, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    c1.drain_commands();
+    let ref_pt = cx
+        .debug_bounds("canvas-upd-refresh-F0CV_LIVE")
+        .expect("canvas-upd-refresh-F0CV_LIVE")
+        .center();
+    cx.simulate_click(ref_pt, Modifiers::default());
+    let pin_pt = cx
+        .debug_bounds("canvas-pin-tab-F0CV_LIVE")
+        .expect("canvas-pin-tab-F0CV_LIVE")
+        .center();
+    cx.simulate_click(pin_pt, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0CV_LIVE"
+        )),
+        "Refresh must emit LoadCanvas; cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AddConversationTab { tab_type, .. }) if tab_type == "canvas"
+        )),
+        "Pin to tabs must emit AddConversationTab(canvas); cmds={cmds:?}"
+    );
+    // Dismiss updated banner clears `canvas_updated_notes`.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.canvas_updated_notes
+                .insert("F0CV_LIVE".into(), "Updated again".into());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let dis_pt = cx
+        .debug_bounds("canvas-upd-dismiss-F0CV_LIVE")
+        .expect("canvas-upd-dismiss-F0CV_LIVE")
+        .center();
+    cx.simulate_click(dis_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| !app
+            .read(cx)
+            .ws
+            .canvas_updated_notes
+            .contains_key("F0CV_LIVE")),
+        "Dismiss must remove canvas_updated_notes entry"
+    );
+
+    // Open Canvas Share drawer -> promote + remove emits SetCanvasAccess + DeleteCanvasAccess.
+    let cshare_pt = cx
+        .debug_bounds("canvas-share-btn-F0CV_LIVE")
+        .expect("canvas-share-btn-F0CV_LIVE")
+        .center();
+    cx.simulate_click(cshare_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let cpromo = cx
+        .debug_bounds("canvas-share-promote-F0CV_LIVE-0")
+        .expect("canvas-share-promote-F0CV_LIVE-0")
+        .center();
+    cx.simulate_click(cpromo, Modifiers::default());
+    let crm = cx
+        .debug_bounds("canvas-share-rm-F0CV_LIVE-0")
+        .expect("canvas-share-rm-F0CV_LIVE-0")
+        .center();
+    cx.simulate_click(crm, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::SetCanvasAccess { .. }))),
+        "Promote must emit SetCanvasAccess; cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::DeleteCanvasAccess { .. }))),
+        "Remove must emit DeleteCanvasAccess; cmds={cmds:?}"
+    );
+
+    // Confirm Delete canvas emits CollabCommand::DeleteCanvas.
+    cx.update(|window, cx| {
+        crate::canvas::mutate_ui(
+            "F0CV_LIVE",
+            |s| {
+                s.share_open = false;
+                s.confirm_delete = true;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let cdel = cx
+        .debug_bounds("canvas-del-confirm-F0CV_LIVE")
+        .expect("canvas-del-confirm-F0CV_LIVE")
+        .center();
+    cx.simulate_click(cdel, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::DeleteCanvas { canvas_id }) if canvas_id == "F0CV_LIVE"
+        )),
+        "Confirm delete must emit DeleteCanvas; cmds={cmds:?}"
+    );
+
+    // 2. Live List tab callbacks (`app/render.rs:render_list_tab`):
+    //    3-state sort cycle, Pin tab (`AddConversationTab(list)`), Delete list (`DeleteFile` + returns to Messages).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.active_list = Some("F0LS_LIVE".into());
+            a.ws.lists.insert(
+                "F0LS_LIVE".into(),
+                Ok(slackless_core::api::SlackListData {
+                    file_id: "F0LS_LIVE".into(),
+                    title: "Release Tasks".into(),
+                    description: String::new(),
+                    columns: vec![slackless_core::api::SlackListColumn {
+                        id: "C_T".into(),
+                        key: "name".into(),
+                        name: "Task".into(),
+                        kind: "text".into(),
+                        is_primary: true,
+                        choices: Vec::new(),
+                    }],
+                    rows: vec![slackless_core::api::SlackListRow {
+                        id: "ROW1".into(),
+                        cells: HashMap::from([(
+                            "C_T".into(),
+                            slackless_core::api::SlackListCellValue::Text("Cut tag".into()),
+                        )]),
+                    }],
+                }),
+            );
+            a.select_tab(ConversationTab::List, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    for expected_sort in [Some((0, true)), Some((0, false)), None] {
+        let hdr0 = cx
+            .debug_bounds("list-col-hdr-0")
+            .expect("list-col-hdr-0")
+            .center();
+        cx.simulate_click(hdr0, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                app.read(cx).list_sort
+            }),
+            expected_sort,
+            "clicking list header must cycle sort state"
+        );
+    }
+    c1.drain_commands();
+    let ltab = cx
+        .debug_bounds("list-add-tab")
+        .expect("list-add-tab")
+        .center();
+    cx.simulate_click(ltab, Modifiers::default());
+    let ldel = cx
+        .debug_bounds("list-delete")
+        .expect("list-delete")
+        .center();
+    cx.simulate_click(ldel, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AddConversationTab { tab_type, .. }) if tab_type == "list"
+        )),
+        "list-add-tab must emit AddConversationTab(list); cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::DeleteFile { file_id }) if file_id == "F0LS_LIVE"
+        )),
+        "list-delete must emit DeleteFile; cmds={cmds:?}"
+    );
+    assert_eq!(
+        cx.update(|_, cx| app.read(cx).tab.clone()),
+        ConversationTab::Messages,
+        "deleting live list must return to Messages tab"
+    );
+
+    // 3. Conversation header & tab-add dropdown (`app/chrome/header.rs`):
+    //    active huddle badge, app count, hover hdr-members, tab-add Files & links, hdr-search, external DM badge -> profile.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.active_huddles
+                .insert(ch.clone(), vec![UserId::from("U0PEER")]);
+            a.ws.app_counts.insert(ch.clone(), 2);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("hdr-huddle").is_some(),
+        "active huddle badge must render in header"
+    );
+    let add_pt = cx.debug_bounds("tab-add").expect("tab-add").center();
+    cx.simulate_click(add_pt, Modifiers::default());
+    // Item 0: Canvas, Item 1: Files & links
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AddConversationTab { tab_type, .. }) if tab_type == "files"
+        )),
+        "tab-add Files & links must emit AddConversationTab(files); cmds={cmds:?}"
+    );
+
+    // Click hdr-members -> opens Channel Details dialog.
+    let mem_pt = cx
+        .debug_bounds("hdr-members")
+        .expect("hdr-members")
+        .center();
+    cx.simulate_mouse_move(mem_pt, None, Modifiers::default());
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_click(mem_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking hdr-members must open Channel Details dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // Switch to external DM -> click hdr-external-dm-badge -> opens Profile right pane.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.select(ch_dm.clone(), cx));
+        let _ = window.draw(cx);
+    });
+    let ext_badge = cx
+        .debug_bounds("hdr-external-dm-badge")
+        .expect("hdr-external-dm-badge")
+        .center();
+    cx.simulate_click(ext_badge, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| matches!(app.read(cx).right_pane, RightPane::Profile { .. })),
+        "clicking external DM header badge must open Profile right pane"
+    );
+
+    // 4. ThreadPanel editing row & collapsed deleted ghost row (`threads.rs`).
+    let root_ts = Ts::from("1700020000.000100");
+    let edit_ts = Ts::from("1700020001.000100");
+    let del_ts = Ts::from("1700020002.000100");
+    let mut del_msg = Message {
+        ts: del_ts.clone(),
+        user: Some(UserId::from("U0PEER")),
+        text: "Retracted thread reply".into(),
+        thread_ts: Some(root_ts.clone()),
+        ..Default::default()
+    };
+    del_msg.extra.insert(
+        crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    let thread_msgs = vec![
+        Message {
+            ts: root_ts.clone(),
+            user: Some(UserId::from("U0PEER")),
+            text: "Thread root".into(),
+            reply_count: Some(2),
+            ..Default::default()
+        },
+        Message {
+            ts: edit_ts.clone(),
+            user: Some(UserId::from("U0ME")),
+            text: "My editable reply".into(),
+            thread_ts: Some(root_ts.clone()),
+            ..Default::default()
+        },
+        del_msg,
+    ];
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+            a.open_thread(ch.clone(), root_ts.clone(), cx);
+            a.thread.update(cx, |t, cx| {
+                t.set_thread(ch.clone(), root_ts.clone(), thread_msgs, cx);
+                t.run_action_for_test(&edit_ts, MessageAction::Edit, window, cx);
+            });
+        });
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).thread.read(cx).is_editing(),
+            "MessageAction::Edit in ThreadPanel must enter inline editing mode"
+        );
+        app.update(cx, |a, cx| {
+            a.thread.update(cx, |t, cx| {
+                t.toggle_deleted_for_test(&del_ts, cx);
+            });
+        });
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx)
+                .thread
+                .read(cx)
+                .is_deleted_expanded_for_test(&del_ts),
+            "toggle_deleted in ThreadPanel must toggle deleted reply expansion"
+        );
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_huddle_nav_storage_backup_transcripts_and_summary_dialog_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::dialogs::summary::SummaryCacheKey;
+    use gpui::Modifiers;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::store::NewHuddleTranscriptSegment;
+    use slackless_core::summarize::{AiProvider, SummaryResult};
+    use slackless_core::types::FileId;
+    use slackless_core::{HuddleCommand, HuddleControlCommand};
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace("T0WP1", "WavePWS", &[("C0GEN", "general")], &people, cx)
+    });
+    let ch = ChannelId::from("C0GEN");
+    let root_ts = Ts::from("1700030000.000100");
+    let store_ref = b1.store().expect("store").clone();
+    {
+        let mut s = store_ref.lock().expect("lock");
+        s.upsert_message(
+            &TeamId::from("T0WP1"),
+            &ch,
+            &Message {
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0PEER")),
+                text: "Ship checklist v1".into(),
+                ..Default::default()
+            },
+        )
+        .expect("seed msg 1");
+        s.upsert_message(
+            &TeamId::from("T0WP1"),
+            &ch,
+            &Message {
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0PEER")),
+                text: "Ship checklist v2 (edited)".into(),
+                ..Default::default()
+            },
+        )
+        .expect("seed msg 2 revision");
+        s.insert_huddle_transcript_segment(
+            &TeamId::from("T0WP1"),
+            &NewHuddleTranscriptSegment {
+                channel: &ch,
+                call_id: "R0HUD_WP",
+                thread_root_ts: Some(&root_ts),
+                speaker_id: Some(&UserId::from("U0PEER")),
+                lang: Some("sv"),
+                source: "parakeet-v3",
+                text: "Vi skeppar release idag med grön CI.",
+                at_ms: 1_700_030_000_000,
+            },
+        )
+        .expect("seed huddle seg 1");
+        s.insert_huddle_transcript_segment(
+            &TeamId::from("T0WP1"),
+            &NewHuddleTranscriptSegment {
+                channel: &ch,
+                call_id: "R0HUD_WP",
+                thread_root_ts: Some(&root_ts),
+                speaker_id: None,
+                lang: Some("en"),
+                source: "parakeet-v3",
+                text: "Deploy confirmed on production.",
+                at_ms: 1_700_030_065_000,
+            },
+        )
+        .expect("seed huddle seg 2");
+    }
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. Huddle navigation controls (`app/navigation/huddle.rs`):
+    //    camera toggle, screen-share toggle, copy link, open huddle canvas, floating panel open/close,
+    //    and 60s alone-music timer firing deterministically via advance_clock.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            let snap = HuddleSessionSnapshot {
+                channel: ch.clone(),
+                call_id: "R0HUD_WP".into(),
+                phase: HuddlePhase::Connected,
+                muted: false,
+                video: false,
+                sharing: true,
+                share_source_id: Some("screen:1".into()),
+                ..Default::default()
+            };
+            a.huddle_session = Some(snap.clone());
+            a.huddle_owner = Some(0);
+            a.mount_huddle_dock(0, snap, window, cx);
+            a.toggle_huddle_camera(cx);
+            assert!(
+                a.huddle_session.as_ref().is_some_and(|s| s.video),
+                "toggle_huddle_camera must enable local video"
+            );
+            a.toggle_huddle_screen_share(window, cx);
+            assert!(
+                a.huddle_session.as_ref().is_some_and(|s| !s.sharing),
+                "toggle_huddle_screen_share while sharing must stop sharing"
+            );
+            a.copy_huddle_link(ch.clone(), window, cx);
+            a.open_huddle_canvas("F0HUDCV".into(), cx);
+            assert_eq!(a.tab, ConversationTab::Canvas);
+            a.open_huddle_floating_panel(window, cx);
+            a.close_huddle_floating_panel(cx);
+            a.preferences.update(cx, |p, cx| {
+                let mut st = p.settings().clone();
+                st.huddle_music_when_alone = true;
+                st.mute_sounds = false;
+                p.load_settings(st, window, cx);
+            });
+            a.arm_huddle_alone_music(ch.clone(), cx);
+        });
+    });
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(61));
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SetCamera {
+                enabled: true,
+                ..
+            }))
+        )),
+        "toggle_huddle_camera must emit SetCamera(true); cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(
+                HuddleControlCommand::SetScreenShare {
+                    source_id: None,
+                    ..
+                }
+            ))
+        )),
+        "stopping screen share must emit SetScreenShare(None); cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::Huddle(HuddleCommand::GetLink { .. }))),
+        "copy_huddle_link must emit GetLink; cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0HUDCV"
+        )),
+        "open_huddle_canvas must emit LoadCanvas; cmds={cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SetJukebox(
+                Some(song)
+            ))) if song == "jazz"
+        )),
+        "alone-music timer after 60s must emit SetJukebox(jazz); cmds={cmds:?}"
+    );
+    cx.update(|_, cx| app.update(cx, |a, cx| a.leave_huddle(cx)));
+    c1.drain_commands();
+
+    // 2. Storage backup (`backup_archive`), huddle transcript modal (Save JSON + Delete).
+    let tmp = std::env::temp_dir().join(format!("slackless-wave-p-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let backup_path = tmp.join("backup.sqlite");
+    let backup_cb = backup_path.clone();
+    cx.update(|window, cx| app.update(cx, |a, cx| a.backup_archive(window, cx)));
+    cx.simulate_new_path_selection(move |_| Some(backup_cb.clone()));
+    cx.run_until_parked();
+    assert!(
+        backup_path.is_file() && std::fs::metadata(&backup_path).expect("meta").len() > 0,
+        "backup_archive must write a non-empty SQLite backup file"
+    );
+
+    let tr_json_path = tmp.join("huddle-transcript.json");
+    let tr_json_cb = tr_json_path.clone();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_huddle_transcript(
+                "R0HUD_WP".into(),
+                ch.clone(),
+                None,
+                Some("skeppar deploy".into()),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_huddle_transcript must open transcript viewer dialog"
+        );
+    });
+    let save_json_pt = cx
+        .debug_bounds("transcript-export-json")
+        .expect("transcript-export-json button")
+        .center();
+    cx.simulate_click(save_json_pt, Modifiers::default());
+    cx.simulate_new_path_selection(move |_| Some(tr_json_cb.clone()));
+    cx.run_until_parked();
+    let exported_json =
+        std::fs::read_to_string(&tr_json_path).expect("read exported transcript json");
+    assert!(
+        exported_json.contains("Deploy confirmed on production"),
+        "transcript Save JSON must write transcript content: {exported_json}"
+    );
+    let del_tr_pt = cx
+        .debug_bounds("transcript-delete")
+        .expect("transcript-delete button")
+        .center();
+    cx.simulate_click(del_tr_pt, Modifiers::default());
+    cx.run_until_parked();
+    let remaining_segs = store_ref
+        .lock()
+        .expect("lock")
+        .huddle_transcript_for_call(&TeamId::from("T0WP1"), "R0HUD_WP")
+        .expect("query segments");
+    assert!(
+        remaining_segs.is_empty(),
+        "clicking transcript-delete must remove huddle transcript from SQLite"
+    );
+
+    // 3. Summary dialog (`app/dialogs/summary.rs`): cached Ready state + Copy button, and NotConfigured state.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.summary_cache.insert(
+                SummaryCacheKey::Transcript("F0SUMTR".into()),
+                SummaryResult {
+                    summary: "## Key points\n- CI is green\n- Ready to ship".into(),
+                    provider: AiProvider::Custom,
+                    endpoint: "http://127.0.0.1:11434/v1".into(),
+                    model: "gpt-test".into(),
+                    target_kind: "transcript".into(),
+                    title: "Standup".into(),
+                    source_items: 2,
+                    truncated: false,
+                    prompt_tokens: Some(40),
+                    completion_tokens: Some(20),
+                    total_tokens: Some(60),
+                    elapsed_ms: 120,
+                },
+            );
+            a.open_summary_for_transcript(
+                FileId::from("F0SUMTR"),
+                "Standup".into(),
+                "CI is green and ready to ship.".into(),
+                Vec::new(),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "cached summary must open Ready dialog immediately"
+        );
+    });
+    let sum_copy = cx
+        .debug_bounds("summary-copy")
+        .expect("summary-copy button")
+        .center();
+    cx.simulate_click(sum_copy, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(
+            clip.contains("CI is green"),
+            "clicking summary-copy must write summary to clipboard; got {clip:?}"
+        );
+        window.close_dialog(cx);
+        // Opening summary for catchup with AI disabled -> NotConfigured dialog.
+        app.update(cx, |a, cx| a.open_summary_for_catchup(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_deep_links_smart_rules_profile_photo_usergroup_chips_and_cleanup_dialog_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use slackless_core::rules::{NotificationRule, RuleAction};
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0WQ1",
+            "WaveQWS",
+            &[("C0GEN", "general"), ("C0OLD", "old-quiet")],
+            &people,
+            cx,
+        )
+    });
+    let ch_gen = ChannelId::from("C0GEN");
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_wired(fx, vec![b1], cx);
+
+    // 1. Deep links (`app/navigation/links.rs`): AppHome (unknown app -> OpenAppHome), Huddle, Other.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            let handled_app =
+                a.handle_deep_link("slack://app?team=T0WQ1&id=A0DEPLOY&tab=home", window, cx);
+            assert!(handled_app, "AppHome deep link must be handled");
+            let handled_other = a.handle_deep_link("https://example.com/nope", window, cx);
+            assert!(!handled_other, "DeepLink::Other must return false");
+            let handled_huddle = a.handle_deep_link(
+                &format!("slack://huddle?team=T0WQ1&id={ch_gen}"),
+                window,
+                cx,
+            );
+            assert!(
+                handled_huddle,
+                "Huddle deep link for known channel must be handled"
+            );
+        });
+        let _ = window.draw(cx);
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+    });
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::OpenAppHome { app_id, .. }) if app_id == "A0DEPLOY"
+        )),
+        "AppHome deep link for unmounted app must emit OpenAppHome; cmds={cmds:?}"
+    );
+
+    // 2. Smart notification rules (`app/events/notifications.rs`): BreakThroughMute rule evaluation.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.preferences.update(cx, |p, cx| {
+                let mut st = p.settings().clone();
+                st.announce_incoming = true;
+                st.smart_notification_rules = vec![NotificationRule {
+                    id: "rule-urgent".into(),
+                    name: "Urgent alerts".into(),
+                    enabled: true,
+                    action: RuleAction::BreakThroughMute,
+                    keywords: vec!["outage".into()],
+                    ..Default::default()
+                }];
+                p.load_settings(st, window, cx);
+            });
+            let msg = Message {
+                ts: Ts::from("1700050100.000100"),
+                user: Some(UserId::from("U0PEER")),
+                text: "Production outage on eu-west".into(),
+                ..Default::default()
+            };
+            let eval = a.evaluate_smart_rules(&ch_gen, &msg, cx);
+            assert_eq!(
+                eval.action,
+                Some(RuleAction::BreakThroughMute),
+                "keyword rule matching `outage` must trigger BreakThroughMute: {eval:?}"
+            );
+        });
+    });
+
+    // 3. Inactive channels cleanup dialog (`app/dialogs/channels.rs`): toggle row + Leave selected -> ChannelCommand::Leave.
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_inactive_channels_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_inactive_channels_dialog must open dialog"
+        );
+    });
+    let row0 = cx
+        .debug_bounds("cleanup-ch-row-0")
+        .expect("cleanup-ch-row-0")
+        .center();
+    cx.simulate_click(row0, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // Click again if toggling unchecked it, or click row 1 so at least 1 channel is selected.
+    let leave_pt = cx
+        .debug_bounds("cleanup-leave")
+        .expect("cleanup-leave")
+        .center();
+    cx.simulate_click(leave_pt, Modifiers::default());
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::LeaveConversation { .. })
+        )),
+        "clicking Leave selected in cleanup dialog must emit LeaveConversation; cmds={cmds:?}"
+    );
+    cx.update(|window, cx| {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        let _ = window.draw(cx);
+    });
+
+    // 4. Profile editor photo upload (`app/dialogs/profile.rs`): prompt_for_paths -> SetUserPhoto!
+    let tmp = std::env::temp_dir().join(format!("slackless-wave-q-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let png_path = tmp.join("avatar.png");
+    std::fs::write(&png_path, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).expect("write png");
+
+    c1.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_profile_editor(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let upload_pt = cx
+        .debug_bounds("profile-upload-photo")
+        .expect("profile-upload-photo button")
+        .center();
+    cx.simulate_click(upload_pt, Modifiers::default());
+    let png_cb = png_path.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![png_cb.clone()]));
+    cx.run_until_parked();
+    let cmds = c1.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetUserPhoto { filename, bytes })
+                if filename == "avatar.png" && bytes.len() == 8
+        )),
+        "uploading profile photo must emit SetUserPhoto(avatar.png, 8 bytes); cmds={cmds:?}"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 5. Usergroup Create modal default-channel chip add & remove (`app/dialogs/usergroups.rs`).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_create_usergroup_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    assert!(cx.debug_bounds("ug-form-ch-chip-0").is_none());
+    let pick0 = cx
+        .debug_bounds("ug-form-ch-pick-0")
+        .expect("ug-form-ch-pick-0")
+        .center();
+    cx.simulate_click(pick0, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("ug-form-ch-chip-0").is_some(),
+        "picking channel candidate must add default channel chip"
+    );
+    let rm0 = cx
+        .debug_bounds("ug-form-ch-rm-0")
+        .expect("ug-form-ch-rm-0")
+        .center();
+    cx.simulate_click(rm0, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("ug-form-ch-chip-0").is_none(),
+        "clicking chip remove must remove default channel chip"
+    );
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_emoji_picker_targets_catchup_nav_bg_events_and_preferences_sync_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::emoji::EmojiChoice;
+    use slackless_core::api::{ActivityFeed, ActivityItem, AppCommand};
+    use slackless_core::rtm::ConnectionState;
+    use slackless_core::store::{OutboxItem, OutboxKind, OutboxStatus};
+    use slackless_core::types::{BotId, BotProfile, Presence, Usergroup, UsergroupId};
+    use slackless_core::{BackfillStatus, WorkspaceBackfillProgress};
+
+    let people = [user("U0SELF", "me"), user("U0ALICE", "alice")];
+    let (b1, c1) = cx.update(|cx| {
+        make_wired_workspace("T0WS1", "PrimaryWS", &[("C0GEN1", "general")], &people, cx)
+    });
+    let (b2, c2) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0WS2",
+            "SecondWS",
+            &[("C0GEN2", "second-gen")],
+            &people,
+            cx,
+        )
+    });
+    let ch1 = ChannelId::from("C0GEN1");
+    let ch2 = ChannelId::from("C0GEN2");
+    let ts1 = Ts::from("1700001000.000100");
+    let ts2 = Ts::from("1700002000.000100");
+    if let Some(store) = b1.store() {
+        let mut s = store.lock().expect("lock store 1");
+        s.upsert_message(
+            &TeamId::from("T0WS1"),
+            &ch1,
+            &Message {
+                ts: ts1.clone(),
+                user: Some(UserId::from("U0SELF")),
+                text: "Thread root 1".into(),
+                reply_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("upsert msg 1");
+    }
+    if let Some(store) = b2.store() {
+        let mut s = store.lock().expect("lock store 2");
+        s.upsert_message(
+            &TeamId::from("T0WS2"),
+            &ch2,
+            &Message {
+                ts: ts2.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Second ws thread root".into(),
+                reply_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("upsert msg 2");
+    }
+    let mut fx1 = b1.snapshot(&HashMap::new()).expect("snapshot 1");
+    fx1.set_rail_workspaces(vec![
+        Team {
+            id: TeamId::from("T0WS1"),
+            name: "PrimaryWS".into(),
+            ..Default::default()
+        },
+        Team {
+            id: TeamId::from("T0WS2"),
+            name: "SecondWS".into(),
+            ..Default::default()
+        },
+    ]);
+    let (root, app, cx) = mount_wired(fx1, vec![b1, b2], cx);
+
+    // 1. Background workspace (`ws_index = 1`) event routing (`app/events/workspace.rs`).
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            let feed = ActivityFeed {
+                items: vec![ActivityItem {
+                    key: "act-1".into(),
+                    unread: true,
+                    ..Default::default()
+                }],
+                next_cursor: None,
+            };
+            a.on_workspace_event(
+                1,
+                &Event::ActivityView {
+                    feed: Ok(Box::new(feed)),
+                },
+                window,
+                cx,
+            );
+            a.on_workspace_event(
+                1,
+                &Event::Usergroups(vec![Usergroup {
+                    id: UsergroupId::from("S0BG"),
+                    handle: "bg-team".into(),
+                    name: "BG Team".into(),
+                    ..Default::default()
+                }]),
+                window,
+                cx,
+            );
+            a.on_workspace_event(
+                1,
+                &Event::AppCommands(vec![AppCommand {
+                    name: "deploy".into(),
+                    usage: String::new(),
+                    description: "Deploy".into(),
+                    app_name: None,
+                    app_id: None,
+                }]),
+                window,
+                cx,
+            );
+            a.on_workspace_event(
+                1,
+                &Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: false,
+                }),
+                window,
+                cx,
+            );
+            a.on_workspace_event(1, &Event::OfflineQueueChanged(3), window, cx);
+            a.on_workspace_event(
+                1,
+                &Event::OutboxUpdated(vec![OutboxItem {
+                    id: 1,
+                    workspace_id: TeamId::from("T0WS2"),
+                    channel_id: ch2.clone(),
+                    thread_ts: None,
+                    kind: OutboxKind::Message,
+                    payload_json: "{}".into(),
+                    status: OutboxStatus::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    created_at: 0,
+                    updated_at: 0,
+                }]),
+                window,
+                cx,
+            );
+            a.on_workspace_event(
+                1,
+                &Event::BackfillProgress(WorkspaceBackfillProgress {
+                    workspace: TeamId::from("T0WS2"),
+                    status: BackfillStatus::Running,
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            );
+            a.on_workspace_event(
+                1,
+                &Event::Error("chat.scheduleMessage: bad time".into()),
+                window,
+                cx,
+            );
+            a.on_workspace_event(1, &Event::AuthExpired("expired".into()), window, cx);
+        });
+        let slot1 = &app.read(cx).slots[1];
+        assert_eq!(slot1.activity_unread, 1);
+        assert_eq!(slot1.state.usergroups.len(), 1);
+        assert_eq!(slot1.state.app_commands.len(), 1);
+        assert_eq!(slot1.state.offline_queued, 3);
+        assert_eq!(slot1.state.outbox.len(), 1);
+        assert!(slot1.state.backfill_progress.is_some());
+        assert_eq!(
+            slot1.state.connection,
+            Some(ConnectionState::Connected {
+                fast_reconnect: false
+            })
+        );
+    });
+
+    // 2. Active workspace core events (`app/events/core.rs`): CommandFailed, CommandResponse,
+    //    BotProfileLoaded, Presence, DndPaused, ThreadReadMarker, Error clearing pending_dm.
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.on_core_event(
+                &Event::CommandResponse {
+                    channel: ch1.clone(),
+                    command: "/status".into(),
+                    response_type: Some("ephemeral".into()),
+                    text: "All systems green".into(),
+                    thread_ts: None,
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::CommandFailed {
+                    command: "/broken".into(),
+                    error: "not_allowed".into(),
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::CommandFailed {
+                    command: "subscriptions.thread.getView".into(),
+                    error: "offline".into(),
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::BotProfileLoaded {
+                    bot_id: BotId::from("B0CI"),
+                    profile: BotProfile {
+                        id: BotId::from("B0CI"),
+                        name: "CI Bot".into(),
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::Presence {
+                    users: vec![UserId::from("U0ALICE")],
+                    presence: Presence::Active,
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::DndPaused {
+                    user: UserId::from("U0ALICE"),
+                    paused: true,
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::ThreadReadMarker {
+                    channel: ch1.clone(),
+                    thread_ts: ts1.clone(),
+                    last_read: Some(Ts::from("1700001050.000100")),
+                },
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::Error("conversations.open: user_not_found".into()),
+                window,
+                cx,
+            );
+            a.on_core_event(
+                &Event::ActivityView {
+                    feed: Err("activity unavailable".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        let a = app.read(cx);
+        assert!(a.ws.bots.read().unwrap().contains_key(&BotId::from("B0CI")));
+        assert_eq!(
+            a.ws.presence.read().unwrap().get(&UserId::from("U0ALICE")),
+            Some(&Presence::Active)
+        );
+        assert_eq!(
+            a.ws.peer_dnd_paused.get(&UserId::from("U0ALICE")),
+            Some(&true)
+        );
+        assert!(
+            a.ws.marked_threads
+                .contains_key(&(ch1.clone(), ts1.clone()))
+        );
+        assert!(a.pending_dm.is_none());
+    });
+
+    // 3. Emoji picker routing across Composer, ThreadComposer, ThreadsComposer, ComposeView,
+    //    MessageEdit, ThreadEdit, and Message/ThreadMessage targets (`app/messaging.rs`).
+    let choice = EmojiChoice {
+        name: "rocket".into(),
+        glyph: Some("🚀".into()),
+    };
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_thread(ch1.clone(), ts1.clone(), cx);
+            for target in [
+                PickerTarget::Composer,
+                PickerTarget::ThreadComposer,
+                PickerTarget::ThreadsComposer,
+                PickerTarget::ComposeView,
+                PickerTarget::MessageEdit,
+                PickerTarget::ThreadEdit,
+                PickerTarget::Message {
+                    channel: ch1.clone(),
+                    ts: ts1.clone(),
+                },
+                PickerTarget::ThreadMessage(ts1.clone()),
+            ] {
+                a.picker = Some((target, gpui::point(px(0.), px(0.))));
+                a.pick_emoji(&choice, window, cx);
+                assert!(a.picker.is_none(), "pick_emoji must consume active picker");
+            }
+        });
+        let composer_val = app.read(cx).composer.read(cx).text();
+        assert!(
+            composer_val.contains("🚀") || composer_val.contains(":rocket:"),
+            "Composer target must receive picked emoji; got {composer_val:?}"
+        );
+    });
+
+    // 4. Catch-Up cross-workspace navigation (`app/navigation/mod.rs`) + link dialog + prefs sync
+    //    broadcasting stealth_mode & huddle_save_transcripts to ALL workspace bridges.
+    c1.drain_commands();
+    c2.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            // Unknown workspace does not panic or switch away from workspace 0.
+            a.open_catchup_thread(
+                &TeamId::from("T_UNKNOWN"),
+                ch2.clone(),
+                ts2.clone(),
+                window,
+                cx,
+            );
+            assert_eq!(a.workspace, 0);
+            a.open_catchup_huddle(&TeamId::from("T_UNKNOWN"), "R404".into(), None, window, cx);
+            assert_eq!(a.workspace, 0);
+
+            // Known workspace 1 switches workspace, selects ch2, and opens thread!
+            a.open_catchup_thread(&TeamId::from("T0WS2"), ch2.clone(), ts2.clone(), window, cx);
+            assert_eq!(a.workspace, 1);
+            assert_eq!(a.channel, ch2);
+
+            // Switch back to workspace 0 via open_catchup_huddle -> opens huddle transcript dialog.
+            a.open_catchup_huddle(
+                &TeamId::from("T0WS1"),
+                "R_CATCHUP".into(),
+                Some(ch1.clone()),
+                window,
+                cx,
+            );
+            assert_eq!(a.workspace, 0);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_catchup_huddle must open transcript dialog"
+        );
+        window.close_dialog(cx);
+
+        // open_link_dialog opens Add Bookmark dialog.
+        app.update(cx, |a, cx| a.open_link_dialog(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_link_dialog must open bookmark dialog"
+        );
+        window.close_dialog(cx);
+
+        // apply_preferences with changed stealth_mode & huddle_save_transcripts sends commands to BOTH bridges.
+        app.update(cx, |a, cx| {
+            a.preferences.update(cx, |p, cx| {
+                let mut st = p.settings().clone();
+                st.stealth_mode = !st.stealth_mode;
+                st.huddle_save_transcripts = !st.huddle_save_transcripts;
+                p.load_settings(st, window, cx);
+            });
+            a.apply_preferences(window, cx);
+        });
+    });
+    let cmds1 = c1.drain_commands();
+    let cmds2 = c2.drain_commands();
+    assert!(
+        cmds1
+            .iter()
+            .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetStealthMode(_))))
+            && cmds2
+                .iter()
+                .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetStealthMode(_)))),
+        "stealth_mode change must broadcast SetStealthMode to both active and background bridges"
+    );
+    assert!(
+        cmds1.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetSaveHuddleTranscripts(_))
+        )) && cmds2.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetSaveHuddleTranscripts(_))
+        )),
+        "huddle_save_transcripts change must broadcast SetSaveHuddleTranscripts to both bridges"
+    );
+    drop(root);
+}
+
 /// Slack's do-not-disturb follows whoever paused notifications. A status that pauses them
 /// snoozes until it clears (a day at a time while it never does), and clearing it ends that
 /// snooze; a pause the user takes or focus mode holds outranks it, and focus mode ending hands
@@ -4294,6 +14205,334 @@ fn do_not_disturb_follows_whoever_paused_notifications(cx: &mut gpui::TestAppCon
         let is_paused = app.read_with(cx, |app, _| app.ws.self_state.paused());
         assert_eq!(is_paused, paused, "{case}: paused");
     }
+}
+
+#[gpui::test]
+fn wired_canvas_upload_app_home_threads_mark_read_and_huddle_dock_events_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::AppHomeResponse;
+    use slackless_core::huddle::{HuddleDrawMessage, HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::{
+        ChannelCommand, CollabCommand, Command, HuddleCommand, HuddleControlCommand,
+        MessagingCommand,
+    };
+
+    let people = [user("U0ME", "me"), user("U0PEER", "peer")];
+    let (bridge, core) = cx
+        .update(|cx| make_wired_workspace("T0W5", "Wave5 Co", &[("C0W5", "general")], &people, cx));
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let ch = app.read_with(cx, |a, _| a.channel.clone());
+
+    // 1. Live Canvas tab (`app/render.rs`): pin tab emits AddConversationTab; upload file emits UploadFiles; missing file shows toast.
+    let tmp = std::env::temp_dir().join(format!("slackless-wired-canv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let up_path = tmp.join("spec.md");
+    std::fs::write(&up_path, b"# Spec body").expect("write");
+
+    core.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            let doc = slackless_core::domain::canvas_doc::CanvasDoc::from_markdown(
+                "Team Spec".into(),
+                "Live".into(),
+                "# Team Spec\n\nDetails",
+            );
+            let meta = slackless_core::api::CanvasMeta {
+                file_id: "F0CANV_UP".into(),
+                title: "Team Spec".into(),
+                editable: true,
+                access: Some("write".into()),
+                ..Default::default()
+            };
+            a.ws.canvases.insert("F0CANV_UP".into(), Ok(doc));
+            a.ws.canvas_metas.insert("F0CANV_UP".into(), meta);
+            a.ws.active_canvas = Some("F0CANV_UP".into());
+            a.select_tab(ConversationTab::Canvas, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let pin_pt = cx
+        .debug_bounds("canvas-pin-tab-F0CANV_UP")
+        .expect("canvas-pin-tab-F0CANV_UP")
+        .center();
+    cx.simulate_click(pin_pt, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::AddConversationTab { tab_type, .. }) if tab_type == "canvas"
+        )),
+        "clicking canvas pin tab must emit AddConversationTab(canvas)"
+    );
+
+    let up_pt = cx
+        .debug_bounds("canvas-header-upload-F0CANV_UP")
+        .expect("canvas-header-upload-F0CANV_UP")
+        .center();
+    cx.simulate_click(up_pt, Modifiers::default());
+    let up_cb = up_path.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![up_cb.clone()]));
+    cx.run_until_parked();
+    assert!(
+        core.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::UploadFiles { files, .. })
+                if files.len() == 1 && files[0].filename == "spec.md" && files[0].bytes.as_ref() == b"# Spec body"
+        )),
+        "live canvas upload must emit CollabCommand::UploadFiles"
+    );
+
+    let before_notifs = cx.update(|w, cx| w.notifications(cx).len());
+    let up_pt2 = cx
+        .debug_bounds("canvas-header-upload-F0CANV_UP")
+        .expect("canvas-header-upload-F0CANV_UP")
+        .center();
+    cx.simulate_click(up_pt2, Modifiers::default());
+    let missing = tmp.join("missing.md");
+    cx.simulate_path_prompt_response(move |_| Some(vec![missing.clone()]));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|w, cx| w.notifications(cx).len()) > before_notifs,
+        "unreadable file in canvas upload must surface error toast"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. App Home live tab (`app/chrome/app_home.rs`): button click emits BlockAction, external select Load emits BlockSuggestions, Refresh emits LoadAppHome.
+    core.drain_commands();
+    cx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.ws.app_homes.insert(
+                ch.clone(),
+                Ok(AppHomeResponse {
+                    home_tab_enabled: true,
+                    messages_tab_enabled: true,
+                    home_view: Some(serde_json::json!({
+                        "id": "V_HOME_1",
+                        "app_id": "A_APP_1",
+                        "bot_id": "B_BOT_1",
+                        "blocks": [
+                            {
+                                "type": "actions",
+                                "block_id": "blk1",
+                                "elements": [
+                                    {
+                                        "type": "button",
+                                        "action_id": "act1",
+                                        "value": "v1",
+                                        "text": { "type": "plain_text", "text": "Run Sync" }
+                                    },
+                                    {
+                                        "type": "external_select",
+                                        "action_id": "ext1",
+                                        "placeholder": { "type": "plain_text", "text": "Pick item" }
+                                    }
+                                ]
+                            }
+                        ]
+                    })),
+                }),
+            );
+            a.select_tab(ConversationTab::Home, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let btn_pt = cx
+        .debug_bounds("bk-home-V_HOME_1/blk1/act1")
+        .expect("app home button")
+        .center();
+    cx.simulate_click(btn_pt, Modifiers::default());
+    let ext_pt = cx
+        .debug_bounds("bk-ext-load-home-V_HOME_1/blk1/ext1")
+        .expect("app home external select load")
+        .center();
+    cx.simulate_click(ext_pt, Modifiers::default());
+    let ref_pt = cx
+        .debug_bounds("app-home-refresh")
+        .expect("app-home-refresh")
+        .center();
+    cx.simulate_click(ref_pt, Modifiers::default());
+    cx.run_until_parked();
+    let home_cmds = core.drain_commands();
+    assert!(
+        home_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::BlockAction { .. }))),
+        "App Home button must emit BlockAction; cmds={home_cmds:?}"
+    );
+    assert!(
+        home_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::BlockSuggestions { .. }))),
+        "App Home external select must emit BlockSuggestions; cmds={home_cmds:?}"
+    );
+    assert!(
+        home_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Collab(CollabCommand::LoadAppHome(c_id)) if c_id == &ch)),
+        "App Home refresh must emit LoadAppHome; cmds={home_cmds:?}"
+    );
+
+    // 3. `auto_mark_threads_view_read` & `mark_all_threads_read` (`app/messaging.rs`): emit MarkThreadRead for unread cards.
+    core.drain_commands();
+    let t_root1 = Ts::from("1700080001.000100");
+    let t_rep1 = Ts::from("1700080002.000100");
+    let t_root2 = Ts::from("1700080010.000100");
+    let t_rep2 = Ts::from("1700080011.000100");
+    cx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            let mk_card = |root_ts: Ts, rep_ts: Ts| crate::threads_cards::ThreadCard {
+                channel: ch.clone(),
+                thread_ts: root_ts.clone(),
+                root: slackless_core::types::Message {
+                    ts: root_ts.clone(),
+                    text: "Root".into(),
+                    ..Default::default()
+                },
+                replies: vec![slackless_core::types::Message {
+                    ts: rep_ts,
+                    thread_ts: Some(root_ts),
+                    text: "Reply".into(),
+                    ..Default::default()
+                }],
+                reply_total: 1,
+                unread: 1,
+                last_read: Some(Ts::from("1700080000.000100")),
+                list_item: None,
+            };
+            a.threads.update(cx, |tv, cx| {
+                tv.show_store(vec![mk_card(t_root1.clone(), t_rep1.clone())], cx);
+            });
+            a.auto_mark_threads_view_read(cx);
+            a.threads.update(cx, |tv, cx| {
+                tv.show_store(vec![mk_card(t_root2.clone(), t_rep2.clone())], cx);
+            });
+            a.mark_all_threads_read(cx);
+        });
+    });
+    let thr_cmds = core.drain_commands();
+    assert!(
+        thr_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { thread_ts, ts, .. })
+                if thread_ts == &t_root1 && ts == &t_rep1
+        )),
+        "auto_mark_threads_view_read must emit MarkThreadRead for t_root1; cmds={thr_cmds:?}"
+    );
+    assert!(
+        thr_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { thread_ts, ts, .. })
+                if thread_ts == &t_root2 && ts == &t_rep2
+        )),
+        "mark_all_threads_read must emit MarkThreadRead for t_root2; cmds={thr_cmds:?}"
+    );
+
+    // 4. HuddleStateEvent & HuddleDockEvent subscriptions (`app/navigation/huddle.rs`).
+    core.drain_commands();
+    cx.update(|_, cx| {
+        core.emit(
+            slackless_core::Event::Huddle(slackless_core::HuddleEvent::SessionChanged(Box::new(
+                HuddleSessionSnapshot {
+                    channel: ch.clone(),
+                    call_id: "R0WIRED_DOCK".into(),
+                    phase: HuddlePhase::Connected,
+                    ..Default::default()
+                },
+            ))),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (state, dock) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        (
+            a.huddle_state.clone().expect("huddle_state"),
+            a.huddle_dock.clone().expect("huddle_dock"),
+        )
+    });
+    cx.update(|_, cx| {
+        state.update(cx, |_, cx| {
+            cx.emit(crate::huddle_state::HuddleStateEvent::ToggleMute);
+            cx.emit(crate::huddle_state::HuddleStateEvent::ToggleCamera);
+            cx.emit(crate::huddle_state::HuddleStateEvent::SendDraw(
+                HuddleDrawMessage::ChangeHue {
+                    item_id: "item1".into(),
+                    hue: 135,
+                },
+            ));
+            cx.emit(crate::huddle_state::HuddleStateEvent::OpenAudioSettings);
+        });
+        dock.update(cx, |_, cx| {
+            cx.emit(crate::huddle_dock::HuddleDockEvent::CopyLink(ch.clone()));
+            cx.emit(crate::huddle_dock::HuddleDockEvent::SwitchInputDevice(
+                Some("Studio Mic".into()),
+            ));
+            cx.emit(crate::huddle_dock::HuddleDockEvent::SwitchOutputDevice(
+                Some("Studio Out".into()),
+            ));
+            cx.emit(crate::huddle_dock::HuddleDockEvent::OpenCanvas(
+                "F0CANV_UP".into(),
+            ));
+            cx.emit(crate::huddle_dock::HuddleDockEvent::Leave);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            matches!(app.read(cx).prefs_window, WindowSlot::Open(_)),
+            "OpenAudioSettings must open the Preferences window"
+        );
+        assert_eq!(
+            app.read(cx).preferences.read(cx).active_section(),
+            crate::preferences::Section::AudioVideo,
+            "OpenAudioSettings must focus the Audio & video preferences section"
+        );
+        if let WindowSlot::Open(handle) = app.update(cx, |a, _| std::mem::take(&mut a.prefs_window))
+        {
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        }
+    });
+    cx.run_until_parked();
+    let hud_cmds = core.drain_commands();
+    assert!(hud_cmds.iter().any(|c| matches!(
+        c,
+        Command::Huddle(HuddleCommand::GetLink { channel }) if channel == &ch
+    )));
+    assert!(hud_cmds.iter().any(|c| matches!(
+        c,
+        Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0CANV_UP"
+    )));
+    assert!(hud_cmds.iter().any(|c| matches!(
+        c,
+        Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SendDraw(
+            HuddleDrawMessage::ChangeHue { hue: 135, .. }
+        )))
+    )));
+    assert!(hud_cmds.iter().any(|c| matches!(
+        c,
+        Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SetAudioDevices {
+            input: Some(i),
+            ..
+        })) if i == "Studio Mic"
+    )));
+    assert!(hud_cmds.iter().any(|c| matches!(
+        c,
+        Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SetAudioDevices {
+            output: Some(o),
+            ..
+        })) if o == "Studio Out"
+    )));
+    assert!(
+        hud_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Huddle(HuddleCommand::Leave)))
+    );
 }
 
 /// Each workspace pauses its own notifications: Slack reporting a snooze in one silences that

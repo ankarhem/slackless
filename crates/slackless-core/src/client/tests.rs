@@ -5095,11 +5095,18 @@ async fn huddle_commands_and_lifecycle_races() {
     )
     .await;
 
+    let trace_dir =
+        std::env::temp_dir().join(format!("slackless-core-huddle-join-{}", std::process::id()));
+    let test_audio = || crate::huddle::HuddleAudioConfig {
+        trace_path: Some(trace_dir.join("huddle-last.jsonl")),
+        ..Default::default()
+    };
+
     // 1. JoinHuddle error (UnsupportedHuddleBackend) emits SessionChanged(Failed) + Event::Error
     //    and resets `joining`.
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     assert!(matches!(
@@ -5125,13 +5132,13 @@ async fn huddle_commands_and_lifecycle_races() {
     }
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     // Duplicate JoinHuddle to the same channel is ignored while `joining == true`.
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     tokio::task::yield_now().await;
@@ -5170,13 +5177,13 @@ async fn huddle_commands_and_lifecycle_races() {
     }
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     tokio::task::yield_now().await;
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: ChannelId::from("C2"),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     wait_until("second channel supersedes in-flight join", || {
@@ -9059,10 +9066,23 @@ async fn huddle_join_success_controls_leave_and_stale_generation_guard() {
     )
     .await;
 
+    let trace_dir =
+        std::env::temp_dir().join(format!("slackless-core-huddle-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&trace_dir);
+    let temp_trace = trace_dir.join("huddle-last.jsonl");
+    let real_trace_path = crate::huddle::default_trace_path();
+    let real_trace_before = std::fs::metadata(&real_trace_path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let test_audio = || crate::huddle::HuddleAudioConfig {
+        trace_path: Some(temp_trace.clone()),
+        ..Default::default()
+    };
+
     // 1. Join huddle, receive Connecting snapshot, exercise live control + TestSpeaker + Leave.
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
 
@@ -9102,13 +9122,13 @@ async fn huddle_join_success_controls_leave_and_stale_generation_guard() {
     fake.state.lock().unwrap().rooms_join_gate = Some(Arc::clone(&gate));
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     // Duplicate concurrent join while joining == true must be ignored.
     core.handle(Command::Huddle(HuddleCommand::Join {
         channel: c1(),
-        audio: crate::huddle::HuddleAudioConfig::default(),
+        audio: test_audio(),
     }))
     .await;
     // Wait until Join #2 actually enters `rooms_join` and blocks on `gate`.
@@ -9127,6 +9147,21 @@ async fn huddle_join_success_controls_leave_and_stale_generation_guard() {
         2,
         "duplicate concurrent join while joining=true must be rejected"
     );
+
+    let temp_jsonl =
+        std::fs::read_to_string(&temp_trace).expect("huddle test must write trace to temp path");
+    assert!(
+        temp_jsonl.contains("\"kind\":\"session_start\""),
+        "temp trace missing session_start: {temp_jsonl}"
+    );
+    let real_trace_after = std::fs::metadata(&real_trace_path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    assert_eq!(
+        real_trace_after, real_trace_before,
+        "test huddle session must never touch real trace path {real_trace_path:?}"
+    );
+    let _ = std::fs::remove_dir_all(&trace_dir);
 }
 
 #[tokio::test]
@@ -10791,6 +10826,60 @@ async fn everyday_gaps_core_bulk_invite_dialog_token_gate_and_channel_prefs() {
             if dialog_id == "D_OURS" && dialog.title == "Snooze Alert" && dialog.notify_on_cancel
     ));
 
+    // dialog_opened without inline `dialog` falls back to `dialog.get` and emits LegacyDialogOpened.
+    let fetch_tok = core.mint_client_token();
+    let without_inline = slackless_types::SlackEvent::Unknown {
+        r#type: "dialog_opened".into(),
+        raw: serde_json::json!({
+            "type": "dialog_opened",
+            "dialog_id": "D_FETCHED",
+            "client_token": fetch_tok
+        }),
+    };
+    core.on_rtm(RtmEvent::Event(without_inline)).await;
+    let fetched = tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+        .await
+        .expect("fetched dialog opened");
+    assert!(matches!(
+        fetched,
+        Event::LegacyDialogOpened { ref dialog_id, .. } if dialog_id == "D_FETCHED"
+    ));
+
+    // CreateUsergroup with initial users sets members and emits UsergroupUsersLoaded + Usergroups.
+    core.handle(Command::Workspace(WorkspaceCommand::CreateUsergroup {
+        name: "On-call".into(),
+        handle: "oncall".into(),
+        description: "Primary".into(),
+        channels: vec![ch.clone()],
+        users: vec![UserId::from("U_ONCALL")],
+    }))
+    .await;
+    let mut saw_ug_users = false;
+    let mut saw_ug_list = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+            .await
+            .expect("usergroup event")
+        {
+            Event::UsergroupUsersLoaded { users, .. }
+                if users == vec![UserId::from("U_ONCALL")] =>
+            {
+                saw_ug_users = true;
+            }
+            Event::Usergroups(groups) if groups.iter().any(|g| g.handle == "oncall") => {
+                saw_ug_list = true;
+            }
+            _ => {}
+        }
+        if saw_ug_users && saw_ug_list {
+            break;
+        }
+    }
+    assert!(
+        saw_ug_users && saw_ug_list,
+        "CreateUsergroup with users must emit UsergroupUsersLoaded and refreshed Usergroups"
+    );
+
     // 3. FetchChannelPrefs emits Event::ChannelPrefs.
     core.handle(Command::Channel(ChannelCommand::FetchChannelPrefs {
         channel: ch.clone(),
@@ -10800,6 +10889,477 @@ async fn everyday_gaps_core_bulk_invite_dialog_token_gate_and_channel_prefs() {
         .await
         .expect("channel prefs event");
     assert!(matches!(prefs_ev, Event::ChannelPrefs { ref channel, .. } if *channel == ch));
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn collab_files_lists_apps_dialogs_and_connect_commands_emit_expected_events() {
+    use crate::api::{
+        ActionContainer, AttachmentSuggestionPayload, MessageContent, SearchSort, UploadFile,
+    };
+    use crate::types::{BotId, FileId};
+
+    let fake = FakeBackend::with_history(1..=1);
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts = Ts::from("1700000001.000100");
+    let bot = BotId::from("B1");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Remote file search, file upload/delete/permission/favorites/collections/restore.
+    core.handle(Command::Collab(CollabCommand::SearchRemoteFiles {
+        query: "spec".into(),
+        sort: SearchSort::Score,
+        page: 1,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::RemoteFilesPage { ref query, page: 1, result: Ok(_), .. } if query == "spec"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::UploadFiles {
+        channel: ch.clone(),
+        thread_ts: None,
+        content: Some(MessageContent::plain("attached")),
+        files: vec![UploadFile {
+            filename: "note.txt".into(),
+            bytes: b"hello".to_vec().into(),
+        }],
+    }))
+    .await;
+    core.handle(Command::Collab(CollabCommand::DeleteFile {
+        file_id: "F0DEL".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FileDeleted { ref file_id } if file_id == "F0DEL"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::RequestFilePermission {
+        file_id: "F0PERM".into(),
+        request_type: "edit".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FilePermissionRequested { ref file_id } if file_id == "F0PERM"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::SetFileFavorite {
+        file_id: "F0FAV".into(),
+        collection_id: None,
+        starred: true,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FilesExtrasLoaded { .. }
+    ));
+
+    core.handle(Command::Collab(CollabCommand::CreateFileCollection {
+        name: "Specs".into(),
+        emoji: Some("memo".into()),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FilesExtrasLoaded { .. }
+    ));
+
+    core.handle(Command::Collab(CollabCommand::DeleteFileCollection {
+        collection_id: "Fc1".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FilesExtrasLoaded { .. }
+    ));
+
+    core.handle(Command::Collab(CollabCommand::RestoreDeletedFile {
+        file_id: "F0REST".into(),
+    }))
+    .await;
+    let ev1 = next(&mut rx).await;
+    let ev2 = next(&mut rx).await;
+    assert!(
+        matches!(ev1, Event::FileRestored { ref file_id } if file_id == "F0REST")
+            || matches!(ev2, Event::FileRestored { ref file_id } if file_id == "F0REST")
+    );
+
+    // 2. Lists create / update cell / delete / add message / archive.
+    core.handle(Command::Collab(CollabCommand::CreateList {
+        name: "Roadmap".into(),
+        description: Some("Q4".into()),
+        channel: Some(ch.clone()),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::ListCreated { ref name, .. } if name == "Roadmap"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::UpdateListCell {
+        list_id: "F0LIST".into(),
+        row_id: "Rec1".into(),
+        cells: vec![],
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::ListLoaded { .. }));
+    assert!(matches!(next(&mut rx).await, Event::ListMetaLoaded { .. }));
+
+    core.handle(Command::Collab(CollabCommand::DeleteListItem {
+        list_id: "F0LIST".into(),
+        row_id: "Rec1".into(),
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::ListLoaded { .. }));
+    assert!(matches!(next(&mut rx).await, Event::ListMetaLoaded { .. }));
+
+    core.handle(Command::Collab(CollabCommand::AddMessageToList {
+        list_id: "F0LIST".into(),
+        channel: ch.clone(),
+        ts: ts.clone(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::MessageAddedToList { ref list_id, .. } if list_id == "F0LIST"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::ArchiveListItem {
+        list_id: "F0LIST".into(),
+        row_id: "Rec1".into(),
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::ListLoaded { .. }));
+    assert!(matches!(next(&mut rx).await, Event::ListMetaLoaded { .. }));
+
+    // 3. App Home open, Workflow trigger trip & info, Modal submit/close, Call info.
+    core.handle(Command::Collab(CollabCommand::OpenAppHome {
+        app_id: "A1".into(),
+        team_id: "T1".into(),
+    }))
+    .await;
+    core.handle(Command::Collab(CollabCommand::TripWorkflowTrigger {
+        url: "https://slack.com/shortcuts/Ft1/abc".into(),
+        context: serde_json::json!({}),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::WorkflowTripped { ref url, .. } if url.contains("Ft1")
+    ));
+
+    core.handle(Command::Collab(CollabCommand::FetchWorkflowTriggerInfo {
+        trigger_id: "Ft1".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::WorkflowTriggerInfoLoaded { ref trigger_id, info: Ok(_) } if trigger_id == "Ft1"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::SubmitModal {
+        view_id: "V1".into(),
+        hash: Some("h1".into()),
+        state_values: serde_json::json!({}),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::ModalSubmitResult { ref view_id, outcome: Ok(_) } if view_id == "V1"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::CloseModal {
+        view_id: "V1".into(),
+        root_view_id: None,
+        hash: None,
+    }))
+    .await;
+
+    core.handle(Command::Collab(CollabCommand::FetchCallInfo {
+        call_id: "R0CALL".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::CallInfoLoaded { ref call_id, call: Ok(_) } if call_id == "R0CALL"
+    ));
+
+    // 4. Block / Attachment / Legacy Dialog suggestions, submit, and cancel.
+    core.handle(Command::Collab(CollabCommand::BlockSuggestions {
+        key: "k-blk".into(),
+        bot: bot.clone(),
+        app_id: "A1".into(),
+        team: ws.clone(),
+        action_id: "act".into(),
+        block_id: "blk".into(),
+        value: "q".into(),
+        container: ActionContainer {
+            channel: ch.clone(),
+            message_ts: ts.clone(),
+            attachment_id: None,
+            is_ephemeral: false,
+            view_id: None,
+        },
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::BlockSuggestions { ref key, .. } if key == "k-blk"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::AttachmentSuggestions {
+        key: "k-att".into(),
+        service_id: bot,
+        payload: AttachmentSuggestionPayload {
+            channel: ch.clone(),
+            message_ts: ts.clone(),
+            attachment_id: "1".into(),
+            callback_id: "cb".into(),
+            is_ephemeral: false,
+            name: "sel".into(),
+            value: "q".into(),
+        },
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::BlockSuggestions { ref key, .. } if key == "k-att"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::SubmitLegacyDialog {
+        dialog_id: "D1".into(),
+        submission: serde_json::json!({"field": "ok"}),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::LegacyDialogSubmitResult { ref dialog_id, outcome: Ok(_) } if dialog_id == "D1"
+    ));
+
+    core.handle(Command::Collab(CollabCommand::CancelLegacyDialog {
+        dialog_id: "D1".into(),
+    }))
+    .await;
+
+    core.handle(Command::Collab(CollabCommand::LegacyDialogSuggestions {
+        key: "k-dlg".into(),
+        dialog_id: "D1".into(),
+        name: "sel".into(),
+        value: "q".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::BlockSuggestions { ref key, .. } if key == "k-dlg"
+    ));
+
+    // 5. TranscribeMediaFile: cached hit returns immediately; uncached missing file fails cleanly.
+    let fid_cached = FileId::from("F0CACHED");
+    store
+        .lock()
+        .expect("store")
+        .upsert_file_transcript_with_cues(&ws, &fid_cached, "parakeet", "hello world", &[])
+        .expect("upsert transcript");
+    core.handle(Command::Collab(CollabCommand::TranscribeMediaFile {
+        file_id: fid_cached.clone(),
+        local_path: std::path::PathBuf::from("/nonexistent/cached.mp4"),
+        provider: crate::huddle::TranscriptionProvider::SlackBuiltIn,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FileTranscriptReady { ref file_id, ref text, .. }
+            if *file_id == fid_cached && text == "hello world"
+    ));
+
+    let fid_miss = FileId::from("F0MISS");
+    core.handle(Command::Collab(CollabCommand::TranscribeMediaFile {
+        file_id: fid_miss.clone(),
+        local_path: std::path::PathBuf::from("/nonexistent/missing.mp4"),
+        provider: crate::huddle::TranscriptionProvider::SlackBuiltIn,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::FileTranscriptFailed { ref file_id, .. } if *file_id == fid_miss
+    ));
+
+    // 6. Slack Connect invites, bookmarks in folder / remove, scheduled messages, edit/delete, typing.
+    core.handle(Command::Channel(ChannelCommand::InviteSharedChannel {
+        channel: ch.clone(),
+        email: "partner@example.com".into(),
+        external_limited: true,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::SharedInviteSent { ref channel, .. } if *channel == ch
+    ));
+
+    core.handle(Command::Channel(ChannelCommand::AcceptSharedInvite {
+        invite_id: "I0ACC".into(),
+        channel_name: "ext-shared".into(),
+        is_private: false,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::SharedInviteAccepted { ref invite_id, .. } if invite_id == "I0ACC"
+    ));
+
+    core.handle(Command::Channel(ChannelCommand::ListConnectInvites))
+        .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::ConnectInvitesLoaded(Ok(_))
+    ));
+
+    core.handle(Command::Channel(ChannelCommand::RevokeSharedInvite {
+        invite_id: "I0REV".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::SharedInviteRevoked { ref invite_id } if invite_id == "I0REV"
+    ));
+
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts.clone(),
+        content: MessageContent::plain("edited"),
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::DeleteMessage {
+        channel: ch.clone(),
+        ts: ts.clone(),
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::AddBookmarkInFolder {
+        channel: ch.clone(),
+        title: "Docs".into(),
+        url: "https://example.com".into(),
+        parent_id: "BkF1".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::BookmarksLoaded { ref channel, .. } if *channel == ch
+    ));
+
+    core.handle(Command::Messaging(MessagingCommand::RemoveBookmark {
+        channel: ch.clone(),
+        bookmark_id: "Bk1".into(),
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::BookmarksLoaded { ref channel, .. } if *channel == ch
+    ));
+
+    core.handle(Command::Messaging(MessagingCommand::LoadScheduledMessages))
+        .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::ScheduledMessagesLoaded(Ok(_))
+    ));
+
+    core.handle(Command::Messaging(MessagingCommand::Typing {
+        channel: ch.clone(),
+        thread_ts: None,
+    }))
+    .await;
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn transcribe_file_uses_cached_transcript_and_reports_missing_file_errors() {
+    let fake = FakeBackend::with_history(1..=1);
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+
+    // Seed a cached transcript for F_CACHED so TranscribeMediaFile returns it immediately without STT.
+    let cached_fid = FileId::from("F_CACHED");
+    store
+        .lock()
+        .unwrap()
+        .upsert_file_transcript_with_cues(
+            &ws,
+            &cached_fid,
+            "parakeet-v3",
+            "Cached meeting summary line.",
+            &[slackless_types::TranscriptCue {
+                start_secs: 0.0,
+                end_secs: 2.5,
+                text: "Cached meeting summary line.".into(),
+            }],
+        )
+        .expect("seed cached transcript");
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let tmp_media =
+        std::env::temp_dir().join(format!("slackless-tr-missing-{}.mp4", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_media);
+
+    // 1. Cached transcript returns Event::FileTranscriptReady with stored cues immediately.
+    core.handle(Command::Collab(CollabCommand::TranscribeMediaFile {
+        file_id: cached_fid.clone(),
+        local_path: tmp_media.clone(),
+        provider: crate::huddle::TranscriptionProvider::SlackBuiltIn,
+    }))
+    .await;
+    let ev_cached = tokio::time::timeout(Duration::from_secs(2), next(&mut rx))
+        .await
+        .expect("cached transcript event");
+    assert!(
+        matches!(
+            ev_cached,
+            Event::FileTranscriptReady { ref file_id, ref text, ref cues }
+                if file_id == &cached_fid && text == "Cached meeting summary line." && cues.len() == 1
+        ),
+        "expected cached FileTranscriptReady, got {ev_cached:?}"
+    );
+
+    // 2. Uncached file with non-local provider emits Event::FileTranscriptFailed cleanly.
+    let miss_fid = FileId::from("F_MISS");
+    core.handle(Command::Collab(CollabCommand::TranscribeMediaFile {
+        file_id: miss_fid.clone(),
+        local_path: tmp_media,
+        provider: crate::huddle::TranscriptionProvider::SlackBuiltIn,
+    }))
+    .await;
+    let ev_fail = tokio::time::timeout(Duration::from_secs(3), next(&mut rx))
+        .await
+        .expect("failed transcript event");
+    assert!(
+        matches!(
+            ev_fail,
+            Event::FileTranscriptFailed { ref file_id, ref error }
+                if file_id == &miss_fid && !error.is_empty()
+        ),
+        "expected FileTranscriptFailed, got {ev_fail:?}"
+    );
 
     core.shutdown().await;
 }

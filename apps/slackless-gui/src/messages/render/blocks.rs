@@ -162,8 +162,10 @@ fn edited_badge(
     muted: Hsla,
     links: Option<LinkHandler>,
 ) -> AnyElement {
+    let id = id.into();
     let badge = div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .self_start()
         .text_xs()
         .text_color(muted)

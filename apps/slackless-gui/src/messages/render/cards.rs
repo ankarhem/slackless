@@ -5,7 +5,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Div, FontWeight, ParentElement as _, SharedString, Styled as _, div, px,
+    App, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString, Styled as _,
+    div, px,
 };
 use slackless_core::types::{Message, UserId};
 
@@ -152,6 +153,7 @@ pub(super) fn render_huddle_thread_card(message: &Message, kcx: &KitCx, cx: &App
                                         Button::new(SharedString::from(format!(
                                             "huddle-join-{scope}-{ts_key}"
                                         )))
+                                        .debug_selector(|| format!("huddle-card-join-{ts_key}"))
                                         .primary()
                                         .with_size(Size::Small)
                                         .label("Join Huddle")
@@ -281,6 +283,7 @@ pub(super) fn render_huddle_thread_card(message: &Message, kcx: &KitCx, cx: &App
                             Button::new(SharedString::from(format!(
                                 "huddle-thread-{scope}-{ts_key}"
                             )))
+                            .debug_selector(|| format!("huddle-card-thread-{ts_key}"))
                             .outline()
                             .with_size(Size::XSmall)
                             .label("Thread")

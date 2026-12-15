@@ -469,4 +469,51 @@ mod tests {
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
     }
+
+    #[test]
+    fn push_downmixed_rt_averages_multichannel_frames_across_chunk_boundary() {
+        let ring = SpscRing::<f32>::new(2048);
+        // 600 stereo frames (> 512 stack buffer) so both full-chunk flush and tail flush run.
+        let mut stereo = Vec::with_capacity(600 * 2);
+        for i in 0..600usize {
+            let l = (i as f32) * 0.001;
+            let r = l + 0.2;
+            stereo.push(l);
+            stereo.push(r);
+        }
+        push_downmixed_rt(&stereo, 2, &ring);
+        let mut out = vec![0.0f32; 600];
+        let got = ring.pop_slice(&mut out);
+        assert_eq!(got, 600);
+        assert!((out[0] - 0.1).abs() < 1e-5);
+        assert!((out[511] - (511.0 * 0.001 + 0.1)).abs() < 1e-5);
+        assert!((out[599] - (599.0 * 0.001 + 0.1)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn finish_audio_clip_rejects_empty_and_encodes_playable_clip_with_waveform() {
+        assert!(matches!(
+            finish_audio_clip(Vec::new(), 100),
+            Err(HuddleError::Audio(_))
+        ));
+
+        // 0.25s of 440 Hz sine at 48 kHz mono.
+        let pcm: Vec<i16> = (0..12_000)
+            .map(|i| {
+                ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 14_000.0) as i16
+            })
+            .collect();
+        let clip = finish_audio_clip(pcm, 250).expect("encoded audio clip");
+        assert_eq!(clip.duration_ms, 250);
+        assert_eq!(clip.waveform.len(), 32);
+        assert!(clip.waveform.iter().all(|&b| (0.08..=1.0).contains(&b)));
+        assert!(!clip.bytes.is_empty());
+        assert!(
+            (clip.mime == "audio/mp4" && clip.filename.ends_with(".m4a"))
+                || (clip.mime == "audio/wav" && clip.filename.ends_with(".wav")),
+            "unexpected clip format: {} ({})",
+            clip.filename,
+            clip.mime
+        );
+    }
 }

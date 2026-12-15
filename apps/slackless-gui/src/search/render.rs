@@ -110,6 +110,7 @@ impl SearchView {
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .h(px(32.))
                 .flex()
                 .items_center()
@@ -592,6 +593,7 @@ impl SearchView {
         });
         v_flex()
             .id(("search-hit", ix))
+            .debug_selector(move || format!("search-hit-{ix}"))
             .gap_1()
             .px_4()
             .py_2()
@@ -878,6 +880,7 @@ impl SearchView {
 
         v_flex()
             .id(("search-hit", ix))
+            .debug_selector(move || format!("search-hit-{ix}"))
             .gap_1()
             .px_4()
             .py_2()
@@ -1074,6 +1077,7 @@ impl SearchView {
 
         Some(
             h_flex()
+                .debug_selector(|| "search-semantic-banner".to_owned())
                 .flex_none()
                 .flex_wrap()
                 .items_center()
@@ -1297,6 +1301,7 @@ impl SearchView {
                 let hl_query = query_for_click.clone();
                 h_flex()
                     .id(("search-transcript", ix))
+                    .debug_selector(move || format!("search-transcript-{ix}"))
                     .w_full()
                     .min_w_0()
                     .items_start()
@@ -1488,6 +1493,7 @@ impl SearchView {
                     .unwrap_or_default();
                 h_flex()
                     .id(("search-ch", ix))
+                    .debug_selector(move || format!("search-ch-{ix}"))
                     .items_center()
                     .gap_3()
                     .px_4()
@@ -1553,6 +1559,7 @@ impl SearchView {
                 let avatar = crate::avatars::user_chip(&self.fixtures, &uid, 32.);
                 h_flex()
                     .id(("search-person", ix))
+                    .debug_selector(move || format!("search-person-{ix}"))
                     .items_center()
                     .gap_3()
                     .px_4()
@@ -1613,6 +1620,7 @@ impl SearchView {
                 let avatar = crate::avatars::conversation_avatar(&self.fixtures, &dm, 28., bg, cx);
                 h_flex()
                     .id(("search-dm", ix))
+                    .debug_selector(move || format!("search-dm-{ix}"))
                     .items_center()
                     .gap_3()
                     .px_4()

@@ -1802,4 +1802,31 @@ mod tests {
             .expect("FU-A fragmented IDR must recover immediately from mid-frame loss");
         assert_eq!((recovered.width, recovered.height), (w as u32, h as u32));
     }
+
+    #[test]
+    fn downscale_rgba_to_rgb_and_bgra_even_swaps_channels_and_rejects_short_buffers() {
+        // 8x6 solid RGBA(20, 120, 220, 255) downscaled to max 4x4 yields even 4x2 (or 4x4) with exact RGB/BGRA.
+        let (sw, sh) = (8usize, 6usize);
+        let mut rgba = Vec::with_capacity(sw * sh * 4);
+        for _ in 0..(sw * sh) {
+            rgba.extend_from_slice(&[20, 120, 220, 255]);
+        }
+        let (rgb, bgra, dw, dh) =
+            downscale_rgba_to_rgb_and_bgra_even(&rgba, sw as u32, sh as u32, 4, 4);
+        assert!(dw > 0 && dh > 0 && dw % 2 == 0 && dh % 2 == 0);
+        assert_eq!(rgb.len(), (dw * dh * 3) as usize);
+        assert_eq!(bgra.len(), (dw * dh * 4) as usize);
+        assert_eq!(&rgb[..3], &[20, 120, 220]);
+        assert_eq!(&bgra[..4], &[220, 120, 20, 255]);
+
+        // Undersized source buffer or zero max dimensions returns empty outputs cleanly.
+        assert_eq!(
+            downscale_rgba_to_rgb_and_bgra_even(&[0u8; 8], 8, 6, 4, 4),
+            (Vec::new(), Vec::new(), 0, 0)
+        );
+        assert_eq!(
+            downscale_rgba_to_rgb_and_bgra_even(&rgba, 8, 6, 0, 4),
+            (Vec::new(), Vec::new(), 0, 0)
+        );
+    }
 }

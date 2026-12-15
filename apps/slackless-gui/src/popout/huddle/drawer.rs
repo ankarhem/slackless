@@ -358,15 +358,13 @@ impl PopoutWindow {
             );
             let menu_handler = handler.clone();
             let row_key = key.clone();
-            let row_key_dbg = key.clone();
             let quick = quick.clone();
             let keep_inside = ix == 0;
             let item = actions::HoverOverlay::new(SharedString::from(key), move |ov, _, cx| {
                 let revealed = ov.revealed(cx);
-                let dbg_key = row_key_dbg.clone();
                 v_flex()
                     .id(SharedString::from(row_key.clone()))
-                    .debug_selector(move || dbg_key.clone())
+                    .debug_selector(|| row_key.clone())
                     .group(msg_group)
                     .relative()
                     .px_3()
@@ -470,6 +468,7 @@ impl PopoutWindow {
             .child(
                 v_flex()
                     .id("huddle-drawer-thread-scroll")
+                    .debug_selector(|| "huddle-drawer-thread-scroll".to_owned())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -612,6 +611,7 @@ impl PopoutWindow {
                     .child(if let Some(fid) = canvas_id {
                         h_flex()
                             .id("huddle-drawer-open-canvas")
+                            .debug_selector(|| "huddle-drawer-open-canvas".to_owned())
                             .cursor_pointer()
                             .px_3()
                             .py_2()
@@ -1335,6 +1335,7 @@ impl PopoutWindow {
             }
             div()
                 .id("huddle-drawer-captions-scroll")
+                .debug_selector(|| "huddle-drawer-captions-scroll".to_owned())
                 .flex_1()
                 .min_h_0()
                 .w_full()

@@ -119,6 +119,7 @@ impl Preferences {
         );
         h_flex()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .items_center()
             .gap_2()
             .py_0p5()

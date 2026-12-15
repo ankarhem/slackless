@@ -1248,4 +1248,61 @@ mod tests {
             );
         });
     }
+
+    #[gpui_kit::gpui::test]
+    fn palette_from_slack_round_trips_and_darker_sidebars_darkens_both_modes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        for (raw, expected, pref_name) in [
+            ("aubergine_theme", Palette::Aubergine, Some("aubergine")),
+            ("clementine", Palette::Clementine, Some("clementine")),
+            ("banana_theme", Palette::Banana, Some("banana")),
+            ("jade", Palette::Jade, Some("jade")),
+            ("lagoon", Palette::Lagoon, Some("lagoon")),
+            ("ocean_theme", Palette::Lagoon, Some("lagoon")),
+            ("barbra", Palette::Barbra, Some("barbra")),
+            (
+                "mood_indigo_theme",
+                Palette::MoodIndigo,
+                Some("mood_indigo"),
+            ),
+            ("unknown_palette", Palette::Default, Some("default")),
+        ] {
+            let parsed = Palette::from_slack(raw);
+            assert_eq!(parsed, expected, "from_slack({raw:?})");
+            assert_eq!(parsed.slack_pref_name(), pref_name);
+        }
+        let custom = Palette::CustomHex {
+            sidebar: 0x22_33_44,
+            accent: 0x55_66_77,
+        };
+        assert_eq!(custom.slack_pref_name(), None);
+        assert_ne!(
+            Palette::Default.swatch(false),
+            Palette::Default.swatch(true)
+        );
+        assert_eq!(
+            Palette::Aubergine.swatch(false),
+            Palette::Aubergine.swatch(true)
+        );
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+            for (label, mode) in [("light", SlackTheme::Light), ("dark", SlackTheme::Dark)] {
+                activate_with(mode, Palette::Default, false, false, false, cx);
+                let normal_l = cx.theme().sidebar.l;
+                activate_with(mode, Palette::Default, true, false, false, cx);
+                let darker_l = cx.theme().sidebar.l;
+                assert!(
+                    darker_l < normal_l,
+                    "darker_sidebars must darken default sidebar in {label}: {darker_l} vs {normal_l}"
+                );
+            }
+            activate_with(SlackTheme::Light, Palette::Aubergine, true, true, true, cx);
+            assert!(sidebar_is_dark(cx));
+            activate_with(SlackTheme::Dark, Palette::Aubergine, true, true, false, cx);
+            assert!(sidebar_is_dark(cx));
+        });
+    }
 }

@@ -166,6 +166,7 @@ impl App {
                                     Button::new("create-ch-submit").primary().label("Create"),
                                     cx,
                                 )
+                                .debug_selector(|| "create-ch-submit".to_owned())
                                 .on_click(move |_, window, cx| {
                                         let slug = channel_details::normalize_channel_slug(
                                             name_s.read(cx).value().as_ref(),
@@ -281,6 +282,7 @@ impl App {
                     let sel_click = selected.clone();
                     h_flex()
                         .id(("add-people-row", ix))
+                        .debug_selector(move || format!("add-people-row-{ix}"))
                         .items_center()
                         .justify_between()
                         .px_3()
@@ -359,6 +361,7 @@ impl App {
                                     .child(
                                         preferences::form_button(
                                             Button::new("add-people-confirm")
+                                                .debug_selector(|| "add-people-confirm".to_owned())
                                                 .primary()
                                                 .label(if is_dm { "Open group DM" } else { "Add" }),
                                             cx,
@@ -748,6 +751,7 @@ impl App {
                         .child(
                             h_flex()
                                 .id("connect-invite-limited")
+                                .debug_selector(|| "connect-invite-limited".to_owned())
                                 .items_center()
                                 .justify_between()
                                 .px_3()
@@ -789,6 +793,7 @@ impl App {
                                 .child(
                                     preferences::form_button(
                                         Button::new("connect-invite-send")
+                                            .debug_selector(|| "connect-invite-send".to_owned())
                                             .primary()
                                             .label("Send invitation"),
                                         cx,
@@ -926,6 +931,7 @@ impl App {
                                             .label("Accept invitation"),
                                         cx,
                                     )
+                                    .debug_selector(|| "connect-accept-go".to_owned())
                                     .on_click(
                                         move |_, window, cx| {
                                             let channel_name = name_submit
@@ -1072,6 +1078,7 @@ impl App {
                     list = list.child(
                         h_flex()
                             .id(("cleanup-ch-row", ix))
+                            .debug_selector(move || format!("cleanup-ch-row-{ix}"))
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -1154,6 +1161,7 @@ impl App {
                                         .child(
                                             preferences::form_button(
                                                 Button::new("cleanup-leave")
+                                                    .debug_selector(|| "cleanup-leave".to_owned())
                                                     .danger()
                                                     .disabled(sel_count == 0)
                                                     .label(format!("Leave selected ({sel_count})")),

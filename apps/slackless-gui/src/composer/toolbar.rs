@@ -311,6 +311,7 @@ impl Composer {
                 bar.child(
                     div()
                         .id("fmt-markup-mode")
+                        .debug_selector(|| "fmt-markup-mode".to_owned())
                         .flex_none()
                         .cursor_pointer()
                         .h(px(22.))
@@ -378,6 +379,7 @@ impl Composer {
         let this = cx.entity().downgrade();
 
         let trigger = Button::new("fmt-more")
+            .debug_selector(|| "fmt-more".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .size(px(26.))
@@ -564,6 +566,7 @@ impl Composer {
         let muted = cx.theme().muted_foreground;
         let this = cx.entity().downgrade();
         let trigger = Button::new("act-more")
+            .debug_selector(|| "act-more".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .size(px(26.))
@@ -709,6 +712,7 @@ impl Composer {
         let color = if focused { idle } else { idle.opacity(0.3) };
         let this = cx.entity().downgrade();
         Button::new("fmt-styles")
+            .debug_selector(|| "fmt-styles".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .h(px(26.))
@@ -804,6 +808,7 @@ impl Composer {
                 .text_color(muted)
                 .child(
                     Checkbox::new("also-send")
+                        .debug_selector(|| "also-send".to_owned())
                         .checked(ticked)
                         .on_click(cx.listener(|this, ticked: &bool, _, cx| {
                             if let Some((_, state)) = &mut this.also_send {
@@ -826,6 +831,7 @@ impl Composer {
             theme.muted_foreground
         };
         let trigger = Button::new("schedule")
+            .debug_selector(|| "schedule".to_owned())
             .when(can_send, |btn| btn.primary())
             .when(!can_send, |btn| btn.ghost().opacity(0.5))
             .with_size(Size::XSmall)
@@ -890,6 +896,7 @@ impl Composer {
         let this = cx.entity().downgrade();
         let this_open = this.clone();
         let trigger = Button::new("act-plus")
+            .debug_selector(|| "act-plus".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .size(px(26.))
@@ -1171,6 +1178,7 @@ impl Composer {
                         )
                         .child(
                             Button::new(("attach-rm", file_id))
+                                .debug_selector(move || format!("attach-rm-{file_id}"))
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::X)
@@ -1232,6 +1240,7 @@ impl Composer {
             })
             .child(
                 button("act-format", aa)
+                    .debug_selector(|| "act-format".to_owned())
                     .tooltip(move |window, cx| tip_view(format_tip, &[], window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_toolbar = !this.show_toolbar;
@@ -1240,6 +1249,7 @@ impl Composer {
             )
             .child(
                 button("act-emoji", smiley)
+                    .debug_selector(|| "act-emoji".to_owned())
                     .tooltip(|window, cx| tip_view("Add emoji and GIFs", &[], window, cx))
                     .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {
                         cx.emit(ComposerEvent::OpenEmojiPicker(event.position()));
@@ -1252,6 +1262,7 @@ impl Composer {
                         .is_some_and(|w| action_row_collapses_tail(w, self.scheduling));
                 row.child(
                     button("act-mention", icon(IconName::AtSign).into_any_element())
+                        .debug_selector(|| "act-mention".to_owned())
                         .tooltip(|window, cx| tip_view("Mention someone", &[], window, cx))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.run(Tool::Mention, window, cx)),
@@ -1401,6 +1412,7 @@ impl Composer {
                         .child(separator())
                         .child(
                             button("act-slash", icon(IconName::SquareSlash).into_any_element())
+                                .debug_selector(|| "act-slash".to_owned())
                                 .tooltip(|window, cx| tip_view("Run shortcut", &[], window, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.run(Tool::Slash, window, cx)
@@ -1414,6 +1426,7 @@ impl Composer {
                 .gap_2()
                 .child(
                     Button::new("edit-cancel")
+                        .debug_selector(|| "edit-cancel".to_owned())
                         .outline()
                         .with_size(Size::Small)
                         .label("Cancel")
@@ -1421,6 +1434,7 @@ impl Composer {
                 )
                 .child(
                     Button::new("edit-save")
+                        .debug_selector(|| "edit-save".to_owned())
                         .primary()
                         .with_size(Size::Small)
                         .label("Save")

@@ -465,13 +465,17 @@ fn active_slot() -> &'static Mutex<Option<Arc<HuddleFlightRecorder>>> {
     ACTIVE_RECORDER.get_or_init(|| Mutex::new(None))
 }
 
-/// Start a fresh huddle flight recorder for a live session, truncating `huddle-last.jsonl` on
-/// disk (skipped under `#[cfg(test)]` so unit tests never touch the user's log directory).
-pub fn begin_session_trace(channel: &str, attendee_id: &str) -> Arc<HuddleFlightRecorder> {
-    let path = if cfg!(test) {
-        None
-    } else {
-        Some(default_trace_path())
+/// Start a fresh huddle flight recorder, writing to `override_path` when provided (used by tests
+/// to keep traces inside temporary directories) or falling back to [`default_trace_path()`].
+pub fn begin_session_trace_at(
+    channel: &str,
+    attendee_id: &str,
+    override_path: Option<PathBuf>,
+) -> Arc<HuddleFlightRecorder> {
+    let path = match override_path {
+        Some(p) => Some(p),
+        None if cfg!(test) => None,
+        None => Some(default_trace_path()),
     };
     let rec = HuddleFlightRecorder::new_with_path(path);
     let backend = crate::backend::platform_backend();
@@ -771,5 +775,51 @@ mod tests {
             extract_h264_sps_pps(&annex_b_4),
             Some(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e])
         );
+    }
+
+    #[test]
+    fn begin_session_trace_at_writes_only_to_temp_path_and_never_touches_default_path() {
+        let dir =
+            std::env::temp_dir().join(format!("slackless-flight-isolate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let temp_path = dir.join("huddle-last.jsonl");
+        let real_path = default_trace_path();
+        let real_before = fs::metadata(&real_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+
+        let rec = begin_session_trace_at("C0ISO", "att-iso", Some(temp_path.clone()));
+        rec.record(FlightEvent::SessionEnd {
+            reason: "test_done".into(),
+        });
+        assert!(rec.event_count() >= 2);
+
+        let on_disk = fs::read_to_string(&temp_path).expect("temp trace written");
+        let parsed = parse_trace_jsonl(&on_disk).expect("valid trace jsonl");
+        assert!(
+            parsed.iter().any(|e| matches!(
+                &e.event,
+                FlightEvent::SessionStart { channel, attendee_id, .. }
+                    if channel == "C0ISO" && attendee_id == "att-iso"
+            )),
+            "temp trace must contain SessionStart for C0ISO"
+        );
+        assert!(
+            parsed.iter().any(|e| matches!(
+                &e.event,
+                FlightEvent::SessionEnd { reason } if reason == "test_done"
+            )),
+            "temp trace must contain SessionEnd for test_done"
+        );
+
+        let real_after = fs::metadata(&real_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        assert_eq!(
+            real_after, real_before,
+            "begin_session_trace_at must not touch default_trace_path {real_path:?}"
+        );
+        set_active_recorder(None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -466,10 +466,20 @@ async fn real_client_enqueues_durable_outbox_on_503_and_propagates_auth_expired(
     .await;
 
     // 3. Huddle join hitting `invalid_auth` propagates `Event::AuthExpired("invalid_auth")`.
+    let temp_trace = std::env::temp_dir()
+        .join(format!("slackless-full-stack-{}", std::process::id()))
+        .join("huddle-last.jsonl");
+    let real_trace_path = slackless_core::huddle::default_trace_path();
+    let real_trace_before = std::fs::metadata(&real_trace_path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
     handle
         .send(HuddleCommand::Join {
             channel: ChannelId::from("C0ENG"),
-            audio: Default::default(),
+            audio: slackless_core::huddle::HuddleAudioConfig {
+                trace_path: Some(temp_trace),
+                ..Default::default()
+            },
         })
         .unwrap();
     let auth_ev = wait_for_event("AuthExpired", handle.events(), |ev| {
@@ -477,6 +487,13 @@ async fn real_client_enqueues_durable_outbox_on_503_and_propagates_auth_expired(
     })
     .await;
     assert!(matches!(auth_ev, Event::AuthExpired(ref code) if code == "invalid_auth"));
+    let real_trace_after = std::fs::metadata(&real_trace_path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    assert_eq!(
+        real_trace_after, real_trace_before,
+        "full_stack huddle test must never touch real trace path"
+    );
 
     handle.shutdown().unwrap();
     let _ = ws_server.await;

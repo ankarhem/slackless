@@ -657,5 +657,41 @@ mod tests {
             mixer.pull(&mut frame);
         }
         assert!(mixer.streams.len() <= MAX_STREAMS);
+        let snap1 = mixer.stats();
+        assert!(snap1.packets >= 10);
+
+        // AudioRxSnapshot::since computes saturating deltas and audible concealment percentage.
+        let earlier = AudioRxSnapshot {
+            packets: 4,
+            padding: 1,
+            errors: 2,
+            played_samples: 1_000,
+            concealed_samples: 100,
+            silent_concealed_samples: 40,
+            accelerated_samples: 20,
+            decelerated_samples: 10,
+            underruns: 1,
+            ..Default::default()
+        };
+        let later = AudioRxSnapshot {
+            packets: 14,
+            padding: 3,
+            errors: 1, // smaller than earlier (engine restart) -> saturates to 0
+            played_samples: 3_000,
+            concealed_samples: 350,
+            silent_concealed_samples: 140,
+            accelerated_samples: 60,
+            decelerated_samples: 30,
+            underruns: 4,
+            current_delay_ms: 42,
+            target_delay_ms: 40,
+            streams: 2,
+        };
+        let d = later.since(&earlier);
+        assert_eq!((d.packets, d.padding, d.errors, d.underruns), (10, 2, 0, 3));
+        assert_eq!(d.played_samples, 2_000);
+        assert_eq!(d.audible_concealed_samples(), 150);
+        assert!((d.pct_of_played(d.audible_concealed_samples()) - 7.5).abs() < 1e-6);
+        assert_eq!(AudioRxSnapshot::default().pct_of_played(0), 0.0);
     }
 }

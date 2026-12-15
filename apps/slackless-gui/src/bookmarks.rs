@@ -292,6 +292,7 @@ pub fn bar(
         .children(marks)
         .child(
             chip("bookmark-add".into())
+                .debug_selector(|| "bookmark-add".to_owned())
                 .text_color(muted)
                 .child(Icon::new(IconName::Plus).text_color(muted).size(px(14.)))
                 .child("Add a bookmark")
@@ -355,6 +356,7 @@ pub fn open_add_dialog(
                                 Button::new("link-add").primary().label("Add"),
                                 cx,
                             )
+                            .debug_selector(|| "link-add".to_owned())
                             .on_click(move |_, window, cx| {
                                 let Some(url) = sanitize_bookmark_url(&link.read(cx).value())
                                 else {
@@ -414,47 +416,150 @@ mod tests {
     }
 
     #[gpui::test]
-    fn bookmark_bar_renders_pin_counts_links_folders_and_workflows(cx: &mut TestAppContext) {
+    fn bookmark_bar_clicks_workflow_menu_and_add_dialog_emit_callbacks(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{Modifiers, MouseButton, point};
+        use std::cell::RefCell;
+
         cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
             gpui_kit::init(cx);
             crate::theme::init(cx);
         });
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
         struct Host {
+            marks: Vec<Bookmark>,
             pin_count: Option<usize>,
             pins_open: bool,
+            events: Rc<RefCell<Vec<String>>>,
         }
         impl Render for Host {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let e1 = self.events.clone();
+                let e2 = self.events.clone();
+                let e3 = self.events.clone();
+                let e4 = self.events.clone();
+                let e5 = self.events.clone();
                 let clicks = BarClicks {
-                    pins: Rc::new(|_, _| {}),
-                    folder: Rc::new(|_, _, _| {}),
-                    workflow_run: Rc::new(|_, _, _| {}),
-                    workflow_details: Rc::new(|_, _, _| {}),
-                    add: Rc::new(|_, _| {}),
+                    pins: Rc::new(move |_, _| e1.borrow_mut().push("pins".into())),
+                    folder: Rc::new(move |id, _, _| e2.borrow_mut().push(format!("folder:{id}"))),
+                    workflow_run: Rc::new(move |url, _, _| {
+                        e3.borrow_mut().push(format!("wf_run:{url}"))
+                    }),
+                    workflow_details: Rc::new(move |req, _, _| {
+                        e4.borrow_mut()
+                            .push(format!("wf_details:{}:{:?}", req.title, req.trigger_id))
+                    }),
+                    add: Rc::new(move |_, _| e5.borrow_mut().push("add".into())),
                 };
-                let marks = vec![
-                    Bookmark::link("Runbook".into(), "https://example.com/runbook".into()),
-                    Bookmark::folder("Docs".into(), "Bk01".into()),
-                    Bookmark::workflow(
-                        "Deploy".into(),
-                        "https://slack.com/shortcuts/Ft01ABC/hash".into(),
-                    ),
-                ];
-                bar(marks, self.pin_count, self.pins_open, clicks, cx)
+                bar(
+                    self.marks.clone(),
+                    self.pin_count,
+                    self.pins_open,
+                    clicks,
+                    cx,
+                )
             }
         }
-        let (view, vcx) = cx.add_window_view(|_, _| Host {
-            pin_count: None,
-            pins_open: false,
+        let host_slot: Rc<RefCell<Option<Entity<Host>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let ev_in = events.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                marks: vec![Bookmark::folder("Docs".into(), "Bk01".into())],
+                pin_count: Some(3),
+                pins_open: true,
+                events: ev_in,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            Root::new(host, window, cx)
         });
+        let host = host_slot.borrow_mut().take().expect("Host");
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
-            view.update(cx, |h, cx| {
-                h.pin_count = Some(3);
-                h.pins_open = true;
+        });
+
+        let add_bounds = vcx.debug_bounds("bookmark-add").expect("bookmark-add");
+        vcx.simulate_click(point(px(28.), add_bounds.center().y), Modifiers::default());
+        vcx.simulate_click(
+            point(add_bounds.origin.x - px(16.), add_bounds.center().y),
+            Modifiers::default(),
+        );
+        vcx.simulate_click(add_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["pins", "folder:Bk01", "add"],
+            "pins, folder, and add bookmark clicks must invoke their callbacks"
+        );
+
+        events.borrow_mut().clear();
+        let wf_url = "https://slack.com/shortcuts/Ft01ABC/hash";
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.marks = vec![Bookmark::workflow("Deploy".into(), wf_url.into())];
+                h.pin_count = None;
+                h.pins_open = false;
                 cx.notify();
             });
             let _ = window.draw(cx);
         });
+        let add_bounds = vcx.debug_bounds("bookmark-add").expect("bookmark-add");
+        let wf_pt = point(add_bounds.origin.x - px(16.), add_bounds.center().y);
+        vcx.simulate_click(wf_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(events.borrow().as_slice(), [format!("wf_run:{wf_url}")]);
+
+        for keys in ["down enter", "down down enter", "down down down enter"] {
+            vcx.simulate_mouse_down(wf_pt, MouseButton::Right, Modifiers::default());
+            vcx.simulate_mouse_up(wf_pt, MouseButton::Right, Modifiers::default());
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                format!("wf_run:{wf_url}"),
+                format!("wf_run:{wf_url}"),
+                "wf_details:Deploy:Some(\"Ft01ABC\")".to_owned(),
+            ]
+        );
+        let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(clip.as_deref(), Some(wf_url));
+
+        let added: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let added_in = added.clone();
+        vcx.update(|window, cx| {
+            open_add_dialog(window, cx, move |title, url, _| {
+                added_in.borrow_mut().push((title, url));
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        let link_add = vcx.debug_bounds("link-add").expect("link-add").center();
+        vcx.simulate_click(link_add, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(added.borrow().is_empty(), "empty link must not submit");
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.simulate_input("https://example.com/spec");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let link_add = vcx.debug_bounds("link-add").expect("link-add").center();
+        vcx.simulate_click(link_add, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            added.borrow().as_slice(),
+            [(
+                "https://example.com/spec".to_owned(),
+                "https://example.com/spec".to_owned()
+            )]
+        );
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
     }
 }

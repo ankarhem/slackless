@@ -483,3 +483,185 @@ async fn fallbacks_draft_token_recovery_and_list_record_threads() {
     assert_eq!(payload["actions"][0]["name"], "close");
     assert_eq!(payload["actions"][0]["style"], "primary");
 }
+
+#[tokio::test]
+async fn list_load_fallback_meta_pagination_threads_fallback_photo_mimes_and_dialog_errors() {
+    use wiremock::matchers::{header_exists, method as http_method, path};
+
+    let (server, api) = mock_api().await;
+
+    // 1. slack_list_load merges fallback meta from `lists.records.list`'s `list` object and paginates.
+    Mock::given(http_method("POST"))
+        .and(path("/api/files.info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": { "id": "F_LIST1", "title": "Sprint Board" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/slackLists.items.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false,
+            "error": "unknown_method"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/lists.records.list"))
+        .and(body_string_contains("cursor=page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "records": [{ "id": "Rec2", "fields": [] }],
+            "response_metadata": { "next_cursor": "" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/lists.records.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "list": {
+                "title": "Sprint Board Live",
+                "permalink": "https://acme.slack.com/lists/T1/F_LIST1",
+                "editable": true,
+                "access": "write",
+                "org_or_workspace_access": "read",
+                "user": "U_OWN",
+                "editors": ["U_ED1"],
+                "channels": ["C_SHARE"],
+                "list_metadata": {
+                    "schema": [{ "id": "Col1", "key": "name", "name": "Task", "type": "text" }],
+                    "description": "Q4 tasks"
+                },
+                "list_limits": {
+                    "row_count": 2,
+                    "row_count_limit": 5000,
+                    "archived_row_count": 1,
+                    "over_row_maximum": true
+                }
+            },
+            "records": [{ "id": "Rec1", "fields": [] }],
+            "response_metadata": { "next_cursor": "page2" }
+        })))
+        .mount(&server)
+        .await;
+
+    let (loaded, meta) = api
+        .fetch_list_with_meta("F_LIST1")
+        .await
+        .expect("fetch_list_with_meta");
+    assert_eq!(loaded.title, "Sprint Board Live");
+    assert_eq!(loaded.description, "Q4 tasks");
+    assert_eq!(loaded.rows.len(), 2);
+    assert!(meta.editable);
+    assert_eq!(
+        meta.permalink.as_deref(),
+        Some("https://acme.slack.com/lists/T1/F_LIST1")
+    );
+    assert_eq!(meta.owner_id.as_ref().map(|u| u.as_str()), Some("U_OWN"));
+    assert_eq!(meta.row_count, Some(2));
+    assert!(meta.over_row_maximum);
+
+    // 2. lists_get_threads_for_record falls back to conversations.replies on synthetic file channel.
+    Mock::given(http_method("POST"))
+        .and(path("/api/lists.getThreadsForRecord"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false,
+            "error": "unknown_method"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.replies"))
+        .and(body_string_contains("ts=F_LIST1-Rec1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [{ "ts": "1700000010.000100", "text": "Comment on Rec1" }]
+        })))
+        .mount(&server)
+        .await;
+    let replies = api
+        .lists_get_threads_for_record("F_LIST1", "Rec1")
+        .await
+        .expect("threads fallback");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].text, "Comment on Rec1");
+
+    // 3. users_set_photo picks image MIME type by filename extension.
+    Mock::given(http_method("POST"))
+        .and(path("/api/users.setPhoto"))
+        .and(header_exists("content-type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    for name in ["a.jpg", "b.gif", "c.webp", "d.png"] {
+        api.users_set_photo(name, bytes::Bytes::from_static(b"img"))
+            .await
+            .unwrap_or_else(|e| panic!("users_set_photo({name}) failed: {e}"));
+    }
+
+    // 4. dialog_submit parses all Slack validation error shapes (array, map, messages map, fatal code).
+    let cases = [
+        (
+            "errors array",
+            serde_json::json!({
+                "ok": false,
+                "errors": [{ "name": "title", "error": "Too short" }]
+            }),
+            Some(("title", "Too short")),
+        ),
+        (
+            "errors map",
+            serde_json::json!({
+                "ok": false,
+                "errors": { "owner": "Required" }
+            }),
+            Some(("owner", "Required")),
+        ),
+        (
+            "messages map",
+            serde_json::json!({
+                "ok": false,
+                "messages": { "due": "Past date" },
+                "error_message": "Fix fields"
+            }),
+            Some(("due", "Past date")),
+        ),
+        (
+            "fatal slack error",
+            serde_json::json!({
+                "ok": false,
+                "error": "trigger_expired"
+            }),
+            None,
+        ),
+    ];
+    for (label, body, expected_field) in cases {
+        let (s, c) = mock_api().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/dialog.submit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&s)
+            .await;
+        let res = c.dialog_submit("D1", &serde_json::json!({})).await;
+        match expected_field {
+            Some((fname, fmsg)) => match res.expect(label) {
+                DialogSubmitResponse::ValidationErrors { errors, .. } => {
+                    assert!(
+                        errors.iter().any(|e| e.name == fname && e.error == fmsg),
+                        "{label}: missing ({fname}, {fmsg}) in {errors:?}"
+                    );
+                }
+                other => panic!("{label}: expected ValidationErrors, got {other:?}"),
+            },
+            None => {
+                let err = res.expect_err(label);
+                assert!(
+                    matches!(err, crate::ApiError::Slack(ref code) if code == "trigger_expired"),
+                    "{label}: expected Slack(trigger_expired), got {err:?}"
+                );
+            }
+        }
+    }
+}

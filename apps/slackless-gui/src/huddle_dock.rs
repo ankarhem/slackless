@@ -145,6 +145,7 @@ impl HuddleDock {
                 let dev_name = dev.name.clone();
                 div()
                     .id(("dock-in-dev", ix))
+                    .debug_selector(|| format!("dock-in-dev-{ix}"))
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -175,6 +176,7 @@ impl HuddleDock {
                 let dev_name = dev.name.clone();
                 div()
                     .id(("dock-out-dev", ix))
+                    .debug_selector(|| format!("dock-out-dev-{ix}"))
                     .px_2()
                     .py_1()
                     .rounded_md()
@@ -197,6 +199,7 @@ impl HuddleDock {
             .child(
                 h_flex()
                     .id("dock-floating-controls")
+                    .debug_selector(|| "dock-floating-controls".to_owned())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -215,6 +218,7 @@ impl HuddleDock {
             .child(
                 h_flex()
                     .id("dock-open-thread")
+                    .debug_selector(|| "dock-open-thread".to_owned())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -237,6 +241,7 @@ impl HuddleDock {
             .child(
                 h_flex()
                     .id("dock-copy-link")
+                    .debug_selector(|| "dock-copy-link".to_owned())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -256,6 +261,7 @@ impl HuddleDock {
                 m.child(
                     h_flex()
                         .id("dock-open-canvas")
+                        .debug_selector(|| "dock-open-canvas".to_owned())
                         .px_2()
                         .py_1()
                         .gap_2()
@@ -279,6 +285,7 @@ impl HuddleDock {
             .child(
                 h_flex()
                     .id("dock-audio-settings")
+                    .debug_selector(|| "dock-audio-settings".to_owned())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -301,6 +308,7 @@ impl HuddleDock {
             .child(
                 h_flex()
                     .id("dock-open-browser")
+                    .debug_selector(|| "dock-open-browser".to_owned())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -853,6 +861,12 @@ mod tests {
         let dock_slot_in = dock_slot.clone();
         let state_in = state.clone();
 
+        struct BottomDockHost(Entity<HuddleDock>);
+        impl Render for BottomDockHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex().size_full().justify_end().child(self.0.clone())
+            }
+        }
         let (root, vcx) = cx.add_window_view(move |window, cx| {
             let dock = HuddleDock::new(state_in.clone(), cx);
             cx.subscribe(&dock, move |_, _, ev: &HuddleDockEvent, _| {
@@ -877,7 +891,8 @@ mod tests {
             })
             .detach();
             *dock_slot_in.borrow_mut() = Some(dock.clone());
-            Root::new(dock, window, cx)
+            let host = cx.new(|_| BottomDockHost(dock));
+            Root::new(host, window, cx)
         });
         let dock = dock_slot.borrow_mut().take().unwrap();
 
@@ -938,6 +953,59 @@ mod tests {
                 });
                 let _ = window.draw(cx);
             });
+        }
+        // Click every overflow menu item (devices, floating panel, thread, copy, canvas, audio, browser)
+        // and assert each emits the expected HuddleDockEvent.
+        vcx.update(|window, cx| {
+            state.update(cx, |s, cx| {
+                let mut snap = s.session().clone();
+                snap.phase = HuddlePhase::Connected;
+                snap.canvas_file_id = Some("F0CANVAS".into());
+                s.update_session(snap, cx);
+            });
+            dock.update(cx, |d, cx| {
+                d.devices = AudioDevices {
+                    inputs: vec![slackless_core::huddle::AudioDeviceInfo {
+                        name: "Studio Mic".into(),
+                        is_default: true,
+                    }],
+                    outputs: vec![slackless_core::huddle::AudioDeviceInfo {
+                        name: "Headphones".into(),
+                        is_default: true,
+                    }],
+                };
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        for (sel, expected_tag) in [
+            ("dock-in-dev-0", "in"),
+            ("dock-out-dev-0", "out"),
+            ("dock-floating-controls", "float"),
+            ("dock-open-thread", "thread"),
+            ("dock-copy-link", "copy"),
+            ("dock-open-canvas", "canvas"),
+            ("dock-audio-settings", "audio"),
+            ("dock-open-browser", "browser"),
+        ] {
+            vcx.update(|window, cx| {
+                dock.update(cx, |d, cx| {
+                    d.menu_open = true;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            let pt = vcx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("huddle dock menu item {sel} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            assert!(
+                events.borrow().contains(&expected_tag),
+                "clicking {sel} must emit `{expected_tag}`, got {:?}",
+                events.borrow()
+            );
         }
         drop(root);
     }

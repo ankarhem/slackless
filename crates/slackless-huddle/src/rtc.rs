@@ -2988,4 +2988,251 @@ mod tests {
         assert_eq!(decoded_out.number, ch0);
         assert_eq!(decoded_out.data, b"pkt-after-retry");
     }
+
+    #[tokio::test]
+    async fn chime_rtc_content_sender_answer_negotiation_media_writes_and_codec_selection() {
+        use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM};
+        use rtc::stun::error_code::CODE_UNAUTHORIZED;
+        use rtc::stun::fingerprint::FINGERPRINT;
+        use rtc::stun::integrity::MessageIntegrity;
+        use rtc::stun::message::{
+            CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter as _, METHOD_ALLOCATE,
+            METHOD_REFRESH, Message as StunMessage, MessageType,
+        };
+        use rtc::stun::textattrs::{Nonce, Realm};
+        use rtc::turn::proto::lifetime::Lifetime;
+        use rtc::turn::proto::relayaddr::RelayedAddress;
+
+        // 1. H.264 profile & payload type selection across hw vs sw encoder capabilities.
+        let (hw_pt, hw_fmtp) = outbound_h264_profile(crate::backend::MediaCapabilities {
+            hw_h264_encode: true,
+            ..Default::default()
+        });
+        assert_eq!(hw_pt, H264_HIGH_PAYLOAD_TYPE);
+        assert_eq!(hw_fmtp, H264_HIGH_FMTP_LINE);
+        let (sw_pt, sw_fmtp) = outbound_h264_profile(crate::backend::MediaCapabilities {
+            hw_h264_encode: false,
+            ..Default::default()
+        });
+        assert_eq!(sw_pt, H264_CONSTRAINED_BASELINE_PAYLOAD_TYPE);
+        assert_eq!(sw_fmtp, H264_CONSTRAINED_BASELINE_FMTP_LINE);
+
+        let make_codec = |pt: u8, mime: &str, fmtp: &str| RTCRtpCodecParameters {
+            rtp_codec: rtc::rtp_transceiver::rtp_sender::RTCRtpCodec {
+                mime_type: mime.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: fmtp.to_owned(),
+                rtcp_feedback: Vec::new(),
+            },
+            payload_type: pt,
+        };
+        let codecs = vec![
+            make_codec(102, MIME_TYPE_H264, "profile-level-id=42e01f"),
+            make_codec(108, MIME_TYPE_H264, "profile-level-id=64001f"),
+        ];
+        assert_eq!(select_outbound_h264_payload_type(&codecs, true), Some(108));
+        assert_eq!(select_outbound_h264_payload_type(&codecs, false), Some(102));
+        let fallback_only = vec![make_codec(99, "video/VP8", "")];
+        assert_eq!(
+            select_outbound_h264_payload_type(&fallback_only, true),
+            Some(99)
+        );
+        assert_eq!(select_outbound_h264_payload_type(&[], true), None);
+
+        // 2. Content sender peer against in-process mock TURN: gather offer, apply normalized
+        //    answer, attach RTCP video feedback, send keyframe request, write H.264 + Opus frames.
+        let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TURN");
+        let turn_addr = turn_sock.local_addr().expect("turn addr");
+        let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51235);
+        let crypto = rtc::crypto::default_provider().expect("crypto provider");
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let integrity = || {
+                MessageIntegrity::new_long_term_integrity_with_provider(
+                    "chime-user".to_owned(),
+                    "chime.test".to_owned(),
+                    "chime-pass".to_owned(),
+                    crypto.crypto(),
+                )
+                .expect("integrity")
+            };
+            loop {
+                let Ok((n, peer_addr)) = turn_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let mut msg = StunMessage::new();
+                msg.raw = buf[..n].to_vec();
+                if msg.decode().is_err() {
+                    continue;
+                }
+                let mut resp = StunMessage::new();
+                let built = match msg.typ.method {
+                    METHOD_ALLOCATE if msg.get(ATTR_NONCE).is_err() => resp.build(&[
+                        Box::new(msg.transaction_id),
+                        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+                        Box::new(CODE_UNAUTHORIZED),
+                        Box::new(Realm::new(ATTR_REALM, "chime.test".to_owned())),
+                        Box::new(Nonce::new(ATTR_NONCE, "nonce-content".to_owned())),
+                    ]),
+                    METHOD_ALLOCATE => resp.build(&[
+                        Box::new(msg.transaction_id),
+                        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
+                        Box::new(RelayedAddress {
+                            ip: relay_addr.ip(),
+                            port: relay_addr.port(),
+                        }),
+                        Box::new(Lifetime(Duration::from_secs(600))),
+                        Box::new(integrity()),
+                        Box::new(FINGERPRINT),
+                    ]),
+                    METHOD_REFRESH => {
+                        let mut lifetime = Lifetime::default();
+                        let release = lifetime.get_from(&msg).is_ok() && lifetime.0.is_zero();
+                        resp.build(&[
+                            Box::new(msg.transaction_id),
+                            Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
+                            Box::new(Lifetime(if release {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_secs(600)
+                            })),
+                            Box::new(integrity()),
+                            Box::new(FINGERPRINT),
+                        ])
+                    }
+                    _ => continue,
+                };
+                if built.is_ok() {
+                    let _ = turn_sock.send_to(&resp.raw, peer_addr).await;
+                }
+            }
+        });
+
+        let (state_tx, _state_rx) = mpsc::unbounded_channel();
+        let turn = SdkTurnCredentials {
+            username: Some("chime-user".into()),
+            password: Some("chime-pass".into()),
+            uris: vec![format!("turn:{turn_addr}?transport=udp")],
+            ..Default::default()
+        };
+        let peer = ChimeRtcPeer::new_content_sender(&turn, state_tx)
+            .await
+            .expect("new_content_sender");
+        let offer_sdp = peer.create_gathered_offer().await.expect("content offer");
+        assert!(offer_sdp.contains("typ relay"));
+
+        // Invalid answer SDP surfaces a WebRtc error.
+        assert!(
+            peer.set_remote_answer("not-valid-sdp".to_owned())
+                .await
+                .is_err()
+        );
+
+        // Turn the gathered offer into a matching remote answer SDP (flip setup:actpass -> active).
+        let answer_sdp = offer_sdp
+            .replace("a=setup:actpass", "a=setup:active")
+            .replace("a=sendrecv", "a=recvonly");
+        peer.set_remote_answer(answer_sdp)
+            .await
+            .expect("set_remote_answer succeeds");
+
+        let (fb_tx, _fb_rx) = mpsc::unbounded_channel();
+        peer.attach_video_feedback(fb_tx).await;
+        peer.request_keyframe(12345).await;
+
+        let opus = peer.opus_sender();
+        let video = peer.video_sender();
+        let before_pkts = peer.total_packets_sent();
+        let before_bytes = peer.total_bytes_sent();
+        opus.write_opus_frame(Bytes::from_static(&[0xF8, 0xFF, 0xFE]))
+            .await
+            .expect("write_opus_frame");
+        // Annex-B IDR slice so H.264 packetizer emits packets and advances counters.
+        video
+            .write_h264_frame(
+                vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0],
+                Duration::from_millis(33),
+            )
+            .await
+            .expect("write_h264_frame");
+        assert_eq!(peer.total_packets_sent(), before_pkts + 2);
+        assert_eq!(peer.total_bytes_sent(), before_bytes + 3 + 9);
+        assert_eq!(peer.total_packets_received(), 0);
+        assert_eq!(peer.total_bytes_received(), 0);
+
+        peer.close().await;
+        server.abort();
+    }
+
+    #[test]
+    fn video_feedback_rtcp_interceptor_marks_feedback_and_passes_through_rtp_and_writes() {
+        use rtc::interceptor::TaggedPacket;
+        use rtc::sansio::Protocol as _;
+        use rtc::shared::TransportContext;
+
+        let mut ic = VideoFeedbackRtcpInterceptor::default();
+        let now = Instant::now();
+        let transport = TransportContext::default();
+
+        // 1. Mixed RTCP bundle: PLI + REMB are forwarded with DeliverToApplication; ReceiverReport is filtered.
+        let pli: Box<dyn rtc::rtcp::Packet> = Box::new(PictureLossIndication {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+        });
+        let remb: Box<dyn rtc::rtcp::Packet> = Box::new(ReceiverEstimatedMaximumBitrate {
+            sender_ssrc: 1,
+            bitrate: 1_200_000.0,
+            ssrcs: vec![2],
+        });
+        let rr: Box<dyn rtc::rtcp::Packet> =
+            Box::new(rtc::rtcp::receiver_report::ReceiverReport::default());
+        ic.handle_read(TaggedPacket {
+            now,
+            transport,
+            message: AttributedPacket {
+                attributes: Vec::new(),
+                packet: InterceptorPacket::Rtcp(vec![pli, rr, remb]),
+            },
+        })
+        .expect("handle_read rtcp");
+
+        let out1 = ic.poll_read().expect("PLI packet forwarded");
+        assert!(
+            out1.message
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::DeliverToApplication))
+        );
+        let out2 = ic.poll_read().expect("REMB packet forwarded");
+        assert!(
+            out2.message
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::DeliverToApplication))
+        );
+        assert!(
+            ic.poll_read().is_none(),
+            "non-feedback RR must not be forwarded"
+        );
+
+        // 2. Non-RTCP (RTP) packet passes through untouched on read, and writes queue/drain FIFO.
+        let make_rtp = || TaggedPacket {
+            now,
+            transport,
+            message: AttributedPacket {
+                attributes: Vec::new(),
+                packet: InterceptorPacket::Rtp(rtc::rtp::Packet::default()),
+            },
+        };
+        ic.handle_read(make_rtp()).expect("handle_read rtp");
+        assert!(ic.poll_read().is_some());
+        assert!(ic.poll_read().is_none());
+
+        ic.handle_write(make_rtp()).expect("handle_write");
+        assert!(ic.poll_write().is_some());
+        assert!(ic.poll_write().is_none());
+    }
 }

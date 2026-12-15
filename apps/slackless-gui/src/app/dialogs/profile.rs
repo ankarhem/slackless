@@ -522,6 +522,7 @@ impl App {
                             .child(
                                 preferences::form_button(
                                     Button::new("profile-upload-photo")
+                                        .debug_selector(|| "profile-upload-photo".to_owned())
                                         .outline()
                                         .icon(IconName::Image)
                                         .label("Upload photo\u{2026}"),
@@ -671,6 +672,7 @@ impl App {
                                         .label("Save Changes"),
                                     cx,
                                 )
+                                .debug_selector(|| "profile-edit-save".to_owned())
                                 .on_click(move |_, window, cx| {
                                     let pronouns_val = pr_save.read(cx).value().trim().to_owned();
                                     let tz_val = tz_save.read(cx).value().trim().to_owned();

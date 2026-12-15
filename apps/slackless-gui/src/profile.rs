@@ -383,6 +383,7 @@ impl Render for ProfilePanel {
                 header.child(
                     h_flex()
                         .id("profile-view-as")
+                        .debug_selector(|| "profile-view-as".to_owned())
                         .items_center()
                         .gap_1()
                         .mr_1()
@@ -410,6 +411,7 @@ impl Render for ProfilePanel {
             .child(
                 div()
                     .id("profile-close")
+                    .debug_selector(|| "profile-close".to_owned())
                     .size(px(28.))
                     .rounded_sm()
                     .flex()
@@ -555,6 +557,7 @@ impl Render for ProfilePanel {
                         border,
                         hover,
                     )
+                    .debug_selector(|| "profile-status".to_owned())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ProfileEvent::EditStatus))),
                 )
                 .child(
@@ -565,6 +568,7 @@ impl Render for ProfilePanel {
                         border,
                         hover,
                     )
+                    .debug_selector(|| "profile-edit".to_owned())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ProfileEvent::EditProfile))),
                 )
             })
@@ -578,6 +582,7 @@ impl Render for ProfilePanel {
                         border,
                         hover,
                     )
+                    .debug_selector(|| "profile-message".to_owned())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(ProfileEvent::Message(target.clone()))
                     })),
@@ -651,6 +656,7 @@ impl Render for ProfilePanel {
             .when(previewing, |col| {
                 col.child(
                     h_flex()
+                        .debug_selector(|| "profile-preview-banner".to_owned())
                         .items_center()
                         .gap_2()
                         .px_2p5()
@@ -683,6 +689,7 @@ impl Render for ProfilePanel {
                             .when(is_bot, |row| {
                                 row.child(
                                     div()
+                                        .debug_selector(|| "profile-app-badge".to_owned())
                                         .px_1p5()
                                         .py(px(1.))
                                         .rounded_sm()
@@ -733,6 +740,7 @@ impl Render for ProfilePanel {
                 let verified = external_team.as_ref().is_some_and(|t| t.is_verified);
                 col.child(
                     v_flex()
+                        .debug_selector(|| "profile-external-card".to_owned())
                         .gap_1()
                         .p_2p5()
                         .rounded_md()
@@ -946,5 +954,168 @@ mod tests {
         let d_gone = derive_user_profile(&fixtures, &self_state, &gone, None);
         assert_eq!(d_gone.active, None);
         assert!(!d_gone.can_message);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn profile_panel_renders_self_preview_external_and_bot_and_emits_events(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, VisualTestContext, size};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        let me = fixtures.self_user.clone();
+        let ext_id = UserId::from("U_EXT_PROFILE");
+        let bot_id = UserId::from("U_BOT_PROFILE");
+        fixtures.teams.push(slackless_core::types::Team {
+            id: "T_PARTNER".into(),
+            name: "Partner Corp".into(),
+            domain: "partner".into(),
+            is_verified: true,
+            ..Default::default()
+        });
+        fixtures.users_mut().extend([
+            User {
+                id: ext_id.clone(),
+                name: "partner_dev".into(),
+                real_name: Some("Partner Dev".into()),
+                team_id: Some("T_PARTNER".into()),
+                tz_label: Some("Pacific Standard Time".into()),
+                tz_offset: Some(-28_800),
+                profile: Profile {
+                    title: Some("Staff Engineer".into()),
+                    email: Some("dev@partner.example".into()),
+                    phone: Some("+1-555-0100".into()),
+                    pronouns: Some("she/her".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: bot_id.clone(),
+                name: "deploy_bot".into(),
+                is_bot: true,
+                ..Default::default()
+            },
+        ]);
+        let fixtures = Arc::new(fixtures);
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(size(px(420.), px(900.)), move |window, cx| {
+            let panel = ProfilePanel::new(fx_in, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ProfileEvent, _| {
+                let tag = match ev {
+                    ProfileEvent::Close => "close",
+                    ProfileEvent::Message(_) => "message",
+                    ProfileEvent::EditStatus => "edit_status",
+                    ProfileEvent::EditProfile => "edit_profile",
+                    ProfileEvent::Back => "back",
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = slot.borrow_mut().take().expect("mounted ProfilePanel");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Own profile with automatic status, pause badge, hidden pronouns, and locked custom field.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_show_pronouns(false, cx);
+                p.set_self_state(
+                    SelfState {
+                        status: Some(crate::status::UserStatus {
+                            emoji: ":calendar:".into(),
+                            text: "In a meeting".into(),
+                            clear_after: 0,
+                            pause: true,
+                            expiration: Some(now_secs() + 1_800),
+                            source: crate::status::StatusSource::Calendar,
+                        }),
+                        paused_until: Some(now_secs() + 1_800),
+                        away: false,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                p.set_user_profile(
+                    me.clone(),
+                    Some("they/them".into()),
+                    vec![("Department".into(), "Core".into())],
+                    vec![("Department".into(), "Core".into())],
+                    cx,
+                );
+                p.open(me.clone(), false, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-status").is_some());
+        assert!(vcx.debug_bounds("profile-edit").is_some());
+        assert!(vcx.debug_bounds("profile-preview-banner").is_none());
+
+        let status_pt = vcx
+            .debug_bounds("profile-status")
+            .expect("status btn")
+            .center();
+        vcx.simulate_click(status_pt, Modifiers::default());
+        let edit_pt = vcx.debug_bounds("profile-edit").expect("edit btn").center();
+        vcx.simulate_click(edit_pt, Modifiers::default());
+        // Toggle View As preview -> banner appears and self buttons swap to Message.
+        let view_as_pt = vcx
+            .debug_bounds("profile-view-as")
+            .expect("view-as btn")
+            .center();
+        vcx.simulate_click(view_as_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-preview-banner").is_some());
+        assert!(vcx.debug_bounds("profile-edit").is_none());
+        assert!(vcx.debug_bounds("profile-message").is_some());
+
+        // 2. External verified user renders external org card and emits Message on click.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| p.open(ext_id.clone(), true, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-external-card").is_some());
+        assert!(vcx.debug_bounds("profile-app-badge").is_none());
+        let msg_pt = vcx
+            .debug_bounds("profile-message")
+            .expect("message btn")
+            .center();
+        vcx.simulate_click(msg_pt, Modifiers::default());
+
+        // 3. Bot user renders APP badge; close button emits Close.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| p.open(bot_id.clone(), false, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-app-badge").is_some());
+        let close_pt = vcx
+            .debug_bounds("profile-close")
+            .expect("close btn")
+            .center();
+        vcx.simulate_click(close_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *events.borrow(),
+            vec!["edit_status", "edit_profile", "message", "close"]
+        );
     }
 }

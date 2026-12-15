@@ -669,3 +669,716 @@ fn open_links_options_match_browser_choice_mapping() {
     }
     assert_eq!(browser_choice_app(99), None);
 }
+
+#[gpui::test]
+fn preferences_sections_click_controls_update_settings_and_emit_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::updater::{ReleaseInfo, UpdateState};
+    use slackless_core::huddle::{AudioDeviceInfo, AudioDevices, CameraDeviceInfo};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let events_sub = events.clone();
+    let mut prefs_slot = None;
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(3600.)),
+        |window, cx| {
+            let prefs = Preferences::new(window, cx);
+            cx.subscribe(&prefs, move |_, _, ev: &PreferencesEvent, _| {
+                let tag = match ev {
+                    PreferencesEvent::Changed => "changed",
+                    PreferencesEvent::CheckForUpdates => "check_updates",
+                    PreferencesEvent::InstallUpdate => "install_update",
+                    PreferencesEvent::TestSpeaker(_) => "test_speaker",
+                    PreferencesEvent::CompactStorage => "compact",
+                    PreferencesEvent::ClearMediaCache => "clear_cache",
+                    PreferencesEvent::ExportNetLog => "net_log",
+                    PreferencesEvent::OpenStorageDialog => "open_storage",
+                    PreferencesEvent::StartWorkspaceBackfill => "start_backfill",
+                    PreferencesEvent::PauseBackfill => "pause_backfill",
+                    PreferencesEvent::ResumeBackfill => "resume_backfill",
+                };
+                events_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            prefs_slot = Some(prefs.clone());
+            gpui_kit::base::Root::new(prefs, window, cx)
+        },
+    );
+    let prefs = prefs_slot.expect("mounted Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let no_mod = gpui::Modifiers::default();
+
+    // 1. Appearance: renders theme/palette/custom controls; clicking a checkbox flips the setting & emits Changed.
+    let before_gradient = vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.settings.mode = AppearanceMode::Light;
+            p.settings.palette = crate::theme::Palette::Custom {
+                sidebar: 1,
+                accent: 2,
+            };
+            p.show(Section::Appearance, cx);
+        });
+        let _ = window.draw(cx);
+        prefs.read(cx).settings().window_gradient
+    });
+    let grad_pt = vcx
+        .debug_bounds("appearance-gradient")
+        .expect("Window gradient checkbox must render in Appearance")
+        .center();
+    vcx.simulate_click(grad_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            prefs.read(cx).settings().window_gradient,
+            !before_gradient,
+            "clicking appearance-gradient must toggle window_gradient"
+        );
+        assert!(events.borrow().contains(&"changed"));
+    });
+
+    // 2. Audio & video: seed audio/camera devices, click System default mic -> clears input & emits Changed.
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.settings.huddle_input_device = Some("Studio Mic".into());
+            p.audio_devices = AudioDevices {
+                inputs: vec![AudioDeviceInfo {
+                    name: "Studio Mic".into(),
+                    is_default: true,
+                }],
+                outputs: vec![AudioDeviceInfo {
+                    name: "Desk Speakers".into(),
+                    is_default: true,
+                }],
+            };
+            p.cameras = vec![CameraDeviceInfo {
+                index: 0,
+                name: "FaceTime HD".into(),
+            }];
+            p.show(Section::AudioVideo, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let default_mic_pt = vcx
+        .debug_bounds("prefs-mic-default")
+        .expect("System default mic button rendered")
+        .center();
+    vcx.simulate_click(default_mic_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(prefs.read(cx).settings().huddle_input_device, None);
+        assert!(events.borrow().contains(&"changed"));
+    });
+
+    // 3. Notifications: enable custom schedule, toggle schedule day chip, add/save/toggle/delete a smart rule.
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.settings.schedule_enabled = true;
+            p.settings.schedule_days = 2; // Custom days
+            p.settings.catchup_reminder_enabled = true;
+            p.show(Section::Notifications, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let day0_before = vcx.read(|cx| prefs.read(cx).settings().schedule_custom_days[0]);
+    let day0_pt = vcx
+        .debug_bounds("schedule-day-chip-0")
+        .expect("schedule day chip 0 rendered")
+        .center();
+    vcx.simulate_click(day0_pt, no_mod);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| prefs.read(cx).settings().schedule_custom_days[0]),
+        !day0_before,
+        "clicking schedule-day-chip-0 must toggle custom schedule day 0"
+    );
+
+    let add_rule_pt = vcx
+        .debug_bounds("smart-rule-add")
+        .expect("Add rule button rendered")
+        .center();
+    vcx.simulate_click(add_rule_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.rule_editor
+                .name
+                .update(cx, |inp, cx| inp.set_value("Pager alerts", window, cx));
+            p.rule_editor
+                .keywords
+                .update(cx, |inp, cx| inp.set_value("sev1, outage", window, cx));
+        });
+        let _ = window.draw(cx);
+        assert!(
+            prefs.read(cx).rule_editor.open,
+            "clicking Add rule must open smart rule editor"
+        );
+    });
+    let save_rule_pt = vcx
+        .debug_bounds("smart-rule-save")
+        .expect("Save rule button rendered")
+        .center();
+    vcx.simulate_click(save_rule_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!prefs.read(cx).rule_editor.open);
+        assert_eq!(prefs.read(cx).settings().smart_notification_rules.len(), 1);
+        assert!(prefs.read(cx).settings().smart_notification_rules[0].enabled);
+    });
+    let toggle_rule_pt = vcx
+        .debug_bounds("smart-rule-toggle-0")
+        .expect("smart rule toggle rendered")
+        .center();
+    vcx.simulate_click(toggle_rule_pt, no_mod);
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| prefs.read(cx).settings().smart_notification_rules[0].enabled));
+    let del_rule_pt = vcx
+        .debug_bounds("smart-rule-delete-0")
+        .expect("smart rule delete button rendered")
+        .center();
+    vcx.simulate_click(del_rule_pt, no_mod);
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| {
+        prefs
+            .read(cx)
+            .settings()
+            .smart_notification_rules
+            .is_empty()
+    }));
+
+    // 4. Table-driven toggle across every general section: click a real checkbox and assert the
+    //    corresponding Settings field flips and PreferencesEvent::Changed is emitted.
+    type SettingFlag = fn(&Settings) -> bool;
+    let toggle_cases: &[(Section, &str, SettingFlag)] = &[
+        (Section::Home, "home-unreads", |s| s.unreads_section),
+        (Section::Navigation, "nav-dms", |s| s.show_dms),
+        (Section::Accessibility, "a11y-motion", |s| s.reduce_motion),
+        (Section::Messages, "msg-clock-24h", |s| s.clock_24h),
+        (Section::Language, "spellcheck", |s| s.spellcheck),
+        (Section::MarkAsRead, "mark-confirm", |s| s.confirm_mark_all),
+    ];
+    for &(section, checkbox_id, read_flag) in toggle_cases {
+        let before = vcx.update(|window, cx| {
+            events.borrow_mut().clear();
+            prefs.update(cx, |p, cx| p.show(section, cx));
+            let _ = window.draw(cx);
+            read_flag(prefs.read(cx).settings())
+        });
+        let pt = vcx
+            .debug_bounds(checkbox_id)
+            .unwrap_or_else(|| panic!("checkbox {checkbox_id:?} must render"))
+            .center();
+        vcx.simulate_click(pt, no_mod);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                read_flag(prefs.read(cx).settings()),
+                !before,
+                "clicking {checkbox_id:?} must toggle its setting"
+            );
+            assert!(
+                events.borrow().contains(&"changed"),
+                "clicking {checkbox_id:?} must emit PreferencesEvent::Changed"
+            );
+        });
+    }
+
+    // 5. Advanced + Updates states: Idle, Available, Downloading, UpToDate, Error.
+    let release = ReleaseInfo {
+        version: "9.9.9".into(),
+        notes: vec!["Faster search".into()],
+        html_url: "https://github.com/ankarhem/slackless/releases/tag/v9.9.9".into(),
+        asset_name: "Slackless-9.9.9-arm64.tar.gz".into(),
+        download_url: "https://example.invalid/Slackless.tar.gz".into(),
+        sha256_url: Some("https://example.invalid/SHA256SUMS".into()),
+        is_prerelease: false,
+    };
+    let update_cases: &[(UpdateState, &str)] = &[
+        (UpdateState::Idle, "adv-upd-check"),
+        (UpdateState::Available(release), "adv-upd-download"),
+        (
+            UpdateState::Downloading("42%".into()),
+            "adv-upd-downloading",
+        ),
+        (UpdateState::UpToDate, "adv-upd-check-again"),
+        (UpdateState::Error("timeout".into()), "adv-upd-retry"),
+    ];
+    for (upd_state, expected_btn) in update_cases {
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.update_state = upd_state.clone();
+                p.show(Section::Advanced, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds(expected_btn).is_some(),
+            "expected button {expected_btn:?} for update state {upd_state:?}"
+        );
+    }
+
+    // Clicking Check for updates emits PreferencesEvent::CheckForUpdates.
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.update_state = UpdateState::Idle;
+            p.show(Section::Advanced, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let check_pt = vcx
+        .debug_bounds("adv-upd-check")
+        .expect("Check for updates button")
+        .center();
+    vcx.simulate_click(check_pt, no_mod);
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"check_updates"));
+
+    // 6. Advanced storage & backfill button states: Idle -> Start, Running -> Pause, Paused -> Resume,
+    //    plus OpenStorageDialog, CompactStorage, ClearMediaCache, and AI provider switching.
+    let adv_events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let adv_ref = adv_events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&prefs, move |_, ev: &PreferencesEvent, _| match ev {
+            PreferencesEvent::OpenStorageDialog => adv_ref.borrow_mut().push("open_storage"),
+            PreferencesEvent::StartWorkspaceBackfill => adv_ref.borrow_mut().push("bf_start"),
+            PreferencesEvent::PauseBackfill => adv_ref.borrow_mut().push("bf_pause"),
+            PreferencesEvent::ResumeBackfill => adv_ref.borrow_mut().push("bf_resume"),
+            PreferencesEvent::CompactStorage => adv_ref.borrow_mut().push("compact"),
+            PreferencesEvent::ClearMediaCache => adv_ref.borrow_mut().push("prune"),
+            _ => {}
+        })
+        .detach();
+    });
+
+    let bf_cases = [
+        (
+            slackless_core::BackfillStatus::Idle,
+            false,
+            "adv-backfill-start",
+            "adv-backfill-pause",
+            "bf_start",
+        ),
+        (
+            slackless_core::BackfillStatus::Running,
+            false,
+            "adv-backfill-pause",
+            "adv-backfill-resume",
+            "bf_pause",
+        ),
+        (
+            slackless_core::BackfillStatus::Idle,
+            true,
+            "adv-backfill-resume",
+            "adv-backfill-start",
+            "bf_resume",
+        ),
+    ];
+    for (status, paused, must_show, must_hide, expected_ev) in bf_cases {
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.storage_stats = Some(StorageInfo {
+                    db_bytes: 512_000,
+                    wal_bytes: 4_096,
+                    freelist_bytes: 1_024,
+                    media_cache_bytes: 128_000,
+                    messages: 420,
+                    revisions: 12,
+                    conversations: 14,
+                    users: 28,
+                    offline_queued: 3,
+                });
+                p.backfill_progress = Some(slackless_core::WorkspaceBackfillProgress {
+                    status,
+                    paused,
+                    total_channels: 10,
+                    completed_channels: 4,
+                    messages_stored: 420,
+                    replies_stored: 30,
+                    ..Default::default()
+                });
+                p.show(Section::Advanced, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds(must_hide).is_none(),
+            "backfill state ({status:?}, paused={paused}) must hide {must_hide}"
+        );
+        let btn = vcx
+            .debug_bounds(must_show)
+            .unwrap_or_else(|| panic!("expected {must_show} button"))
+            .center();
+        vcx.simulate_click(btn, no_mod);
+        vcx.run_until_parked();
+        assert!(
+            adv_events.borrow().contains(&expected_ev),
+            "clicking {must_show} must emit {expected_ev}; got {:?}",
+            *adv_events.borrow()
+        );
+    }
+
+    for (sel, expected_ev) in [
+        ("adv-open-storage", "open_storage"),
+        ("adv-compact-db", "compact"),
+        ("adv-prune-media", "prune"),
+    ] {
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("button {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, no_mod);
+        vcx.run_until_parked();
+        assert!(adv_events.borrow().contains(&expected_ev));
+    }
+
+    // 7. Extra update states (Checking, cached available_update on Idle -> click InstallUpdate),
+    //    AI summary provider switching + status card states, and AudioVideo speaker device selection.
+    let beta_rel = ReleaseInfo {
+        version: "9.9.10-beta.1".into(),
+        notes: vec!["Beta feature".into()],
+        html_url: "https://github.com/ankarhem/slackless/releases/tag/v9.9.10-beta.1".into(),
+        asset_name: "Slackless-9.9.10-beta.1-arm64.tar.gz".into(),
+        download_url: "https://example.invalid/beta.tar.gz".into(),
+        sha256_url: None,
+        is_prerelease: true,
+    };
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.update_state = UpdateState::Checking;
+            p.show(Section::Advanced, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("adv-upd-checking").is_some());
+
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.update_state = UpdateState::Idle;
+            p.available_update = Some(beta_rel.clone());
+            p.ai_test_running = true;
+            p.ai_key_status_note = Some("Key saved".into());
+            p.show(Section::Advanced, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let cached_dl = vcx
+        .debug_bounds("adv-upd-download-cached")
+        .expect("cached update download button")
+        .center();
+    vcx.simulate_click(cached_dl, no_mod);
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"install_update"));
+
+    // AI provider switch updates provider + default base URL/model and renders ok/err test status.
+    for (ok, msg) in [
+        (true, "Connected in 120ms"),
+        (false, "HTTP 401 unauthorized"),
+    ] {
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.ai_test_running = false;
+                p.ai_test_status = Some((ok, msg.into()));
+                p.show(Section::Advanced, cx);
+            });
+            let _ = window.draw(cx);
+        });
+    }
+    let openai_pt = vcx
+        .debug_bounds("adv-ai-provider-openai")
+        .expect("OpenAI provider button")
+        .center();
+    vcx.simulate_click(openai_pt, no_mod);
+    vcx.run_until_parked();
+    assert_eq!(
+        prefs.read_with(&vcx, |p, _| p.settings().ai_summary.provider),
+        slackless_core::summarize::AiProvider::OpenAi
+    );
+
+    // AudioVideo section speaker selection updates huddle_output_device without probing hardware.
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.audio_devices = slackless_core::huddle::AudioDevices {
+                inputs: vec![slackless_core::huddle::AudioDeviceInfo {
+                    name: "USB Mic".into(),
+                    is_default: true,
+                }],
+                outputs: vec![slackless_core::huddle::AudioDeviceInfo {
+                    name: "Studio Monitors".into(),
+                    is_default: false,
+                }],
+            };
+            p.show(Section::AudioVideo, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let spk0 = vcx
+        .debug_bounds("prefs-spk-0")
+        .expect("speaker device chip")
+        .center();
+    vcx.simulate_click(spk0, no_mod);
+    vcx.run_until_parked();
+    assert_eq!(
+        prefs.read_with(&vcx, |p, _| p.settings().huddle_output_device.clone()),
+        Some("Studio Monitors".to_owned())
+    );
+    let spk_def = vcx
+        .debug_bounds("prefs-spk-default")
+        .expect("system default speaker chip")
+        .center();
+    vcx.simulate_click(spk_def, no_mod);
+    vcx.run_until_parked();
+    assert_eq!(
+        prefs.read_with(&vcx, |p, _| p.settings().huddle_output_device.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+fn preferences_smart_rules_editor_actions_thresholds_and_toggle_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use slackless_core::rules::{NotificationRule, RuleAction};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(3400.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // Seed 1 smart notification rule + open the inline rule editor with a semantic topic & score.
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            let mut s = p.settings().clone();
+            s.smart_notification_rules = vec![NotificationRule {
+                id: "rule-1".into(),
+                name: "Prod incidents".into(),
+                enabled: true,
+                action: RuleAction::BreakThroughMute,
+                keywords: vec!["outage".into()],
+                ..Default::default()
+            }];
+            p.load_settings(s, window, cx);
+            p.rule_editor.open = true;
+            p.rule_editor.action = RuleAction::BreakThroughMute;
+            p.rule_editor
+                .semantic_topic
+                .update(cx, |ta, cx| ta.set_value("production outage", window, cx));
+            p.rule_editor
+                .test_message
+                .update(cx, |ta, cx| ta.set_value("prod API outage", window, cx));
+            p.rule_editor.semantic_test_cache = Some((
+                "prod API outage".into(),
+                "production outage".into(),
+                Some(0.88),
+            ));
+            p.show(Section::Notifications, cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 1. Toggle rule 0 enabled -> flips enabled to false.
+    let tog_pt = vcx
+        .debug_bounds("smart-rule-toggle-0")
+        .expect("smart-rule-toggle-0")
+        .center();
+    vcx.simulate_click(tog_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        !prefs.read_with(&vcx, |p, _| p.settings().smart_notification_rules[0]
+            .enabled),
+        "clicking smart-rule-toggle-0 must disable rule 0"
+    );
+
+    // 2. Click action chip 1 (PriorityHighlight) and semantic threshold chip 1.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let act1 = vcx
+        .debug_bounds("rule-action-chip-1")
+        .expect("rule-action-chip-1")
+        .center();
+    vcx.simulate_click(act1, Modifiers::default());
+    let th1 = vcx
+        .debug_bounds("rule-sem-thresh-1")
+        .expect("rule-sem-thresh-1")
+        .center();
+    vcx.simulate_click(th1, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let p = prefs.read(cx);
+        assert_eq!(p.rule_editor.action, RuleAction::ALL[1]);
+        assert_eq!(p.rule_editor.semantic_threshold_idx, 1);
+    });
+}
+
+#[gpui::test]
+fn preferences_inputs_and_advanced_actions_update_settings_and_emit_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(3600.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            cx.subscribe(&p, move |_, _, ev: &PreferencesEvent, _| {
+                let tag = match ev {
+                    PreferencesEvent::Changed => "changed",
+                    PreferencesEvent::CheckForUpdates => "check_updates",
+                    PreferencesEvent::InstallUpdate => "install_update",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let (catchup_in, excl_in, proto_in, proxy_in, ai_url_in, ai_model_in, qr0_in, rule_name_in) =
+        vcx.update(|_, cx| {
+            let p = prefs.read(cx);
+            (
+                p.catchup_time_input.clone(),
+                p.excluded_channels.clone(),
+                p.protocol_allowlist_input.clone(),
+                p.proxy_input.clone(),
+                p.ai_base_url_input.clone(),
+                p.ai_model_input.clone(),
+                p.quick_reaction_inputs[0].clone(),
+                p.rule_editor.name.clone(),
+            )
+        });
+    vcx.update(|window, cx| {
+        use gpui_kit::component::input::InputEvent;
+        prefs.update(cx, |p, _| {
+            p.ai_test_status = Some((true, "previous".into()));
+        });
+        for (field, val) in [
+            (&catchup_in, "09:30"),
+            (&excl_in, "#noisy, #bots"),
+            (&proto_in, "zoommtg, figma"),
+            (&proxy_in, "http://127.0.0.1:8080"),
+            (&ai_url_in, "http://localhost:11434/v1"),
+            (&ai_model_in, "qwen3:8b"),
+            (&qr0_in, ":fire:"),
+            (&rule_name_in, "VIP rule"),
+        ] {
+            field.update(cx, |s, cx| {
+                s.set_value(val, window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        }
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let p = prefs.read(cx);
+        assert_eq!(p.settings().catchup_reminder_time, "09:30");
+        assert_eq!(p.settings().excluded_channels, "#noisy, #bots");
+        assert_eq!(p.settings().protocol_allowlist, "zoommtg, figma");
+        assert_eq!(p.settings().proxy_url, "http://127.0.0.1:8080");
+        assert_eq!(
+            p.settings().ai_summary.base_url,
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(p.settings().ai_summary.model, "qwen3:8b");
+        assert_eq!(p.settings().quick_reaction_emojis[0], "fire");
+        assert!(p.ai_test_status.is_none());
+    });
+    assert!(
+        events.borrow().iter().filter(|e| **e == "changed").count() >= 7,
+        "text input updates must emit Changed events; got {:?}",
+        events.borrow()
+    );
+
+    let sample_release = crate::updater::ReleaseInfo {
+        version: "2099.01.01-1".into(),
+        html_url: "https://example.invalid/rel".into(),
+        download_url: "https://example.invalid/app.tar.gz".into(),
+        asset_name: "Slackless.tar.gz".into(),
+        sha256_url: None,
+        notes: vec!["Faster search".into()],
+        is_prerelease: false,
+    };
+    for (state, cached, sel, click_ev) in [
+        (
+            crate::updater::UpdateState::Available(sample_release.clone()),
+            None,
+            "adv-upd-download",
+            "install_update",
+        ),
+        (
+            crate::updater::UpdateState::Idle,
+            Some(sample_release),
+            "adv-upd-download-cached",
+            "install_update",
+        ),
+        (
+            crate::updater::UpdateState::UpToDate,
+            None,
+            "adv-upd-check-again",
+            "check_updates",
+        ),
+        (
+            crate::updater::UpdateState::Error("offline".into()),
+            None,
+            "adv-upd-retry",
+            "check_updates",
+        ),
+    ] {
+        events.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.show(Section::Advanced, cx);
+                p.set_update_state(state, cached, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("update control {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(events.borrow().as_slice(), &[click_ev]);
+    }
+}

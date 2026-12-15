@@ -244,6 +244,7 @@ pub(super) fn transcript_row(
                         "broadcast-{}",
                         message.ts.as_str()
                     )))
+                    .debug_selector(|| format!("broadcast-{}", message.ts.as_str()))
                     .min_w_0()
                     .gap_1()
                     .cursor_pointer()

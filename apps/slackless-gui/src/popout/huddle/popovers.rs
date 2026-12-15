@@ -63,6 +63,7 @@ impl PopoutWindow {
         let item = |id: &'static str, icon: IconName, label: String, active: bool| {
             h_flex()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .px_2p5()
                 .py_1p5()
                 .gap_2()
@@ -330,6 +331,7 @@ impl PopoutWindow {
             .child(
                 h_flex()
                     .id("popout-huddle-cam-blur")
+                    .debug_selector(|| "popout-huddle-cam-blur".to_owned())
                     .px_2p5()
                     .py_1p5()
                     .gap_2()
@@ -371,6 +373,7 @@ impl PopoutWindow {
             .child(
                 h_flex()
                     .id("popout-huddle-cam-bg")
+                    .debug_selector(|| "popout-huddle-cam-bg".to_owned())
                     .px_2p5()
                     .py_1p5()
                     .gap_2()
@@ -573,6 +576,7 @@ impl PopoutWindow {
                     .child(
                         div()
                             .id("popout-share-tab-window")
+                            .debug_selector(|| "popout-share-tab-window".to_owned())
                             .px_5()
                             .py_1p5()
                             .rounded_lg()
@@ -613,6 +617,7 @@ impl PopoutWindow {
             .child(
                 div()
                     .id("popout-share-modal-close")
+                    .debug_selector(|| "popout-share-modal-close".to_owned())
                     .absolute()
                     .right_4()
                     .top_4()
@@ -668,6 +673,7 @@ impl PopoutWindow {
                             let res = format!("{}×{}", src.width, src.height);
                             v_flex()
                                 .id(("popout-share-screen-card", ix))
+                                .debug_selector(|| format!("popout-share-screen-card-{ix}"))
                                 .w(px(268.))
                                 .p_2p5()
                                 .gap_2()
@@ -745,6 +751,7 @@ impl PopoutWindow {
                                 let res = format!("{}×{}", src.width, src.height);
                                 v_flex()
                                     .id(("popout-share-window-card", ix))
+                                    .debug_selector(|| format!("popout-share-window-card-{ix}"))
                                     .w(px(200.))
                                     .p_2()
                                     .gap_1p5()
@@ -903,6 +910,7 @@ impl PopoutWindow {
                     .child(
                         div()
                             .id("popout-share-modal-confirm")
+                            .debug_selector(|| "popout-share-modal-confirm".to_owned())
                             .px_4()
                             .py_1p5()
                             .rounded_lg()
@@ -1071,6 +1079,7 @@ impl PopoutWindow {
                         let send_em = send.clone();
                         div()
                             .id(("popout-huddle-react", ix))
+                            .debug_selector(move || format!("popout-huddle-react-{ix}"))
                             .size(px(32.))
                             .rounded_lg()
                             .cursor_pointer()
@@ -1131,6 +1140,7 @@ impl PopoutWindow {
                                 let send_ef = send.clone();
                                 div()
                                     .id(("popout-huddle-effect", ix))
+                                    .debug_selector(move || format!("popout-huddle-effect-{ix}"))
                                     .px_2p5()
                                     .py_1()
                                     .rounded_full()
@@ -1194,6 +1204,7 @@ impl PopoutWindow {
                                 let send_st = send.clone();
                                 div()
                                     .id(("popout-huddle-sticky", ix))
+                                    .debug_selector(move || format!("popout-huddle-sticky-{ix}"))
                                     .px_2p5()
                                     .py_1()
                                     .rounded_full()
@@ -1272,6 +1283,7 @@ impl PopoutWindow {
                 let send_bg = send.clone();
                 h_flex()
                     .id(("popout-huddle-theme", ix))
+                    .debug_selector(move || format!("popout-huddle-theme-{ix}"))
                     .px_2p5()
                     .py_1()
                     .gap_1p5()
@@ -1355,6 +1367,7 @@ impl PopoutWindow {
                         let label = self.fixtures.user_name(&uid).to_owned();
                         h_flex()
                             .id(("popout-huddle-inv", ix))
+                            .debug_selector(move || format!("popout-huddle-inv-{ix}"))
                             .px_2p5()
                             .py_1()
                             .gap_1p5()
@@ -1437,6 +1450,7 @@ impl PopoutWindow {
                             let send = send_in.clone();
                             div()
                                 .id(("popout-in-dev", ix))
+                                .debug_selector(|| format!("popout-in-dev-{ix}"))
                                 .px_2p5()
                                 .py_1()
                                 .rounded_lg()
@@ -1488,6 +1502,7 @@ impl PopoutWindow {
                             let send = send_out.clone();
                             div()
                                 .id(("popout-out-dev", ix))
+                                .debug_selector(|| format!("popout-out-dev-{ix}"))
                                 .px_2p5()
                                 .py_1()
                                 .rounded_lg()

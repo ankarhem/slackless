@@ -288,6 +288,7 @@ impl CatchUpView {
         let thread_ts = m.thread_ts.clone();
 
         Self::card(SharedString::from(format!("catchup-mention-{ix}")), cx)
+            .debug_selector(move || format!("catchup-mention-{ix}"))
             .on_click(cx.listener(move |_, _, _, cx| {
                 if let Some(root_ts) = thread_ts.clone() {
                     cx.emit(CatchUpEvent::OpenThread {
@@ -508,6 +509,7 @@ impl CatchUpView {
         );
 
         Self::card(SharedString::from(format!("catchup-transcript-{ix}")), cx)
+            .debug_selector(move || format!("catchup-transcript-{ix}"))
             .on_click(cx.listener(move |_, _, _, cx| match kind {
                 TranscriptKind::Huddle => {
                     if let Some(cid) = call_id.clone() {
@@ -1105,5 +1107,193 @@ mod tests {
             assert!(v.loading);
             assert!(v.error.is_none());
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn catchup_view_renders_briefing_cards_and_emits_navigation_events_on_click(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::Modifiers;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let now = 1_750_000_000;
+        let briefing = CatchUpBriefing {
+            generated_at_secs: now,
+            window: CatchUpWindow::Last24h,
+            cutoff_secs: now - 86_400,
+            workspaces: vec![CatchUpWorkspaceSummary {
+                team_id: TeamId::from("T1"),
+                name: Some("Acme".into()),
+                cutoff_secs: now - 86_400,
+            }],
+            mentions: vec![CatchUpMention {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C1"),
+                channel_label: "#general".into(),
+                ts: Ts::from("1749999000.000100"),
+                thread_ts: None,
+                author_id: None,
+                author_name: "Alice".into(),
+                excerpt: "Please check deployment".into(),
+                created_at: now - 1000,
+                kind: MentionKind::DirectMention,
+            }],
+            unread_channels: vec![CatchUpUnreadChannel {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C2"),
+                channel_label: "#ops".into(),
+                is_dm: false,
+                message_count: 3,
+                mention_count: 1,
+                latest_ts: Ts::from("1749999100.000100"),
+                latest_at: now - 1000,
+                excerpts: vec![CatchUpExcerpt {
+                    ts: Ts::from("1749999100.000100"),
+                    author_name: "Bob".into(),
+                    text: "Rollout healthy".into(),
+                    created_at: now - 1000,
+                }],
+            }],
+            active_threads: vec![CatchUpThread {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C1"),
+                channel_label: "#general".into(),
+                thread_ts: Ts::from("1749998000.000100"),
+                root_author: "Bob".into(),
+                root_excerpt: "Launch checklist".into(),
+                new_reply_count: 2,
+                total_reply_count: 5,
+                latest_reply_ts: Ts::from("1749999500.000100"),
+                latest_reply_author: "Alice".into(),
+                latest_reply_excerpt: "Green on staging".into(),
+                latest_reply_at: now - 500,
+            }],
+            transcripts: vec![
+                CatchUpTranscript {
+                    workspace: TeamId::from("T1"),
+                    workspace_name: Some("Acme".into()),
+                    kind: TranscriptKind::Huddle,
+                    channel: Some(ChannelId::from("C1")),
+                    channel_label: Some("#general".into()),
+                    message_ts: None,
+                    file_id: None,
+                    call_id: Some("R1".into()),
+                    title: "Huddle in #general".into(),
+                    source: "local".into(),
+                    excerpt: "Agreed on Friday launch".into(),
+                    updated_at: now - 200,
+                },
+                CatchUpTranscript {
+                    workspace: TeamId::from("T1"),
+                    workspace_name: Some("Acme".into()),
+                    kind: TranscriptKind::FileClip,
+                    channel: Some(ChannelId::from("C2")),
+                    channel_label: Some("#ops".into()),
+                    message_ts: Some(Ts::from("1749999200.000100")),
+                    file_id: Some(slackless_core::types::FileId::from("F0CLIP1")),
+                    call_id: None,
+                    title: "demo.mov".into(),
+                    source: "parakeet".into(),
+                    excerpt: "Clip walkthrough".into(),
+                    updated_at: now - 100,
+                },
+            ],
+        };
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let slot: Rc<RefCell<Option<Entity<CatchUpView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(
+            gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(1200.)),
+            move |window, cx| {
+                let v = CatchUpView::new(cx);
+                *slot_in.borrow_mut() = Some(v.clone());
+                gpui_kit::component::Root::new(v, window, cx)
+            },
+        );
+        let view = slot.borrow_mut().take().expect("mounted CatchUpView");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &CatchUpEvent, _| match ev {
+                CatchUpEvent::OpenChannel { channel, .. } => {
+                    ev_sub.borrow_mut().push(format!("ch:{}", channel.as_str()))
+                }
+                CatchUpEvent::OpenHuddleTranscript { call_id, .. } => {
+                    ev_sub.borrow_mut().push(format!("huddle:{call_id}"))
+                }
+                CatchUpEvent::OpenThread { channel, .. } => {
+                    ev_sub.borrow_mut().push(format!("th:{}", channel.as_str()))
+                }
+                CatchUpEvent::WindowChanged => ev_sub.borrow_mut().push("window".into()),
+                CatchUpEvent::ScopeChanged => ev_sub.borrow_mut().push("scope".into()),
+                _ => {}
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.set_multi_workspace_available(true, cx);
+                v.select_scope(true, cx);
+                v.set_loading(true, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("catchup-mention-0").is_none());
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_error("archive locked".into(), cx));
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).error.as_deref(), Some("archive locked"));
+        });
+        assert!(vcx.debug_bounds("catchup-mention-0").is_none());
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_briefing(CatchUpBriefing::empty(CatchUpWindow::Last24h, now), cx);
+            });
+            let _ = window.draw(cx);
+            assert!(view.read(cx).error.is_none());
+            assert!(!view.read(cx).loading);
+        });
+        assert!(vcx.debug_bounds("catchup-mention-0").is_none());
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_window(CatchUpWindow::Last7d, cx);
+                v.select_scope(false, cx);
+                v.set_briefing(briefing, cx);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).window(), CatchUpWindow::Last7d);
+            assert!(!view.read(cx).all_workspaces());
+        });
+
+        for sel in [
+            "catchup-mention-0",
+            "catchup-transcript-0",
+            "catchup-transcript-1",
+        ] {
+            let pt = vcx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("{sel} card must render"))
+                .center();
+            vcx.simulate_click(pt, Modifiers::default());
+        }
+        vcx.run_until_parked();
+        let log = events.borrow();
+        assert!(log.contains(&"window".to_owned()), "got {log:?}");
+        assert!(log.contains(&"scope".to_owned()), "got {log:?}");
+        assert!(log.contains(&"ch:C1".to_owned()), "got {log:?}");
+        assert!(log.contains(&"huddle:R1".to_owned()), "got {log:?}");
+        assert!(log.contains(&"ch:C2".to_owned()), "got {log:?}");
     }
 }

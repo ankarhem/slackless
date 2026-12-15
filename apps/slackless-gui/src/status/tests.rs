@@ -1174,6 +1174,189 @@ fn idle_presence_tracker_throttles_pauses_when_idle_and_respects_manual_away() {
     );
 }
 
+#[gpui::test]
+fn status_picker_and_user_menu_drive_status_presence_and_pause_flows(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{StatusEvent, StatusPicker, UserMenu, UserMenuEvent};
+    use gpui_kit::gpui;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let no_mod = gpui::Modifiers::default();
+
+    // 1. StatusPicker: load existing status + scheduled items, toggle dropdowns, schedule, save, clear.
+    let status_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let se_sub = status_events.clone();
+    let mut picker_slot = None;
+    let win = cx.add_window(|window, cx| {
+        let picker = StatusPicker::new(window, cx);
+        cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
+            let tag = match ev {
+                StatusEvent::Save(Some(_)) => "save_some",
+                StatusEvent::Save(None) => "save_clear",
+                StatusEvent::Schedule(_) => "schedule",
+                StatusEvent::RemoveScheduled(_) => "remove_sched",
+                StatusEvent::Cancel => "cancel",
+            };
+            se_sub.borrow_mut().push(tag);
+        })
+        .detach();
+        picker_slot = Some(picker.clone());
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    let picker = picker_slot.expect("mounted StatusPicker");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let initial_status = UserStatus {
+        emoji: "coffee".into(),
+        text: "Coffee break".into(),
+        clear_after: 1,
+        pause: false,
+        expiration: None,
+        source: StatusSource::Manual,
+    };
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.set_presets(vec![("coffee".into(), "Coffee break".into(), 1)], cx);
+            p.set_scheduled(
+                vec![ScheduledStatus {
+                    emoji: "palm_tree".into(),
+                    text: "PTO".into(),
+                    starts_at: 2_000_000_000,
+                    clear_after: 0,
+                    pause: true,
+                }],
+                cx,
+            );
+            // Render suggestions step first (empty draft), then edit step with loaded status.
+            p.edit(None, "Acme".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+        picker.update(cx, |p, cx| {
+            p.edit(Some(&initial_status), "Acme".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // Open emoji dropdown & clear-after dropdown, schedule +1h, save, then clear.
+    for id in [
+        "status-emoji",
+        "status-clear-after",
+        "status-sched-1h",
+        "status-save",
+    ] {
+        let pt = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("StatusPicker control {id:?} must render"))
+            .center();
+        vcx.simulate_click(pt, no_mod);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    assert!(status_events.borrow().contains(&"schedule"));
+    assert!(status_events.borrow().contains(&"save_some"));
+
+    let cancel_pt = vcx
+        .debug_bounds("status-cancel")
+        .expect("Cancel button rendered")
+        .center();
+    vcx.simulate_click(cancel_pt, no_mod);
+    vcx.run_until_parked();
+    assert!(status_events.borrow().contains(&"cancel"));
+
+    // 2. UserMenu: render with active status + pause state, click key rows and assert emitted events.
+    let menu_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let me_sub = menu_events.clone();
+    let mut menu_slot = None;
+    let fixtures = Arc::new(crate::fixtures::load());
+    let win2 = cx.add_window(|window, cx| {
+        let menu = UserMenu::new(fixtures, cx);
+        cx.subscribe(&menu, move |_, _, ev: &UserMenuEvent, _| {
+            let tag = match ev {
+                UserMenuEvent::EditStatus => "edit_status",
+                UserMenuEvent::ClearStatus => "clear_status",
+                UserMenuEvent::SetAway(true) => "set_away",
+                UserMenuEvent::SetAway(false) => "set_active",
+                UserMenuEvent::Pause(_) => "pause",
+                UserMenuEvent::OpenProfile => "profile",
+                UserMenuEvent::OpenPreferences => "prefs",
+                UserMenuEvent::OpenSchedule => "schedule",
+                UserMenuEvent::OpenPauseCustom => "pause_custom",
+                UserMenuEvent::OpenAccount => "account",
+                UserMenuEvent::OpenDownloads => "downloads",
+                UserMenuEvent::SignOut => "sign_out",
+            };
+            me_sub.borrow_mut().push(tag);
+        })
+        .detach();
+        menu_slot = Some(menu.clone());
+        gpui_kit::base::Root::new(menu, window, cx)
+    });
+    let menu = menu_slot.expect("mounted UserMenu");
+    let mut vcx2 = gpui_kit::VisualTestContext::from_window(win2.into(), cx);
+    vcx2.update(|window, cx| {
+        let mut st = SelfState::default();
+        st.set_status(Some(UserStatus {
+            emoji: "coffee".into(),
+            text: "Lunch".into(),
+            clear_after: 1,
+            pause: false,
+            expiration: Some(2_000_000_000),
+            source: StatusSource::Manual,
+        }));
+        menu.update(cx, |m, cx| {
+            m.set_state(st, "9:00 AM - 6:00 PM".into(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    for (id, expected) in [
+        ("menu-status", "edit_status"),
+        ("menu-status-clear", "clear_status"),
+        ("menu-prefs", "prefs"),
+        ("menu-account", "account"),
+    ] {
+        let pt = vcx2
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("menu row {id:?} must render"))
+            .center();
+        vcx2.simulate_click(pt, no_mod);
+        vcx2.run_until_parked();
+        assert!(
+            menu_events.borrow().contains(&expected),
+            "clicking {id:?} must emit {expected:?}, got {:?}",
+            menu_events.borrow()
+        );
+    }
+
+    // Clicking Notifications pins the pause submenu open.
+    let notif_pt = vcx2
+        .debug_bounds("menu-notifications")
+        .expect("Notifications row")
+        .center();
+    vcx2.simulate_click(notif_pt, no_mod);
+    vcx2.run_until_parked();
+    vcx2.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx2.debug_bounds("menu-submenu").is_some(),
+        "clicking Notifications must render pause submenu"
+    );
+    vcx2.update(|_, cx| {
+        menu.update(cx, |m, cx| m.closed(cx));
+    });
+}
+
 /// Slack's snooze end is on Slack's clock; the seconds remaining put it on this Mac's.
 #[test]
 fn a_snooze_end_counts_from_this_macs_clock() {

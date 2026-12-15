@@ -1135,5 +1135,32 @@ mod tests {
                 ..
             }) if t == "T01" && ch == "C05"
         ));
+
+        // app.slack.com huddle link (valid & missing channel), outside /client/ rejection,
+        // and normalize_slack_ts edge cases (uppercase P, bare 16-digit, malformed dot, empty).
+        let web_huddle =
+            parse_deep_link("https://app.slack.com/huddle/T01/C02?source=invite").expect("huddle");
+        assert!(matches!(
+            web_huddle,
+            DeepLink::Huddle {
+                team_id: Some(ref t),
+                ref channel_id,
+                ref extra,
+                ..
+            } if t == "T01" && channel_id == "C02" && extra.get("source").map(String::as_str) == Some("invite")
+        ));
+        assert!(parse_deep_link("https://app.slack.com/huddle/T01").is_err());
+        assert!(parse_deep_link("https://app.slack.com/settings").is_err());
+        assert_eq!(
+            normalize_slack_ts("P1700000001234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(
+            normalize_slack_ts("1700000001234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(normalize_slack_ts("1700.abc"), None);
+        assert_eq!(normalize_slack_ts(""), None);
+        assert_eq!(normalize_slack_ts("123456"), None);
     }
 }

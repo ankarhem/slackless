@@ -110,6 +110,7 @@ impl Sidebar {
             .child(
                 h_flex()
                     .id("dm-list-title")
+                    .debug_selector(|| "dm-list-title".to_owned())
                     .flex_1()
                     .min_w_0()
                     .gap_1()
@@ -144,15 +145,18 @@ impl Sidebar {
                     .text_color(dim)
                     .child("Unreads")
                     .child(
-                        Switch::new("dm-unreads")
-                            .accessibility_label("Unreads")
-                            .with_size(Size::XSmall)
-                            .checked(self.dm_unreads_only)
-                            .on_click(on_unreads),
+                        div().debug_selector(|| "dm-unreads".to_owned()).child(
+                            Switch::new("dm-unreads")
+                                .accessibility_label("Unreads")
+                                .with_size(Size::XSmall)
+                                .checked(self.dm_unreads_only)
+                                .on_click(on_unreads),
+                        ),
                     ),
             )
             .child(
                 self.header_icon("dm-compose", IconName::SquarePen, dim, hover)
+                    .debug_selector(|| "dm-compose".to_owned())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenCompose))),
             )
     }
@@ -196,6 +200,7 @@ impl Sidebar {
         let hover_id = id.clone();
         h_flex()
             .id(SharedString::from(format!("dm-{id}")))
+            .debug_selector(|| format!("dm-{id}"))
             .px_2()
             .py_3()
             .gap_2()

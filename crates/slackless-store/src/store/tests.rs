@@ -3976,6 +3976,19 @@ fn cross_workspace_search_covers_messages_snippets_canvases_and_file_transcripts
     assert_eq!(huddle_hits[0].workspace, ws2);
     assert_eq!(huddle_hits[1].workspace, ws1);
 
+    // Empty query + lang prefix scans across all workspaces without FTS MATCH; limit 0 -> empty.
+    let sv_only = store
+        .search_huddle_transcripts_all("", Some("sv"), 10)
+        .unwrap();
+    assert_eq!(sv_only.len(), 1);
+    assert_eq!(sv_only[0].workspace, ws2);
+    assert!(
+        store
+            .search_huddle_transcripts_all("aurora", None, 0)
+            .unwrap()
+            .is_empty()
+    );
+
     // `list_workspaces` & `channel_message_counts`.
     assert_eq!(
         store.list_workspaces().unwrap(),

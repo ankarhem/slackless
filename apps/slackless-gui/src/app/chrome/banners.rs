@@ -127,6 +127,7 @@ impl App {
             UpdateState::Idle => None,
             UpdateState::Checking => Some(
                 h_flex()
+                    .debug_selector(|| "update-banner-checking".to_owned())
                     .flex_none()
                     .items_center()
                     .justify_center()
@@ -168,6 +169,7 @@ impl App {
                     )
                     .child(
                         Button::new("update-banner-dismiss")
+                            .debug_selector(|| "update-banner-dismiss".to_owned())
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(IconName::Close)
@@ -179,6 +181,7 @@ impl App {
             ),
             UpdateState::Downloading(ver) => Some(
                 h_flex()
+                    .debug_selector(|| "update-banner-downloading".to_owned())
                     .flex_none()
                     .items_center()
                     .justify_center()
@@ -231,6 +234,7 @@ impl App {
                         )
                         .child(
                             Button::new("update-banner-install")
+                                .debug_selector(|| "update-banner-install".to_owned())
                                 .primary()
                                 .with_size(Size::XSmall)
                                 .label("Update & Restart")
@@ -259,6 +263,7 @@ impl App {
                         )
                         .child(
                             Button::new("update-banner-dismiss")
+                                .debug_selector(|| "update-banner-dismiss".to_owned())
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::Close)
@@ -294,6 +299,7 @@ impl App {
                     )
                     .child(
                         Button::new("update-banner-retry")
+                            .debug_selector(|| "update-banner-retry".to_owned())
                             .outline()
                             .with_size(Size::XSmall)
                             .label("Retry")
@@ -303,6 +309,7 @@ impl App {
                     )
                     .child(
                         Button::new("update-banner-close-err")
+                            .debug_selector(|| "update-banner-close-err".to_owned())
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(IconName::Close)
@@ -467,6 +474,7 @@ impl App {
                                     Button::new(SharedString::from(format!(
                                         "offline-retry-{retry_id}"
                                     )))
+                                    .debug_selector(move || format!("offline-retry-{retry_id}"))
                                     .outline()
                                     .with_size(Size::XSmall)
                                     .label("Retry")
@@ -481,6 +489,7 @@ impl App {
                                     Button::new(SharedString::from(format!(
                                         "offline-discard-{discard_id}"
                                     )))
+                                    .debug_selector(move || format!("offline-discard-{discard_id}"))
                                     .ghost()
                                     .with_size(Size::XSmall)
                                     .label("Discard")

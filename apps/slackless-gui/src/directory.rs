@@ -496,6 +496,7 @@ impl Render for DirectoryView {
             let active = tab == self.tab;
             div()
                 .id(SharedString::from(id))
+                .debug_selector(move || id.to_owned())
                 .h_full()
                 .flex()
                 .items_center()
@@ -776,6 +777,142 @@ mod tests {
             let next_fx = Arc::new(crate::fixtures::load());
             v.set_fixtures(next_fx, cx);
             assert!(!v.joined.contains(&c_unjoined));
+        });
+
+        // 4. Clicking each Directory tab button updates `tab` via its click handler and renders
+        //    its corresponding rows; expanding a user group reveals member/channel chips and
+        //    clicking chips & action buttons emits OpenProfile, Open, and UsergroupActions.
+        let events: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let ug_actions: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ug_sub = ug_actions.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &DirectoryEvent, _| match ev {
+                DirectoryEvent::OpenProfile(u) => {
+                    ev_sub.borrow_mut().push(format!("profile:{}", u.as_str()));
+                }
+                DirectoryEvent::Open(c) => {
+                    ev_sub.borrow_mut().push(format!("open:{}", c.as_str()));
+                }
+                _ => {}
+            })
+            .detach();
+            set_usergroup_action_handler(
+                move |action, _, _| {
+                    let tag = match action {
+                        UsergroupAction::Create => "create",
+                        UsergroupAction::InspectMembers(_) => "members",
+                        UsergroupAction::Edit(_) => "edit",
+                        UsergroupAction::AddToChannel(_) => "add_ch",
+                        UsergroupAction::Disable(_) => "disable",
+                        UsergroupAction::Enable(_) => "enable",
+                    };
+                    ug_sub.borrow_mut().push(tag);
+                },
+                cx,
+            );
+            view.update(cx, |v, cx| {
+                let mut fx_ug = crate::fixtures::load();
+                let ch0 = fx_ug.channels[0].id.clone();
+                let mut g_rich = g_active.clone();
+                g_rich.description = Some("On-call engineering".into());
+                g_rich.extra.insert(
+                    "users".into(),
+                    serde_json::json!(["U1", "U2", "U3", "U4", "U5", "U6"]),
+                );
+                g_rich.extra.insert(
+                    "prefs".into(),
+                    serde_json::json!({ "channels": [ch0.as_str()] }),
+                );
+                fx_ug.usergroups = vec![g_rich, g_disabled.clone()];
+                v.set_fixtures(Arc::new(fx_ug), cx);
+                v.show_disabled_groups = true;
+            });
+            let _ = window.draw(cx);
+        });
+        for (selector, expected_tab) in [
+            ("directory-tab-Channels", DirectoryTab::Channels),
+            ("directory-tab-UserGroups", DirectoryTab::UserGroups),
+        ] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("Directory tab {selector:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert!(
+                    view.read(cx).tab == expected_tab,
+                    "clicking {selector:?} must switch Directory tab"
+                );
+            });
+        }
+
+        // Expand active user group row -> member & default-channel chips appear and emit events.
+        let ug_row_pt = vcx
+            .debug_bounds("directory-usergroup-0")
+            .expect("active usergroup row must render")
+            .center();
+        vcx.simulate_click(ug_row_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let mem_pt = vcx
+            .debug_bounds("ug-member-0-0")
+            .expect("expanded usergroup member chip must render")
+            .center();
+        vcx.simulate_click(mem_pt, gpui::Modifiers::default());
+        let ch_pt = vcx
+            .debug_bounds("ug-channel-0-0")
+            .expect("expanded usergroup default channel chip must render")
+            .center();
+        vcx.simulate_click(ch_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().iter().any(|e| e.starts_with("profile:")),
+            "clicking usergroup member chip must emit OpenProfile, got {:?}",
+            events.borrow()
+        );
+        assert!(
+            events.borrow().iter().any(|e| e.starts_with("open:")),
+            "clicking usergroup channel chip must emit Open, got {:?}",
+            events.borrow()
+        );
+
+        // Click all usergroup row action buttons across active + disabled groups.
+        for (sel, expected) in [
+            ("ug-members-S_ACT", "members"),
+            ("ug-edit-S_ACT", "edit"),
+            ("ug-add-ch-S_ACT", "add_ch"),
+            ("ug-disable-S_ACT", "disable"),
+            ("ug-enable-S_DIS", "enable"),
+        ] {
+            let pt = vcx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("usergroup button {sel:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            assert!(
+                ug_actions.borrow().contains(&expected),
+                "clicking {sel:?} must dispatch {expected}, got {:?}",
+                ug_actions.borrow()
+            );
+        }
+
+        let people_pt = vcx
+            .debug_bounds("directory-tab-People")
+            .expect("People tab")
+            .center();
+        vcx.simulate_click(people_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(view.read(cx).tab == DirectoryTab::People);
         });
     }
 }

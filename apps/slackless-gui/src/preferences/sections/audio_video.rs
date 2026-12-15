@@ -42,6 +42,7 @@ impl Preferences {
                             "System default",
                             active_in.is_none(),
                         )
+                        .debug_selector(|| "prefs-mic-default".to_owned())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings.huddle_input_device = None;
                             this.refresh_audio_devices_and_probe(cx);
@@ -132,6 +133,7 @@ impl Preferences {
                                 "System default",
                                 active_out.is_none(),
                             )
+                            .debug_selector(|| "prefs-spk-default".to_owned())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.huddle_output_device = None;
                                 this.changed(cx);
@@ -146,6 +148,7 @@ impl Preferences {
                                     dev.name.clone(),
                                     selected,
                                 )
+                                .debug_selector(|| format!("prefs-spk-{ix}"))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.settings.huddle_output_device = Some(name.clone());

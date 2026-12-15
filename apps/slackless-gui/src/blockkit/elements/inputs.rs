@@ -150,6 +150,7 @@ pub(in crate::blockkit) fn file_input_element(
                 .when(!chosen.is_empty(), |row| {
                     row.child(
                         Button::new(SharedString::from(format!("bk-file-clear-{key}")))
+                            .debug_selector(|| format!("bk-file-clear-{key}"))
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(IconName::X)

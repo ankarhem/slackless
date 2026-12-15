@@ -458,5 +458,172 @@ mod tests {
             "Queued \u{2014} will send when online"
         );
         assert_eq!(status_label(OutboxStatus::Failed), "Failed to send");
+        assert_eq!(status_label(OutboxStatus::Sending), "Sending\u{2026}");
+    }
+
+    #[gpui_kit::gpui::test]
+    fn inline_outbox_strip_and_top_bar_badge_trigger_callbacks(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{AppContext as _, Context, Entity, Modifiers, Render, point};
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = crate::fixtures::load();
+        let ch = fx.channels[0].id.clone();
+        let mut failed_long = sample_item(1, ch.as_str(), None, OutboxStatus::Failed, "hi");
+        failed_long.last_error = Some("e".repeat(120));
+        let pending = sample_item(2, ch.as_str(), None, OutboxStatus::Pending, "queued");
+        let sending = sample_item(3, ch.as_str(), None, OutboxStatus::Sending, "sending");
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let empty_strip = cx.update(|cx| {
+            inline_outbox_strip(
+                &[],
+                &ch,
+                None,
+                OutboxActions {
+                    on_retry: Rc::new(|_, _, _| {}),
+                    on_discard: Rc::new(|_, _, _| {}),
+                },
+                "ch",
+                cx,
+            )
+            .is_none()
+        });
+        assert!(empty_strip);
+        let empty_badge = cx.update(|cx| {
+            top_bar_outbox_badge(
+                &[],
+                &fx,
+                cx.theme().foreground,
+                TopBarOutboxActions {
+                    on_flush: Rc::new(|_, _| {}),
+                    on_open: Rc::new(|_, _, _, _| {}),
+                    on_retry: Rc::new(|_, _, _| {}),
+                    on_discard: Rc::new(|_, _, _| {}),
+                },
+                cx,
+            )
+            .is_none()
+        });
+        assert!(empty_badge);
+
+        struct Host {
+            items: Vec<OutboxItem>,
+            ch: ChannelId,
+            fx: Fixtures,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let e_r1 = self.events.clone();
+                let e_d1 = self.events.clone();
+                let e_fl = self.events.clone();
+                let e_op = self.events.clone();
+                let e_r2 = self.events.clone();
+                let e_d2 = self.events.clone();
+                let badge = top_bar_outbox_badge(
+                    &self.items,
+                    &self.fx,
+                    cx.theme().foreground,
+                    TopBarOutboxActions {
+                        on_flush: Rc::new(move |_, _| e_fl.borrow_mut().push("flush".into())),
+                        on_open: Rc::new(move |c, _, _, _| {
+                            e_op.borrow_mut().push(format!("open:{}", c.as_str()))
+                        }),
+                        on_retry: Rc::new(move |id, _, _| {
+                            e_r2.borrow_mut().push(format!("badge_retry:{id}"))
+                        }),
+                        on_discard: Rc::new(move |id, _, _| {
+                            e_d2.borrow_mut().push(format!("badge_discard:{id}"))
+                        }),
+                    },
+                    cx,
+                );
+                let strip = inline_outbox_strip(
+                    &self.items,
+                    &self.ch,
+                    None,
+                    OutboxActions {
+                        on_retry: Rc::new(move |id, _, _| {
+                            e_r1.borrow_mut().push(format!("strip_retry:{id}"))
+                        }),
+                        on_discard: Rc::new(move |id, _, _| {
+                            e_d1.borrow_mut().push(format!("strip_discard:{id}"))
+                        }),
+                    },
+                    "ch",
+                    cx,
+                );
+                v_flex().w(px(520.)).children(badge).children(strip)
+            }
+        }
+
+        let host_slot: Rc<RefCell<Option<Entity<Host>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let ev_in = events.clone();
+        let ch_in = ch.clone();
+        let items_all = vec![failed_long.clone(), pending.clone(), sending.clone()];
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                items: items_all,
+                ch: ch_in,
+                fx,
+                events: ev_in,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        let host = host_slot.borrow_mut().take().expect("Host");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let badge_pt = point(px(60.), px(12.));
+        for keys in [
+            "down enter",
+            "down down enter",
+            "down down down enter",
+            "down down down down enter",
+        ] {
+            vcx.simulate_click(badge_pt, Modifiers::default());
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                "flush".to_owned(),
+                format!("open:{}", ch.as_str()),
+                "badge_retry:1".to_owned(),
+                "badge_discard:1".to_owned(),
+            ],
+            "top bar outbox dropdown must invoke flush, open, retry, and discard"
+        );
+
+        events.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.items = vec![failed_long];
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_click(point(px(380.), px(52.)), Modifiers::default());
+        vcx.simulate_click(point(px(460.), px(52.)), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["strip_retry:1", "strip_discard:1"],
+            "inline outbox strip Retry and Discard buttons must fire with item id"
+        );
     }
 }

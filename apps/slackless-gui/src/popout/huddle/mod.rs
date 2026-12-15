@@ -710,6 +710,9 @@ impl PopoutWindow {
                                 .child(
                                     div()
                                         .id("popout-huddle-popover-surface")
+                                        .debug_selector(|| {
+                                            "popout-huddle-popover-surface".to_owned()
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })

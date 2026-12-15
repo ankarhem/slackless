@@ -79,6 +79,7 @@ impl PopoutWindow {
             let item = primary_item_id.clone();
             h_flex()
                 .id("popout-huddle-stage-draw")
+                .debug_selector(|| "popout-huddle-stage-draw".to_owned())
                 .h(px(26.))
                 .px_2p5()
                 .gap_1()
@@ -140,6 +141,7 @@ impl PopoutWindow {
                     let item = primary_item_id.clone();
                     div()
                         .id(("popout-draw-hue", ix))
+                        .debug_selector(|| format!("popout-draw-hue-{ix}"))
                         .size(px(15.))
                         .rounded_full()
                         .cursor_pointer()
@@ -170,6 +172,7 @@ impl PopoutWindow {
                 .child(
                     div()
                         .id("popout-huddle-split-all")
+                        .debug_selector(|| "popout-huddle-split-all".to_owned())
                         .px_2()
                         .py_0p5()
                         .rounded_full()
@@ -196,6 +199,7 @@ impl PopoutWindow {
                         .replace("You are sharing your screen", "You");
                     div()
                         .id(("popout-huddle-screen-tab", ix))
+                        .debug_selector(|| format!("popout-huddle-screen-tab-{ix}"))
                         .px_2()
                         .py_0p5()
                         .rounded_full()
@@ -526,6 +530,7 @@ impl PopoutWindow {
 
         let mut pane = div()
             .id(("popout-huddle-stage-pane", pane_ix))
+            .debug_selector(move || format!("popout-huddle-stage-pane-{pane_ix}"))
             .relative()
             .flex_1()
             .min_w_0()

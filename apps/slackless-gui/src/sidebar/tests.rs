@@ -975,3 +975,1128 @@ fn sidebar_hover_prefetch_debounces_and_skips_selected_channel(cx: &mut gpui::Te
     cx.run_until_parked();
     assert_eq!(*prefetched.borrow(), vec![c2]);
 }
+
+#[gpui::test]
+fn sidebar_sections_star_mark_read_dialogs_and_unreads_emit_expected_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let ch0 = fx.channels[0].id.clone();
+    let ch1 = fx.channels[1].id.clone();
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_sel = ch0.clone();
+    let fx_in = fx.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx_in, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, ev, _| {
+            let tag = match ev {
+                SidebarEvent::MoveChannel { .. } => "move_channel",
+                SidebarEvent::MarkRead { .. } => "mark_read",
+                SidebarEvent::DeleteSection { .. } => "delete_section",
+                SidebarEvent::CreateSection { .. } => "create_section",
+                _ => "other",
+            };
+            ev_sub.borrow_mut().push(tag);
+        })
+        .detach();
+    });
+
+    // 1. Toggle star moves channel into Starred section and emits MoveToSection; toggling again removes it.
+    let unread_ch = fx
+        .channels
+        .iter()
+        .find(|c| {
+            fx.counts
+                .get(&c.id)
+                .is_some_and(|ct| ct.has_unreads || ct.mention_count > 0)
+        })
+        .map(|c| c.id.clone())
+        .unwrap_or_else(|| ch1.clone());
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            let was_starred = s.is_starred(&ch1);
+            s.toggle_star(ch1.clone(), cx);
+            assert_ne!(s.is_starred(&ch1), was_starred);
+            s.toggle_star(ch1.clone(), cx);
+            assert_eq!(s.is_starred(&ch1), was_starred);
+
+            s.mark_section_read(std::slice::from_ref(&unread_ch), cx);
+
+            // Opening section creation / more-conversations dialogs mounts real dialogs.
+            s.open_create_with_channel(ch1.clone(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_create_with_channel must open a dialog"
+        );
+        window.close_dialog(cx);
+
+        sidebar.update(cx, |s, cx| {
+            s.open_more_conversations(
+                &SharedString::from("Channels"),
+                &[ch0.clone(), ch1.clone()],
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        assert!(
+            sidebar.read(cx).section_search.is_some(),
+            "open_more_conversations must open section_search popup"
+        );
+
+        sidebar.update(cx, |s, cx| {
+            let sec = slackless_core::types::ChannelSection {
+                id: "L0CUSTOM".into(),
+                name: "Projects".into(),
+                kind: slackless_core::types::SectionKind::Standard,
+                emoji: String::new(),
+                next_id: None,
+                channel_ids: vec![ch1.clone()],
+            };
+            s.ask_delete_section(&sec, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ask_delete_section must open confirmation dialog"
+        );
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(events.borrow().contains(&"delete_section"));
+    assert!(events.borrow().contains(&"mark_read"));
+}
+
+#[gpui::test]
+fn sidebar_rail_focus_card_and_workspace_tiles_render_and_dispatch_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    let team_a = slackless_core::types::Team {
+        id: slackless_core::types::TeamId::from("T0A"),
+        name: "Alpha".into(),
+        ..Default::default()
+    };
+    let team_b = slackless_core::types::Team {
+        id: slackless_core::types::TeamId::from("T0B"),
+        name: "Beta".into(),
+        ..Default::default()
+    };
+    fx.teams = vec![team_a.clone(), team_b.clone()];
+    fx.set_rail_workspaces(vec![team_a, team_b]);
+    let ch0 = fx.channels[0].id.clone();
+    let fx = Arc::new(fx);
+
+    struct RailHost {
+        sidebar: Entity<Sidebar>,
+    }
+    impl gpui::Render for RailHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _};
+            let (ws, rail) = self
+                .sidebar
+                .update(cx, |s, cx| (s.workspace_switcher(cx), s.tab_rail(cx)));
+            gpui_kit::component::h_flex()
+                .size_full()
+                .child(ws)
+                .child(rail)
+                .child(self.sidebar.clone())
+        }
+    }
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(420.), gpui::px(840.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, ch0, window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            let host = cx.new(|_| RailHost { sidebar: entity });
+            gpui_kit::component::Root::new(host, window, cx)
+        },
+    );
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let events: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, ev, _| match ev {
+            SidebarEvent::SwitchWorkspace(ix) => ev_sub.borrow_mut().push(format!("switch:{ix}")),
+            SidebarEvent::FocusDuration(p) => ev_sub.borrow_mut().push(format!("focus:{p}")),
+            _ => {}
+        })
+        .detach();
+    });
+
+    // 1. Show workspace rail with 2 workspaces and open focus card; click workspace 1 -> SwitchWorkspace(1).
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.set_workspace_badges(
+                vec![
+                    WorkspaceBadge::default(),
+                    WorkspaceBadge {
+                        mentions: 3,
+                        has_unreads: true,
+                    },
+                ],
+                cx,
+            );
+            s.self_state.focus_until = Some(i64::MAX);
+            s.focus_hover = (true, false);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("focus-card").is_some(),
+        "focused + focus_hover must render focus-card"
+    );
+    let ws1_pt = vcx
+        .debug_bounds("workspace-1")
+        .expect("workspace 1 tile in rail")
+        .center();
+    vcx.simulate_click(ws1_pt, Modifiers::default());
+    let dur0_pt = vcx
+        .debug_bounds("focus-duration-0")
+        .expect("focus duration preset 0")
+        .center();
+    vcx.simulate_click(dur0_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    let recorded = events.borrow();
+    assert!(
+        recorded.contains(&"switch:1".to_owned()),
+        "got: {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"focus:0".to_owned()),
+        "got: {recorded:?}"
+    );
+}
+
+#[gpui::test]
+fn sidebar_workspace_menu_section_collapse_and_section_more_menu_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let ch0 = fx.channels[0].id.clone();
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(340.), gpui::px(840.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, ch0, window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, ev, _| match ev {
+            SidebarEvent::OpenCleanupChannels => ev_sub.borrow_mut().push("cleanup"),
+            SidebarEvent::CreateSection { .. } => ev_sub.borrow_mut().push("create_section"),
+            _ => {}
+        })
+        .detach();
+    });
+
+    // 1. Open workspace gear menu -> click Active only (toggles active_only),
+    //    click Clean up inactive channels (emits event), click Create a channel section (opens dialog).
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.settings_menu_open = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let was_active = vcx.read(|cx| sidebar.read(cx).active_only);
+    let active_pt = vcx
+        .debug_bounds("menu-active-only")
+        .expect("menu-active-only row")
+        .center();
+    vcx.simulate_click(active_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| sidebar.read(cx).active_only),
+        !was_active,
+        "clicking Active only must toggle active_only filter"
+    );
+
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.settings_menu_open = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let cleanup_pt = vcx
+        .debug_bounds("menu-cleanup-channels")
+        .expect("menu-cleanup-channels row")
+        .center();
+    vcx.simulate_click(cleanup_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"cleanup"),
+        "clicking Clean up inactive channels must emit CleanUpInactiveChannels"
+    );
+
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.settings_menu_open = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let create_pt = vcx
+        .debug_bounds("menu-create-section")
+        .expect("menu-create-section row")
+        .center();
+    vcx.simulate_click(create_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking Create a channel section must open SectionNameForm dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 2. Turn off active_only so Channels section is visible, collapse it by clicking section header,
+    //    and open its `section-more-channels` dropdown menu.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.active_only = false;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let sec_pt = vcx
+        .debug_bounds("section-channels")
+        .expect("section-channels header")
+        .center();
+    vcx.simulate_click(sec_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| sidebar.read(cx).collapsed.contains("channels")),
+        "clicking section-channels header must collapse the Channels section"
+    );
+    let more_pt = vcx
+        .debug_bounds("section-more-channels")
+        .expect("section-more-channels dropdown button")
+        .center();
+    vcx.simulate_click(more_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui::test]
+fn sidebar_unreads_pill_scroll_reveal_and_shared_org_hover_tooltip(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let first_ch = fx.channels[0].id.clone();
+    let ext_id = ChannelId::from("C0EXT01");
+    let mut extra = Vec::new();
+    for i in 0..24 {
+        extra.push(slackless_core::types::Conversation {
+            id: ChannelId::from(format!("C0LONG{i:02}")),
+            name: Some(format!("channel-{i:02}")),
+            is_channel: true,
+            is_member: true,
+            ..Default::default()
+        });
+    }
+    extra.push(slackless_core::types::Conversation {
+        id: ext_id.clone(),
+        name: Some("partner-shared".into()),
+        is_channel: true,
+        is_member: true,
+        is_ext_shared: true,
+        shared_team_ids: vec![slackless_core::types::TeamId::from("T0PARTNER")],
+        ..Default::default()
+    });
+    fx.channels.extend(extra);
+    fx.teams.push(slackless_core::types::Team {
+        id: slackless_core::types::TeamId::from("T0PARTNER"),
+        name: "Partner Co".into(),
+        domain: "partner".into(),
+        ..Default::default()
+    });
+    fx.counts.insert(
+        ChannelId::from("C0LONG23"),
+        slackless_core::api::ConversationCounts {
+            id: ChannelId::from("C0LONG23"),
+            has_unreads: true,
+            mention_count: 2,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(280.), gpui::px(260.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, first_ch, window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Bottom channel is unread with mentions -> "unreads-below" pill appears; clicking it starts scroll_anim.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let pill_pt = vcx
+        .debug_bounds("unreads-below")
+        .expect("floating unreads-below pill when unread channel is scrolled below viewport")
+        .center();
+    vcx.simulate_click(pill_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.read(|cx| sidebar.read(cx).scroll.offset().y < gpui::px(0.)
+            || sidebar.read(cx).scroll_anim.is_some()),
+        "clicking unreads-below must scroll or animate toward the hidden unread channel"
+    );
+
+    // 2. hover_shared_row sets org_tip after tooltip delay and clears on leave.
+    vcx.update(|_, cx| {
+        sidebar.update(cx, |s, cx| s.hover_shared_row(&ext_id, true, cx));
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| sidebar.read(cx).org_tip.clone()),
+        Some(ext_id.clone()),
+        "hover_shared_row must populate org_tip after tooltip delay"
+    );
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        sidebar.update(cx, |s, cx| s.hover_shared_row(&ext_id, false, cx));
+    });
+    assert!(
+        vcx.read(|cx| sidebar.read(cx).org_tip.is_none()),
+        "leaving shared row must clear org_tip"
+    );
+}
+
+#[gpui::test]
+fn sidebar_dms_tab_sections_star_and_menus_work_end_to_end(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    let dm_id = fx.dms[0].id.clone();
+    let ch_id = fx.channels[0].id.clone();
+    fx.counts.insert(
+        dm_id.clone(),
+        slackless_core::api::ConversationCounts {
+            id: dm_id.clone(),
+            has_unreads: true,
+            mention_count: 1,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_cb = events.clone();
+    let mounted = Rc::new(RefCell::new(None));
+    let slot = mounted.clone();
+    let first_ch = ch_id.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(300.), gpui::px(700.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, first_ch, window, cx);
+            cx.subscribe(&entity, move |_, _, ev: &SidebarEvent, _| {
+                let tag = match ev {
+                    SidebarEvent::SelectConversation(id) => format!("select:{id}"),
+                    SidebarEvent::OpenCompose => "compose".into(),
+                    SidebarEvent::MarkRead { channel, .. } => format!("mark_read:{channel}"),
+                    SidebarEvent::OpenChannelDetails(channel) => format!("details:{channel}"),
+                    SidebarEvent::MoveChannel { .. }
+                    | SidebarEvent::CreateSectionWithChannel { .. } => "sections_changed".into(),
+                    _ => "other".into(),
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Switch to DMs tab: renders DM rows, previews, unread badge; click DM row & compose & Unreads toggle & collapse.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.active_nav = NavItem::Dms;
+            s.fresh_latest.insert(
+                dm_id.clone(),
+                Some(slackless_core::types::Message {
+                    ts: slackless_core::types::Ts::from("1700009000.000100"),
+                    user: Some(s.fixtures.self_user.clone()),
+                    text: "Fresh DM ping".into(),
+                    ..Default::default()
+                }),
+            );
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let dm_sel: &'static str = Box::leak(format!("dm-{dm_id}").into_boxed_str());
+    let dm_pt = vcx
+        .debug_bounds(dm_sel)
+        .expect("DM row must render")
+        .center();
+    vcx.simulate_click(dm_pt, Modifiers::default());
+    let comp_pt = vcx
+        .debug_bounds("dm-compose")
+        .expect("DM compose btn")
+        .center();
+    vcx.simulate_click(comp_pt, Modifiers::default());
+    let unreads_pt = vcx
+        .debug_bounds("dm-unreads")
+        .expect("DM unreads switch")
+        .center();
+    vcx.simulate_click(unreads_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| sidebar.read(cx).dm_unreads_only));
+    // Turn Unreads filter back off so all DMs render for collapse/expand check.
+    vcx.simulate_click(unreads_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| sidebar.read(cx).dm_unreads_only));
+
+    // Collapsing "Direct messages" hides DM rows; clicking title again expands them.
+    let title_pt = vcx
+        .debug_bounds("dm-list-title")
+        .expect("DM title")
+        .center();
+    vcx.simulate_click(title_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds(dm_sel).is_none());
+    vcx.simulate_click(title_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds(dm_sel).is_some());
+
+    // 2. Section operations: toggle_star adds/removes Starred section; open_details emits OpenChannelDetails;
+    //    open_section_dialog opens the section editor dialog.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.active_nav = NavItem::Home;
+            s.toggle_star(ch_id.clone(), cx);
+            assert!(s.is_starred(&ch_id));
+            s.toggle_star(ch_id.clone(), cx);
+            assert!(!s.is_starred(&ch_id));
+            s.open_details(ch_id.clone(), cx);
+            s.open_section_dialog(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_section_dialog must open dialog"
+        );
+        window.close_dialog(cx);
+    });
+    vcx.run_until_parked();
+
+    let recorded = events.borrow();
+    assert!(
+        recorded.contains(&format!("select:{dm_id}")),
+        "got: {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"compose".to_owned()),
+        "got: {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&format!("details:{ch_id}")),
+        "got: {recorded:?}"
+    );
+}
+
+#[gpui::test]
+fn sidebar_rail_create_menu_custom_section_emoji_and_section_search_popover_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, ParentElement as _, Styled as _};
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    let ch0 = fx.channels[0].id.clone();
+    let all_chs: Vec<_> = fx.channels.iter().map(|c| c.id.clone()).collect();
+    fx.sections.push(slackless_core::types::ChannelSection {
+        id: "SEC_EMO".into(),
+        name: "Rockets".into(),
+        kind: slackless_core::types::SectionKind::Standard,
+        emoji: "rocket".into(),
+        next_id: None,
+        channel_ids: all_chs,
+    });
+    let fx = Arc::new(fx);
+
+    struct RailSidebarHost {
+        sidebar: Entity<Sidebar>,
+    }
+    impl gpui::Render for RailSidebarHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let (switcher, rail) = self
+                .sidebar
+                .update(cx, |s, cx| (s.workspace_switcher(cx), s.tab_rail(cx)));
+            gpui_kit::component::h_flex()
+                .size_full()
+                .child(switcher)
+                .child(rail)
+                .child(gpui::div().flex_1().h_full().child(self.sidebar.clone()))
+        }
+    }
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(520.), gpui::px(820.)),
+        move |window, cx| {
+            let sidebar = Sidebar::new(fx, ch0, window, cx);
+            cx.subscribe(&sidebar, move |_, _, ev: &SidebarEvent, _| {
+                let tag = match ev {
+                    SidebarEvent::OpenCompose => "compose",
+                    SidebarEvent::CreateChannel => "create_channel",
+                    SidebarEvent::BrowseChannels => "browse_channels",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(sidebar.clone());
+            let host = cx.new(|_| RailSidebarHost { sidebar });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let sidebar = slot.borrow_mut().take().expect("Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.set_self_in_huddle(true, cx);
+            // Mark section SEC_EMO as collapsed so hidden channels enable the section-search button.
+            s.collapsed.insert("SEC_EMO".into());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+
+    let sec_hdr = vcx
+        .debug_bounds("section-SEC_EMO")
+        .expect("custom emoji section header must render")
+        .center();
+    vcx.simulate_mouse_move(sec_hdr, None, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let search_pt = vcx
+        .debug_bounds("section-search-SEC_EMO")
+        .expect("section-search-SEC_EMO button")
+        .center();
+    vcx.simulate_click(search_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            sidebar
+                .read(cx)
+                .section_search
+                .as_ref()
+                .map(|s| s.key.as_ref()),
+            Some("SEC_EMO"),
+            "clicking section-search must open popover for SEC_EMO"
+        );
+    });
+
+    let rail_cases = [
+        ("down enter", Some("compose"), false),
+        ("down down enter", Some("create_channel"), false),
+        ("down down down enter", Some("browse_channels"), false),
+        ("down down down down enter", None, true),
+    ];
+    for (keys, expected_ev, expect_dialog) in rail_cases {
+        let before = events.borrow().len();
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| {
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+            let _ = window.draw(cx);
+        });
+        let create_pt = vcx
+            .debug_bounds("rail-create")
+            .expect("rail-create button")
+            .center();
+        vcx.simulate_click(create_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes(keys);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                window.has_active_dialog(cx),
+                expect_dialog,
+                "rail-create `{keys}` dialog open state mismatch"
+            );
+            if expect_dialog {
+                window.close_dialog(cx);
+            }
+        });
+        let evs = events.borrow();
+        if let Some(tag) = expected_ev {
+            assert_eq!(evs.len(), before + 1);
+            assert_eq!(evs[before], tag);
+        } else {
+            assert_eq!(evs.len(), before);
+        }
+    }
+    assert_eq!(
+        events.borrow().as_slice(),
+        &["compose", "create_channel", "browse_channels"]
+    );
+}
+
+#[gpui::test]
+fn sidebar_vip_unreads_local_starred_and_separate_private_sections_render(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    // Ensure at least one private channel and clear custom server sections so the default sections path runs.
+    fx.sections.clear();
+    if !fx.channels.iter().any(|c| c.is_private) {
+        let mut priv_ch = fx.channels[0].clone();
+        priv_ch.id = ChannelId::from("C0PRIV_SB");
+        priv_ch.name = Some("exec-private".into());
+        priv_ch.is_private = true;
+        fx.channels.push(priv_ch);
+    }
+    let ch0 = fx.channels[0].id.clone();
+    let star_ch = fx
+        .channels
+        .iter()
+        .find(|c| !c.is_private)
+        .expect("public channel")
+        .id
+        .clone();
+    fx.counts.insert(
+        star_ch.clone(),
+        slackless_core::api::ConversationCounts {
+            id: star_ch.clone(),
+            has_unreads: true,
+            mention_count: 1,
+            ..Default::default()
+        },
+    );
+    let vip_handle = fx
+        .dms
+        .iter()
+        .find_map(|d| {
+            d.user
+                .as_ref()
+                .and_then(|u| fx.user(u))
+                .map(|u| u.name.clone())
+        })
+        .expect("DM user handle");
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(340.), gpui::px(900.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, ch0, window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // Initially none of the optional sections are mounted.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    for sel in [
+        "section-home-vip-section",
+        "section-home-unreads-section",
+        "section-local-starred",
+        "section-private-channels",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_none(),
+            "{sel} must stay hidden before its preference is enabled"
+        );
+    }
+
+    // Enable VIPs, Unreads section, local starred, and Separate private channels -> all 4 render!
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.vip_users = vip_handle;
+            s.home_prefs.unreads_section = true;
+            s.home_prefs.separate_private = true;
+            s.local_starred.insert(star_ch);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    for sel in [
+        "section-home-vip-section",
+        "section-home-unreads-section",
+        "section-local-starred",
+        "section-private-channels",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "{sel} must render when enabled"
+        );
+    }
+}
+
+#[gpui::test]
+fn sidebar_workspace_rail_click_and_reorder_context_menu_emit_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, ParentElement as _, Styled as _};
+    use slackless_core::types::{Team, TeamId};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    let ch0 = fx.channels[0].id.clone();
+    fx.set_rail_workspaces(vec![
+        Team {
+            id: TeamId::from("T0A"),
+            name: "Alpha".into(),
+            ..Default::default()
+        },
+        Team {
+            id: TeamId::from("T0B"),
+            name: "Beta".into(),
+            ..Default::default()
+        },
+        Team {
+            id: TeamId::from("T0C"),
+            name: "Gamma".into(),
+            ..Default::default()
+        },
+    ]);
+    let fx = Arc::new(fx);
+
+    struct RailHost {
+        sidebar: Entity<Sidebar>,
+    }
+    impl gpui::Render for RailHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let switcher = self.sidebar.update(cx, |s, cx| s.workspace_switcher(cx));
+            gpui_kit::component::h_flex()
+                .size_full()
+                .child(switcher)
+                .child(gpui::div().flex_1().h_full().child(self.sidebar.clone()))
+        }
+    }
+
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(420.), gpui::px(600.)),
+        move |window, cx| {
+            let sidebar = Sidebar::new(fx, ch0, window, cx);
+            cx.subscribe(&sidebar, move |_, _, ev: &SidebarEvent, _| match ev {
+                SidebarEvent::SwitchWorkspace(ix) => {
+                    ev_sub.borrow_mut().push(format!("switch:{ix}"));
+                }
+                SidebarEvent::ReorderWorkspace { from, to } => {
+                    ev_sub.borrow_mut().push(format!("reorder:{from}->{to}"));
+                }
+                _ => {}
+            })
+            .detach();
+            let host = cx.new(|_| RailHost { sidebar });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Clicking inactive workspace-1 emits SwitchWorkspace(1).
+    let ws1 = vcx
+        .debug_bounds("workspace-1")
+        .expect("workspace-1")
+        .center();
+    vcx.simulate_click(ws1, Modifiers::default());
+    vcx.run_until_parked();
+
+    // Right-clicking workspace-0 -> "Move down" emits ReorderWorkspace { from: 0, to: 1 }.
+    let ws0 = vcx
+        .debug_bounds("workspace-0")
+        .expect("workspace-0")
+        .center();
+    vcx.simulate_mouse_down(ws0, MouseButton::Right, Modifiers::default());
+    vcx.simulate_mouse_up(ws0, MouseButton::Right, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+
+    // Right-clicking workspace-2 -> "Move up" emits ReorderWorkspace { from: 2, to: 1 }.
+    let ws2 = vcx
+        .debug_bounds("workspace-2")
+        .expect("workspace-2")
+        .center();
+    vcx.simulate_mouse_down(ws2, MouseButton::Right, Modifiers::default());
+    vcx.simulate_mouse_up(ws2, MouseButton::Right, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        events.borrow().as_slice(),
+        &["switch:1", "reorder:0->1", "reorder:2->1"]
+    );
+}
+
+#[gpui::test]
+fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let stars_id = "S_STARS".to_owned();
+    let std_id = "S_TEAM".to_owned();
+    let mk_fx = |sample: bool, sections: Vec<ChannelSection>| {
+        let mut fx = crate::fixtures::load();
+        fx.sample = sample;
+        fx.sections = sections;
+        Arc::new(fx)
+    };
+    let ch0 = crate::fixtures::load().channels[0].id.clone();
+    let init_sections = vec![
+        ChannelSection {
+            id: stars_id.clone(),
+            name: "Starred".into(),
+            kind: SectionKind::Stars,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: std_id.clone(),
+            name: "Team".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![ch0.clone()],
+        },
+    ];
+    let fx_arc = mk_fx(true, init_sections.clone());
+
+    let moves: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let moves_cb = moves.clone();
+    let sb_slot: Rc<RefCell<Option<Entity<Sidebar>>>> = Rc::new(RefCell::new(None));
+    let sb_in = sb_slot.clone();
+    let ch_in = ch0.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(420.), gpui::px(600.)),
+        move |window, cx| {
+            let sb = Sidebar::new(fx_arc, ch_in, window, cx);
+            cx.subscribe(&sb, move |_, _, ev: &SidebarEvent, _| match ev {
+                SidebarEvent::MoveChannel { channel, from, to } => {
+                    moves_cb
+                        .borrow_mut()
+                        .push(format!("move:{}:{from:?}->{to:?}", channel.as_str()));
+                }
+                SidebarEvent::RenameSection { section, name, .. } => {
+                    moves_cb
+                        .borrow_mut()
+                        .push(format!("rename:{section}:{name}"));
+                }
+                _ => {}
+            })
+            .detach();
+            *sb_in.borrow_mut() = Some(sb.clone());
+            gpui_kit::base::Root::new(sb, window, cx)
+        },
+    );
+    let sb = sb_slot.borrow_mut().take().expect("Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    vcx.update(|window, cx| {
+        sb.update(cx, |s, cx| {
+            s.toggle_star(ch0.clone(), cx);
+            assert!(
+                s.section_set()
+                    .iter()
+                    .find(|sec| sec.kind == SectionKind::Stars)
+                    .unwrap()
+                    .channel_ids
+                    .contains(&ch0)
+            );
+            s.toggle_star(ch0.clone(), cx);
+            assert!(
+                !s.section_set()
+                    .iter()
+                    .find(|sec| sec.kind == SectionKind::Stars)
+                    .unwrap()
+                    .channel_ids
+                    .contains(&ch0)
+            );
+
+            s.local_sections = None;
+            s.set_fixtures(mk_fx(false, init_sections.clone()), cx);
+            s.toggle_star(ch0.clone(), cx);
+            assert!(s.local_starred.contains(&ch0));
+
+            let mut starred_sections = init_sections.clone();
+            starred_sections[0].channel_ids.push(ch0.clone());
+            s.set_fixtures(mk_fx(false, starred_sections), cx);
+            s.toggle_star(ch0.clone(), cx);
+            assert!(!s.local_starred.contains(&ch0));
+
+            s.set_fixtures(mk_fx(false, Vec::new()), cx);
+            s.toggle_star(ch0.clone(), cx);
+            assert!(s.local_starred.contains(&ch0));
+            s.toggle_star(ch0.clone(), cx);
+            assert!(!s.local_starred.contains(&ch0));
+
+            s.open_rename_section(std_id.clone(), "Team".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        moves.borrow().as_slice(),
+        [
+            format!("move:{}:Some(\"S_TEAM\")->Some(\"S_STARS\")", ch0.as_str()),
+            format!("move:{}:Some(\"S_STARS\")->None", ch0.as_str()),
+        ]
+    );
+}

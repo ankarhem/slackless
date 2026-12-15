@@ -414,6 +414,7 @@ pub(crate) fn card(
         .child(
             div()
                 .id("member-hover-profile-link")
+                .debug_selector(|| "member-hover-profile-link".to_owned())
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .text_color(link)
@@ -463,6 +464,7 @@ pub(crate) fn card(
         let set_status = actions.set_status.clone();
         Some(
             Button::new("member-hover-status")
+                .debug_selector(|| "member-hover-status".to_owned())
                 .outline()
                 .label("Set a status")
                 .icon(IconName::FaceGrinning)
@@ -473,6 +475,7 @@ pub(crate) fn card(
         let message = actions.message.clone();
         Some(
             Button::new("member-hover-message")
+                .debug_selector(|| "member-hover-message".to_owned())
                 .outline()
                 .label("Message")
                 .icon(IconName::MessageSquare)
@@ -575,6 +578,7 @@ pub(crate) fn link_card(url: &SharedString, actions: &LinkCardActions, cx: &App)
                         .gap_1()
                         .child(
                             Button::new("link-hover-open")
+                                .debug_selector(|| "link-hover-open".to_owned())
                                 .ghost()
                                 .with_size(ButtonSize::XSmall)
                                 .icon(IconName::ExternalLink)
@@ -583,6 +587,7 @@ pub(crate) fn link_card(url: &SharedString, actions: &LinkCardActions, cx: &App)
                         )
                         .child(
                             Button::new("link-hover-copy")
+                                .debug_selector(|| "link-hover-copy".to_owned())
                                 .ghost()
                                 .with_size(ButtonSize::XSmall)
                                 .icon(IconName::Copy)
@@ -774,5 +779,188 @@ mod tests {
         let wrapped = wrappable_url(url);
         assert!(wrapped.contains("/\u{200B}"));
         assert_eq!(wrapped.replace('\u{200B}', ""), url);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn member_and_link_hover_cards_render_and_dispatch_click_actions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render, Window};
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fixtures = crate::fixtures::load();
+        let ext_bot = UserId::from("U0EXT_BOT_HC");
+        let ext_unknown = UserId::from("U0EXT_UNK_HC");
+        fixtures.users_mut().extend([
+            User {
+                id: ext_bot.clone(),
+                name: "klarna-bot".into(),
+                real_name: Some("Klarna Bot".into()),
+                is_bot: true,
+                team_id: Some(slackless_core::types::TeamId::from("T0KLARNA")),
+                profile: UserProfile {
+                    title: Some("Integration".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: ext_unknown.clone(),
+                name: "guest-ext".into(),
+                real_name: Some("Guest External".into()),
+                team_id: Some(slackless_core::types::TeamId::from("T0UNKNOWN_ORG")),
+                ..Default::default()
+            },
+        ]);
+        let peer = fixtures
+            .dms
+            .iter()
+            .find_map(|dm| dm.user.clone())
+            .filter(|u| *u != fixtures.self_user)
+            .expect("peer user");
+        let self_user = fixtures.self_user.clone();
+        let fired: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+
+        struct CardsHost {
+            fixtures: Fixtures,
+            self_state: SelfState,
+            active_member: UserId,
+            fired: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl Render for CardsHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mk = |tag: &'static str| -> CardAction {
+                    let f = self.fired.clone();
+                    Rc::new(move |_, _| f.borrow_mut().push(tag))
+                };
+                let member_actions = CardActions {
+                    open_profile: mk("open_profile"),
+                    message: mk("peer_msg"),
+                    set_status: mk("set_status"),
+                    hovered: Rc::new(|_, _, _| {}),
+                    dismiss: mk("dismiss"),
+                };
+                let link_actions = LinkCardActions {
+                    open: mk("link_open"),
+                    copy: mk("link_copy"),
+                    hovered: Rc::new(|_, _, _| {}),
+                    dismiss: mk("dismiss"),
+                };
+                v_flex()
+                    .gap_2()
+                    .child(card(
+                        &self.fixtures,
+                        &self.self_state,
+                        &self.active_member,
+                        &member_actions,
+                        cx,
+                    ))
+                    .child(link_card(
+                        &SharedString::from("https://github.com/ankarhem/slackless/pulls"),
+                        &link_actions,
+                        cx,
+                    ))
+            }
+        }
+
+        let mut self_state = SelfState::default();
+        self_state.set_status(Some(UserStatus {
+            emoji: "rocket".into(),
+            text: "Shipping".into(),
+            clear_after: 1,
+            pause: false,
+            expiration: Some(2_000_000_000),
+            source: crate::status::StatusSource::Manual,
+        }));
+        let fired_in = fired.clone();
+        let host_slot: Rc<RefCell<Option<gpui_kit::Entity<CardsHost>>>> =
+            Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let win = cx.open_window(size(px(800.), px(1200.)), move |window, cx| {
+            let host = cx.new(|_| CardsHost {
+                fixtures,
+                self_state,
+                active_member: self_user,
+                fired: fired_in,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let host = host_slot.borrow_mut().take().expect("CardsHost");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        for (selector, expected) in [
+            ("member-hover-status", "set_status"),
+            ("link-hover-open", "link_open"),
+            ("link-hover-copy", "link_copy"),
+        ] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("hover card button {selector:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui_kit::Modifiers::default());
+            vcx.run_until_parked();
+            assert!(
+                fired.borrow().contains(&expected),
+                "clicking {selector:?} must invoke {expected:?}, got {:?}",
+                fired.borrow()
+            );
+        }
+
+        // Peer card exposes Message; external verified bot and unknown-org cards render external badges and open profile.
+        for (uid, expect_ext, expect_bot, expect_team, extra_btn) in [
+            (
+                peer,
+                false,
+                false,
+                None,
+                Some(("member-hover-message", "peer_msg")),
+            ),
+            (ext_bot, true, true, Some("Klarna"), None),
+            (ext_unknown, true, false, None, None),
+        ] {
+            fired.borrow_mut().clear();
+            vcx.update(|window, cx| {
+                host.update(cx, |h, cx| {
+                    let derived = derive(&h.fixtures, &h.self_state, &uid);
+                    assert_eq!(derived.is_external, expect_ext);
+                    assert_eq!(derived.is_bot, expect_bot);
+                    assert_eq!(
+                        derived.external_team.as_ref().map(|t| t.name.as_str()),
+                        expect_team
+                    );
+                    h.active_member = uid.clone();
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            if let Some((selector, expected)) = extra_btn {
+                let pt = vcx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector:?} must render"))
+                    .center();
+                vcx.simulate_click(pt, gpui_kit::Modifiers::default());
+                vcx.run_until_parked();
+                assert!(fired.borrow().contains(&expected));
+            }
+            let prof_pt = vcx
+                .debug_bounds("member-hover-profile-link")
+                .expect("member-hover-profile-link")
+                .center();
+            vcx.simulate_click(prof_pt, gpui_kit::Modifiers::default());
+            vcx.run_until_parked();
+            assert!(
+                fired.borrow().contains(&"open_profile"),
+                "clicking View full profile must fire open_profile callback; got {:?}",
+                fired.borrow()
+            );
+        }
     }
 }

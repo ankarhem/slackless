@@ -213,7 +213,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn retry_failed_images_respects_budget_and_resets_on_reconnect(cx: &mut gpui::TestAppContext) {
+    async fn retry_failed_images_respects_budget_and_resets_on_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let url = "https://avatars.slack-edge.com/test-retry-budget_72.jpg";
         note_image_success(url);
 
@@ -234,9 +236,31 @@ mod tests {
         let on_reconnect = cx.update(|cx| retry_failed_images(cx, true));
         assert!(on_reconnect >= 1, "reconnect must reset retry budget");
 
-        // Success clears tracking completely.
         note_image_success(url);
         let after_ok = cx.update(|cx| retry_failed_images(cx, true));
         assert_eq!(after_ok, 0);
+
+        let offline = OfflineHttp;
+        assert!(offline.user_agent().is_none());
+        assert!(offline.proxy().is_none());
+        let req = Request::builder()
+            .uri("https://files.slack.com/a.png")
+            .body(AsyncBody::empty())
+            .expect("request");
+        let err = offline
+            .send(req)
+            .await
+            .err()
+            .expect("OfflineHttp must reject sends");
+        assert!(err.to_string().contains("no signed-in workspace"));
+
+        for i in 0..=MAX_TRACKED_FAILED_URLS {
+            note_image_failure(
+                &format!("https://avatars.slack-edge.com/cap-{i}.jpg"),
+                "http status 502",
+            );
+        }
+        assert!(tracker().lock().unwrap().entries.len() <= MAX_TRACKED_FAILED_URLS);
+        tracker().lock().unwrap().entries.clear();
     }
 }

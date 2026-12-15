@@ -106,6 +106,7 @@ impl RenderOnce for SnippetCard {
         let needs_copy_fetch = is_truncated && !has_full_text;
         let copy_btn = h_flex()
             .id(SharedString::from(format!("snippet-copy-{id_str}")))
+            .debug_selector(|| format!("snippet-copy-{id_str}"))
             .items_center()
             .gap_1()
             .px_1p5()
@@ -365,6 +366,7 @@ impl RenderOnce for SnippetCard {
                 .child(
                     div()
                         .id(SharedString::from(format!("snippet-toggle-{id_str}")))
+                        .debug_selector(|| format!("snippet-toggle-{id_str}"))
                         .px_2p5()
                         .py(px(2.))
                         .rounded(px(999.))

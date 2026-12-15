@@ -3697,6 +3697,30 @@ mod tests {
         // Malformed JSON falls back to an empty map cleanly.
         assert!(decode_synced_spans(Some("{not valid json".to_owned())).is_empty());
         assert!(decode_synced_spans(None).is_empty());
+
+        // BackfillControl::update_channel creates/updates per-channel entries, fills missing names,
+        // recomputes workspace totals, and tracks set_active_channel.
+        let ctrl = BackfillControl::new(TeamId::from("T1"));
+        let ch = ChannelId::from("C_NEW");
+        let snap1 = ctrl.update_channel(&ch, None, |c| {
+            c.pages_fetched = 2;
+            c.messages_stored = 50;
+            c.threads_fetched = 3;
+            c.replies_stored = 12;
+        });
+        assert_eq!(snap1.channels.len(), 1);
+        assert_eq!(snap1.channels[0].channel_name, None);
+        assert_eq!((snap1.pages_fetched, snap1.messages_stored), (2, 50));
+
+        let snap2 = ctrl.update_channel(&ch, Some("#general"), |c| {
+            c.complete = true;
+            c.status = BackfillStatus::Complete;
+        });
+        assert_eq!(snap2.channels[0].channel_name.as_deref(), Some("#general"));
+        assert_eq!(snap2.completed_channels, 1);
+
+        let snap3 = ctrl.set_active_channel(Some(ch.clone()));
+        assert_eq!(snap3.active_channel.as_ref(), Some(&ch));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3724,5 +3748,56 @@ mod tests {
             .await
             .expect("wait_if_paused must never deadlock on concurrent resume");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_channel_records_error_and_handles_cancelled_events_channel() {
+        let fake = FakeBackend::default();
+        fake.set_history_slack_error(ChannelId::from("C_ERR"), "not_in_channel");
+        let (bf, mut rx) = backfill(&fake);
+        bf.clone()
+            .run_with_options(ChannelId::from("C_ERR"), Some("secret".into()), false)
+            .await;
+        let snap = bf.control.snapshot();
+        let entry = snap
+            .channels
+            .iter()
+            .find(|c| c.channel == ChannelId::from("C_ERR"))
+            .expect("channel progress entry");
+        assert_eq!(entry.status, BackfillStatus::Error);
+        assert!(
+            entry
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not_in_channel")),
+            "unexpected last_error: {:?}",
+            entry.last_error
+        );
+        let mut saw_error_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::Error { .. }) {
+                saw_error_event = true;
+            }
+        }
+        assert!(
+            saw_error_event,
+            "expected Event::Error for failed channel backfill"
+        );
+
+        let fake2 = FakeBackend::with_history(1..=10);
+        let (bf2, rx2) = backfill(&fake2);
+        drop(rx2);
+        bf2.clone()
+            .run_with_options(ChannelId::from("C1"), None, false)
+            .await;
+        assert!(
+            stored_ts(&bf2.store).len() < 10,
+            "cancelled backfill must abort before completing all pages"
+        );
+        assert_ne!(
+            bf2.control.snapshot().status,
+            BackfillStatus::Running,
+            "cancelled backfill must not remain in Running status"
+        );
     }
 }

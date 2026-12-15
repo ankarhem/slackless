@@ -131,6 +131,7 @@ impl Render for HuddleFloatingPanel {
         let dock_mic = dock.clone();
         let mic_btn = div()
             .id("floating-huddle-mic")
+            .debug_selector(|| "floating-huddle-mic".to_owned())
             .size(px(36.))
             .rounded(px(9.))
             .cursor_pointer()
@@ -156,6 +157,7 @@ impl Render for HuddleFloatingPanel {
         let dock_cam = dock.clone();
         let cam_btn = div()
             .id("floating-huddle-camera")
+            .debug_selector(|| "floating-huddle-camera".to_owned())
             .size(px(36.))
             .rounded(px(9.))
             .cursor_pointer()
@@ -187,6 +189,7 @@ impl Render for HuddleFloatingPanel {
         let dock_share = dock.clone();
         let share_btn = div()
             .id("floating-huddle-share")
+            .debug_selector(|| "floating-huddle-share".to_owned())
             .size(px(36.))
             .rounded(px(9.))
             .cursor_pointer()
@@ -214,6 +217,7 @@ impl Render for HuddleFloatingPanel {
         let dock_pen = dock.clone();
         let pen_btn = div()
             .id("floating-huddle-pen")
+            .debug_selector(|| "floating-huddle-pen".to_owned())
             .size(px(36.))
             .rounded(px(9.))
             .cursor_pointer()
@@ -245,6 +249,7 @@ impl Render for HuddleFloatingPanel {
                     let dock_hue = dock.clone();
                     div()
                         .id(("floating-pen-hue", ix))
+                        .debug_selector(|| format!("floating-pen-hue-{ix}"))
                         .size(px(16.))
                         .rounded_full()
                         .cursor_pointer()
@@ -259,6 +264,7 @@ impl Render for HuddleFloatingPanel {
 
         let close_btn = div()
             .id("floating-huddle-close")
+            .debug_selector(|| "floating-huddle-close".to_owned())
             .size(px(28.))
             .rounded(px(7.))
             .cursor_pointer()

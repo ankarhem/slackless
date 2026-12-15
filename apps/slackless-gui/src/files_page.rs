@@ -1045,7 +1045,11 @@ fn open_single_input_dialog(
                 .gap_3()
                 .p_4()
                 .children(template_strip)
-                .child(crate::ui::forms::text_input_box(&input_state, false, cx).bg(bg))
+                .child(
+                    crate::ui::forms::text_input_box(&input_state, false, cx)
+                        .debug_selector(|| "files-single-input".to_owned())
+                        .bg(bg),
+                )
                 .child(
                     h_flex()
                         .justify_end()
@@ -1062,6 +1066,7 @@ fn open_single_input_dialog(
                                 Button::new(spec.create_id).primary().label("Create"),
                                 cx,
                             )
+                            .debug_selector(move || spec.create_id.to_owned())
                             .on_click(move |_, window, cx| {
                                 let raw = input_c.read(cx).value().trim().to_owned();
                                 let value = if raw.is_empty() {
@@ -1188,6 +1193,7 @@ fn file_row(
     let page_star = page.clone();
     let fid_star = file_id.clone();
     let star_btn = Button::new(SharedString::from(format!("files-star-{file_id}")))
+        .debug_selector(|| format!("files-star-{file_id}"))
         .ghost()
         .with_size(Size::XSmall)
         .icon(IconName::Star)
@@ -1219,6 +1225,7 @@ fn file_row(
         let page_col = page.clone();
         let fid_col = file_id.clone();
         Button::new(SharedString::from(format!("files-col-menu-{file_id}")))
+            .debug_selector(|| format!("files-col-menu-{file_id}"))
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::FolderPlus)
@@ -1249,6 +1256,7 @@ fn file_row(
     let fid_save = file_id.clone();
     let title_save = file_title.clone();
     let save_btn = Button::new(SharedString::from(format!("files-save-{file_id}")))
+        .debug_selector(|| format!("files-save-{file_id}"))
         .ghost()
         .with_size(Size::XSmall)
         .icon(IconName::Bookmark)
@@ -1267,6 +1275,7 @@ fn file_row(
         let fid_del = file_id.clone();
         let title_del = file_title.clone();
         Button::new(SharedString::from(format!("files-del-{file_id}")))
+            .debug_selector(|| format!("files-del-{file_id}"))
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::Trash)
@@ -1283,6 +1292,7 @@ fn file_row(
     });
     let row = h_flex()
         .id(SharedString::from(format!("files-row-{}", file.id)))
+        .debug_selector(|| format!("files-row-{}", file.id))
         .items_center()
         .gap_3()
         .px_3()
@@ -1608,5 +1618,243 @@ mod tests {
         assert_eq!(run(FilesSort::Oldest), ["F1", "F3", "F2"]);
         assert_eq!(run(FilesSort::Name), ["F2", "F3", "F1"]);
         assert_eq!(run(FilesSort::Largest), ["F3", "F1", "F2"]);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn files_page_sections_extras_favorites_and_dialogs_emit_expected_events(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let me = fx.self_user.clone();
+        let fx_arc = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let page_slot: Rc<RefCell<Option<Entity<FilesPage>>>> = Rc::new(RefCell::new(None));
+        let page_slot_in = page_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = FilesPage::new(fx_arc, window, cx);
+            cx.subscribe(&page, move |_, _, ev: &FilesPageEvent, _| {
+                let tag = match ev {
+                    FilesPageEvent::Load(_) => "load",
+                    FilesPageEvent::LoadExtras => "load_extras",
+                    FilesPageEvent::SaveFile { .. } => "save",
+                    FilesPageEvent::DeleteFile { .. } => "delete",
+                    FilesPageEvent::ToggleFavorite { .. } => "fav",
+                    FilesPageEvent::CreateCollection { .. } => "create_col",
+                    FilesPageEvent::DeleteCollection { .. } => "delete_col",
+                    FilesPageEvent::RestoreFile { .. } => "restore",
+                    FilesPageEvent::OpenCanvas { .. } => "open_canvas",
+                    FilesPageEvent::OpenList { .. } => "open_list",
+                    FilesPageEvent::OpenPdf { .. } => "open_pdf",
+                    FilesPageEvent::CreateCanvas { .. } => "create_canvas",
+                    FilesPageEvent::CreateList { .. } => "create_list",
+                    FilesPageEvent::PopOut => "popout",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *page_slot_in.borrow_mut() = Some(page.clone());
+            gpui_kit::base::Root::new(page, window, cx)
+        });
+        let page = page_slot.borrow_mut().take().expect("mounted FilesPage");
+
+        let mut f_pdf = file("F0PDF", "roadmap.pdf", "pdf", me.as_str());
+        f_pdf.url_private_download =
+            Some("https://files.slack.com/files-pri/T1/roadmap.pdf".into());
+        let f_can = file("F0CAN", "Spec", "quip", me.as_str());
+        let f_list = file("F0LIST", "Tasks", "list", me.as_str());
+
+        // 1. Land files, error fallback, extras, favorites, remove & restore across sections.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.land(
+                    &Source::Workspace.filter(),
+                    &Err("network timeout".into()),
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            page.update(cx, |p, cx| {
+                p.land(
+                    &Source::Workspace.filter(),
+                    &Ok(vec![f_pdf.clone(), f_can.clone(), f_list.clone()]),
+                    cx,
+                );
+                p.land(&Source::Canvases.filter(), &Ok(vec![f_can.clone()]), cx);
+                p.set_extras(
+                    vec!["F0PDF".into()],
+                    vec![FileCollection {
+                        id: "Fc01".into(),
+                        name: "Specs".into(),
+                        file_ids: vec!["F0PDF".into()],
+                        ..Default::default()
+                    }],
+                    vec![DeletedFile {
+                        id: "F0DEL".into(),
+                        title: "Archived Canvas".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+                assert!(p.toggle_favorite_local("F0CAN", cx));
+                assert!(!p.toggle_favorite_local("F0CAN", cx));
+            });
+            let _ = window.draw(cx);
+        });
+
+        let section_cases: &[(FilesSection, &[&str])] = &[
+            (FilesSection::Canvases, &["F0CAN"]),
+            (FilesSection::Lists, &["F0LIST"]),
+            (FilesSection::Starred, &["F0PDF"]),
+            (FilesSection::Deleted, &["F0PDF", "F0CAN", "F0LIST"]),
+            (FilesSection::All, &["F0PDF", "F0CAN", "F0LIST"]),
+        ];
+        for &(section, expected_ids) in section_cases {
+            vcx.update(|window, cx| {
+                page.update(cx, |p, cx| p.show_section(section, window, cx));
+                let _ = window.draw(cx);
+                let p = page.read(cx);
+                let rows = &p.rows[section.source().index()].files;
+                let visible_ids: Vec<&str> =
+                    p.shown.iter().map(|&ix| rows[ix].id.as_str()).collect();
+                assert_eq!(
+                    visible_ids, expected_ids,
+                    "show_section({section:?}) must filter visible files"
+                );
+            });
+        }
+        assert!(
+            events.borrow().contains(&"load"),
+            "switching sections in live mode must emit FilesPageEvent::Load"
+        );
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.collections = vec![FileCollection {
+                    id: "COL1".into(),
+                    name: "Specs".into(),
+                    emoji: String::new(),
+                    file_ids: vec!["F0CAN".into()],
+                }];
+                p.refilter();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        events.borrow_mut().clear();
+        let col_menu_pt = vcx
+            .debug_bounds("files-col-menu-F0PDF")
+            .expect("files-col-menu-F0PDF must render when collections exist")
+            .center();
+        vcx.simulate_click(col_menu_pt, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().contains(&"fav"),
+            "choosing collection from files-col-menu must emit ToggleFavorite; got {:?}",
+            events.borrow()
+        );
+
+        events.borrow_mut().clear();
+        for (sel, expected_ev) in [
+            ("files-star-F0PDF", "fav"),
+            ("files-save-F0PDF", "save"),
+            ("files-del-F0PDF", "delete"),
+            ("files-row-F0PDF", "open_pdf"),
+            ("files-row-F0CAN", "open_canvas"),
+            ("files-row-F0LIST", "open_list"),
+        ] {
+            let pt = vcx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("FilesPage control {sel:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            assert!(
+                events.borrow().contains(&expected_ev),
+                "clicking {sel:?} must emit {expected_ev}, got {:?}",
+                events.borrow()
+            );
+        }
+
+        // 2. Popout snapshot, remove_file & mark_restored mutate visible rows.
+        vcx.update(|window, cx| {
+            let snap = page.read(cx).snapshot_for_popout();
+            assert!(!snap.is_empty());
+            page.update(cx, |p, cx| {
+                p.remove_file("F0PDF", cx);
+                p.mark_restored("F0DEL", cx);
+            });
+            let _ = window.draw(cx);
+            assert!(page.read(cx).deleted.is_empty());
+            assert!(
+                !page.read(cx).rows[Source::Workspace.index()]
+                    .files
+                    .iter()
+                    .any(|f| f.id.as_str() == "F0PDF")
+            );
+        });
+
+        // 3. Single-input dialogs (New Canvas, New List, New Collection) mount, accept input,
+        //    close on Create click, and emit the exact creation event.
+        type DialogOpener = fn(gpui_kit::WeakEntity<FilesPage>, &mut Window, &mut App);
+        let dlg_cases: &[(DialogOpener, &str, &str)] = &[
+            (
+                open_new_canvas_dialog,
+                "files-new-canvas-create",
+                "create_canvas",
+            ),
+            (open_new_list_dialog, "files-new-list-create", "create_list"),
+            (open_new_collection_dialog, "files-col-create", "create_col"),
+        ];
+        for &(open_fn, btn_id, expected_ev) in dlg_cases {
+            vcx.update(|window, cx| {
+                events.borrow_mut().clear();
+                open_fn(page.downgrade(), window, cx);
+                let _ = window.draw(cx);
+                assert!(
+                    window.has_active_dialog(cx),
+                    "dialog for {btn_id} must open"
+                );
+            });
+            let input_pt = vcx
+                .debug_bounds("files-single-input")
+                .expect("dialog input must render")
+                .center();
+            vcx.simulate_click(input_pt, gpui_kit::Modifiers::default());
+            vcx.simulate_input("Q4 Launch");
+            vcx.run_until_parked();
+            let pt = vcx
+                .debug_bounds(btn_id)
+                .unwrap_or_else(|| panic!("Create button {btn_id:?} must render"))
+                .center();
+            vcx.simulate_click(pt, gpui_kit::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                assert!(
+                    !window.has_active_dialog(cx),
+                    "dialog for {btn_id} must close on submit"
+                );
+                assert!(
+                    events.borrow().contains(&expected_ev),
+                    "submitting {btn_id} must emit {expected_ev}, got {:?}",
+                    events.borrow()
+                );
+            });
+        }
     }
 }

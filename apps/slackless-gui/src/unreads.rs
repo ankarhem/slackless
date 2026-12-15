@@ -673,6 +673,7 @@ impl Render for UnreadsView {
         // Official Slack header: bold "Unreads" followed by subtle filter & sort dropdowns,
         // with "Mark All Messages Read" at the bottom of the stream.
         let sort_menu = Button::new("unreads-sort")
+            .debug_selector(|| "unreads-sort".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .text_color(muted)
@@ -915,6 +916,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 .child(
                     div()
                         .id(("unreads-collapse", ix))
+                        .debug_selector(move || format!("unreads-collapse-{ix}"))
                         .size(px(24.))
                         .flex()
                         .items_center()
@@ -939,6 +941,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 .child(
                     h_flex()
                         .id(("unreads-open", ix))
+                        .debug_selector(move || format!("unreads-open-{ix}"))
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
@@ -1018,6 +1021,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 })
                 .child(
                     Button::new(("unreads-mark-read", ix))
+                        .debug_selector(move || format!("unreads-mark-read-{ix}"))
                         .outline()
                         .with_size(Size::Small)
                         .label("Mark as Read")
@@ -1035,6 +1039,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
         Some(
             div()
                 .id(("unreads-load", ix))
+                .debug_selector(move || format!("unreads-load-{ix}"))
                 .px_5()
                 .py_4()
                 .text_sm()
@@ -1207,6 +1212,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 .child(
                     crate::preferences::form_button(
                         Button::new(("unreads-reply-cancel", ix))
+                            .debug_selector(move || format!("unreads-reply-cancel-{ix}"))
                             .ghost()
                             .label("Cancel"),
                         cx,
@@ -1219,6 +1225,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 .child(
                     crate::preferences::form_button(
                         Button::new(("unreads-reply-send", ix))
+                            .debug_selector(move || format!("unreads-reply-send-{ix}"))
                             .primary()
                             .label("Send"),
                         cx,
@@ -1762,5 +1769,201 @@ mod tests {
                 assert!(view.groups.is_empty());
             });
         });
+    }
+
+    #[gpui::test]
+    fn unreads_view_sort_collapse_quick_reply_empty_group_and_click_events(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::gpui::Modifiers;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(900.)), move |window, cx| {
+            let view = UnreadsView::new(fx_in, cx);
+            cx.subscribe(&view, move |_, _, ev: &UnreadsEvent, _| {
+                let tag = match ev {
+                    UnreadsEvent::OpenConversation(ch) => format!("open:{ch}"),
+                    UnreadsEvent::MarkRead { channel, .. } => format!("read:{channel}"),
+                    UnreadsEvent::Reply { channel, text, .. } => format!("reply:{channel}:{text}"),
+                    UnreadsEvent::MessageAction { channel, .. } => format!("action:{channel}"),
+                    _ => "other".into(),
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted UnreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let mut g_eng = group("C0ENG", &["1700000100.000100", "1700000200.000100"]);
+        g_eng.mention_count = 2;
+        g_eng.messages[0].reply_count = Some(1);
+        g_eng.messages[0].reply_users = vec![fixtures.self_user.clone()];
+        let g_empty = UnreadGroup {
+            channel: ChannelId::from("C0GENERAL"),
+            newest_ts: Ts::from("1700000300.000100"),
+            mention_count: 0,
+            messages: Vec::new(),
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(fixtures.clone(), vec![g_eng.clone(), g_empty.clone()], cx);
+                assert_eq!(
+                    v.cursor_before(&ChannelId::from("C0ENG"), &Ts::from("1700000200.000100")),
+                    Ts::from("1700000100.000100")
+                );
+                assert!(
+                    v.message_in(&ChannelId::from("C0ENG"), &Ts::from("1700000100.000100"))
+                        .is_some()
+                );
+                // Exercise all 4 sort orders and assert deterministic ordering.
+                v.set_sort(UnreadsSort::Newest, cx);
+                assert_eq!(v.groups[0].channel, ChannelId::from("C0GENERAL"));
+                v.set_sort(UnreadsSort::Oldest, cx);
+                assert_eq!(v.groups[0].channel, ChannelId::from("C0ENG"));
+                v.set_sort(UnreadsSort::Alphabetical, cx);
+                assert_eq!(v.groups[0].channel, ChannelId::from("C0ENG"));
+                v.set_sort(UnreadsSort::Recommended, cx);
+                assert_eq!(v.groups[0].channel, ChannelId::from("C0ENG"));
+            });
+            let _ = window.draw(cx);
+        });
+
+        let sort_pt = vcx
+            .debug_bounds("unreads-sort")
+            .expect("sort menu")
+            .center();
+        vcx.simulate_click(sort_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down down enter");
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| view.read(cx).sort == UnreadsSort::Newest));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_sort(UnreadsSort::Oldest, cx);
+                v.set_sort(UnreadsSort::Recommended, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        let open_bounds = vcx.debug_bounds("unreads-open-0").expect("open title");
+        let load1_bounds = vcx
+            .debug_bounds("unreads-load-1")
+            .expect("empty group load row");
+        let row_pt = gpui::point(
+            open_bounds.center().x + px(40.),
+            open_bounds.bottom() + (load1_bounds.top() - open_bounds.bottom()) * 0.45,
+        );
+        vcx.simulate_mouse_move(row_pt, None, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_mouse_down(row_pt, gpui::MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(row_pt, gpui::MouseButton::Right, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().iter().any(|e| e == "action:C0ENG"),
+            "context menu on unread message row must emit MessageAction; got {:?}",
+            events.borrow()
+        );
+
+        let load_pt = vcx
+            .debug_bounds("unreads-load-1")
+            .expect("empty group load row")
+            .center();
+        vcx.simulate_click(load_pt, Modifiers::default());
+
+        // 2. Collapse & re-expand group 0; verify collapsed state toggles.
+        let col_pt = vcx
+            .debug_bounds("unreads-collapse-0")
+            .expect("collapse toggle")
+            .center();
+        vcx.simulate_click(col_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| view.read(cx).collapsed.contains(&ChannelId::from("C0ENG"))));
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_click(col_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!vcx.read(|cx| view.read(cx).collapsed.contains(&ChannelId::from("C0ENG"))));
+
+        // 3. Quick reply box: Cancel clears replying; Send emits Reply.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_reply(ChannelId::from("C0ENG"), window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        let cancel_pt = vcx
+            .debug_bounds("unreads-reply-cancel-0")
+            .expect("reply cancel button")
+            .center();
+        vcx.simulate_click(cancel_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| view.read(cx).replying.is_none()));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_reply(ChannelId::from("C0ENG"), window, cx);
+                let input = v.replying.as_ref().expect("reply input").1.clone();
+                input.update(cx, |st, cx| st.set_value("On it!", window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        let send_pt = vcx
+            .debug_bounds("unreads-reply-send-0")
+            .expect("reply send button")
+            .center();
+        vcx.simulate_click(send_pt, Modifiers::default());
+
+        // 4. Open conversation title & Mark as Read button emit OpenConversation & MarkRead.
+        let open_pt = vcx
+            .debug_bounds("unreads-open-0")
+            .expect("open title")
+            .center();
+        vcx.simulate_click(open_pt, Modifiers::default());
+        let read_pt = vcx
+            .debug_bounds("unreads-mark-read-0")
+            .expect("mark read button")
+            .center();
+        vcx.simulate_click(read_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        let recorded = events.borrow();
+        for expected in [
+            "open:C0GENERAL",
+            "reply:C0ENG:On it!",
+            "open:C0ENG",
+            "read:C0ENG",
+        ] {
+            assert!(
+                recorded.iter().any(|e| e == expected),
+                "expected {expected} in {recorded:?}"
+            );
+        }
     }
 }

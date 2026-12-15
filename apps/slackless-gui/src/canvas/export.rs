@@ -524,4 +524,94 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn canvas_html_export_renders_all_block_types_mentions_and_escapes() {
+        use crate::canvas::model::{CanvasEmbedKind, MediaKind};
+
+        let doc = CanvasDoc {
+            title: "Q4 <Launch> :rocket:".into(),
+            meta: "Updated & verified".into(),
+            section_ids: Vec::new(),
+            blocks: vec![
+                CanvasBlock::Heading {
+                    level: 1,
+                    text: "Goals".into(),
+                },
+                CanvasBlock::Heading {
+                    level: 2,
+                    text: "Team".into(),
+                },
+                CanvasBlock::Heading {
+                    level: 3,
+                    text: "Notes".into(),
+                },
+                CanvasBlock::Paragraph(
+                    "Ping <@U01ALICE|Alice> in <#C01ENG01|eng> <!subteam^S01ONCALL|@oncall> <!here>"
+                        .into(),
+                ),
+                CanvasBlock::Bullets(vec!["Bullet <a>".into()]),
+                CanvasBlock::NumberedList(vec!["Step 1".into(), "Step 2".into()]),
+                CanvasBlock::Checklist(vec![(true, "Done".into()), (false, "Todo".into())]),
+                CanvasBlock::CodeBlock("if a < b { ok(); }".into()),
+                CanvasBlock::Quote("Line 1\nLine <2>".into()),
+                CanvasBlock::Table {
+                    header: vec!["Col <A>".into(), "Col B".into()],
+                    rows: vec![vec!["Val 1".into(), "Val & 2".into()]],
+                },
+                CanvasBlock::Image {
+                    url: "https://files.slack.com/pic.png?a=1&b=2".into(),
+                    alt: "Diagram <v1>".into(),
+                    width: Some(320),
+                    height: Some(200),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: MediaKind::Video,
+                    title: "Demo :rocket:".into(),
+                    url: "https://files.slack.com/demo.mp4".into(),
+                    file_id: Some("F2".into()),
+                    duration: Some("1:23".into()),
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::ProfileCard {
+                    user_id: "U1".into(),
+                    display_name: Some("Alice <Lead>".into()),
+                    handle: Some("alice".into()),
+                    title: Some("Staff Eng".into()),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    title: "Runbook :fire:".into(),
+                    url: "https://acme.slack.com/docs/T1/F1".into(),
+                    file_id: "F1".into(),
+                },
+                CanvasBlock::Divider,
+            ],
+        };
+        let html = canvas_to_printable_html(&doc);
+        assert!(html.contains("&lt;Launch&gt;"));
+        assert!(html.contains("Updated &amp; verified"));
+        assert!(
+            html.contains("<h1>Goals</h1>")
+                && html.contains("<h2>Team</h2>")
+                && html.contains("<h3>Notes</h3>")
+        );
+        assert!(html.contains("<span class=\"mention\">@Alice</span>"));
+        assert!(html.contains("<span class=\"mention\">#eng</span>"));
+        assert!(html.contains("@oncall"));
+        assert!(html.contains("<span class=\"mention broadcast\">@here</span>"));
+        assert!(html.contains("<li>Bullet &lt;a&gt;</li>"));
+        assert!(html.contains("<ol>") && html.contains("<li>Step 1</li>"));
+        assert!(html.contains("class=\"done\"") && html.contains("checked"));
+        assert!(html.contains("<pre><code>if a &lt; b { ok(); }</code></pre>"));
+        assert!(html.contains("<blockquote>") && html.contains("Line &lt;2&gt;"));
+        assert!(html.contains("<th>Col &lt;A&gt;</th>") && html.contains("<td>Val &amp; 2</td>"));
+        assert!(html.contains("<figcaption>Diagram &lt;v1&gt;</figcaption>"));
+        assert!(html.contains("Video:") && html.contains("(1:23)"));
+        assert!(html.contains("Alice &lt;Lead&gt;") && html.contains("Staff Eng"));
+        assert!(html.contains("https://acme.slack.com/docs/T1/F1"));
+        assert!(html.contains("<hr />"));
+        assert_eq!(canvas_export_stem("  Q4 / Launch!!  "), "q4-launch");
+        assert_eq!(canvas_export_stem("!!!"), "canvas");
+    }
 }

@@ -297,6 +297,7 @@ impl ViewerTranscript {
                         row.child(
                             h_flex()
                                 .id("viewer-transcript-summarize")
+                                .debug_selector(|| "viewer-transcript-summarize".to_owned())
                                 .items_center()
                                 .gap_1()
                                 .px_1p5()
@@ -320,6 +321,7 @@ impl ViewerTranscript {
                         .child(
                             h_flex()
                                 .id("viewer-transcript-copy")
+                                .debug_selector(|| "viewer-transcript-copy".to_owned())
                                 .items_center()
                                 .gap_1()
                                 .px_1p5()

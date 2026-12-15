@@ -116,6 +116,7 @@ impl App {
             )
             .child(
                 Button::new("app-home-refresh")
+                    .debug_selector(|| "app-home-refresh".to_owned())
                     .outline()
                     .with_size(Size::XSmall)
                     .icon(IconName::RefreshCw)
@@ -370,6 +371,7 @@ impl App {
                         .gap_1()
                         .child(
                             Button::new("app-dm-copy-id")
+                                .debug_selector(|| "app-dm-copy-id".to_owned())
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .label("Copy ID")

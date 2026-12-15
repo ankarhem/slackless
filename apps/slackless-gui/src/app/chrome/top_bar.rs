@@ -16,6 +16,7 @@ impl App {
         };
         let calling_apps = self.calling_apps();
         Button::new("hdr-huddle-menu")
+            .debug_selector(|| "hdr-huddle-menu".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::ChevronDown)
@@ -112,6 +113,7 @@ impl App {
             IconName::Bell
         };
         Button::new("hdr-bell")
+            .debug_selector(|| "hdr-bell".to_owned())
             .ghost()
             .with_size(Size::Small)
             .icon(icon)
@@ -168,6 +170,7 @@ impl App {
             .map(|c| c.id.clone());
         let link = channel.as_ref().map(|id| self.conversation_link(id));
         Button::new("hdr-more")
+            .debug_selector(|| "hdr-more".to_owned())
             .ghost()
             .with_size(Size::Small)
             .icon(IconName::EllipsisVertical)
@@ -448,6 +451,7 @@ impl App {
             let warn = cx.theme().warning;
             h_flex()
                 .id("stealth-mode-pill")
+                .debug_selector(|| "stealth-mode-pill".to_owned())
                 .flex_none()
                 .items_center()
                 .gap_1()

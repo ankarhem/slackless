@@ -150,6 +150,7 @@ fn message_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> D
                     "bk-{}-att-{n}-posted-in",
                     kcx.ts.as_str()
                 )))
+                .debug_selector(|| format!("bk-{}-att-{n}-posted-in", kcx.ts.as_str()))
                 .gap_1()
                 .items_center()
                 .text_size(px(13.))
@@ -193,6 +194,7 @@ fn message_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> D
             .collect()
     };
     v_flex()
+        .debug_selector(move || format!("bk-msg-unfurl-{n}"))
         .max_w(px(640.))
         .min_w_0()
         .p_3()
@@ -304,6 +306,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
                     "bk-{}-att-{n}-call-join",
                     kcx.ts.as_str()
                 )))
+                .debug_selector(|| format!("bk-{}-att-{n}-call-join", kcx.ts.as_str()))
                 .primary()
                 .with_size(Size::XSmall)
                 .icon(IconName::Video)
@@ -331,6 +334,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
                             "bk-{}-att-{n}-play",
                             kcx.ts.as_str()
                         )))
+                        .debug_selector(|| format!("bk-{}-att-{n}-play", kcx.ts.as_str()))
                         .absolute()
                         .inset_0()
                         .flex()
@@ -376,6 +380,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
         let fg = theme.foreground;
         div()
             .id(SharedString::from(format!("bk-{key}-dismiss")))
+            .debug_selector(|| format!("bk-{key}-dismiss"))
             .absolute()
             .top_1p5()
             .right_1p5()
@@ -396,6 +401,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
             })
     });
     h_flex()
+        .debug_selector(move || format!("bk-link-unfurl-{n}"))
         .relative()
         .max_w(px(640.))
         .min_w_0()
@@ -969,7 +975,7 @@ fn render_legacy_button(
         _ => button.outline(),
     };
     button
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(|| debug_id.clone())
         .when_some(url.clone(), |btn, _| btn.icon(IconName::ExternalLink))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -1027,7 +1033,7 @@ fn render_legacy_select(
             .label(label)
             .dropdown_caret(true)
             .disabled(true)
-            .debug_selector(move || debug_id.clone())
+            .debug_selector(|| debug_id.clone())
             .into_any_element();
     }
 
@@ -1054,7 +1060,7 @@ fn render_legacy_select(
         .with_size(Size::Small)
         .label(label)
         .dropdown_caret(true)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(|| debug_id.clone())
         .dropdown_menu(move |mut menu, _, _| {
             // Resolve option groups lazily only when the user actually opens the dropdown.
             let groups = legacy_select_option_groups(&action_owned, &fixtures);
@@ -1138,7 +1144,7 @@ fn render_legacy_external_select(
             .label(label)
             .dropdown_caret(true)
             .disabled(cached_opts.is_empty())
-            .debug_selector(move || debug_id.clone())
+            .debug_selector(|| debug_id.clone())
             .into_any_element();
     };
 
@@ -1183,6 +1189,7 @@ fn render_legacy_external_select(
     let att_id_for_suggest = attachment_id.clone();
     let cb_id_for_suggest = callback_id.clone();
     let fetch_btn = Button::new(SharedString::from(format!("bk-att-ext-load-{key}")))
+        .debug_selector(|| format!("bk-att-ext-load-{key}"))
         .outline()
         .with_size(Size::Small)
         .icon(IconName::Search)
@@ -1239,7 +1246,7 @@ fn render_legacy_external_select(
         .label(label)
         .dropdown_caret(true)
         .disabled(cached_opts.is_empty())
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(|| debug_id.clone())
         .dropdown_menu(move |mut menu, _, _| {
             for (text, value) in &cached_opts {
                 let is_selected = selected_val.as_deref() == Some(value.as_str());

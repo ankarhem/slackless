@@ -88,6 +88,7 @@ impl App {
                 let popover_open = self.members_hover.0 || self.members_hover.1;
                 div()
                     .id("hdr-members")
+                    .debug_selector(|| "hdr-members".to_owned())
                     .relative()
                     .flex_none()
                     .cursor_pointer()
@@ -182,6 +183,7 @@ impl App {
                 Some(
                     h_flex()
                         .id("hdr-connect-badge")
+                        .debug_selector(|| "hdr-connect-badge".to_owned())
                         .flex_none()
                         .max_w(px(240.))
                         .items_center()
@@ -236,6 +238,7 @@ impl App {
                 Some(
                     h_flex()
                         .id("hdr-org-badge")
+                        .debug_selector(|| "hdr-org-badge".to_owned())
                         .flex_none()
                         .max_w(px(200.))
                         .items_center()
@@ -280,6 +283,7 @@ impl App {
             Some(
                 h_flex()
                     .id("hdr-external-dm-badge")
+                    .debug_selector(|| "hdr-external-dm-badge".to_owned())
                     .flex_none()
                     .max_w(px(220.))
                     .items_center()
@@ -410,6 +414,7 @@ impl App {
                             .child(if live_count > 0 {
                                 h_flex()
                                     .id("hdr-huddle")
+                                    .debug_selector(|| "hdr-huddle".to_owned())
                                     .h(px(28.))
                                     .px_2()
                                     .gap_1()
@@ -472,6 +477,7 @@ impl App {
                             muted_foreground,
                             accent,
                         )
+                        .debug_selector(|| "hdr-summarize".to_owned())
                         .tooltip(|window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new("Summarize channel")
                                 .build(window, cx)
@@ -482,6 +488,7 @@ impl App {
                     )
                     .child(
                         chrome_icon("hdr-search", IconName::Search, muted_foreground, accent)
+                            .debug_selector(|| "hdr-search".to_owned())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.search_in_conversation(window, cx)
                             })),
@@ -535,6 +542,7 @@ impl App {
         let sample = self.fixtures.sample;
         let ch_for_add = self.channel.clone();
         let add_menu = Button::new("tab-add")
+            .debug_selector(|| "tab-add".to_owned())
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::Plus)

@@ -18,6 +18,8 @@ pub use audio_player::{
 };
 pub use clipboard::image_context_menu;
 pub(crate) use downloads::active_fetcher;
+#[cfg(test)]
+pub(crate) use downloads::seed_downloads_for_test;
 pub use downloads::{
     DownloadStatus, clear_finished_downloads, disable_downloads, download, download_as, downloads,
     enable_downloads, fetch, open_local_file, reveal_in_finder, save_download,

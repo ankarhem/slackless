@@ -527,11 +527,93 @@ mod tests {
         assert_eq!(more.len(), 1);
         assert!(matches!(more[0].recipient, Recipient::User(ref u) if u == &bob));
 
-        // Picking a channel yields no further suggestions.
         let ch_picked = vec![Picked {
             recipient: Recipient::Conversation(ChannelId::from("C_ENG")),
             label: "engineering".into(),
         }];
         assert!(suggestions(&fx, &ch_picked, "").is_empty());
+    }
+
+    #[gpui_kit::gpui::test]
+    fn new_message_targets_arrow_keys_user_confirm_remove_and_empty_send_preserve_draft(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Keystroke;
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.dms.clear();
+        let alice = UserId::from("U_CT_ALICE");
+        let bob = UserId::from("U_CT_BOB");
+        fx.users_mut().extend([
+            User {
+                id: alice.clone(),
+                name: "alice.ct".into(),
+                real_name: Some("Alice CT".into()),
+                ..Default::default()
+            },
+            User {
+                id: bob.clone(),
+                name: "bob.ct".into(),
+                real_name: Some("Bob CT".into()),
+                ..Default::default()
+            },
+        ]);
+        let fx = Arc::new(fx);
+
+        let slot: Rc<RefCell<Option<Entity<NewMessageView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = NewMessageView::new(fx, window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("NewMessageView");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.send(MessageContent::plain("keep my draft"), window, cx);
+                assert_eq!(v.composer.read(cx).text(), "keep my draft");
+
+                let to = v.to.clone();
+                to.update(cx, |st, cx| st.set_value("ct", window, cx));
+                v.on_query_change(&to, cx);
+                assert_eq!(v.query, "ct");
+                assert_eq!(v.selected, 0);
+
+                v.to.read(cx).focus_handle(cx).focus(window, cx);
+                let down = KeyDownEvent {
+                    keystroke: Keystroke::parse("down").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let up = KeyDownEvent {
+                    keystroke: Keystroke::parse("up").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.on_key(&down, window, cx);
+                assert_eq!(v.selected, 1);
+                v.on_key(&up, window, cx);
+                assert_eq!(v.selected, 0);
+
+                v.confirm(window, cx);
+                assert_eq!(v.picked.len(), 1);
+                assert!(matches!(v.picked[0].recipient, Recipient::User(_)));
+                assert!(v.query.is_empty());
+
+                v.remove_picked(0, cx);
+                assert!(v.picked.is_empty());
+            });
+        });
     }
 }

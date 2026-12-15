@@ -545,3 +545,58 @@ impl Serializer for KeyEqualsStr<'_> {
         Err(NotMatching)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Serialize;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn serialize_tagged_inserts_tag_and_deduplicates_map_and_struct_keys() {
+        #[derive(Serialize)]
+        struct WithDup {
+            r#type: &'static str,
+            label: &'static str,
+        }
+        let s = serde_json::to_value(TaggedWrap(
+            "type",
+            "section",
+            WithDup {
+                r#type: "old",
+                label: "hello",
+            },
+        ))
+        .expect("serialize struct");
+        assert_eq!(s, json!({"type": "section", "label": "hello"}));
+
+        // Map with both serialize_entry and serialize_key/serialize_value paths.
+        let mut map = BTreeMap::new();
+        map.insert("type", "stale");
+        map.insert("text", "ok");
+        let m = serde_json::to_value(TaggedWrap("type", "button", map)).expect("serialize map");
+        assert_eq!(m, json!({"type": "button", "text": "ok"}));
+
+        struct ManualMap;
+        impl Serialize for ManualMap {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_key("type")?;
+                m.serialize_value("dup")?;
+                m.serialize_key("k")?;
+                m.serialize_value("v")?;
+                m.end()
+            }
+        }
+        let mm = serde_json::to_value(TaggedWrap("type", "custom", ManualMap)).expect("manual map");
+        assert_eq!(mm, json!({"type": "custom", "k": "v"}));
+    }
+
+    struct TaggedWrap<T>(&'static str, &'static str, T);
+    impl<T: Serialize> Serialize for TaggedWrap<T> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            serialize_tagged(self.0, self.1, &self.2, s)
+        }
+    }
+}

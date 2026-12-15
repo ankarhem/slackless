@@ -248,6 +248,7 @@ impl Sidebar {
             );
         let (search_key, press_key) = (key.clone(), key.clone());
         let more = Button::new(SharedString::from(format!("section-more-{key}")))
+            .debug_selector(|| format!("section-more-{key}"))
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::EllipsisVertical)
@@ -260,6 +261,7 @@ impl Sidebar {
             .map(|search| search.menu.clone());
         let search = (!hidden.is_empty()).then(|| {
             let button = Button::new(SharedString::from(format!("section-search-{key}")))
+                .debug_selector(|| format!("section-search-{key}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::TextSearch)
@@ -305,6 +307,7 @@ impl Sidebar {
 
         let header = h_flex()
             .id(SharedString::from(format!("section-{key}")))
+            .debug_selector(|| format!("section-{key}"))
             .relative()
             .h(px(28.))
             .px_2()
@@ -1299,6 +1302,13 @@ impl Sidebar {
                 "unreads-below"
             } else {
                 "unreads-above"
+            })
+            .debug_selector(move || {
+                if target.below {
+                    "unreads-below".to_owned()
+                } else {
+                    "unreads-above".to_owned()
+                }
             })
             .h(px(28.))
             .gap(px(6.))

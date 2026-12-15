@@ -2297,3 +2297,870 @@ fn scoped_panes_keep_thread_selection_out_of_main_chat(cx: &mut TestAppContext) 
         "main-chat drag must not include thread text, got {main_selected:?}"
     );
 }
+
+#[gpui::test]
+fn message_list_renders_cards_tombstones_deleted_ghosts_and_toggles_visibility(
+    cx: &mut TestAppContext,
+) {
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let eng = ChannelId::from("C0ENG");
+        let ghost_ts = Ts::from("1700009900.000100");
+        let mut ghost = Message {
+            ts: ghost_ts.clone(),
+            user: Some(UserId::from("U0ALICE")),
+            text: "Secret message deleted by sender".into(),
+            ..Default::default()
+        };
+        ghost.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        let tombstone = Message {
+            ts: Ts::from("1700009901.000100"),
+            subtype: Some(MessageSubtype::Other("tombstone".into())),
+            text: "This message was deleted.".into(),
+            reply_count: Some(2),
+            ..Default::default()
+        };
+        let mut live_huddle_card = Message {
+            ts: Ts::from("1700009902.000100"),
+            subtype: Some(MessageSubtype::HuddleThread),
+            user: Some(UserId::from("U0ALICE")),
+            text: "A huddle started".into(),
+            reply_count: Some(3),
+            ..Default::default()
+        };
+        live_huddle_card.extra.insert(
+            "room".to_owned(),
+            serde_json::json!({
+                "id": "R0LIVE",
+                "name": "Architecture Huddle",
+                "has_ended": false,
+                "participants": ["U0ALICE", "U0BOB"],
+                "date_start": crate::messages::now_secs()
+            }),
+        );
+        let mut ended_huddle_card = Message {
+            ts: Ts::from("1700009902.500100"),
+            subtype: Some(MessageSubtype::HuddleThread),
+            user: Some(UserId::from("U0ALICE")),
+            text: "A huddle happened".into(),
+            reply_count: Some(2),
+            ..Default::default()
+        };
+        ended_huddle_card.extra.insert(
+            "room".to_owned(),
+            serde_json::json!({
+                "id": "R0ENDED",
+                "has_ended": true,
+                "participant_history": ["U0ALICE"],
+                "date_start": 1_700_000_000u64,
+                "date_end": 1_700_000_420u64
+            }),
+        );
+        let broadcast = Message {
+            ts: Ts::from("1700009903.000100"),
+            subtype: Some(MessageSubtype::ThreadBroadcast),
+            thread_ts: Some(Ts::from("1700009901.000100")),
+            user: Some(UserId::from("U0ALICE")),
+            text: "Also sent to the channel".into(),
+            ..Default::default()
+        };
+
+        let card_events: Rc<std::cell::RefCell<Vec<&'static str>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let card_ev_cb = card_events.clone();
+        cx.update(|window, cx| {
+            let list = harness.read(cx).list.clone();
+            cx.subscribe(&list, move |_, ev, _| match ev {
+                MessageListEvent::JoinHuddle(_) => card_ev_cb.borrow_mut().push("join_huddle"),
+                MessageListEvent::OpenThread { .. } => card_ev_cb.borrow_mut().push("open_thread"),
+                _ => {}
+            })
+            .detach();
+            list.update(cx, |l, cx| {
+                for m in [
+                    ghost,
+                    tombstone,
+                    live_huddle_card,
+                    ended_huddle_card,
+                    broadcast,
+                ] {
+                    l.append(eng.clone(), m, cx);
+                }
+            });
+            let _ = window.draw(cx);
+            assert!(
+                !list
+                    .read(cx)
+                    .data
+                    .read(cx)
+                    .toggled_deleted
+                    .contains(&ghost_ts),
+                "deleted ghost must start collapsed"
+            );
+            list.update(cx, |l, cx| {
+                l.toggle_deleted(&ghost_ts, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                list.read(cx)
+                    .data
+                    .read(cx)
+                    .toggled_deleted
+                    .contains(&ghost_ts),
+                "toggle_deleted must expand the deleted ghost"
+            );
+            list.update(cx, |l, cx| {
+                l.toggle_deleted(&ghost_ts, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                !list
+                    .read(cx)
+                    .data
+                    .read(cx)
+                    .toggled_deleted
+                    .contains(&ghost_ts)
+            );
+        });
+        let join_pt = cx
+            .debug_bounds("huddle-card-join-1700009902.000100")
+            .expect("live huddle card must render Join Huddle button")
+            .center();
+        cx.simulate_click(join_pt, gpui::Modifiers::default());
+        let thread_pt = cx
+            .debug_bounds("huddle-card-thread-1700009902.500100")
+            .expect("ended huddle card must render Thread button")
+            .center();
+        cx.simulate_click(thread_pt, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            card_events.borrow().contains(&"join_huddle"),
+            "clicking live huddle Join Huddle button must emit JoinHuddle"
+        );
+        assert!(
+            card_events.borrow().contains(&"open_thread"),
+            "clicking ended huddle Thread button must emit OpenThread"
+        );
+    });
+}
+
+#[gpui::test]
+fn message_list_actions_reactions_edit_delete_and_jumps_update_state_and_emit_events(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::MessageAction;
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let list = cx.read(|cx| harness.read(cx).list.clone());
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&list, move |_, ev, _| {
+                let tag = match ev {
+                    MessageListEvent::Changed {
+                        change: MessageChange::MarkUnread { .. },
+                        ..
+                    } => "mark_unread",
+                    MessageListEvent::Changed { .. } => "changed",
+                    MessageListEvent::Later(_) => "save",
+                    MessageListEvent::OpenThread { .. } => "open_thread",
+                    MessageListEvent::Forward(_) => "forward",
+                    MessageListEvent::PickReaction { .. } => "pick_reaction",
+                    _ => "other",
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+        });
+
+        let eng = ChannelId::from("C0ENG");
+        let own_ts = Ts::from("1700009950.000100");
+        let own_msg = cx.read(|cx| Message {
+            ts: own_ts.clone(),
+            user: Some(list.read(cx).fixtures.self_user.clone()),
+            text: "Deploy v2 ready".into(),
+            ..Default::default()
+        });
+
+        cx.update(|window, cx| {
+            list.update(cx, |l, cx| {
+                l.append(eng.clone(), own_msg.clone(), cx);
+                l.add_reaction(&eng, &own_ts, "rocket", cx);
+                l.run_action(
+                    &own_ts,
+                    MessageAction::ToggleReaction("rocket".into()),
+                    window,
+                    cx,
+                );
+                l.run_action(&own_ts, MessageAction::React("eyes".into()), window, cx);
+                l.run_action(&own_ts, MessageAction::SaveForLater, window, cx);
+                l.run_action(&own_ts, MessageAction::MarkUnread, window, cx);
+                l.run_action(&own_ts, MessageAction::CopyText, window, cx);
+                l.run_action(&own_ts, MessageAction::CopyLink, window, cx);
+                l.run_action(&own_ts, MessageAction::Forward, window, cx);
+                l.run_action(&own_ts, MessageAction::ReplyInThread, window, cx);
+                l.run_action(&own_ts, MessageAction::Edit, window, cx);
+                assert!(
+                    l.is_editing_for_test(cx),
+                    "Edit action must open inline editor"
+                );
+                l.insert_edit_emoji(
+                    &crate::emoji::EmojiChoice {
+                        name: "rocket".into(),
+                        glyph: Some("🚀".into()),
+                    },
+                    window,
+                    cx,
+                );
+                l.cancel_edit(cx);
+                assert!(!l.is_editing_for_test(cx));
+
+                l.step_focus(true, cx);
+                l.jump(Jump::Recent, cx);
+                l.jump_to_unread(cx);
+                l.set_block_suggestions("k1#1".into(), vec![("Option A".into(), "a".into())], cx);
+                l.reset_deleted_overrides(cx);
+
+                // Delete opens a ConfirmDialog; Enter confirms and removes/emits Delete.
+                l.run_action(&own_ts, MessageAction::Delete, window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "Delete must open ConfirmDialog"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        let recorded = events.borrow();
+        for expected in ["changed", "save", "mark_unread", "open_thread", "forward"] {
+            assert!(
+                recorded.contains(&expected),
+                "expected {expected} event from MessageList actions, got {:?}",
+                *recorded
+            );
+        }
+    });
+}
+
+#[gpui::test]
+fn code_block_copy_membership_lines_call_info_and_extended_actions_work(cx: &mut TestAppContext) {
+    use crate::actions::MessageAction;
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::types::{Attachment, AttachmentAction, File, FileId};
+    use std::cell::RefCell;
+
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let list = cx.read(|cx| harness.read(cx).list.clone());
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&list, move |_, ev, _| {
+                let tag = match ev {
+                    MessageListEvent::Changed {
+                        change: MessageChange::Pin { .. },
+                        ..
+                    } => "pin",
+                    MessageListEvent::Changed {
+                        change: MessageChange::BlockAction(_),
+                        ..
+                    } => "block_action",
+                    MessageListEvent::Changed {
+                        change: MessageChange::AttachmentAction(_),
+                        ..
+                    } => "attachment_action",
+                    MessageListEvent::Later(_) => "later",
+                    MessageListEvent::OpenProfile(_) => "profile",
+                    MessageListEvent::OpenImage { .. } => "open_image",
+                    MessageListEvent::ViewHistory { .. } => "history",
+                    MessageListEvent::AddToList { .. } => "add_to_list",
+                    MessageListEvent::JoinHuddle(_) => "join_huddle",
+                    MessageListEvent::PickReaction { .. } => "pick_reaction",
+                    _ => "other",
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+        });
+
+        let eng = ChannelId::from("C0ENG");
+        let me = cx.read(|cx| list.read(cx).fixtures.self_user.clone());
+        let code_ts = Ts::from("1700009960.000100");
+        let eph_ts = Ts::from("1700009961.000100");
+        let img_ts = Ts::from("1700009962.000100");
+        let code_msg = Message {
+            ts: code_ts.clone(),
+            user: Some(me.clone()),
+            text: "```\nlet answer = 42;\n```".into(),
+            ..Default::default()
+        };
+        let eph_msg = Message {
+            ts: eph_ts.clone(),
+            user: Some(me.clone()),
+            text: "Only visible to you".into(),
+            is_ephemeral: true,
+            ..Default::default()
+        };
+        let img_msg = Message {
+            ts: img_ts.clone(),
+            user: Some(me.clone()),
+            text: "Image and interactive message".into(),
+            bot_id: Some("B0BOT".into()),
+            bot_profile: Some(slackless_core::types::BotProfile {
+                id: slackless_core::types::BotId::from("B0BOT"),
+                app_id: Some("A0APP".into()),
+                name: "DeployBot".into(),
+                ..Default::default()
+            }),
+            files: vec![File {
+                id: FileId::from("F_MSG_IMG"),
+                name: Some("arch.png".into()),
+                mimetype: Some("image/png".into()),
+                filetype: Some("png".into()),
+                original_w: Some(640),
+                original_h: Some(480),
+                url_private: Some("https://files.slack.com/pri/arch.png".into()),
+                ..Default::default()
+            }],
+            attachments: vec![Attachment {
+                callback_id: Some("deploy_cb".into()),
+                actions: vec![AttachmentAction {
+                    name: "approve".into(),
+                    text: "Approve".into(),
+                    value: Some("yes".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Append membership subtypes, code block, ephemeral, and image messages + cache call info.
+        cx.update(|window, cx| {
+            list.update(cx, |l, cx| {
+                for (ix, sub) in [
+                    "channel_join",
+                    "channel_leave",
+                    "channel_topic",
+                    "channel_purpose",
+                    "channel_name",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    l.append(
+                        eng.clone(),
+                        Message {
+                            ts: Ts::from(format!("170000995{ix}.000100")),
+                            user: Some(me.clone()),
+                            subtype: Some(sub.into()),
+                            text: format!("updated {sub}"),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+                l.append(eng.clone(), code_msg.clone(), cx);
+                l.append(eng.clone(), eph_msg.clone(), cx);
+                l.append(eng.clone(), img_msg.clone(), cx);
+                l.set_call_info(
+                    "R0CALL".into(),
+                    slackless_core::api::CallInfo {
+                        id: "R0CALL".into(),
+                        title: Some("Incident triage".into()),
+                        join_url: Some("https://meet.example.com/triage".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                // Mark workspace live so block/attachment action dispatches emit MessageChange.
+                let mut fx = crate::fixtures::load();
+                fx.sample = false;
+                l.set_fixtures(Arc::new(fx), cx);
+                l.jump(Jump::Beginning, cx);
+                l.jump(Jump::Recent, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Clicking the code block Copy button copies the fenced code to clipboard.
+        let copy_pt = cx
+            .debug_bounds("copy-code-1700009960.000100-t0-0")
+            .expect("code block copy button must render")
+            .center();
+        cx.simulate_mouse_move(copy_pt, None, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_click(copy_pt, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let copied = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(copied, "let answer = 42;");
+        });
+
+        // Run remaining MessageList::run_action branches (inline edit render, pin, remind, ephemeral, image, block/attachment actions).
+        cx.update(|window, cx| {
+            list.update(cx, |l, cx| {
+                // Render inline edit mode (covers editing_avatar) then cancel.
+                l.run_action(&code_ts, MessageAction::Edit, window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(list.read(cx).is_editing_for_test(cx));
+            list.update(cx, |l, cx| {
+                l.cancel_edit(cx);
+                l.run_action(
+                    &code_ts,
+                    MessageAction::PickReaction(gpui::point(gpui::px(10.), gpui::px(10.))),
+                    window,
+                    cx,
+                );
+                l.run_action(
+                    &code_ts,
+                    MessageAction::RemindMe(crate::later::Remind::InOneHour),
+                    window,
+                    cx,
+                );
+                l.run_action(&code_ts, MessageAction::TogglePin, window, cx);
+                l.run_action(&code_ts, MessageAction::OpenProfile(me.clone()), window, cx);
+                l.run_action(
+                    &img_ts,
+                    MessageAction::OpenImage(crate::image_viewer::ImageOrigin::File(0)),
+                    window,
+                    cx,
+                );
+                l.run_action(&code_ts, MessageAction::ViewHistory, window, cx);
+                l.run_action(&code_ts, MessageAction::AddToList, window, cx);
+                l.run_action(&code_ts, MessageAction::JoinHuddle, window, cx);
+                l.run_action(&eph_ts, MessageAction::DismissEphemeral, window, cx);
+                l.run_action(
+                    &img_ts,
+                    MessageAction::BlockAction {
+                        action: serde_json::json!({
+                            "type": "button",
+                            "action_id": "act_1",
+                            "block_id": "blk_1",
+                            "value": "go"
+                        }),
+                        attachment: None,
+                    },
+                    window,
+                    cx,
+                );
+                l.run_action(
+                    &img_ts,
+                    MessageAction::AttachmentAction(crate::actions::AttachmentActionClick {
+                        action: serde_json::json!({
+                            "name": "approve",
+                            "value": "yes"
+                        }),
+                        attachment_id: "1".into(),
+                        callback_id: "deploy_cb".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                l.run_action(&code_ts, MessageAction::RemindCustom, window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "RemindCustom must open the custom reminder dialog"
+            );
+            window.close_dialog(cx);
+            assert!(
+                !list
+                    .read(cx)
+                    .data
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .any(|m| m.ts == eph_ts),
+                "DismissEphemeral must remove the ephemeral message"
+            );
+        });
+        cx.run_until_parked();
+
+        let recorded = events.borrow();
+        for expected in [
+            "pick_reaction",
+            "later",
+            "pin",
+            "profile",
+            "open_image",
+            "history",
+            "add_to_list",
+            "join_huddle",
+            "block_action",
+            "attachment_action",
+        ] {
+            assert!(
+                recorded.contains(&expected),
+                "expected {expected} event from MessageList, got {:?}",
+                *recorded
+            );
+        }
+    });
+}
+
+#[gpui::test]
+fn messages_rows_broadcast_hidden_media_editing_membership_and_rich_inline_render_and_route(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use slackless_core::types::{File, FileId, Message, MessageSubtype, Ts};
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ch = fixtures.channels[0].id.clone();
+    let me = fixtures.self_user.clone();
+    let root_ts = Ts::from("1700008001.000100");
+    let bc_ts = Ts::from("1700008002.000100");
+    let file_ts = Ts::from("1700008003.000100");
+    let edit_ts = Ts::from("1700008004.000100");
+
+    let root_msg = Message {
+        ts: root_ts.clone(),
+        user: Some(me.clone()),
+        text: "Original thread topic".into(),
+        reply_count: Some(2),
+        ..Default::default()
+    };
+    let bc_msg = Message {
+        ts: bc_ts.clone(),
+        thread_ts: Some(root_ts.clone()),
+        subtype: Some(MessageSubtype::ThreadBroadcast),
+        root: Some(Box::new(root_msg.clone())),
+        user: Some(me.clone()),
+        text: "<!date^1700000000^{date_short}|Nov 14> <!here> <!channel> <!subteam^S01|@eng> <mailto:ops@example.com|ops> *bold* _italic_ ~strike~ `code` :rocket:".into(),
+        ..Default::default()
+    };
+    let file_msg = Message {
+        ts: file_ts.clone(),
+        user: Some(me.clone()),
+        text: "With attachment".into(),
+        files: vec![File {
+            id: FileId::from("F0HIDE"),
+            name: Some("report.pdf".into()),
+            mimetype: Some("application/pdf".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let edit_msg = Message {
+        ts: edit_ts.clone(),
+        user: Some(me.clone()),
+        text: "Being edited".into(),
+        ..Default::default()
+    };
+    let join_msg = Message {
+        ts: Ts::from("1700008005.000100"),
+        subtype: Some(MessageSubtype::ChannelJoin),
+        user: Some(me.clone()),
+        text: "joined the channel".into(),
+        ..Default::default()
+    };
+    let topic_msg = Message {
+        ts: Ts::from("1700008006.000100"),
+        subtype: Some(MessageSubtype::ChannelTopic),
+        user: Some(me.clone()),
+        text: "set the channel topic: Shipping".into(),
+        ..Default::default()
+    };
+
+    let msgs = vec![root_msg, bc_msg, file_msg, edit_msg, join_msg, topic_msg];
+    with_transcript(ch.as_str(), cx, |harness, cx| {
+        let list = harness.read_with(cx, |h, _| h.list.clone());
+        let links_hit: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let links_sub = links_hit.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&list, move |_, ev: &MessageListEvent, _| {
+                if let MessageListEvent::OpenLink(target) = ev {
+                    links_sub.borrow_mut().push(target.clone());
+                }
+            })
+            .detach();
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    inline_media: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            list.update(cx, |l, cx| {
+                for m in msgs {
+                    l.append(ch.clone(), m, cx);
+                }
+                l.run_action(&edit_ts, MessageAction::Edit, window, cx);
+                l.jump(Jump::Recent, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        // Clicking the broadcast reference chip must route LinkTarget::Thread to root_ts.
+        let bc_sel: &'static str =
+            Box::leak(format!("broadcast-{}", bc_ts.as_str()).into_boxed_str());
+        let bc_pt = cx
+            .debug_bounds(bc_sel)
+            .expect("ThreadBroadcast link chip must render")
+            .center();
+        cx.simulate_click(bc_pt, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            links_hit.borrow().iter().any(|t| matches!(
+                t,
+                LinkTarget::Thread { thread_ts, .. } if *thread_ts == root_ts
+            )),
+            "clicking broadcast reference must emit OpenLink(Thread) for root_ts, got {:?}",
+            links_hit.borrow()
+        );
+    });
+}
+
+#[gpui::test]
+fn messages_rich_text_headers_dividers_lists_quotes_edited_badge_and_chips_route_links(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let fx = crate::fixtures::load();
+    let ch = fx.channels[0].id.clone();
+    let me = fx.self_user.clone();
+    let edited_ts = Ts::from("1700008101.000100");
+    let rich_ts = Ts::from("1700008102.000100");
+
+    // 1. Mrkdwn blockquote + code block + edited badge (`render_mrkdwn` + `edited_badge`).
+    let edited_code_msg = Message {
+        ts: edited_ts.clone(),
+        user: Some(me.clone()),
+        text: "> Quoted line\n>\n> Second quote\n```rust\nlet x = 1;\n```".into(),
+        edited: Some(slackless_core::types::Edited {
+            user: Some(me.clone()),
+            ts: Ts::from("1700008101.000200"),
+        }),
+        ..Default::default()
+    };
+    // 2. Rich text with header levels 1/2/3, divider, ordered + bulleted lists, color swatch, and doc link chip.
+    let rich_block: slackless_core::types::Block = serde_json::from_value(serde_json::json!({
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_header",
+                "level": 1,
+                "elements": [{ "type": "text", "text": "H1 Release Notes" }]
+            },
+            {
+                "type": "rich_text_header",
+                "level": 2,
+                "elements": [{ "type": "text", "text": "H2 Highlights" }]
+            },
+            {
+                "type": "rich_text_header",
+                "level": 3,
+                "elements": [{ "type": "text", "text": "H3 Details" }]
+            },
+            { "type": "rich_text_divider" },
+            {
+                "type": "rich_text_list",
+                "style": "ordered",
+                "indent": 0,
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [
+                        { "type": "text", "text": "Accent " },
+                        { "type": "color", "value": "#36C5F0" },
+                        { "type": "text", "text": " " },
+                        { "type": "link", "url": "https://docs.google.com/document/d/abc123", "text": "Design Doc" }
+                    ]
+                }]
+            },
+            {
+                "type": "rich_text_list",
+                "style": "bullet",
+                "indent": 1,
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [{ "type": "text", "text": "Nested bullet item" }]
+                }]
+            }
+        ]
+    }))
+    .expect("rich_text Block");
+    let rich_msg = Message {
+        ts: rich_ts.clone(),
+        user: Some(me),
+        text: "rich fallback".into(),
+        blocks: vec![rich_block],
+        ..Default::default()
+    };
+
+    with_transcript(ch.as_str(), cx, |harness, cx| {
+        let list = harness.read_with(cx, |h, _| h.list.clone());
+        let links_hit: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let links_sub = links_hit.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&list, move |_, ev: &MessageListEvent, _| {
+                if let MessageListEvent::OpenLink(target) = ev {
+                    links_sub.borrow_mut().push(target.clone());
+                }
+            })
+            .detach();
+            list.update(cx, |l, cx| {
+                l.append(ch.clone(), edited_code_msg, cx);
+                l.append(ch.clone(), rich_msg, cx);
+                l.jump(Jump::Recent, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Clicking `(edited)` badge after code block must route LinkTarget::EditHistory.
+        let ed_sel: &'static str =
+            Box::leak(format!("{}-t0-edited", edited_ts.as_str()).into_boxed_str());
+        let ed_pt = cx
+            .debug_bounds(ed_sel)
+            .expect("code-block (edited) badge must render")
+            .center();
+        cx.simulate_click(ed_pt, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            links_hit
+                .borrow()
+                .iter()
+                .any(|t| matches!(t, LinkTarget::EditHistory { .. })),
+            "clicking (edited) badge must emit OpenLink(EditHistory); got {:?}",
+            links_hit.borrow()
+        );
+    });
+}
+
+#[gpui::test]
+fn selectable_wrapped_spans_link_hover_right_click_and_code_multiclick_work(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::gpui::{ScrollDelta, ScrollEvent};
+
+    let fx = crate::fixtures::load();
+    let ch = fx.channels[0].id.clone();
+    let me = fx.self_user.clone();
+    let peer = fx
+        .people()
+        .find(|u| u.id != me && !u.is_bot)
+        .expect("peer")
+        .id
+        .clone();
+
+    let rich_ts = Ts::from("1700099100.000100");
+    let code_ts = Ts::from("1700099101.000100");
+    let rich_msg = Message {
+        ts: rich_ts.clone(),
+        user: Some(me.clone()),
+        text: format!(
+            "Ping <@{}> check <https://example.com/very/long/wrapped/path/segment/for/testing|https://example.com/very/long/wrapped/path/segment/for/testing> and `alpha_beta gamma` plus `very long inline code span that wraps across multiple narrow viewport lines`",
+            peer.as_str()
+        ),
+        ..Default::default()
+    };
+    let fenced_msg = Message {
+        ts: code_ts.clone(),
+        user: Some(me),
+        text: "```rust\nlet first_line = 1;\nlet second_line = 2;\n```".into(),
+        ..Default::default()
+    };
+
+    with_transcript(ch.as_str(), cx, |harness, cx| {
+        let list = harness.read_with(cx, |h, _| h.list.clone());
+        PAINTED.with(|p| p.borrow_mut().clear());
+        cx.update(|window, cx| {
+            list.update(cx, |l, cx| {
+                l.append(ch.clone(), rich_msg, cx);
+                l.append(ch.clone(), fenced_msg, cx);
+                l.jump(Jump::Recent, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Locate painted paragraphs for inline rich text and fenced code block.
+        let (rich_text, fenced_text) = PAINTED.with(|p| {
+            let b = p.borrow();
+            let r = b
+                .iter()
+                .rev()
+                .find(|(t, _)| t.contains("alpha_beta"))
+                .map(|(t, _)| t.to_string())
+                .expect("rich paragraph painted");
+            let f = b
+                .iter()
+                .rev()
+                .find(|(t, _)| t.contains("first_line"))
+                .map(|(t, _)| t.to_string())
+                .expect("fenced code block painted");
+            (r, f)
+        });
+
+        // 1. Hover over @mention -> move to URL -> right-click URL -> scroll wheel dismisses hover.
+        let mention_ix = rich_text.find('@').expect("@mention in painted text") + 1;
+        let url_ix = rich_text.find("https://example.com").expect("URL painted") + 8;
+        let mention_pt = cx.update(|w, cx| painted_position(&rich_text, mention_ix, w, cx));
+        let url_pt = cx.update(|w, cx| painted_position(&rich_text, url_ix, w, cx));
+
+        cx.simulate_mouse_move(mention_pt, None, Modifiers::default());
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.simulate_mouse_move(url_pt, None, Modifiers::default());
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        // Right-clicking a URL sets the window's context link.
+        cx.simulate_event(gpui_kit::gpui::MouseDownEvent {
+            position: url_pt,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        });
+        // Scroll wheel over hovered link clears hover state cleanly.
+        cx.simulate_event(ScrollEvent {
+            position: url_pt,
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            ..Default::default()
+        });
+
+        // 2. Double-click inside inline code selects bounded word (`alpha_beta`); triple-click selects only the inline code span (`alpha_beta gamma`).
+        let code_word_ix = rich_text.find("alpha_beta").expect("inline code word") + 2;
+        let p2 = press_at(&rich_text, code_word_ix, 2, cx);
+        release_at(p2, 2, cx);
+        let dbl = selected_text(cx);
+        assert_eq!(
+            dbl, "alpha_beta",
+            "double-click inside inline code must select only that word"
+        );
+
+        let p3 = press_at(&rich_text, code_word_ix, 3, cx);
+        release_at(p3, 3, cx);
+        let tri = selected_text(cx);
+        assert_eq!(
+            tri, "alpha_beta gamma",
+            "triple-click inside inline code must clamp selection to the inline code pill"
+        );
+
+        // 3. Triple-click inside fenced code block selects the entire code block across lines.
+        let fenced_ix = fenced_text.find("first_line").expect("fenced code") + 2;
+        let pf = press_at(&fenced_text, fenced_ix, 3, cx);
+        release_at(pf, 3, cx);
+        let sel_fenced = selected_text(cx);
+        assert!(
+            sel_fenced.contains("first_line") && sel_fenced.contains("second_line"),
+            "triple-click inside fenced code block must select all lines; got {sel_fenced:?}"
+        );
+    });
+}

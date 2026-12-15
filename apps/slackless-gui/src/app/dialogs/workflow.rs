@@ -207,6 +207,7 @@ impl Render for WorkflowDetailsView {
                         .when_some(retry_trigger, |row, tid| {
                             row.child(
                                 Button::new("wf-details-retry")
+                                    .debug_selector(|| "wf-details-retry".to_owned())
                                     .outline()
                                     .with_size(Size::XSmall)
                                     .icon(IconName::RotateCcw)
@@ -339,6 +340,7 @@ impl Render for WorkflowDetailsView {
                                     .label("Run workflow"),
                                 cx,
                             )
+                            .debug_selector(|| "wf-details-run".to_owned())
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = app_run.update(cx, |app, cx| {
@@ -580,6 +582,7 @@ impl Render for CallingAppLauncher {
                                 row.child(
                                     preferences::form_button(
                                         Button::new("call-launch-go")
+                                            .debug_selector(|| "call-launch-go".to_owned())
                                             .primary()
                                             .icon(if mode == CallMode::Video {
                                                 IconName::Video

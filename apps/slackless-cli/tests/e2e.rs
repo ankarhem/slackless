@@ -1070,3 +1070,164 @@ async fn backfill_threads_sweeps_a_reply_posted_to_an_old_thread() {
         spans[&ch]
     );
 }
+
+#[test]
+fn archive_browse_maintenance_search_and_huddle_commands_emit_expected_outputs() {
+    let dir = TempArchiveDir::new("browse-maint");
+    dir.seed_workspace("T0CLI");
+    let ws = TeamId::from("T0CLI");
+    let ch = ChannelId::from("C0ENG");
+    let dm = ChannelId::from("D0BOB");
+    let ts_root = Ts::from("1700000100.000100");
+    {
+        let mut store = Store::open(dir.data().join("T0CLI.sqlite")).unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: dm.clone(),
+                    is_im: true,
+                    is_open: true,
+                    user: Some(UserId::from("U0BOB")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &ws,
+                &dm,
+                &Message {
+                    ts: Ts::from("1700000150.000100"),
+                    user: Some(UserId::from("U0BOB")),
+                    text: "DM ping about deployment".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Reply + revision history + huddle transcript segment so threads, revisions, digest,
+        // catchup, and huddle transcripts all return non-empty payloads.
+        store
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: Ts::from("1700000105.000100"),
+                    thread_ts: Some(ts_root.clone()),
+                    user: Some(UserId::from("U0BOB")),
+                    text: "Thread reply confirmed".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: ts_root.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "Updated canary release note".into(),
+                    reply_count: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .insert_huddle_transcript_segment(
+                &ws,
+                &slackless_core::store::NewHuddleTranscriptSegment {
+                    channel: &ch,
+                    call_id: "R0CLI1",
+                    thread_root_ts: None,
+                    speaker_id: Some(&UserId::from("U0ALICE")),
+                    lang: Some("en"),
+                    source: "parakeet-v3",
+                    text: "Canary rollout looks green.",
+                    at_ms: 1_700_000_200_000,
+                },
+            )
+            .unwrap();
+    }
+
+    let backup_path = dir.path.join("backup.sqlite");
+    let export_path = dir.path.join("search_export.md");
+    let backup_str = backup_path.to_str().unwrap();
+    let export_str = export_path.to_str().unwrap();
+
+    // Table-driven JSON contract check across local browse, maintenance, search, and transcript commands.
+    let cases: &[(&[&str], &str)] = &[
+        (&["dms"], "dms"),
+        (&["users"], "users"),
+        (&["threads"], "threads"),
+        (&["revisions", "C0ENG", "1700000100.000100"], "revisions"),
+        (&["digest", "--since", "2020-01-01"], "conversations"),
+        (
+            &["digest", "--since", "2020-01-01", "--all-workspaces"],
+            "conversations",
+        ),
+        (&["catchup", "--since", "2020-01-01"], "workspaces"),
+        (&["stats"], "messages"),
+        (&["vacuum"], "after_bytes"),
+        (&["archive", "check"], "ok"),
+        (&["archive", "status"], "channels"),
+        (&["archive", "backup", backup_str], "output"),
+        (&["thread", "C0ENG", "1700000100.000100"], "messages"),
+        (
+            &[
+                "search",
+                "canary",
+                "--all-workspaces",
+                "--format",
+                "md",
+                "--out",
+                export_str,
+            ],
+            "path",
+        ),
+        (&["huddle", "transcripts"], "sessions"),
+        (
+            &["huddle", "transcripts", "--call-id", "R0CLI1"],
+            "segments",
+        ),
+    ];
+    for &(args, expected_key) in cases {
+        let (code, val) = run_json(&dir, args);
+        assert_eq!(code, Some(0), "{args:?} failed: {val}");
+        assert!(
+            val.get(expected_key).is_some(),
+            "{args:?} missing key {expected_key:?} in {val}"
+        );
+    }
+    assert!(
+        backup_path.exists(),
+        "archive backup must write backup file"
+    );
+    let md = std::fs::read_to_string(&export_path).expect("search --export must write markdown");
+    assert!(
+        md.contains("canary") || md.contains("Canary"),
+        "export missing match: {md}"
+    );
+
+    // Human output formatting check across key browse/maintenance commands.
+    for args in [
+        &["dms"][..],
+        &["users"][..],
+        &["threads"][..],
+        &["revisions", "C0ENG", "1700000100.000100"][..],
+        &["stats"][..],
+        &["archive", "status"][..],
+        &["huddle", "transcripts", "--call-id", "R0CLI1"][..],
+    ] {
+        let out = cli(&dir).args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(
+            out.status.success(),
+            "human {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.stdout.is_empty(),
+            "human {args:?} produced empty stdout"
+        );
+    }
+}

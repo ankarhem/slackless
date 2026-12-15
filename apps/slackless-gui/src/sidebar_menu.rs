@@ -52,6 +52,7 @@ fn menu_row(
     let check = checked.then(|| Icon::new(IconName::Check).text_color(fg).size(px(14.)));
     h_flex()
         .id(id)
+        .debug_selector(|| id.to_owned())
         .items_center()
         .gap_2()
         .px_3()
@@ -1067,5 +1068,397 @@ mod tests {
             *submitted.borrow(),
             vec!["Core Team Ops".to_owned(), "Renamed".to_owned()]
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn sidebar_section_more_and_channel_menus_build_and_render_expected_items(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use slackless_core::types::{ChannelSection, SectionKind};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = std::sync::Arc::new(fx);
+        let first_ch = fx.channels[0].id.clone();
+        let sidebar_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = sidebar_slot.clone();
+        let fx_in = fx.clone();
+        let first_in = first_ch.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let sb = Sidebar::new(fx_in, first_in, window, cx);
+            *slot_in.borrow_mut() = Some(sb.clone());
+            Root::new(sb, window, cx)
+        });
+        let sidebar = sidebar_slot.borrow_mut().take().expect("mounted Sidebar");
+        let sb_weak = sidebar.downgrade();
+
+        let mut hidden = HiddenConversations::default();
+        hidden.push(Hidden::Unread, ChannelId::from("C0U"));
+        hidden.push(Hidden::Read, ChannelId::from("C0R"));
+        hidden.push(Hidden::Muted, ChannelId::from("C0M"));
+        hidden.push(Hidden::Dormant, ChannelId::from("C0D"));
+        assert!(!hidden.is_empty());
+
+        let custom_section = ChannelSection {
+            id: "L0WORK".into(),
+            name: "Work".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![first_ch.clone()],
+        };
+
+        vcx.update(|window, cx| {
+            // 1. Custom section menu (both right-click and ⋮ more variants) + DM section menu.
+            for (more, is_dm) in [(false, false), (true, false), (false, true)] {
+                let mut h = HiddenConversations::default();
+                h.push(Hidden::Unread, ChannelId::from("C0U"));
+                h.push(Hidden::Read, ChannelId::from("C0R"));
+                let input = SectionMenuInput {
+                    key: if is_dm { "dms".into() } else { "L0WORK".into() },
+                    title: if is_dm {
+                        "Direct messages".into()
+                    } else {
+                        "Work".into()
+                    },
+                    section: (!is_dm).then(|| custom_section.clone()),
+                    hidden: h,
+                    unread: vec![ChannelId::from("C0U")],
+                    unmuted: vec![first_ch.clone()],
+                    filter: SectionFilter::All,
+                    sort: SectionSort::Alpha,
+                };
+                assert_eq!(is_dm_section(&input), is_dm);
+                let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+                    section_menu(menu, input, more, &sb_weak, window, cx)
+                });
+                assert!(
+                    !menu.read(cx).is_empty(),
+                    "section_menu(more={more}, dm={is_dm}) must build items"
+                );
+            }
+
+            // 2. More conversations overflow menu renders every hidden bucket.
+            let more_menu = PopupMenu::build(window, cx, |menu, _, _| {
+                more_conversations_menu(
+                    menu,
+                    &hidden,
+                    vec![ChannelId::from("C0U")],
+                    |ids| {
+                        ids.iter()
+                            .map(|id| MenuRow {
+                                id: id.clone(),
+                                label: format!("#{}", id.as_str()),
+                                private: false,
+                                is_dm: false,
+                                unread: id.as_str() == "C0U",
+                            })
+                            .collect()
+                    },
+                    &sb_weak,
+                )
+            });
+            assert!(
+                !more_menu.read(cx).is_empty(),
+                "more_conversations_menu must build items"
+            );
+
+            // 3. Channel right-click menu (both unstarred channel in custom section and starred DM).
+            for (starred, is_channel) in [(false, true), (true, false)] {
+                let input = ChannelMenuInput {
+                    channel: first_ch.clone(),
+                    label: "# engineering".into(),
+                    link: "https://acme.slack.com/archives/C0ENG".into(),
+                    is_channel,
+                    starred,
+                    from: is_channel.then(|| ("L0WORK".into(), "Work".into())),
+                    sections: vec![
+                        ("L0WORK".into(), "Work".into(), "briefcase".into()),
+                        ("L0OPS".into(), "Ops".into(), String::new()),
+                    ],
+                    level: NotifyLevel::Mentions,
+                };
+                let ch_menu = PopupMenu::build(window, cx, |menu, window, cx| {
+                    channel_menu(menu, input, &sb_weak, window, cx)
+                });
+                assert!(
+                    !ch_menu.read(cx).is_empty(),
+                    "channel_menu must build items"
+                );
+            }
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn channel_drag_preview_and_rendered_popup_menus_draw_menu_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = std::sync::Arc::new(fx);
+        let first_ch = fx.channels[0].id.clone();
+
+        // 1. Mount & draw ChannelDrag preview directly.
+        let (drag_root, vcx_drag) = cx.add_window_view(move |window, cx| {
+            let drag = cx.new(|_| ChannelDrag {
+                id: first_ch.clone(),
+                label: "# engineering".into(),
+                private: true,
+                is_dm: false,
+                from: Some("L0WORK".into()),
+                position: gpui_kit::point(px(120.), px(80.)),
+            });
+            Root::new(drag, window, cx)
+        });
+        vcx_drag.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        drop(drag_root);
+
+        // 2. Build & actually render section_menu + channel_menu PopupMenu views so menu_row renders.
+        let ch_id = fx.channels[0].id.clone();
+        let fx_in = fx.clone();
+        let (menu_root, vcx_menu) = cx.add_window_view(move |window, cx| {
+            let sb = crate::sidebar::Sidebar::new(fx_in, ch_id.clone(), window, cx);
+            let sb_weak = sb.downgrade();
+            let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+                let input = ChannelMenuInput {
+                    channel: ch_id.clone(),
+                    label: "# engineering".into(),
+                    link: "https://acme.slack.com/archives/C0ENG".into(),
+                    is_channel: true,
+                    starred: false,
+                    from: Some(("L0WORK".into(), "Work".into())),
+                    sections: vec![
+                        ("L0WORK".into(), "Work".into(), "briefcase".into()),
+                        ("L0OPS".into(), "Ops".into(), String::new()),
+                    ],
+                    level: NotifyLevel::Mentions,
+                };
+                channel_menu(menu, input, &sb_weak, window, cx)
+            });
+            assert!(!menu.read(cx).is_empty());
+            Root::new(menu, window, cx)
+        });
+        vcx_menu.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        drop(menu_root);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn sidebar_menu_submenus_and_actions_mutate_sidebar_and_emit_events(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::sidebar::{Sidebar, SidebarEvent};
+        use gpui_kit::Focusable as _;
+        use gpui_kit::component::WindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = std::sync::Arc::new(fx);
+        let ch0 = fx.channels[0].id.clone();
+        let ch1 = fx.channels[1].id.clone();
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+
+        type MenuBuilder = Box<
+            dyn FnOnce(
+                PopupMenu,
+                &WeakEntity<Sidebar>,
+                &mut Window,
+                &mut Context<PopupMenu>,
+            ) -> PopupMenu,
+        >;
+        let run_menu = |cx: &mut gpui_kit::TestAppContext, build: MenuBuilder, keys: &str| {
+            let fx_in = fx.clone();
+            let ch_in = ch0.clone();
+            let ev_sub = events.clone();
+            let sb_slot: Rc<RefCell<Option<Entity<Sidebar>>>> = Rc::new(RefCell::new(None));
+            let sb_in = sb_slot.clone();
+            let menu_slot: Rc<RefCell<Option<Entity<PopupMenu>>>> = Rc::new(RefCell::new(None));
+            let menu_in = menu_slot.clone();
+            let (_root, vcx) = cx.add_window_view(move |window, cx| {
+                let sb = Sidebar::new(fx_in, ch_in, window, cx);
+                cx.subscribe(&sb, move |_, _, ev: &SidebarEvent, _| {
+                    let tag = match ev {
+                        SidebarEvent::SelectConversation(_) => "select",
+                        SidebarEvent::OpenInNewWindow(_) => "open_new_win",
+                        SidebarEvent::SetNotifyLevel { .. } => "set_notify",
+                        SidebarEvent::SectionPrefsChanged => "section_prefs",
+                        SidebarEvent::DeleteSection { .. } => "delete_section",
+                        SidebarEvent::MoveChannel { .. } => "move_channel",
+                        _ => "other",
+                    };
+                    ev_sub.borrow_mut().push(tag);
+                })
+                .detach();
+                let sb_weak = sb.downgrade();
+                let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+                    build(menu, &sb_weak, window, cx)
+                });
+                *sb_in.borrow_mut() = Some(sb);
+                *menu_in.borrow_mut() = Some(menu.clone());
+                Root::new(menu, window, cx)
+            });
+            let sb = sb_slot.borrow_mut().take().expect("Sidebar");
+            let menu = menu_slot.borrow_mut().take().expect("PopupMenu");
+            vcx.update(|window, cx| {
+                menu.read(cx).focus_handle(cx).focus(window, cx);
+                let _ = window.draw(cx);
+            });
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+            let has_dialog = vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                window.has_active_dialog(cx)
+            });
+            (sb, has_dialog)
+        };
+
+        let (sb_act, _) = run_menu(
+            cx,
+            Box::new(|menu, sb, _, cx| {
+                filter_submenu(
+                    menu,
+                    &SharedString::from("channels"),
+                    SectionFilter::All,
+                    sb,
+                    cx,
+                )
+            }),
+            "down enter",
+        );
+        assert_eq!(
+            cx.read(|cx| sb_act
+                .read(cx)
+                .export_section_prefs()
+                .filters
+                .get("channels")
+                .copied()),
+            Some(SectionFilter::ActiveOnly)
+        );
+
+        let (sb_unr, _) = run_menu(
+            cx,
+            Box::new(|menu, sb, _, cx| {
+                filter_submenu(
+                    menu,
+                    &SharedString::from("channels"),
+                    SectionFilter::All,
+                    sb,
+                    cx,
+                )
+            }),
+            "down down enter",
+        );
+        assert_eq!(
+            cx.read(|cx| sb_unr
+                .read(cx)
+                .export_section_prefs()
+                .filters
+                .get("channels")
+                .copied()),
+            Some(SectionFilter::Unreads)
+        );
+
+        let (sb_sort, _) = run_menu(
+            cx,
+            Box::new(|menu, sb, _, cx| {
+                sort_submenu(
+                    menu,
+                    SectionSort::Alpha,
+                    sb,
+                    &SharedString::from("channels"),
+                    cx,
+                )
+            }),
+            "down down enter",
+        );
+        assert_eq!(
+            cx.read(|cx| sb_sort
+                .read(cx)
+                .export_section_prefs()
+                .sorts
+                .get("channels")
+                .copied()),
+            Some(SectionSort::Recency)
+        );
+
+        events.borrow_mut().clear();
+        let ch1_row = MenuRow {
+            id: ch1.clone(),
+            label: "# second".into(),
+            private: false,
+            is_dm: false,
+            unread: true,
+        };
+        let _ = run_menu(
+            cx,
+            Box::new(move |menu, sb, _, _| conversation_items(menu, vec![ch1_row], sb)),
+            "down enter",
+        );
+        assert_eq!(events.borrow().as_slice(), &["select"]);
+
+        let (_, opened_del) = run_menu(
+            cx,
+            Box::new(|menu, sb, window, cx| {
+                manage_section(
+                    menu,
+                    &slackless_core::types::ChannelSection {
+                        id: "S0DEL".into(),
+                        name: "Temp".into(),
+                        kind: slackless_core::types::SectionKind::Standard,
+                        emoji: String::new(),
+                        next_id: None,
+                        channel_ids: Vec::new(),
+                    },
+                    &[],
+                    (SectionFilter::All, SectionSort::Alpha),
+                    sb,
+                    window,
+                    cx,
+                )
+            }),
+            "up enter",
+        );
+        assert!(opened_del, "Delete section must open confirmation dialog");
+
+        events.borrow_mut().clear();
+        let unmuted = vec![ch0.clone(), ch1.clone()];
+        let _ = run_menu(
+            cx,
+            Box::new(move |menu, sb, window, cx| {
+                section_settings(
+                    menu,
+                    SharedString::from("channels"),
+                    &unmuted,
+                    (SectionFilter::All, SectionSort::Alpha),
+                    sb,
+                    window,
+                    cx,
+                )
+            }),
+            "down down down enter",
+        );
+        assert_eq!(events.borrow().as_slice(), &["set_notify", "set_notify"]);
     }
 }

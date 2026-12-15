@@ -146,6 +146,7 @@ fn render_loading_state(open_browser: Option<OpenBrowserFn>, cx: &App) -> Statef
 fn render_error_state(err: &str, open_browser: Option<OpenBrowserFn>, cx: &App) -> Stateful<Div> {
     v_flex()
         .id("canvas-error")
+        .debug_selector(|| "canvas-error".to_owned())
         .size_full()
         .items_center()
         .justify_center()
@@ -166,6 +167,7 @@ fn render_error_state(err: &str, open_browser: Option<OpenBrowserFn>, cx: &App) 
         .when_some(open_browser, |col, open| {
             col.child(
                 Button::new("canvas-err-browser")
+                    .debug_selector(|| "canvas-err-browser".to_owned())
                     .outline()
                     .with_size(Size::Small)
                     .icon(IconName::ExternalLink)
@@ -205,6 +207,7 @@ fn render_deleted_state(key: &str, is_fixture: bool, cx: &App) -> Stateful<Div> 
         .when(is_fixture, |col| {
             col.child(
                 Button::new(SharedString::from(format!("canvas-restore-{key}")))
+                    .debug_selector(|| format!("canvas-restore-{key}"))
                     .outline()
                     .with_size(Size::Small)
                     .icon(IconName::RotateCcw)
@@ -373,6 +376,7 @@ fn render_canvas_header(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Div {
 
     let key_share = key.to_owned();
     let share_btn = Button::new(SharedString::from(format!("canvas-share-btn-{key}")))
+        .debug_selector(|| format!("canvas-share-btn-{key}"))
         .when(ui.share_open, |b| b.primary())
         .when(!ui.share_open, |b| b.outline())
         .with_size(Size::XSmall)
@@ -421,6 +425,7 @@ fn render_canvas_header(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Div {
     let pin_tab_btn = actions.on_pin_tab.clone().map(|pin_cb| {
         let already = ui.pinned_tab;
         Button::new(SharedString::from(format!("canvas-pin-tab-{key}")))
+            .debug_selector(|| format!("canvas-pin-tab-{key}"))
             .outline()
             .with_size(Size::XSmall)
             .icon(IconName::Pin)
@@ -444,6 +449,7 @@ fn render_canvas_header(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Div {
         .map(|req| {
             let already = ui.access_requested;
             Button::new(SharedString::from(format!("canvas-request-access-{key}")))
+                .debug_selector(|| format!("canvas-request-access-{key}"))
                 .outline()
                 .with_size(Size::XSmall)
                 .icon(IconName::Lock)
@@ -462,6 +468,7 @@ fn render_canvas_header(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Div {
     let popout_btn = actions.on_pop_out.clone().map(|pop| {
         let doc = doc_ctx.canvas.clone();
         Button::new(SharedString::from(format!("canvas-popout-{key}")))
+            .debug_selector(|| format!("canvas-popout-{key}"))
             .outline()
             .with_size(Size::XSmall)
             .icon(IconName::ExternalLink)
@@ -533,6 +540,7 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
     let editing = doc_ctx.ui.editing;
     Some(
         Button::new(SharedString::from(format!("canvas-edit-toggle-{key}")))
+            .debug_selector(|| format!("canvas-edit-toggle-{key}"))
             .outline()
             .with_size(Size::XSmall)
             .icon(if editing {
@@ -588,6 +596,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
 
     Some(
         Button::new(SharedString::from(format!("canvas-header-upload-{key}")))
+            .debug_selector(|| format!("canvas-header-upload-{key}"))
             .outline()
             .with_size(Size::XSmall)
             .icon(IconName::Plus)
@@ -666,6 +675,7 @@ fn render_comments_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> impl IntoElement {
     };
 
     Button::new(SharedString::from(format!("canvas-comments-{key}")))
+        .debug_selector(|| format!("canvas-comments-{key}"))
         .when(ui.comments_open, |b| b.primary())
         .when(!ui.comments_open, |b| b.outline())
         .with_size(Size::XSmall)
@@ -715,6 +725,7 @@ fn render_overflow_menu_btn(doc_ctx: &CanvasDocCtx<'_>) -> impl IntoElement {
     let can_delete = doc_ctx.is_fixture || doc_ctx.actions.on_delete_canvas.is_some();
 
     Button::new(SharedString::from(format!("canvas-more-menu-{key}")))
+        .debug_selector(|| format!("canvas-more-menu-{key}"))
         .outline()
         .with_size(Size::XSmall)
         .icon(IconName::Ellipsis)
@@ -835,6 +846,7 @@ fn render_delete_confirm_bar(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div
                     .gap_1p5()
                     .child(
                         Button::new(SharedString::from(format!("canvas-del-confirm-{key}")))
+                            .debug_selector(|| format!("canvas-del-confirm-{key}"))
                             .primary()
                             .with_size(Size::XSmall)
                             .icon(IconName::Trash)
@@ -905,6 +917,7 @@ fn render_updated_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                     .when_some(on_refresh, |row, refresh_cb| {
                         row.child(
                             Button::new(SharedString::from(format!("canvas-upd-refresh-{key}")))
+                                .debug_selector(|| format!("canvas-upd-refresh-{key}"))
                                 .outline()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::RefreshCw)
@@ -915,6 +928,7 @@ fn render_updated_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                     .when_some(on_dismiss, |row, dismiss_cb| {
                         row.child(
                             Button::new(SharedString::from(format!("canvas-upd-dismiss-{key}")))
+                                .debug_selector(|| format!("canvas-upd-dismiss-{key}"))
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::X)
@@ -999,6 +1013,7 @@ fn render_find_bar(
                 let clear_input = input.clone();
                 row.child(
                     Button::new("canvas-find-clear")
+                        .debug_selector(|| "canvas-find-clear".to_owned())
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
@@ -1051,6 +1066,7 @@ fn render_outline_bar(
             let prefix = if level >= 3 { "· " } else { "" };
             div()
                 .id(("canvas-outline", ix))
+                .debug_selector(move || format!("canvas-outline-{ix}"))
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
@@ -1282,6 +1298,7 @@ fn render_block_row(
 
     let row = h_flex()
         .id(SharedString::from(format!("canvas-blk-{key}-{block_ix}")))
+        .debug_selector(|| format!("canvas-blk-{key}-{block_ix}"))
         .items_start()
         .gap_1()
         .rounded_sm()

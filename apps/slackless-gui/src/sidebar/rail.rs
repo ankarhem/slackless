@@ -132,6 +132,7 @@ impl Sidebar {
         let create_fg = sidebar_fg.opacity(0.8);
         let create_bg = sidebar_fg.opacity(create_fill);
         let create_btn = Button::new("rail-create")
+            .debug_selector(|| "rail-create".to_owned())
             .ghost()
             .with_size(Size::Small)
             .size(px(36.))
@@ -309,6 +310,7 @@ impl Sidebar {
             .map(|(ix, (label, _))| {
                 h_flex()
                     .id(("focus-duration", ix))
+                    .debug_selector(move || format!("focus-duration-{ix}"))
                     .items_center()
                     .gap_2()
                     .px_4()
@@ -329,6 +331,7 @@ impl Sidebar {
             .collect::<Vec<_>>();
         div()
             .id("focus-card")
+            .debug_selector(|| "focus-card".to_owned())
             .absolute()
             .left(px(36.))
             .bottom(px(-8.))
@@ -444,6 +447,7 @@ impl Sidebar {
         // Slack rings the active workspace's icon; the others take a faint ring on hover.
         div()
             .id(SharedString::from(format!("workspace-{index}")))
+            .debug_selector(move || format!("workspace-{index}"))
             .relative()
             .size(px(44.))
             .flex_none()

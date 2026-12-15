@@ -293,6 +293,7 @@ impl RenderOnce for CopyCode {
         });
         div()
             .id(self.id)
+            .debug_selector(|| format!("copy-{}", self.group))
             .absolute()
             .top(px(3.))
             .right(px(3.))

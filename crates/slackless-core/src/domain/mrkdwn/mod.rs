@@ -488,8 +488,9 @@ mod tests {
         //    intraword bold/strike atoms.
         use crate::types::Block;
         use crate::types::rich_text::{
-            MessageMentionElement, RichTextBlock, RichTextContainer, RichTextElement,
-            RichTextSection, TextElement, TextStyle, UserElement,
+            AttachmentMentionElement, ColorElement, DateElement, MessageMentionElement,
+            RichTextBlock, RichTextContainer, RichTextElement, RichTextSection, TextElement,
+            TextStyle, UserElement,
         };
         let blocks = vec![Block::RichText(RichTextBlock {
             block_id: None,
@@ -517,13 +518,40 @@ mod tests {
                         channel_id: ChannelId::from("C1"),
                         message_ts: crate::types::Ts::from("1.0"),
                     }),
+                    RichTextElement::Text(TextElement {
+                        text: " ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::AttachmentMention(AttachmentMentionElement {
+                        url: "https://example.com/spec".into(),
+                        text: Some("Spec Doc".into()),
+                        style: None,
+                        extra: Default::default(),
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: " ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::Date(DateElement {
+                        timestamp: 1_700_000_000,
+                        format: "{date_short}".into(),
+                        url: None,
+                        fallback: Some("Nov 14".into()),
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: " ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::Color(ColorElement {
+                        value: "#36C5F0".into(),
+                    }),
                 ],
             })],
         })];
         let rt = from_rich_text(&blocks, &TestDir).expect("rich_text");
         assert_eq!(
             rt.text(),
-            "hi**@alice** [See message](https://acme.slack.com/archives/C1/p1)"
+            "hi**@alice** [See message](https://acme.slack.com/archives/C1/p1) [Spec Doc](https://example.com/spec) Nov 14 #36C5F0"
         );
         let parsed = rt.parse();
         assert!(parsed.attrs_at(&rt, 5).style.contains(Style::BOLD));

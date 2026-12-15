@@ -317,6 +317,11 @@ impl EmojiPicker {
         &self.frequent
     }
 
+    #[cfg(test)]
+    pub(super) fn hovered_name(&self) -> Option<&str> {
+        self.hovered.as_ref().map(|c| c.name.as_str())
+    }
+
     fn pick(&mut self, choice: EmojiChoice, cx: &mut Context<Self>) {
         record_frequent(&mut self.frequent, &choice.name);
         cx.emit(EmojiPickerEvent::Pick(choice));
@@ -505,6 +510,7 @@ impl EmojiPicker {
         };
         div()
             .id(("emoji-cell", col))
+            .debug_selector(move || format!("emoji-cell-{row}-{col}"))
             .w(px(CELL))
             .h_full()
             .flex()
@@ -773,6 +779,7 @@ impl Render for EmojiPicker {
                 .children((1..=6u8).map(|tone| {
                     div()
                         .id(("emoji-tone", usize::from(tone)))
+                        .debug_selector(move || format!("emoji-tone-{tone}"))
                         .size(px(28.))
                         .flex()
                         .items_center()
@@ -797,6 +804,7 @@ impl Render for EmojiPicker {
         } else {
             h_flex()
                 .id("emoji-skin-tone")
+                .debug_selector(|| "emoji-skin-tone".to_owned())
                 .flex_none()
                 .h(px(32.))
                 .px_2p5()

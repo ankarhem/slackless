@@ -323,6 +323,7 @@ impl PopoutWindow {
                 .child(
                     div()
                         .id("popout-huddle-topic-save")
+                        .debug_selector(|| "popout-huddle-topic-save".to_owned())
                         .px_2()
                         .py_0p5()
                         .rounded_md()
@@ -357,6 +358,7 @@ impl PopoutWindow {
                 .child(
                     div()
                         .id("popout-huddle-topic-cancel")
+                        .debug_selector(|| "popout-huddle-topic-cancel".to_owned())
                         .px_1p5()
                         .py_0p5()
                         .rounded_md()
@@ -375,6 +377,7 @@ impl PopoutWindow {
         h_flex().min_w_0().items_center().child(
             h_flex()
                 .id("popout-huddle-topic-edit")
+                .debug_selector(|| "popout-huddle-topic-edit".to_owned())
                 .px_1p5()
                 .py_0p5()
                 .gap_1()

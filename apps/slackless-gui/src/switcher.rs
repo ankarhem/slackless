@@ -1474,4 +1474,88 @@ mod tests {
             let _ = window.draw(cx);
         });
     }
+
+    #[gpui_kit::gpui::test]
+    fn switcher_live_remote_search_and_prefetch_debounce_emit_and_clear_on_short_query(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let first_ch = fx.channels[0].id.clone();
+        let fx = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let slot: Rc<RefCell<Option<Entity<QuickSwitcher>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fx.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let sw = QuickSwitcher::new(fx_in, window, cx);
+            cx.subscribe(&sw, move |_, _, ev: &SwitcherEvent, _| match ev {
+                SwitcherEvent::SearchRemote(q) => ev_sub.borrow_mut().push(format!("remote:{q}")),
+                SwitcherEvent::Prefetch(ch) => ev_sub
+                    .borrow_mut()
+                    .push(format!("prefetch:{}", ch.as_str())),
+                _ => {}
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(sw.clone());
+            gpui_kit::component::Root::new(sw, window, cx)
+        });
+        let sw = slot.borrow_mut().take().expect("QuickSwitcher");
+
+        vcx.update(|window, cx| {
+            sw.update(cx, |s, cx| {
+                s.open(window, cx);
+                s.set_query("de".into());
+                s.schedule_remote_search(cx);
+                s.schedule_channel_prefetch(first_ch.clone(), cx);
+            });
+        });
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().contains(&"remote:de".to_owned()),
+            "2+ char query must emit SearchRemote after debounce, got {:?}",
+            events.borrow()
+        );
+        assert!(
+            events
+                .borrow()
+                .contains(&format!("prefetch:{}", first_ch.as_str())),
+            "highlighted live channel must emit Prefetch after debounce, got {:?}",
+            events.borrow()
+        );
+
+        vcx.update(|_, cx| {
+            sw.update(cx, |s, cx| {
+                s.set_remote_results(
+                    "de",
+                    EdgeSearchResults {
+                        channels: vec![Conversation {
+                            id: ChannelId::from("C_REM"),
+                            name: Some("deploy".into()),
+                            is_channel: true,
+                            ..Default::default()
+                        }],
+                        users: Vec::new(),
+                    },
+                    cx,
+                );
+                assert_eq!(s.remote_channels.len(), 1);
+                s.set_query("d".into());
+                s.schedule_remote_search(cx);
+                assert!(s.remote_channels.is_empty());
+                assert!(s.remote_users.is_empty());
+            });
+        });
+    }
 }

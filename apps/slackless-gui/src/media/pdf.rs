@@ -588,6 +588,36 @@ mod tests {
                 cached_pdf_page("F_EVICT", 0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H, cx).is_some(),
                 "inline thumbnail must stay cached after viewer close"
             );
+            assert!(cached_pdf_inline_thumb("F_EVICT", cx).is_some());
+            assert_eq!(cached_pdf_page_count("F_EVICT", cx), Some(3));
+            let (pages_left, bytes_left) = pdf_cache_usage(cx);
+            assert_eq!(pages_left, 1);
+            assert!(bytes_left > 0);
+
+            store_pdf_page_count("F_CNT".into(), 7, cx);
+            store_pdf_page_count("F_ZERO".into(), 0, cx);
+            assert_eq!(cached_pdf_page_count("F_CNT", cx), Some(7));
+            assert_eq!(cached_pdf_page_count("F_ZERO", cx), None);
+
+            cx.default_global::<PdfRenderCache>()
+                .thumb_failed
+                .insert("F_FAIL".into());
+            assert_eq!(reset_failed_pdf_thumbs(cx), 1);
+            assert_eq!(reset_failed_pdf_thumbs(cx), 0);
+
+            request_pdf_inline_thumb("F_EMPTY".into(), String::new(), window, cx);
+            request_pdf_inline_thumb(
+                "F_NOFETCH".into(),
+                "https://example.invalid/doc.pdf".into(),
+                window,
+                cx,
+            );
+            assert!(
+                !cx.default_global::<PdfRenderCache>()
+                    .thumb_in_flight
+                    .contains("F_NOFETCH"),
+                "missing fetcher must clear thumb_in_flight"
+            );
 
             let gen_before = cx.default_global::<PdfRenderCache>().generation;
             clear_pdf_cache(window, cx);
@@ -599,6 +629,7 @@ mod tests {
             assert!(
                 cached_pdf_page("F_EVICT", 0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H, cx).is_none()
             );
+            assert_eq!(pdf_cache_usage(cx), (0, 0));
         });
     }
 }

@@ -725,3 +725,1089 @@ fn numeric_sorting_fixture_ids_share_tokens_and_oob_grouping_hold_invariants() {
         }
     );
 }
+
+#[gpui::test]
+fn live_list_detail_drawer_board_toolbar_and_share_tabs_emit_actions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, IntoElement, Render, Window};
+    use slackless_core::types::UserId;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct LiveListHost {
+        data: SlackListData,
+        fixtures: std::sync::Arc<crate::fixtures::Fixtures>,
+        created: Rc<RefCell<Vec<usize>>>,
+        archived: Rc<RefCell<Vec<String>>>,
+        cell_updates: Rc<RefCell<Vec<(String, String)>>>,
+        deleted: Rc<RefCell<Vec<String>>>,
+    }
+    impl Render for LiveListHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let created = self.created.clone();
+            let archived = self.archived.clone();
+            let cell_updates = self.cell_updates.clone();
+            let deleted = self.deleted.clone();
+            let actions = ListActions {
+                on_create_item: Some(Rc::new(move |cells, _, _| {
+                    created.borrow_mut().push(cells.len());
+                })),
+                on_update_cell: Some(Rc::new(move |rid, cell, _, _| {
+                    cell_updates.borrow_mut().push((rid, cell.column_id));
+                })),
+                on_archive_item: Some(Rc::new(move |id, _, _| archived.borrow_mut().push(id))),
+                on_delete_item: Some(Rc::new(move |id, _, _| deleted.borrow_mut().push(id))),
+                on_set_access: Some(Rc::new(|_, _, _| {})),
+                on_delete_access: Some(Rc::new(|_, _, _, _| {})),
+                on_load_comments: Some(Rc::new(|_, _, _| {})),
+                open_browser: Some(Rc::new(|_, _| {})),
+                ..Default::default()
+            };
+            let ok = Ok(self.data.clone());
+            live_list_view(Some(&ok), &self.fixtures, "", None, None, actions, cx)
+        }
+    }
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = std::sync::Arc::new(crate::fixtures::load());
+    let data = SlackListData {
+        file_id: "F0LIST1".into(),
+        title: "Launch Tracker".into(),
+        description: "Release items".into(),
+        columns: vec![
+            SlackListColumn {
+                id: "C_TITLE".into(),
+                key: "title".into(),
+                name: "Item".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_STATUS".into(),
+                key: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                is_primary: false,
+                choices: vec![SlackListChoice {
+                    value: "done".into(),
+                    label: "Done".into(),
+                    color: "green".into(),
+                }],
+            },
+            SlackListColumn {
+                id: "C_DONE".into(),
+                key: "done".into(),
+                name: "Shipped".into(),
+                kind: "checkbox".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_OWNER".into(),
+                key: "owner".into(),
+                name: "Owner".into(),
+                kind: "user".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_DUE".into(),
+                key: "due".into(),
+                name: "Due".into(),
+                kind: "date".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_URL".into(),
+                key: "url".into(),
+                name: "Doc".into(),
+                kind: "link".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+        ],
+        rows: vec![SlackListRow {
+            id: "Rec01".into(),
+            cells: HashMap::from([
+                ("C_TITLE".into(), SlackListCellValue::Text("Ship v2".into())),
+                (
+                    "C_STATUS".into(),
+                    SlackListCellValue::Select(vec!["done".into()]),
+                ),
+                ("C_DONE".into(), SlackListCellValue::Checkbox(true)),
+                (
+                    "C_OWNER".into(),
+                    SlackListCellValue::Users(vec![UserId::from("U0ALICE")]),
+                ),
+                (
+                    "C_DUE".into(),
+                    SlackListCellValue::Date("2026-12-20".into()),
+                ),
+                (
+                    "C_URL".into(),
+                    SlackListCellValue::Link {
+                        label: "Spec".into(),
+                        url: "https://example.com/spec".into(),
+                    },
+                ),
+            ]),
+        }],
+    };
+
+    let created: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let archived: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let cell_updates: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let deleted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let cr_in = created.clone();
+    let arch_in = archived.clone();
+    let upd_in = cell_updates.clone();
+    let del_in = deleted.clone();
+    let fx_in = fixtures.clone();
+    let data_in = data.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1200.), gpui::px(1200.)),
+        move |window, cx| {
+            let host = cx.new(|_| LiveListHost {
+                data: data_in,
+                fixtures: fx_in,
+                created: cr_in,
+                archived: arch_in,
+                cell_updates: upd_in,
+                deleted: del_in,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Select Rec01 with comments, open add bar + detail drawer; toggle checkbox -> on_update_cell,
+    //    click Share -> opens share panel, then click Archive -> on_archive_item.
+    vcx.update(|window, cx| {
+        set_record_comments(
+            "F0LIST1",
+            "Rec01",
+            vec![("Alice".into(), "Ready for QA".into())],
+            cx,
+        );
+        select_list_record("F0LIST1", "Rec01", &data, cx);
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.adding = true;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let chk_pt = vcx
+        .debug_bounds("list-det-chk-2")
+        .expect("checkbox cell in detail drawer")
+        .center();
+    vcx.simulate_click(chk_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        cell_updates.borrow().as_slice(),
+        [("Rec01".to_owned(), "C_DONE".to_owned())],
+        "clicking detail drawer checkbox must emit on_update_cell"
+    );
+
+    let share_pt = vcx
+        .debug_bounds("list-live-detail-share")
+        .expect("Share button in detail drawer")
+        .center();
+    vcx.simulate_click(share_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| panel_state("F0LIST1", cx).share_open),
+        "clicking Share in detail drawer must open share panel"
+    );
+    vcx.update(|window, cx| {
+        mutate_panel("F0LIST1", |st| st.share_open = false, window, cx);
+        let _ = window.draw(cx);
+    });
+
+    let arch_pt = vcx
+        .debug_bounds("list-live-detail-archive")
+        .expect("Archive button must render inside live list detail drawer")
+        .center();
+    vcx.simulate_click(arch_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        archived.borrow().as_slice(),
+        ["Rec01"],
+        "clicking Archive in detail drawer must invoke on_archive_item for Rec01"
+    );
+
+    // Re-select Rec01 and click Delete -> emits on_delete_item and clears selection.
+    vcx.update(|window, cx| {
+        select_list_record("F0LIST1", "Rec01", &data, cx);
+        let _ = window.draw(cx);
+    });
+    let del_pt = vcx
+        .debug_bounds("list-live-detail-delete")
+        .expect("Delete button in detail drawer")
+        .center();
+    vcx.simulate_click(del_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(deleted.borrow().as_slice(), ["Rec01"]);
+
+    // 2. Switch to Board layout & click all 3 Share panel tabs (Access / Settings / Share),
+    //    asserting board view renders and each tab shows its own body control while hiding others.
+    vcx.update(|window, cx| {
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.layout = ListLayout::Board;
+                st.share_open = true;
+                st.show_archived = true;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("list-board-view").is_some(),
+        "Board layout must render list-board-view"
+    );
+    assert!(
+        vcx.debug_bounds("list-live-detail").is_none(),
+        "detail drawer must remain hidden after deleting Rec01"
+    );
+    for (selector, expected_tab, shown_ctl, hidden_ctl) in [
+        (
+            "list-share-tab-Access",
+            share::ListShareTab::Access,
+            "list-gen-F0LIST1-view",
+            "list-limit-share-F0LIST1",
+        ),
+        (
+            "list-share-tab-Settings",
+            share::ListShareTab::Settings,
+            "list-limit-share-F0LIST1",
+            "list-share-submit-F0LIST1",
+        ),
+        (
+            "list-share-tab-Share",
+            share::ListShareTab::Share,
+            "list-share-submit-F0LIST1",
+            "list-gen-F0LIST1-view",
+        ),
+    ] {
+        let pt = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Share tab button {selector:?} must render"))
+            .center();
+        vcx.simulate_click(pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                panel_state("F0LIST1", cx).share_tab == expected_tab,
+                "clicking {selector:?} must switch ListShareTab"
+            );
+        });
+        assert!(
+            vcx.debug_bounds(shown_ctl).is_some(),
+            "{expected_tab:?} tab must render {shown_ctl}"
+        );
+        assert!(
+            vcx.debug_bounds(hidden_ctl).is_none(),
+            "{expected_tab:?} tab must hide {hidden_ctl}"
+        );
+    }
+
+    // 3. Inline add-item bar (`render_live_add_bar`): open, type a new item title, click Add -> closes bar.
+    vcx.update(|window, cx| {
+        let inp = cx.new(|cx| {
+            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            st.set_value("Polish release checklist", window, cx);
+            st
+        });
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.share_open = false;
+                st.layout = ListLayout::Table;
+                st.adding = true;
+                st.new_item_input = Some(inp);
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let add_save_pt = vcx
+        .debug_bounds("list-live-add-save")
+        .expect("inline Add button in render_live_add_bar")
+        .center();
+    vcx.simulate_click(add_save_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| !panel_state("F0LIST1", cx).adding),
+        "clicking list-live-add-save must submit item and close inline add bar"
+    );
+
+    // 4. Detail drawer inline editors (text, date, link) + select & user dropdowns + toolbar buttons.
+    vcx.update(|window, cx| {
+        select_list_record("F0LIST1", "Rec01", &data, cx);
+        let inp = cx.new(|cx| {
+            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            st.set_value("2026-12-31", window, cx);
+            st
+        });
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.editing_cell = Some(("Rec01".into(), "C_DUE".into(), inp));
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let before_upd = cell_updates.borrow().len();
+    for sel in ["list-det-sel-1", "list-det-usr-3"] {
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("detail dropdown {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let save_due = vcx
+        .debug_bounds("list-det-save-4")
+        .expect("date cell Save button")
+        .center();
+    vcx.simulate_click(save_due, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        cell_updates.borrow().len() > before_upd,
+        "saving date cell in detail drawer must emit on_update_cell"
+    );
+
+    // Link cell editor Save + Cancel + Detail close + toolbar Add item / Toggle archived / Archive completed.
+    vcx.update(|window, cx| {
+        let inp = cx.new(|cx| {
+            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            st.set_value("https://example.com/v2", window, cx);
+            st
+        });
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.editing_cell = Some(("Rec01".into(), "C_URL".into(), inp));
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let save_url = vcx
+        .debug_bounds("list-det-save-5")
+        .expect("link cell Save button")
+        .center();
+    vcx.simulate_click(save_url, gpui::Modifiers::default());
+    let close_det = vcx
+        .debug_bounds("list-live-detail-close")
+        .expect("detail drawer close button")
+        .center();
+    vcx.simulate_click(close_det, gpui::Modifiers::default());
+    let tog_arch = vcx
+        .debug_bounds("list-toggle-archived")
+        .expect("toggle archived button")
+        .center();
+    vcx.simulate_click(tog_arch, gpui::Modifiers::default());
+    let add_btn = vcx
+        .debug_bounds("list-live-add-item")
+        .expect("toolbar Add item button")
+        .center();
+    vcx.simulate_click(add_btn, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("F0LIST1", cx);
+        assert!(
+            st.selected_record_id.is_none(),
+            "detail close must clear selection"
+        );
+        assert!(st.adding, "toolbar Add item must open inline add bar");
+    });
+
+    // Share panel: Share submit with valid targets, Access tab general-access buttons, Settings tab limit-share toggle.
+    vcx.update(|window, cx| {
+        let inp = cx.new(|cx| {
+            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            st.set_value("C0GEN, U0ALICE", window, cx);
+            st
+        });
+        mutate_panel(
+            "F0LIST1",
+            |st| {
+                st.share_open = true;
+                st.share_tab = crate::lists::ListShareTab::Share;
+                st.share_target_input = Some(inp);
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let share_sub = vcx
+        .debug_bounds("list-share-submit-F0LIST1")
+        .expect("list share submit button")
+        .center();
+    vcx.simulate_click(share_sub, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let acc_tab = vcx
+        .debug_bounds("list-share-tab-Access")
+        .expect("list share Access tab")
+        .center();
+    vcx.simulate_click(acc_tab, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("list-gen-F0LIST1-view").is_some(),
+        "Access tab must render general-access options"
+    );
+    let set_tab = vcx
+        .debug_bounds("list-share-tab-Settings")
+        .expect("list share Settings tab")
+        .center();
+    vcx.simulate_click(set_tab, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("list-limit-share-F0LIST1").is_some(),
+        "Settings tab must render limit-sharing control"
+    );
+
+    let csv_path =
+        std::env::temp_dir().join(format!("slackless-list-import-{}.csv", std::process::id()));
+    std::fs::write(&csv_path, "Item,Done\nDeploy API,true\nVerify logs,false\n")
+        .expect("write csv");
+    let before_created = created.borrow().len();
+    let import_pt = vcx
+        .debug_bounds("list-import-csv")
+        .expect("list-import-csv button")
+        .center();
+    let csv_cb = csv_path.clone();
+    vcx.simulate_click(import_pt, gpui::Modifiers::default());
+    vcx.simulate_path_prompt_response(move |_| Some(vec![csv_cb.clone()]));
+    vcx.run_until_parked();
+    let _ = std::fs::remove_file(&csv_path);
+    assert_eq!(
+        created.borrow().len(),
+        before_created + 2,
+        "Import CSV must invoke on_create_item for each parsed CSV row"
+    );
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn live_list_comments_mentions_threads_and_loading_error_states_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+    use slackless_core::api::{SlackListCellValue, SlackListColumn, SlackListData, SlackListRow};
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    struct CommentsListHost {
+        fixtures: crate::fixtures::Fixtures,
+        loaded: Option<Result<SlackListData, String>>,
+        opened_threads: Rc<RefCell<Vec<String>>>,
+    }
+    impl Render for CommentsListHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let ot = self.opened_threads.clone();
+            let on_open_in_threads: DeleteListItemFn = Rc::new(move |rid, _, _| {
+                ot.borrow_mut().push(rid);
+            });
+            live_list_view(
+                self.loaded.as_ref(),
+                &self.fixtures,
+                "",
+                None,
+                None,
+                ListActions {
+                    on_open_in_threads: Some(on_open_in_threads),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let data = SlackListData {
+        file_id: "F0CMT".into(),
+        title: "Ops Tracker".into(),
+        description: "Ops items".into(),
+        columns: vec![SlackListColumn {
+            id: "col_title".into(),
+            key: "name".into(),
+            name: "Task".into(),
+            kind: "text".into(),
+            is_primary: true,
+            choices: Vec::new(),
+        }],
+        rows: vec![SlackListRow {
+            id: "Rec01".into(),
+            cells: HashMap::from([(
+                "col_title".into(),
+                SlackListCellValue::Text("Verify alerts".into()),
+            )]),
+        }],
+    };
+
+    let opened_threads = Rc::new(RefCell::new(Vec::new()));
+    let ot_in = opened_threads.clone();
+    let host_slot = Rc::new(RefCell::new(None));
+    let host_slot_in = host_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(1000.)),
+        move |window, cx| {
+            let fixtures = crate::fixtures::load();
+            let host = cx.new(|_| CommentsListHost {
+                fixtures,
+                loaded: None,
+                opened_threads: ot_in,
+            });
+            *host_slot_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let host = host_slot.borrow_mut().take().expect("CommentsListHost");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Loading (None) and Error (Err) states render cleanly without detail drawer.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("list-item-comment-add").is_none());
+    vcx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.loaded = Some(Err("access_denied".into()));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("list-item-comment-add").is_none());
+
+    // 2. Load data, open detail drawer on Rec01, click Add comment, type `@` mention,
+    //    pick mention suggestion, post comment, and click View in Threads!
+    vcx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.loaded = Some(Ok(data));
+            cx.notify();
+        });
+        mutate_panel(
+            "F0CMT",
+            |st| st.selected_record_id = Some("Rec01".into()),
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let add_cmt = vcx
+        .debug_bounds("list-item-comment-add")
+        .expect("Add comment button")
+        .center();
+    vcx.simulate_click(add_cmt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let st = panel_state("F0CMT", cx);
+        let inp = st
+            .comment_input
+            .clone()
+            .expect("clicking Add comment must create comment_input");
+        inp.update(cx, |ta, cx| ta.set_value("Check @", window, cx));
+        let _ = window.draw(cx);
+    });
+    let mention_pt = vcx
+        .debug_bounds("list-comment-mention-0")
+        .expect("@mention autocomplete row 0")
+        .center();
+    vcx.simulate_click(mention_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let post_pt = vcx
+        .debug_bounds("list-item-comment-post")
+        .expect("Post comment button")
+        .center();
+    vcx.simulate_click(post_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("F0CMT", cx);
+        let posted = st
+            .local_comments
+            .get("Rec01")
+            .expect("posted local comment");
+        assert_eq!(posted.len(), 1);
+        assert!(
+            posted[0].1.contains('@'),
+            "posted comment must contain picked @mention: {:?}",
+            posted[0].1
+        );
+    });
+    let threads_pt = vcx
+        .debug_bounds("list-item-open-threads")
+        .expect("View in Threads button")
+        .center();
+    vcx.simulate_click(threads_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        opened_threads.borrow().as_slice(),
+        ["Rec01"],
+        "clicking View in Threads must invoke on_open_in_threads with Rec01"
+    );
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn live_list_detail_cell_editors_subtasks_bulk_archive_and_share_access_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+    use slackless_core::api::{
+        ListAccessLevel, ListCellInput, ListCellInputValue, ListMeta, SlackListCellValue,
+        SlackListChoice, SlackListColumn, SlackListData, SlackListRow,
+    };
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    let data = SlackListData {
+        file_id: "F0LSTW".into(),
+        title: "Wave M List".into(),
+        description: String::new(),
+        columns: vec![
+            SlackListColumn {
+                id: "C_TITLE".into(),
+                key: "name".into(),
+                name: "Item".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_DONE".into(),
+                key: "todo_completed".into(),
+                name: "Done".into(),
+                kind: "checkbox".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_STATUS".into(),
+                key: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                is_primary: false,
+                choices: vec![
+                    SlackListChoice {
+                        value: "todo".into(),
+                        label: "To Do".into(),
+                        color: "blue".into(),
+                    },
+                    SlackListChoice {
+                        value: "doing".into(),
+                        label: "In Progress".into(),
+                        color: "yellow".into(),
+                    },
+                ],
+            },
+            SlackListColumn {
+                id: "C_OWNER".into(),
+                key: "assignee".into(),
+                name: "Owner".into(),
+                kind: "user".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_PARENT".into(),
+                key: "parent_record_id".into(),
+                name: "Parent".into(),
+                kind: "parent_record".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+        ],
+        rows: vec![
+            SlackListRow {
+                id: "R1".into(),
+                cells: HashMap::from([
+                    ("C_TITLE".into(), SlackListCellValue::Text("Ship v2".into())),
+                    ("C_DONE".into(), SlackListCellValue::Checkbox(false)),
+                    (
+                        "C_STATUS".into(),
+                        SlackListCellValue::Select(vec!["todo".into()]),
+                    ),
+                ]),
+            },
+            SlackListRow {
+                id: "R_SUB".into(),
+                cells: HashMap::from([
+                    (
+                        "C_TITLE".into(),
+                        SlackListCellValue::Text("Verify QA".into()),
+                    ),
+                    ("C_DONE".into(), SlackListCellValue::Checkbox(false)),
+                    (
+                        "parent_record_id".into(),
+                        SlackListCellValue::Text("R1".into()),
+                    ),
+                ]),
+            },
+            SlackListRow {
+                id: "R_DONE".into(),
+                cells: HashMap::from([
+                    (
+                        "C_TITLE".into(),
+                        SlackListCellValue::Text("Old task".into()),
+                    ),
+                    ("C_DONE".into(), SlackListCellValue::Checkbox(true)),
+                ]),
+            },
+        ],
+    };
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures.sample = false;
+    let self_uid = fixtures.self_user.clone();
+    let fixtures = std::sync::Arc::new(fixtures);
+
+    let cell_updates: Rc<RefCell<Vec<(String, ListCellInput)>>> = Rc::new(RefCell::new(Vec::new()));
+    let archived: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let sorted: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let access_sets: Rc<RefCell<Vec<ListAccessLevel>>> = Rc::new(RefCell::new(Vec::new()));
+    let access_dels: Rc<RefCell<Vec<(usize, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+
+    struct FullListHost {
+        fixtures: std::sync::Arc<crate::fixtures::Fixtures>,
+        data: SlackListData,
+        cell_updates: Rc<RefCell<Vec<(String, ListCellInput)>>>,
+        archived: Rc<RefCell<Vec<String>>>,
+        sorted: Rc<RefCell<Vec<usize>>>,
+        access_sets: Rc<RefCell<Vec<ListAccessLevel>>>,
+        access_dels: Rc<RefCell<Vec<(usize, usize)>>>,
+    }
+    impl Render for FullListHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let loaded = Ok(self.data.clone());
+            let cu = self.cell_updates.clone();
+            let ar = self.archived.clone();
+            let so = self.sorted.clone();
+            let aset = self.access_sets.clone();
+            let adel = self.access_dels.clone();
+            live_list_view(
+                Some(&loaded),
+                &self.fixtures,
+                "",
+                None,
+                None,
+                ListActions {
+                    on_sort: Some(Rc::new(move |col, _, _| so.borrow_mut().push(col))),
+                    on_update_cell: Some(Rc::new(move |rid, input, _, _| {
+                        cu.borrow_mut().push((rid, input));
+                    })),
+                    on_archive_item: Some(Rc::new(move |rid, _, _| ar.borrow_mut().push(rid))),
+                    on_set_access: Some(Rc::new(move |req, _, _| {
+                        aset.borrow_mut().push(req.access_level);
+                    })),
+                    on_delete_access: Some(Rc::new(move |chs, usrs, _, _| {
+                        adel.borrow_mut().push((chs.len(), usrs.len()));
+                    })),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let cu_h = cell_updates.clone();
+    let ar_h = archived.clone();
+    let so_h = sorted.clone();
+    let as_h = access_sets.clone();
+    let ad_h = access_dels.clone();
+    let fx_h = fixtures.clone();
+    let data_h = data.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1400.), gpui::px(900.)),
+        move |window, cx| {
+            let host = cx.new(|_| FullListHost {
+                fixtures: fx_h,
+                data: data_h,
+                cell_updates: cu_h,
+                archived: ar_h,
+                sorted: so_h,
+                access_sets: as_h,
+                access_dels: ad_h,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        set_list_meta(
+            "F0LSTW",
+            ListMeta {
+                owner_id: Some(self_uid),
+                editors: vec![UserId::from("U02")],
+                shared_channels: vec![ChannelId::from("C01")],
+                permalink: Some("https://demo.slack.com/lists/T01/F0LSTW".into()),
+                ..Default::default()
+            },
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+
+    // 1. Click column header 0 -> emits on_sort(0); click row 0 -> opens detail drawer.
+    let col0 = vcx
+        .debug_bounds("list-col-hdr-0")
+        .expect("list-col-hdr-0")
+        .center();
+    vcx.simulate_click(col0, Modifiers::default());
+    let row0 = vcx
+        .debug_bounds("list-live-row-0")
+        .expect("list-live-row-0")
+        .center();
+    vcx.simulate_click(row0, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            panel_state("F0LSTW", cx).selected_record_id.as_deref(),
+            Some("R1")
+        );
+    });
+    assert_eq!(sorted.borrow().as_slice(), [0]);
+
+    // 2. Detail drawer: click text cell -> enters editing_cell; select dropdown + user dropdown -> emit ListCellInput; archive subtask -> emits on_archive_item.
+    let txt_pt = vcx
+        .debug_bounds("list-det-edit-0")
+        .expect("list-det-edit-0")
+        .center();
+    vcx.simulate_click(txt_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            panel_state("F0LSTW", cx).editing_cell.is_some(),
+            "clicking text cell must open inline text editor"
+        );
+    });
+    let sel_pt = vcx
+        .debug_bounds("list-det-sel-2")
+        .expect("list-det-sel-2")
+        .center();
+    vcx.simulate_click(sel_pt, Modifiers::default());
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let usr_pt = vcx
+        .debug_bounds("list-det-usr-3")
+        .expect("list-det-usr-3")
+        .center();
+    vcx.simulate_click(usr_pt, Modifiers::default());
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cell_updates
+            .borrow()
+            .iter()
+            .any(|(r, i)| r == "R1" && i.column_id == "C_STATUS"),
+        "activating select dropdown must emit C_STATUS cell update; got {:?}",
+        cell_updates.borrow()
+    );
+    assert!(
+        cell_updates.borrow().iter().any(|(r, i)| r == "R1"
+            && i.column_id == "C_OWNER"
+            && matches!(i.value, ListCellInputValue::Users(_))),
+        "activating user dropdown must emit C_OWNER Users update; got {:?}",
+        cell_updates.borrow()
+    );
+
+    let sub_arch = vcx
+        .debug_bounds("list-det-subtask-arch-1")
+        .expect("list-det-subtask-arch-1")
+        .center();
+    vcx.simulate_click(sub_arch, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        archived.borrow().contains(&"R_SUB".to_owned()),
+        "clicking subtask archive must emit on_archive_item(R_SUB)"
+    );
+
+    // 3. Bulk archive completed button -> archives R_DONE.
+    let bulk_arch = vcx
+        .debug_bounds("list-archive-completed")
+        .expect("list-archive-completed")
+        .center();
+    vcx.simulate_click(bulk_arch, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        archived.borrow().contains(&"R_DONE".to_owned()),
+        "clicking Archive completed must archive R_DONE"
+    );
+
+    // 4. Share toolbar toggle -> open Share drawer -> Access tab -> promote Owner & remove user & remove channel.
+    let share_btn = vcx
+        .debug_bounds("list-share-access")
+        .expect("list-share-access")
+        .center();
+    vcx.simulate_click(share_btn, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(panel_state("F0LSTW", cx).share_open);
+    });
+    let acc_tab = vcx
+        .debug_bounds("list-share-tab-Access")
+        .expect("list-share-tab-Access")
+        .center();
+    vcx.simulate_click(acc_tab, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    for sel in [
+        "list-share-promote-F0LSTW-0",
+        "list-share-rm-usr-F0LSTW-0",
+        "list-share-rm-ch-F0LSTW-0",
+    ] {
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("share access control {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+    }
+    assert_eq!(access_sets.borrow().as_slice(), [ListAccessLevel::Owner]);
+    assert_eq!(access_dels.borrow().as_slice(), [(0, 1), (1, 0)]);
+
+    // Settings tab -> toggle "Limit sharing to list owners only" and verify panel state + status note.
+    let set_tab = vcx
+        .debug_bounds("list-share-tab-Settings")
+        .expect("list-share-tab-Settings")
+        .center();
+    vcx.simulate_click(set_tab, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let limit_pt = vcx
+        .debug_bounds("list-limit-share-F0LSTW")
+        .expect("list-limit-share-F0LSTW")
+        .center();
+    vcx.simulate_click(limit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("F0LSTW", cx);
+        assert!(
+            st.share_limit_sharing,
+            "clicking limit-sharing checkbox must enable share_limit_sharing"
+        );
+        assert!(
+            st.share_status
+                .as_ref()
+                .is_some_and(|(err, msg)| !err && msg.contains("owners")),
+            "status must confirm sharing limited to owners; got {:?}",
+            st.share_status
+        );
+    });
+    // Toggle back off to verify both branches of the message.
+    let limit_pt2 = vcx
+        .debug_bounds("list-limit-share-F0LSTW")
+        .expect("list-limit-share-F0LSTW")
+        .center();
+    vcx.simulate_click(limit_pt2, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!panel_state("F0LSTW", cx).share_limit_sharing);
+    });
+
+    // Close Share panel via toolbar toggle button.
+    let share_close = vcx
+        .debug_bounds("list-share-access")
+        .expect("list-share-access")
+        .center();
+    vcx.simulate_click(share_close, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!panel_state("F0LSTW", cx).share_open);
+    });
+
+    // 5. Switch to Board layout -> click a Board card -> selects record in detail drawer.
+    vcx.update(|window, cx| {
+        mutate_panel(
+            "F0LSTW",
+            |s| {
+                s.layout = ListLayout::Board;
+                s.selected_record_id = None;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let card0 = vcx
+        .debug_bounds("list-live-card-0")
+        .expect("list-live-card-0")
+        .center();
+    vcx.simulate_click(card0, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            panel_state("F0LSTW", cx).selected_record_id.as_deref(),
+            Some("R1")
+        );
+        clear_ui_store(cx);
+    });
+}

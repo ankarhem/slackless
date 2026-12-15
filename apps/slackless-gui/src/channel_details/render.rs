@@ -67,6 +67,7 @@ impl ChannelDetails {
             let active = entry == tab;
             h_flex()
                 .id(SharedString::from(id))
+                .debug_selector(move || id.to_owned())
                 .h_full()
                 .mb(px(-1.))
                 .items_center()
@@ -258,6 +259,7 @@ impl ChannelDetails {
         };
         let notify = crate::preferences::form_button(
             Button::new("details-notify")
+                .debug_selector(|| "details-notify".to_owned())
                 .outline()
                 .icon(IconName::Bell)
                 .label(level_label)
@@ -295,6 +297,7 @@ impl ChannelDetails {
             .child(
                 crate::preferences::form_button(
                     Button::new("details-huddle")
+                        .debug_selector(|| "details-huddle".to_owned())
                         .outline()
                         .icon(IconName::Headphones)
                         .label("Huddle"),
@@ -419,6 +422,7 @@ impl ChannelDetails {
 
         let edit_name = can_rename.then(|| {
             Button::new("details-edit-Name")
+                .debug_selector(|| "details-edit-Name".to_owned())
                 .ghost()
                 .with_size(Size::XSmall)
                 .label("Edit")
@@ -1056,6 +1060,7 @@ impl ChannelDetails {
                         .child(
                             crate::preferences::form_button(
                                 Button::new(SharedString::from(format!("details-save-{field:?}")))
+                                    .debug_selector(|| format!("details-save-{field:?}"))
                                     .primary()
                                     .label("Save"),
                                 cx,
@@ -1067,6 +1072,7 @@ impl ChannelDetails {
                                 Button::new(SharedString::from(format!(
                                     "details-cancel-{field:?}"
                                 )))
+                                .debug_selector(|| format!("details-cancel-{field:?}"))
                                 .ghost()
                                 .label("Cancel"),
                                 cx,
@@ -1131,6 +1137,7 @@ impl ChannelDetails {
         let muted = cx.theme().muted_foreground;
         crate::preferences::form_button(
             Button::new("details-member-filter")
+                .debug_selector(|| "details-member-filter".to_owned())
                 .outline()
                 .flex_none()
                 .w(px(200.))
@@ -1199,6 +1206,7 @@ impl ChannelDetails {
         let secondary = theme.secondary;
         h_flex()
             .id(("details-member", ix))
+            .debug_selector(|| format!("details-member-{ix}"))
             .flex_none()
             .items_center()
             .h(px(60.))
@@ -1241,6 +1249,7 @@ impl ChannelDetails {
                             .when_some(external_org_name, |name_row, org_name| {
                                 name_row.child(
                                     div()
+                                        .debug_selector(|| "details-ext-org-badge".to_owned())
                                         .flex_none()
                                         .max_w(px(140.))
                                         .truncate()

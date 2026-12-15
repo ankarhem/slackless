@@ -350,7 +350,8 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                 row = row.child(
                     // Slack's pill is 1.3em tall, inside the line.
                     h_flex()
-                        .id(id)
+                        .id(id.clone())
+                        .debug_selector(|| id.to_string())
                         .min_w_0()
                         .items_center()
                         .line_height(relative(1.3))

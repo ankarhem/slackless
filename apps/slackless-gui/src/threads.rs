@@ -359,6 +359,32 @@ impl ThreadPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toggle_deleted_for_test(&mut self, ts: &Ts, cx: &mut Context<Self>) {
+        self.toggle_deleted(ts, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_deleted_expanded_for_test(&self, ts: &Ts) -> bool {
+        self.toggled_deleted.contains(ts)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_action_for_test(
+        &mut self,
+        ts: &Ts,
+        action: MessageAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action(ts, action, window, cx);
+    }
+
     /// Live refresh: the open thread stays open, drawn from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| {
@@ -1298,6 +1324,7 @@ impl Render for ThreadPanel {
             let open_thread = self.thread.clone();
             let following = root.subscribed == Some(true);
             Button::new("thread-more")
+                .debug_selector(|| "thread-more".to_owned())
                 .ghost()
                 .with_size(Size::Small)
                 .icon(IconName::EllipsisVertical)
@@ -1942,7 +1969,599 @@ mod tests {
                 p.open(ch.clone(), uncached_ts.clone(), None, cx);
                 assert_eq!(p.replies.len(), 1);
                 assert_eq!(p.replies[0].text, "cached via sync_cache");
+
+                // 6. Emoji insertion, ephemeral append, rollback_pending_reply, run_action, & cancel_edit.
+                p.insert_emoji(
+                    &crate::emoji::EmojiChoice {
+                        name: "rocket".into(),
+                        glyph: Some("🚀".into()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    p.composer.read(cx).text().contains(":rocket:")
+                        || p.composer.read(cx).text().contains('🚀'),
+                    "insert_emoji must insert emoji into thread composer"
+                );
+                p.clear_composer(window, cx);
+                assert!(p.composer.read(cx).text().is_empty());
+
+                p.reply(MessageContent::plain("optimistic reply"), cx);
+                assert!(
+                    p.replies.iter().any(|m| m.text == "optimistic reply"),
+                    "reply() must optimistically append the pending reply"
+                );
+                p.rollback_pending_reply(&ch, &uncached_ts, "optimistic reply", cx);
+                assert!(
+                    !p.replies.iter().any(|m| m.text == "optimistic reply"),
+                    "rollback_pending_reply must remove failed reply"
+                );
+
+                let eph_notice = Message {
+                    ts: Ts::from("1700002020.000100"),
+                    thread_ts: Some(uncached_ts.clone()),
+                    user: Some(me.clone()),
+                    text: "Only visible to you".into(),
+                    ..Default::default()
+                };
+                p.append_ephemeral(&ch, &uncached_ts, eph_notice, cx);
+                assert!(
+                    p.replies.iter().any(|m| m.text == "Only visible to you"),
+                    "append_ephemeral must append ephemeral notice"
+                );
+
+                let target_reply = p.replies[0].clone();
+                for action in [
+                    MessageAction::React("thumbsup".into()),
+                    MessageAction::ToggleReaction("thumbsup".into()),
+                    MessageAction::SaveForLater,
+                    MessageAction::CopyLink,
+                    MessageAction::CopyText,
+                    MessageAction::Forward,
+                    MessageAction::Edit,
+                ] {
+                    p.run_action(&target_reply.ts, action, window, cx);
+                }
+                assert_eq!(p.editing, Some(target_reply.ts.clone()));
+                p.cancel_edit(cx);
+                assert!(p.editing.is_none());
+                p.reset_deleted_overrides(cx);
+            });
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn thread_panel_full_action_dispatch_editing_ephemeral_and_deleted_toggle_emit_events(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let slot = panel_slot.clone();
+        let fx_in = fx.clone();
+        let ev_log = events.clone();
+
+        struct Host {
+            panel: Entity<ThreadPanel>,
+            _sub: Subscription,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.panel.clone())
+            }
+        }
+
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx_in, window, cx);
+            *slot.borrow_mut() = Some(panel.clone());
+            let host = cx.new(|cx| {
+                let sub = cx.subscribe(&panel, move |_, _, ev: &ThreadPanelEvent, _| match ev {
+                    ThreadPanelEvent::PickReaction { .. } => ev_log.borrow_mut().push("pick_react"),
+                    ThreadPanelEvent::Forward(_) => ev_log.borrow_mut().push("forward"),
+                    ThreadPanelEvent::Later(_) => ev_log.borrow_mut().push("later"),
+                    ThreadPanelEvent::MarkThreadRead { .. } => {
+                        ev_log.borrow_mut().push("mark_unread")
+                    }
+                    ThreadPanelEvent::Changed { change, .. } => match change {
+                        MessageChange::Pin { .. } => ev_log.borrow_mut().push("pin"),
+                        MessageChange::BlockAction { .. } => ev_log.borrow_mut().push("block_act"),
+                        MessageChange::AttachmentAction { .. } => {
+                            ev_log.borrow_mut().push("attach_act")
+                        }
+                        _ => ev_log.borrow_mut().push("changed"),
+                    },
+                    ThreadPanelEvent::OpenProfile(_) => ev_log.borrow_mut().push("profile"),
+                    ThreadPanelEvent::ViewHistory { .. } => ev_log.borrow_mut().push("history"),
+                    ThreadPanelEvent::AddToList { .. } => ev_log.borrow_mut().push("add_list"),
+                    ThreadPanelEvent::SendToChannel { .. } => ev_log.borrow_mut().push("send_ch"),
+                    ThreadPanelEvent::JoinHuddle(_) => ev_log.borrow_mut().push("join_huddle"),
+                    ThreadPanelEvent::OpenImage { .. } => ev_log.borrow_mut().push("open_image"),
+                    _ => {}
+                });
+                Host { panel, _sub: sub }
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("mounted ThreadPanel");
+
+        let ch = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1700001000.000100");
+        let r1_ts = Ts::from("1700001001.000100");
+        let eph_ts = Ts::from("1700001002.000100");
+        let del_ts = Ts::from("1700001003.000100");
+
+        let root_msg = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "Release readiness root".into(),
+            files: vec![slackless_core::types::File {
+                id: slackless_core::types::FileId::from("F0IMG1"),
+                name: Some("arch.png".into()),
+                mimetype: Some("image/png".into()),
+                url_private: Some("https://files.slack.com/arch.png".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let reply1 = Message {
+            ts: r1_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me.clone()),
+            bot_id: Some(slackless_core::types::BotId::from("B01")),
+            bot_profile: Some(slackless_core::types::BotProfile {
+                app_id: Some("A01".into()),
+                ..Default::default()
+            }),
+            text: "Ready to deploy".into(),
+            ..Default::default()
+        };
+        let eph_reply = Message {
+            ts: eph_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me.clone()),
+            subtype: Some("ephemeral".into()),
+            text: "Slash command notice".into(),
+            ..Default::default()
+        };
+        let deleted_reply = Message {
+            ts: del_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me.clone()),
+            subtype: Some("tombstone".into()),
+            text: "Deleted message".into(),
+            ..Default::default()
+        };
+
+        cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root_msg.clone()), cx);
+                p.set_thread(
+                    ch.clone(),
+                    root_ts.clone(),
+                    vec![
+                        root_msg.clone(),
+                        reply1.clone(),
+                        eph_reply.clone(),
+                        deleted_reply.clone(),
+                    ],
+                    cx,
+                );
+                // Toggle deleted visibility & stage a GIF into the thread composer.
+                p.toggle_deleted(&del_ts, cx);
+                assert!(p.toggled_deleted.contains(&del_ts));
+                p.stage_gif(
+                    slackless_core::api::GifItem {
+                        id: "g1".into(),
+                        title: "Celebrate".into(),
+                        url: "https://media.giphy.com/media/1/giphy.gif".into(),
+                        preview_url: "https://media.giphy.com/media/1/200.gif".into(),
+                        still_url: "https://media.giphy.com/media/1/200_s.gif".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    p.composer.read(cx).pending_gif.is_some(),
+                    "stage_gif must stage GIF in thread composer"
+                );
+
+                // Edit mode + insert_edit_emoji updates the inline edit buffer.
+                p.run_action(&r1_ts, MessageAction::Edit, window, cx);
+                p.insert_edit_emoji(
+                    &crate::emoji::EmojiChoice {
+                        name: "tada".into(),
+                        glyph: Some("🎉".into()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    p.edit_composer.read(cx).text().contains("🎉")
+                        || p.edit_composer.read(cx).text().contains(":tada:"),
+                    "insert_edit_emoji must append emoji to inline edit composer"
+                );
+                p.cancel_edit(cx);
+
+                // Table-driven dispatch of all remaining ThreadPanel actions.
+                for (ts, action) in [
+                    (
+                        r1_ts.clone(),
+                        MessageAction::PickReaction(gpui::point(gpui::px(20.), gpui::px(20.))),
+                    ),
+                    (r1_ts.clone(), MessageAction::ReplyInThread),
+                    (
+                        r1_ts.clone(),
+                        MessageAction::RemindMe(crate::later::Remind::InTwentyMinutes),
+                    ),
+                    (r1_ts.clone(), MessageAction::MarkUnread),
+                    (r1_ts.clone(), MessageAction::TogglePin),
+                    (
+                        r1_ts.clone(),
+                        MessageAction::OpenProfile(UserId::from("U0ALICE")),
+                    ),
+                    (r1_ts.clone(), MessageAction::ViewHistory),
+                    (r1_ts.clone(), MessageAction::AddToList),
+                    (r1_ts.clone(), MessageAction::SendToChannel),
+                    (r1_ts.clone(), MessageAction::JoinHuddle),
+                    (
+                        root_ts.clone(),
+                        MessageAction::OpenImage(crate::image_viewer::ImageOrigin::File(0)),
+                    ),
+                    (
+                        r1_ts.clone(),
+                        MessageAction::BlockAction {
+                            action: serde_json::json!({
+                                "type": "button",
+                                "block_id": "b1",
+                                "action_id": "a1",
+                                "value": "ok"
+                            }),
+                            attachment: None,
+                        },
+                    ),
+                    (
+                        r1_ts.clone(),
+                        MessageAction::AttachmentAction(crate::actions::AttachmentActionClick {
+                            attachment_id: "1".into(),
+                            callback_id: "cb1".into(),
+                            action: serde_json::json!({
+                                "name": "approve",
+                                "text": "Approve",
+                                "type": "button",
+                                "value": "yes"
+                            }),
+                        }),
+                    ),
+                ] {
+                    p.run_action(&ts, action, window, cx);
+                }
+
+                // DismissEphemeral removes the ephemeral reply from the thread.
+                p.run_action(&eph_ts, MessageAction::DismissEphemeral, window, cx);
+                assert!(!p.replies.iter().any(|m| m.ts == eph_ts));
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let log = events.borrow();
+        for expected in [
+            "pick_react",
+            "later",
+            "mark_unread",
+            "pin",
+            "profile",
+            "history",
+            "add_list",
+            "send_ch",
+            "join_huddle",
+            "open_image",
+            "block_act",
+            "attach_act",
+        ] {
+            assert!(
+                log.contains(&expected),
+                "expected ThreadPanelEvent {expected}; got {:?}",
+                *log
+            );
+        }
+
+        for action in [MessageAction::RemindCustom, MessageAction::Delete] {
+            cx.update(|window, cx| {
+                panel.update(cx, |p, cx| p.run_action(&r1_ts, action, window, cx));
+                let _ = window.draw(cx);
+                assert!(window.has_active_dialog(cx));
+                window.close_dialog(cx);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn thread_panel_composer_and_edit_composer_events_emit_expected_outcomes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Point, px};
+        use slackless_core::domain::slash::parse as parse_slash;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let self_uid = fx.self_user.clone();
+        let root_ts = Ts::from("1700010000.000100");
+        let self_reply_ts = Ts::from("1700010001.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(self_uid.clone()),
+            text: "thread root".into(),
+            ..Default::default()
+        };
+        let self_reply = Message {
+            ts: self_reply_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(self_uid),
+            text: "initial reply".into(),
+            ..Default::default()
+        };
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(520.), px(720.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ThreadPanelEvent, _| {
+                let tag = match ev {
+                    ThreadPanelEvent::Reply { .. } => "replied",
+                    ThreadPanelEvent::ReplyWithFiles { .. } => "reply_files",
+                    ThreadPanelEvent::PickEmoji(_) => "pick_emoji",
+                    ThreadPanelEvent::PickGif(_) => "pick_gif",
+                    ThreadPanelEvent::SlashCommand(_) => "slash",
+                    ThreadPanelEvent::Schedule { .. } => "schedule",
+                    ThreadPanelEvent::ScheduleCustom { .. } => "schedule_custom",
+                    ThreadPanelEvent::Typing => "typing",
+                    ThreadPanelEvent::PickEditEmoji(_) => "pick_edit_emoji",
+                    ThreadPanelEvent::Changed {
+                        change: MessageChange::Edit { .. },
+                        ..
+                    } => "edited",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let (composer, edit_composer) = vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                p.set_thread(ch.clone(), root_ts.clone(), vec![root, self_reply], cx);
+                p.reply_hint = true;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let p = panel.read(cx);
+            (p.composer.clone(), p.edit_composer.clone())
+        });
+
+        let pt = Point::new(px(40.), px(40.));
+        vcx.update(|_, cx| {
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("with file")),
+                    files: vec![PendingAttachment {
+                        id: 1,
+                        filename: "note.txt".into(),
+                        bytes: b"hi".to_vec(),
+                        preview: None,
+                    }],
+                });
+                cx.emit(ComposerEvent::OpenEmojiPicker(pt));
+                cx.emit(ComposerEvent::OpenGifPicker(pt));
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/shrug done").expect("parse /shrug"),
+                ));
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/custom arg").expect("parse /custom"),
+                ));
+                cx.emit(ComposerEvent::Schedule {
+                    text: "later".into(),
+                    when: crate::drafts::SendLater::InOneHour,
+                });
+                cx.emit(ComposerEvent::ScheduleCustom("custom time".into()));
+                cx.emit(ComposerEvent::Typing);
+                cx.emit(ComposerEvent::EditLast);
             });
         });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let p = panel.read(cx);
+            assert!(
+                p.replies.iter().any(|m| m.text.contains("¯\\_(ツ)_/¯")),
+                "SlashKind::Shrug must append formatted shrug reply"
+            );
+            assert!(
+                p.editing.is_some(),
+                "ComposerEvent::EditLast must start editing the latest self reply"
+            );
+        });
+
+        vcx.update(|_, cx| {
+            edit_composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::OpenEmojiPicker(pt));
+                cx.emit(ComposerEvent::Submit(MessageContent::plain("edited reply")));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let p = panel.read(cx);
+            assert!(p.editing.is_none());
+            assert!(p.replies.iter().any(|m| m.text == "edited reply"));
+        });
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| p.begin_edit(self_reply_ts.clone(), window, cx));
+            assert_eq!(panel.read(cx).editing, Some(self_reply_ts.clone()));
+        });
+        vcx.update(|_, cx| {
+            edit_composer.update(cx, |_, cx| cx.emit(ComposerEvent::Cancel));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| panel.read(cx).editing.is_none()));
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "reply_files",
+                "pick_emoji",
+                "pick_gif",
+                "replied",
+                "slash",
+                "schedule",
+                "schedule_custom",
+                "typing",
+                "pick_edit_emoji",
+                "edited",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn thread_panel_header_more_menu_loading_and_unread_divider_work(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, px};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let self_uid = fx.self_user.clone();
+        let root_ts = Ts::from("1700020000.000100");
+        let reply_ts = Ts::from("1700020001.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(self_uid.clone()),
+            text: "root post".into(),
+            subscribed: Some(false),
+            ..Default::default()
+        };
+        let reply = Message {
+            ts: reply_ts,
+            thread_ts: Some(root_ts.clone()),
+            user: Some(self_uid),
+            text: "first reply".into(),
+            ..Default::default()
+        };
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(520.), px(720.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ThreadPanelEvent, _| {
+                let tag = match ev {
+                    ThreadPanelEvent::SetSubscribed {
+                        subscribed: true, ..
+                    } => "sub_on",
+                    ThreadPanelEvent::SetSubscribed {
+                        subscribed: false, ..
+                    } => "sub_off",
+                    ThreadPanelEvent::Summarize { .. } => "summarize",
+                    ThreadPanelEvent::Export { markdown: true, .. } => "export_md",
+                    ThreadPanelEvent::Export {
+                        markdown: false, ..
+                    } => "export_json",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // Initial loading state (root present, no replies yet) renders cleanly, then populate with unread_after=root.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                p.loading = true;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            assert!(panel.read(cx).loading && panel.read(cx).replies.is_empty());
+
+            panel.update(cx, |p, cx| {
+                p.set_thread(ch.clone(), root_ts.clone(), vec![root, reply], cx);
+                p.unread_after = Some(root_ts.clone());
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+
+        let more_pt = vcx
+            .debug_bounds("thread-more")
+            .expect("thread-more button must render")
+            .center();
+        for (keys, expected) in [
+            ("down enter", Some("sub_on")),
+            ("down down down enter", Some("summarize")),
+            ("down down down down enter", Some("export_md")),
+            ("down down down down down enter", Some("export_json")),
+            ("down down enter", None),
+        ] {
+            vcx.simulate_click(more_pt, Modifiers::default());
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+            if let Some(tag) = expected {
+                assert!(
+                    events.borrow().contains(&tag),
+                    "thread-more action `{keys}` must emit {tag}; got {:?}",
+                    events.borrow()
+                );
+            } else {
+                let clip = vcx.read_from_clipboard().and_then(|c| c.text());
+                assert!(
+                    clip.as_deref().is_some_and(|s| s.contains("/archives/")),
+                    "Copy link must write Slack archive URL to clipboard, got {clip:?}"
+                );
+            }
+        }
+        assert_eq!(
+            panel.read_with(&vcx, |p, _| p.root.as_ref().and_then(|r| r.subscribed)),
+            Some(true),
+            "toggling follow must update root.subscribed to Some(true)"
+        );
     }
 }

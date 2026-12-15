@@ -973,5 +973,27 @@ mod tests {
             rects[0].1 < rects[1].1,
             "line 0 must be visually above line 1"
         );
+
+        // Hit-test fallback branches: nearest char on same line (far right), nearest char across
+        // lines (far below), NaN coordinates -> None, and `is_over_text` returns false in margin.
+        let right_of_line0 = page_text
+            .hit_test(580.0, (first.y0 + first.y1) * 0.5)
+            .expect("nearest on line 0");
+        assert_eq!(
+            right_of_line0, le,
+            "far right on line 0 must snap to last char of line 0"
+        );
+        let below_all = page_text.hit_test(100.0, 750.0).expect("nearest overall");
+        assert!(
+            below_all > le,
+            "point far below page text must snap onto second line (idx={below_all}, le={le})"
+        );
+        assert_eq!(page_text.hit_test(f32::NAN, 10.0), None);
+        assert!(!page_text.is_over_text(580.0, 750.0));
+        // Reversed range produces the same highlight rectangles as forward range.
+        assert_eq!(
+            page_text.selection_rects(page_text.chars.len() - 1, 0),
+            rects
+        );
     }
 }

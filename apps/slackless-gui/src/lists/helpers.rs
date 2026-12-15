@@ -426,6 +426,7 @@ pub(super) fn render_record_comments_section(
                     |row, cb| {
                         row.child(
                             Button::new("list-item-open-threads")
+                                .debug_selector(|| "list-item-open-threads".to_owned())
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .label("View in Threads")
@@ -524,6 +525,7 @@ pub(super) fn render_record_comments_section(
                     picks = picks.child(
                         h_flex()
                             .id(("list-comment-mention", ix))
+                            .debug_selector(|| format!("list-comment-mention-{ix}"))
                             .items_center()
                             .gap_1p5()
                             .px_2()
@@ -554,6 +556,7 @@ pub(super) fn render_record_comments_section(
             .child(
                 h_flex().justify_end().child(
                     Button::new("list-item-comment-post")
+                        .debug_selector(|| "list-item-comment-post".to_owned())
                         .primary()
                         .with_size(Size::XSmall)
                         .label("Post comment")
@@ -581,6 +584,7 @@ pub(super) fn render_record_comments_section(
     } else {
         section = section.child(
             Button::new("list-item-comment-add")
+                .debug_selector(|| "list-item-comment-add".to_owned())
                 .outline()
                 .with_size(Size::XSmall)
                 .icon(IconName::MessageSquare)

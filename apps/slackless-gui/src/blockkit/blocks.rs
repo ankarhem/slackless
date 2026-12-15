@@ -181,6 +181,9 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                                                 "bk-video-rate-{}-{ix}",
                                                 kcx.ts.as_str()
                                             )))
+                                            .debug_selector(|| {
+                                                format!("bk-video-rate-{}-{ix}", kcx.ts.as_str())
+                                            })
                                             .px_1()
                                             .py(px(1.))
                                             .rounded_sm()
@@ -202,6 +205,9 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                                                 "bk-video-mute-{}-{ix}",
                                                 kcx.ts.as_str()
                                             )))
+                                            .debug_selector(|| {
+                                                format!("bk-video-mute-{}-{ix}", kcx.ts.as_str())
+                                            })
                                             .p_1()
                                             .cursor_pointer()
                                             .on_click(move |_, window, cx| {
@@ -226,6 +232,9 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                                                 "bk-video-close-{}-{ix}",
                                                 kcx.ts.as_str()
                                             )))
+                                            .debug_selector(|| {
+                                                format!("bk-video-close-{}-{ix}", kcx.ts.as_str())
+                                            })
                                             .p_1()
                                             .cursor_pointer()
                                             .on_click(move |_, window, cx| {
@@ -305,6 +314,7 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                             "bk-video-thumb-{}-{ix}",
                             kcx.ts.as_str()
                         )))
+                        .debug_selector(|| format!("bk-video-thumb-{}-{ix}", kcx.ts.as_str()))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             if is_direct_media {
@@ -479,6 +489,7 @@ pub(super) fn call_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 "bk-call-join-{}-{ix}",
                 kcx.ts.as_str()
             )))
+            .debug_selector(|| format!("bk-call-join-{}-{ix}", kcx.ts.as_str()))
             .primary()
             .with_size(Size::XSmall)
             .icon(IconName::Video)
@@ -1175,6 +1186,7 @@ pub(super) fn data_visualization_block(raw: &Json, cx: &App) -> Div {
     let max_val = rows.iter().map(|(_, v)| v.abs()).fold(1.0f64, f64::max);
 
     let mut card = v_flex()
+        .debug_selector(|| format!("bk-dataviz-{title}"))
         .w_full()
         .max_w(px(520.))
         .gap_2()
@@ -1602,6 +1614,7 @@ pub(super) fn workflow_link_element(raw: &Json, ix: usize, kcx: &KitCx, cx: &App
                     "bk-wf-info-{}-{ix}",
                     kcx.ts.as_str()
                 )))
+                .debug_selector(|| format!("bk-wf-info-{}-{ix}", kcx.ts.as_str()))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Info)
@@ -1615,6 +1628,7 @@ pub(super) fn workflow_link_element(raw: &Json, ix: usize, kcx: &KitCx, cx: &App
                     "bk-wf-copy-{}-{ix}",
                     kcx.ts.as_str()
                 )))
+                .debug_selector(|| format!("bk-wf-copy-{}-{ix}", kcx.ts.as_str()))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Link)
@@ -1720,6 +1734,7 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
         .unwrap_or_default();
 
     let mut table = v_flex()
+        .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
         .w_full()
         .max_w(px(760.))
         .my_1()
@@ -1895,6 +1910,7 @@ pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
         .unwrap_or_default();
     let rows = raw["rows"].as_array();
     let mut table = v_flex()
+        .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
         .w_full()
         .max_w(px(760.))
         .my_1()

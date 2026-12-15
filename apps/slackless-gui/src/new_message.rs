@@ -517,12 +517,220 @@ mod tests {
                 );
             });
 
-            // 5. `confirm()` clamps `self.selected` even if out of bounds.
             view.update(cx, |v, cx| {
                 v.selected = 99;
                 v.confirm(window, cx);
                 assert_eq!(v.picked.len(), 1);
             });
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn new_message_composer_events_files_slash_and_gif_routing_work(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::{Point, px};
+        use slackless_core::domain::slash::parse as parse_slash;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = fixtures.channels[0].id.clone();
+        let dm_peer = fixtures
+            .dms
+            .iter()
+            .find(|d| d.kind() == slackless_core::types::ConversationKind::Im && d.user.is_some())
+            .and_then(|d| d.user.clone())
+            .expect("sample IM peer");
+        let dm_id = fixtures
+            .dms
+            .iter()
+            .find(|d| {
+                d.kind() == slackless_core::types::ConversationKind::Im
+                    && d.user.as_ref() == Some(&dm_peer)
+            })
+            .map(|d| d.id.clone())
+            .expect("sample IM id");
+        let un_dm_peer = UserId::from("U0NODM");
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let slot: Rc<RefCell<Option<Entity<NewMessageView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let entity = NewMessageView::new(fx_in, window, cx);
+            cx.subscribe(&entity, move |_, _, event: &NewMessageEvent, _| {
+                let tag = match event {
+                    NewMessageEvent::Send { channel, content } => {
+                        format!("send:{}:{}", channel.as_str(), content.text)
+                    }
+                    NewMessageEvent::SendWithFiles {
+                        channel,
+                        content,
+                        files,
+                    } => format!(
+                        "files:{}:{}:{}",
+                        channel.as_str(),
+                        content.as_ref().map(|c| c.text.as_str()).unwrap_or(""),
+                        files.len()
+                    ),
+                    NewMessageEvent::OpenDm { users, content } => {
+                        format!("dm:{}:{}", users.len(), content.text)
+                    }
+                    NewMessageEvent::PickEmoji(_) => "pick_emoji".into(),
+                    NewMessageEvent::PickGif(_) => "pick_gif".into(),
+                    NewMessageEvent::SlashCommand(inv) => format!("slash:{}", inv.name),
+                    NewMessageEvent::Close => "close".into(),
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(entity.clone());
+            gpui_kit::base::Root::new(entity, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("NewMessageView");
+        let composer = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_fixtures(fixtures.clone(), cx);
+                v.set_enter_sends(true, cx);
+                v.stage_gif(
+                    slackless_core::api::GifItem {
+                        id: "g1".into(),
+                        title: "Hi".into(),
+                        still_url: "https://ex/s.gif".into(),
+                        preview_url: "https://ex/p.gif".into(),
+                        url: "https://ex/f.gif".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            view.read(cx).composer.clone()
+        });
+
+        let sample_file = vec![crate::composer::PendingAttachment {
+            id: 1,
+            filename: "a.txt".into(),
+            bytes: b"ok".to_vec(),
+            preview: None,
+        }];
+        let pt = Point::new(px(10.), px(10.));
+
+        // Empty picked -> restores draft text into composer without emitting.
+        vcx.update(|_, cx| {
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("keep me")),
+                    files: sample_file.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).text().to_owned()),
+            "keep me"
+        );
+
+        // Conversation picked -> SendWithFiles to channel.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.picked = vec![Picked {
+                    recipient: Recipient::Conversation(ch.clone()),
+                    label: "ch".into(),
+                }];
+            });
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("ch file")),
+                    files: sample_file.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+
+        // Single user with existing IM -> SendWithFiles directly to dm_id.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.picked = vec![Picked {
+                    recipient: Recipient::User(dm_peer.clone()),
+                    label: "dm".into(),
+                }];
+            });
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("dm file")),
+                    files: sample_file.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+
+        // Single user without existing IM + multi-user fallback -> OpenDm.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.picked = vec![Picked {
+                    recipient: Recipient::User(un_dm_peer.clone()),
+                    label: "nodm".into(),
+                }];
+            });
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("new dm")),
+                    files: sample_file.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.picked = vec![
+                    Picked {
+                        recipient: Recipient::User(dm_peer.clone()),
+                        label: "a".into(),
+                    },
+                    Picked {
+                        recipient: Recipient::User(un_dm_peer.clone()),
+                        label: "b".into(),
+                    },
+                ];
+            });
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("group")),
+                    files: sample_file,
+                });
+                cx.emit(ComposerEvent::OpenEmojiPicker(pt));
+                cx.emit(ComposerEvent::OpenGifPicker(pt));
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/shrug ok").expect("shrug"),
+                ));
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/status away").expect("status"),
+                ));
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                format!("files:{}:ch file:1", ch.as_str()),
+                format!("files:{}:dm file:1", dm_id.as_str()),
+                "dm:1:new dm".to_owned(),
+                "dm:2:group".to_owned(),
+                "pick_emoji".to_owned(),
+                "pick_gif".to_owned(),
+                "dm:2:ok ¯\\_(ツ)_/¯".to_owned(),
+                "slash:status".to_owned(),
+            ]
+        );
     }
 }

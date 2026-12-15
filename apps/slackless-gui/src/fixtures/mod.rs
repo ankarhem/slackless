@@ -561,4 +561,60 @@ mod tests {
         };
         assert_eq!(fixtures.conversation_label(&nameless_mpim), "Group DM");
     }
+
+    #[test]
+    fn parse_status_presets_handles_array_object_durations_and_precedence() {
+        use serde_json::{Map, json};
+
+        // Team prefs array form exercises all 6 duration buckets, empty emoji fallback, and empty text skip.
+        let mut team_extra = Map::new();
+        team_extra.insert(
+            "prefs".into(),
+            json!({
+                "custom_status_default_suggestions": [
+                    [":calendar:", "In a meeting", 0],
+                    ["", "Quick sync", 1800],
+                    [":bus:", "Commuting", 3600],
+                    [":house:", "WFH", 14400],
+                    [":palm_tree:", "Out today", 86400],
+                    [":airplane:", "Vacation", 172800],
+                    [":x:", "   ", 60],
+                    42
+                ]
+            }),
+        );
+        let parsed = status_presets_from_prefs(&team_extra, &json!({}));
+        assert_eq!(
+            parsed,
+            vec![
+                ("calendar".into(), "In a meeting".into(), 0),
+                ("speech_balloon".into(), "Quick sync".into(), 1),
+                ("bus".into(), "Commuting".into(), 2),
+                ("house".into(), "WFH".into(), 3),
+                ("palm_tree".into(), "Out today".into(), 4),
+                ("airplane".into(), "Vacation".into(), 5),
+            ]
+        );
+
+        let user_prefs = json!({
+            "custom_status_presets": [
+                { "emoji": ":rocket:", "text": "Shipping", "duration": 1200 },
+                { "status_emoji": "", "status_text": "Heads down", "default_duration": 7200 },
+                { "text": "  " }
+            ]
+        });
+        let from_user = status_presets_from_prefs(&Map::new(), &user_prefs);
+        assert_eq!(
+            from_user,
+            vec![
+                ("rocket".into(), "Shipping".into(), 1),
+                ("speech_balloon".into(), "Heads down".into(), 3),
+            ]
+        );
+
+        assert!(
+            status_presets_from_prefs(&Map::new(), &json!({"custom_status_presets": "bad"}))
+                .is_empty()
+        );
+    }
 }

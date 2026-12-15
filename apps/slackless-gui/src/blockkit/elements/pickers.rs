@@ -135,6 +135,7 @@ pub(in crate::blockkit) fn datepicker(
     let kit_toggle = kcx.kit.cloned();
     let key_toggle = key.clone();
     let trigger = Button::new(SharedString::from(format!("bk-{key}")))
+        .debug_selector(|| format!("bk-{key}"))
         .outline()
         .with_size(Size::Small)
         .icon(IconName::Calendar)
@@ -189,6 +190,7 @@ pub(in crate::blockkit) fn datepicker(
                 .justify_between()
                 .child(
                     Button::new(SharedString::from(format!("bk-cal-prev-{key}")))
+                        .debug_selector(|| format!("bk-cal-prev-{key}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::ChevronLeft)
@@ -210,6 +212,7 @@ pub(in crate::blockkit) fn datepicker(
                 )
                 .child(
                     Button::new(SharedString::from(format!("bk-cal-next-{key}")))
+                        .debug_selector(|| format!("bk-cal-next-{key}"))
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::ChevronRight)
@@ -256,6 +259,7 @@ pub(in crate::blockkit) fn datepicker(
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("bk-cal-{key}-{iso}")))
+                        .debug_selector(|| format!("bk-cal-{key}-{iso}"))
                         .w(px(30.))
                         .h(px(26.))
                         .rounded_sm()

@@ -37,6 +37,7 @@ impl PopoutWindow {
             .child(
                 div()
                     .id("popout-huddle-diag")
+                    .debug_selector(|| "popout-huddle-diag".to_owned())
                     .size(px(34.))
                     .rounded_lg()
                     .cursor_pointer()
@@ -63,6 +64,7 @@ impl PopoutWindow {
             .child(
                 div()
                     .id("popout-huddle-header-invite")
+                    .debug_selector(|| "popout-huddle-header-invite".to_owned())
                     .size(px(34.))
                     .rounded_lg()
                     .cursor_pointer()
@@ -98,6 +100,7 @@ impl PopoutWindow {
             .child(
                 div()
                     .id("popout-huddle-mic")
+                    .debug_selector(|| "popout-huddle-mic".to_owned())
                     .h_full()
                     .px_2p5()
                     .cursor_pointer()
@@ -175,6 +178,7 @@ impl PopoutWindow {
             .child(
                 div()
                     .id("popout-huddle-video")
+                    .debug_selector(|| "popout-huddle-video".to_owned())
                     .h_full()
                     .px_2p5()
                     .rounded_l_lg()
@@ -339,6 +343,7 @@ impl PopoutWindow {
         let warn_fg = pal.warning_fg;
         let hand_btn = div()
             .id("popout-huddle-hand")
+            .debug_selector(|| "popout-huddle-hand".to_owned())
             .size(px(36.))
             .rounded_lg()
             .cursor_pointer()
@@ -372,6 +377,7 @@ impl PopoutWindow {
 
         let react_btn = div()
             .id("popout-huddle-react-btn")
+            .debug_selector(|| "popout-huddle-react-btn".to_owned())
             .size(px(36.))
             .rounded_lg()
             .cursor_pointer()
@@ -396,6 +402,7 @@ impl PopoutWindow {
 
         let theme_btn = div()
             .id("popout-huddle-theme-btn")
+            .debug_selector(|| "popout-huddle-theme-btn".to_owned())
             .size(px(36.))
             .rounded_lg()
             .cursor_pointer()
@@ -420,6 +427,7 @@ impl PopoutWindow {
 
         let thread_btn = div()
             .id("popout-huddle-thread")
+            .debug_selector(|| "popout-huddle-thread".to_owned())
             .size(px(36.))
             .rounded_lg()
             .cursor_pointer()
@@ -446,6 +454,7 @@ impl PopoutWindow {
         let send_captions = self.send.clone();
         let captions_btn = div()
             .id("popout-huddle-captions")
+            .debug_selector(|| "popout-huddle-captions".to_owned())
             .relative()
             .size(px(36.))
             .rounded_lg()
@@ -487,6 +496,7 @@ impl PopoutWindow {
 
         let more_btn = div()
             .id("popout-huddle-more-btn")
+            .debug_selector(|| "popout-huddle-more-btn".to_owned())
             .size(px(36.))
             .rounded_lg()
             .cursor_pointer()
@@ -514,6 +524,7 @@ impl PopoutWindow {
         let danger_hover = pal.danger_hover;
         let leave_btn = h_flex()
             .id("popout-huddle-leave")
+            .debug_selector(|| "popout-huddle-leave".to_owned())
             .h(px(36.))
             .px_4()
             .items_center()

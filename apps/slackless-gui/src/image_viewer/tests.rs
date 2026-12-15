@@ -779,8 +779,307 @@ fn viewer_extracts_selects_and_copies_pdf_text(cx: &mut gpui::TestAppContext) {
             cx.read_from_clipboard().and_then(|c| c.text()),
             Some("Hello PDF\nSelectable text".to_owned())
         );
+
+        // Toggle PDF minimap and draw stage with minimap visible.
+        iv.update(cx, |v, cx| v.toggle_pdf_minimap(window, cx));
+        let _ = window.draw(cx);
+
+        // Exercise pdf_mouse_down (double-click word, triple-click line, single-click + drag)
+        // using real painted page_bounds and extracted character coordinates.
+        iv.update(cx, |v, cx| {
+            let (bounds, first_char_pos, last_char_pos) = match v.playback.as_ref() {
+                Some(Playback::Pdf(pb)) => {
+                    let b = pb.page_bounds.get(&0).expect("page 0 bounds").get();
+                    let pt = pb.page_texts.get(&0).expect("page 0 text");
+                    assert!(pt.chars.len() >= 8);
+                    let to_win = |ix: usize| {
+                        let c = &pt.chars[ix];
+                        let nx = ((c.x0 + c.x1) * 0.5) / pt.page_width;
+                        let ny = ((c.y0 + c.y1) * 0.5) / pt.page_height;
+                        gpui::point(
+                            b.origin.x + b.size.width * nx,
+                            b.origin.y + b.size.height * ny,
+                        )
+                    };
+                    (b, to_win(0), to_win(4))
+                }
+                _ => panic!("expected Pdf playback"),
+            };
+            assert!(bounds.size.width > gpui::px(0.));
+
+            // Double-click selects the word "Hello".
+            v.pdf_mouse_down(0, first_char_pos, 2, false, cx);
+            assert_eq!(v.selected_pdf_text().as_deref(), Some("Hello"));
+
+            // Triple-click selects the full line "Hello PDF".
+            v.pdf_mouse_down(0, first_char_pos, 3, false, cx);
+            assert_eq!(v.selected_pdf_text().as_deref(), Some("Hello PDF"));
+
+            // Single-click + drag across characters selects "Hello", mouse-up keeps it;
+            // bare single-click + mouse-up clears selection.
+            v.pdf_mouse_down(0, first_char_pos, 1, false, cx);
+            assert!(v.is_dragging_pdf_selection());
+            v.pdf_mouse_move(last_char_pos, cx);
+            v.pdf_mouse_up(cx);
+            assert!(!v.is_dragging_pdf_selection());
+            assert_eq!(v.selected_pdf_text().as_deref(), Some("Hello"));
+
+            v.pdf_mouse_down(0, first_char_pos, 1, false, cx);
+            v.pdf_mouse_up(cx);
+            assert!(!v.has_pdf_selection());
+        });
+        let _ = window.draw(cx);
+
+        // visible_pdf_pages empty layout & no-overlap closest-page fallback.
+        assert_eq!(super::pdf::visible_pdf_pages(&[], 0.0, 500.0), None);
+        let two_pages = super::pdf::pdf_page_layout(&[(612., 792.), (612., 792.)], 800., 600., 1.0);
+        assert_eq!(
+            super::pdf::visible_pdf_pages(&two_pages, 50_000.0, 600.0),
+            Some((1, 0..=1))
+        );
+
+        // Exercise pdf_stage loading, error, and multi-page unrendered states + minimap visibility.
+        iv.update(cx, |v, cx| {
+            v.toggle_pdf_minimap(window, cx);
+            assert!(v.pdf_minimap_visible());
+            if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                pb.error = Some("corrupt pdf".into());
+            }
+            assert!(!v.pdf_minimap_visible());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+
+        iv.update(cx, |v, cx| {
+            if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                pb.error = None;
+                pb.loading_doc = true;
+            }
+            assert!(!v.pdf_minimap_visible());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+
+        iv.update(cx, |v, cx| {
+            if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                pb.loading_doc = false;
+                pb.page_dims = vec![(612., 792.), (612., 792.)];
+                pb.pages.clear();
+                pb.rendering.insert((1, 800));
+            }
+            assert!(v.pdf_minimap_visible());
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+
         iv.update(cx, |v, cx| v.evict_assets(window, cx));
     });
     cx.run_until_parked();
     let _ = std::fs::remove_file(&path);
+}
+
+#[gpui::test]
+fn viewer_transcript_states_and_image_viewer_keyboard_shortcuts_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Keystroke;
+    use slackless_core::types::{FileId, TranscriptCue};
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    // 1. Mount ImageViewer on a Video item and toggle the transcript drawer across empty,
+    //    plain-text, and timed-cue states, then exercise copy/summarize/close on ViewerTranscript.
+    let mut fx_base = crate::fixtures::load();
+    fx_base.sample = false;
+    let fx = Arc::new(fx_base);
+    let video = ViewerVideo {
+        file_id: "F_TR_VIEW".into(),
+        url: "https://files.slack.com/pri/demo.mp4".into(),
+        ext: "mp4".into(),
+        vtt_url: None,
+        inline_transcript: None,
+        duration_ms: Some(12_000),
+    };
+    let vid_items = Rc::new(vec![ViewerImage {
+        source: empty_placeholder_source(),
+        name: "demo.mp4".into(),
+        user: Some(fx.self_user.clone()),
+        taken_at: None,
+        download: None,
+        media: ViewerMedia::Video(video),
+    }]);
+    let summarized = Rc::new(std::cell::Cell::new(false));
+    let sum_cb = summarized.clone();
+    let vid_slot = Rc::new(RefCell::new(None));
+    let vid_slot_in = vid_slot.clone();
+    let fx_v = fx.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(960.), gpui::px(700.)),
+        move |window, cx| {
+            let iv = ImageViewer::new(fx_v, "#eng".into(), vid_items, 0, window, cx);
+            cx.subscribe(&iv, move |_, _, ev: &ViewerEvent, _| {
+                if matches!(ev, ViewerEvent::SummarizeTranscript { .. }) {
+                    sum_cb.set(true);
+                }
+            })
+            .detach();
+            *vid_slot_in.borrow_mut() = Some(iv.clone());
+            gpui_kit::base::Root::new(iv, window, cx)
+        },
+    );
+    let iv_vid = vid_slot.borrow_mut().take().expect("video ImageViewer");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // Toggle transcript drawer open (empty state -> renders "No transcript available yet." + Transcribe).
+    vcx.update(|window, cx| {
+        iv_vid.update(cx, |v, cx| v.toggle_transcript(window, cx));
+        let _ = window.draw(cx);
+        assert!(iv_vid.read(cx).transcript.is_some());
+    });
+    // Switch fixtures to include plain transcript -> renders selectable transcript text.
+    vcx.update(|window, cx| {
+        let mut fx_plain = crate::fixtures::load()
+            .with_file_transcript(FileId::from("F_TR_VIEW"), "Plain summary transcript".into());
+        fx_plain.sample = false;
+        iv_vid.update(cx, |v, cx| v.set_fixtures(Arc::new(fx_plain), cx));
+        let _ = window.draw(cx);
+    });
+    // Switch fixtures to include timed cues -> renders cue list rows, tracks playhead, and triggers copy/summarize!
+    vcx.update(|window, cx| {
+        let mut fx_cues = crate::fixtures::load().with_file_transcript_cues(
+            FileId::from("F_TR_VIEW"),
+            "Welcome to the walkthrough. Now let's review metrics.".into(),
+            vec![
+                TranscriptCue {
+                    start_secs: 0.0,
+                    end_secs: 4.5,
+                    text: "Welcome to the walkthrough.".into(),
+                },
+                TranscriptCue {
+                    start_secs: 4.5,
+                    end_secs: 9.0,
+                    text: "Now let's review metrics.".into(),
+                },
+            ],
+        );
+        fx_cues.sample = false;
+        iv_vid.update(cx, |v, cx| v.set_fixtures(Arc::new(fx_cues), cx));
+        let _ = window.draw(cx);
+        let tr_ent = iv_vid
+            .read(cx)
+            .transcript
+            .as_ref()
+            .expect("mounted ViewerTranscript")
+            .0
+            .clone();
+        tr_ent.update(cx, |t, cx| {
+            t.set_playhead(5.0, true, cx);
+            let pt = gpui::point(gpui::px(20.), gpui::px(20.));
+            t.record_cue_mouse_down(1, 1, pt);
+            assert!(t.take_cue_click(1, pt));
+        });
+        let _ = window.draw(cx);
+    });
+    // Click Copy and Summarize in the mounted ViewerTranscript drawer and assert both outcomes.
+    let copy_pt = vcx
+        .debug_bounds("viewer-transcript-copy")
+        .expect("viewer-transcript-copy button")
+        .center();
+    vcx.simulate_click(copy_pt, gpui::Modifiers::default());
+    let sum_pt = vcx
+        .debug_bounds("viewer-transcript-summarize")
+        .expect("viewer-transcript-summarize button")
+        .center();
+    vcx.simulate_click(sum_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        summarized.get(),
+        "clicking Summarize in ViewerTranscript must emit ViewerEvent::SummarizeTranscript"
+    );
+    vcx.update(|window, cx| {
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(
+            clip.contains("Welcome to the walkthrough"),
+            "clicking Copy must write transcript text to clipboard; got {clip:?}"
+        );
+        iv_vid.update(cx, |v, cx| v.toggle_transcript(window, cx));
+        assert!(
+            iv_vid.read(cx).transcript.is_none(),
+            "toggling transcript off must unmount ViewerTranscript"
+        );
+    });
+
+    // 2. ImageViewer keyboard shortcuts: next/prev image, zoom in/out/reset, escape, and close button.
+    let items = Rc::new(vec![
+        ViewerImage {
+            source: empty_placeholder_source(),
+            name: "first.png".into(),
+            user: Some(fx.self_user.clone()),
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Image,
+        },
+        ViewerImage {
+            source: empty_placeholder_source(),
+            name: "second.png".into(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Image,
+        },
+    ]);
+    let closed = Rc::new(std::cell::Cell::new(false));
+    let closed_cb = closed.clone();
+    let iv_slot = Rc::new(RefCell::new(None));
+    let iv_slot_in = iv_slot.clone();
+    let win2 = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(700.)),
+        move |window, cx| {
+            let iv = ImageViewer::new(fx, "#eng".into(), items, 0, window, cx);
+            cx.subscribe(&iv, move |_, _, ev: &ViewerEvent, _| {
+                if matches!(ev, ViewerEvent::Close) {
+                    closed_cb.set(true);
+                }
+            })
+            .detach();
+            *iv_slot_in.borrow_mut() = Some(iv.clone());
+            gpui_kit::base::Root::new(iv, window, cx)
+        },
+    );
+    let iv = iv_slot.borrow_mut().take().expect("ImageViewer");
+    let mut vcx2 = gpui_kit::VisualTestContext::from_window(win2.into(), cx);
+    vcx2.update(|window, cx| {
+        let _ = window.draw(cx);
+        for (key, expected) in [
+            ("right", ViewerKeyOutcome::Handled),
+            ("left", ViewerKeyOutcome::Handled),
+            ("+", ViewerKeyOutcome::Handled),
+            ("-", ViewerKeyOutcome::Handled),
+            ("0", ViewerKeyOutcome::Handled),
+            ("escape", ViewerKeyOutcome::Close),
+        ] {
+            let ks = Keystroke::parse(key).unwrap();
+            let outcome = iv.update(cx, |v, cx| v.handle_keystroke(&ks, window, cx));
+            assert_eq!(outcome, expected, "key `{key}` outcome mismatch");
+        }
+        let _ = window.draw(cx);
+    });
+    let close_pt = vcx2
+        .debug_bounds("viewer-close")
+        .expect("viewer-close button")
+        .center();
+    vcx2.simulate_click(close_pt, gpui::Modifiers::default());
+    vcx2.run_until_parked();
+    assert!(
+        closed.get(),
+        "clicking viewer-close must emit ViewerEvent::Close"
+    );
 }

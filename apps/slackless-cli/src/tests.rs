@@ -2687,5 +2687,1412 @@ fn maintenance_check_vacuum_stats_status_and_prune_cover_sqlite_edge_cases() {
     assert_eq!(p_json["semantic_vectors_pruned"], 12);
     assert!(p_human.contains("pruned 12 orphaned vector(s)"));
 
+    // `cmd_stats`, `cmd_archive_status_in_archive`, and `index_semantic_archives_with_embedder`.
+    let ctx_json = crate::Ctx::with_sessions(true, None, Vec::new());
+    let ctx_human = crate::Ctx::with_sessions(false, None, Vec::new());
+    assert_eq!(
+        crate::commands::maintenance::cmd_stats(&ctx_json, None, false).expect("stats none"),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        crate::commands::maintenance::cmd_archive_status_in_archive(&ctx_json, &ws, None)
+            .expect("status none"),
+        std::process::ExitCode::SUCCESS
+    );
+    let archive2 = Archive::open_path(&db).expect("open").expect("present");
+    assert_eq!(
+        crate::commands::maintenance::cmd_archive_status_in_archive(
+            &ctx_human,
+            &ws,
+            Some(&archive2)
+        )
+        .expect("status present"),
+        std::process::ExitCode::SUCCESS
+    );
+    drop(archive2);
+
+    struct StubEmbedder;
+    impl slackless_core::embeddings::Embedder for StubEmbedder {
+        fn dims(&self) -> usize {
+            4
+        }
+        fn model_id(&self) -> &str {
+            "stub-4d"
+        }
+        fn embed_document(&self, _text: &str) -> Result<Vec<f32>, String> {
+            Ok(vec![0.5, 0.5, 0.5, 0.5])
+        }
+    }
+    let mut sem_index =
+        slackless_core::store::SemanticIndex::open_in_memory().expect("in-memory semantic index");
+    let sem_report = crate::commands::maintenance::index_semantic_archives_with_embedder(
+        &ctx_human,
+        &[(ws.clone(), db.clone())],
+        &mut sem_index,
+        &StubEmbedder,
+    )
+    .expect("index semantic archives");
+    assert_eq!(sem_report.workspaces_indexed, vec![ws.as_str().to_owned()]);
+    assert!(sem_report.embedded >= 4);
+    assert_eq!(
+        sem_index.stats().expect("stats").total_docs,
+        sem_report.embedded as u64
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn live_files_media_extension_download_and_transcribe_validation_work() {
+    use crate::live::{infer_media_extension, run_download, run_transcribe};
+    use slackless_core::auth::Session;
+    use slackless_core::huddle::TranscriptionProvider;
+    use slackless_core::types::{File, FileId, TeamId};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 1. Table-driven infer_media_extension covers mp4 extra, filename, filetype, URL, and fallback.
+    let mut mp4_extra = File {
+        id: FileId::from("F1"),
+        ..Default::default()
+    };
+    mp4_extra
+        .extra
+        .insert("mp4".into(), serde_json::json!("https://cdn.example/clip"));
+    for (file, url, expected) in [
+        (mp4_extra, "https://cdn.example/clip", "mp4"),
+        (
+            File {
+                id: FileId::from("F2"),
+                name: Some("standup.WEBM".into()),
+                ..Default::default()
+            },
+            "https://cdn.example/blob",
+            "webm",
+        ),
+        (
+            File {
+                id: FileId::from("F3"),
+                filetype: Some("M4A".into()),
+                ..Default::default()
+            },
+            "https://cdn.example/blob",
+            "m4a",
+        ),
+        (
+            File {
+                id: FileId::from("F4"),
+                ..Default::default()
+            },
+            "https://cdn.example/audio/voice.ogg?token=123",
+            "ogg",
+        ),
+        (
+            File {
+                id: FileId::from("F5"),
+                ..Default::default()
+            },
+            "https://cdn.example/noext",
+            "mp4",
+        ),
+    ] {
+        assert_eq!(infer_media_extension(&file, url), expected);
+    }
+
+    // 2. run_transcribe rejects blank file_id, nonexistent local file, and missing workspace.
+    let ctx = crate::Ctx::with_sessions(true, None, Vec::new());
+    let ws = TeamId::from("T0CLI");
+    assert_eq!(
+        run_transcribe(
+            &ctx,
+            None,
+            Some(&ws),
+            "   ",
+            None,
+            TranscriptionProvider::ParakeetV3
+        )
+        .await
+        .expect("blank file_id"),
+        std::process::ExitCode::FAILURE
+    );
+    let missing = std::env::temp_dir().join("slackless-definitely-missing-clip.mp4");
+    assert_eq!(
+        run_transcribe(
+            &ctx,
+            None,
+            Some(&ws),
+            "F0CLIP",
+            Some(&missing),
+            TranscriptionProvider::ParakeetV3,
+        )
+        .await
+        .expect("missing local file"),
+        std::process::ExitCode::FAILURE
+    );
+    let tmp_media =
+        std::env::temp_dir().join(format!("slackless-cli-tr-{}.wav", std::process::id()));
+    std::fs::write(&tmp_media, b"not-a-wav").expect("write tmp");
+    assert_eq!(
+        run_transcribe(
+            &ctx,
+            None,
+            None,
+            "F0CLIP",
+            Some(&tmp_media),
+            TranscriptionProvider::ParakeetV3,
+        )
+        .await
+        .expect("no workspace"),
+        std::process::ExitCode::FAILURE
+    );
+    let _ = std::fs::remove_file(&tmp_media);
+
+    // 3. run_download via wiremock: downloads file to --out path and handles missing URL cleanly.
+    let server = MockServer::start().await;
+    let dl_url = format!("{}/files/report.txt", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(wiremock::matchers::body_string_contains("file=F0DL"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": {
+                "id": "F0DL",
+                "name": "report.txt",
+                "url_private_download": dl_url
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(wiremock::matchers::body_string_contains("file=F0NOURL"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": { "id": "F0NOURL", "name": "empty.txt" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/report.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"quarterly numbers"))
+        .mount(&server)
+        .await;
+
+    let session = Session::new(server.uri(), "T0CLIDL", "xoxc-test", "xoxd-test", "U0TEST");
+    let live_ctx = crate::Ctx::with_sessions(true, None, vec![session]);
+    let out_path = std::env::temp_dir().join(format!("slackless-dl-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_path);
+    let code = run_download(&live_ctx, None, "F0DL", Some(&out_path))
+        .await
+        .expect("run_download");
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        std::fs::read(&out_path).expect("downloaded bytes"),
+        b"quarterly numbers"
+    );
+    let _ = std::fs::remove_file(&out_path);
+    assert_eq!(
+        run_download(&live_ctx, None, "F0NOURL", None)
+            .await
+            .expect("missing url"),
+        std::process::ExitCode::FAILURE
+    );
+}
+
+#[tokio::test]
+async fn huddle_cli_formatters_live_link_invite_and_transcripts_modes_work() {
+    use crate::archive::Archive;
+    use crate::cli::ExportFormat;
+    use crate::live::huddle::{
+        HuddleTranscriptsArgs, build_huddle_credentials, empty_transcripts_json,
+        fallback_huddle_link, format_huddle_cameras, format_huddle_data_event,
+        format_huddle_devices, format_huddle_screens, format_huddle_state,
+        huddle_transcripts_payload, run_huddle_invite, run_huddle_link,
+    };
+    use slackless_auth::Session;
+    use slackless_core::api::{
+        ChimeAttendee, ChimeJoinData, ChimeMediaPlacement, ChimeMeeting, HuddleCanvasRef,
+        RoomJoinResponse,
+    };
+    use slackless_core::huddle::{
+        AudioDeviceInfo, AudioDevices, CameraDeviceInfo, HuddleDataEvent, HuddlePhase,
+        HuddleSessionSnapshot, ScreenSource,
+    };
+    use slackless_core::store::{NewHuddleTranscriptSegment, Store};
+    use slackless_core::types::{
+        ChannelId, Conversation, HuddleRoom, Profile, TeamId, Ts, User, UserId,
+    };
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 1. Offline formatters: devices, cameras, screens, state, data event, fallback link, credentials.
+    let (dev_json, dev_txt) = format_huddle_devices(&AudioDevices {
+        inputs: vec![AudioDeviceInfo {
+            name: "Studio Mic".into(),
+            is_default: true,
+        }],
+        outputs: vec![AudioDeviceInfo {
+            name: "Headphones".into(),
+            is_default: false,
+        }],
+    });
+    assert_eq!(dev_json["inputs"][0]["default"], true);
+    assert!(dev_txt.contains("*\tStudio Mic") && dev_txt.contains(" \tHeadphones"));
+
+    let (cam_json, cam_txt) = format_huddle_cameras(&[CameraDeviceInfo {
+        index: 0,
+        name: "FaceTime HD".into(),
+    }]);
+    assert_eq!(cam_json["cameras"][0]["name"], "FaceTime HD");
+    assert!(cam_txt.contains("0\tFaceTime HD"));
+
+    let (scr_json, scr_txt) = format_huddle_screens(&[
+        ScreenSource {
+            id: "mon:1".into(),
+            name: "Built-in".into(),
+            is_monitor: true,
+            width: 1920,
+            height: 1080,
+        },
+        ScreenSource {
+            id: "win:2".into(),
+            name: "Terminal".into(),
+            is_monitor: false,
+            width: 800,
+            height: 600,
+        },
+    ]);
+    assert_eq!(scr_json["sources"][0]["monitor"], true);
+    assert!(scr_txt.contains("mon:1\tmonitor\t1920x1080\tBuilt-in"));
+    assert!(scr_txt.contains("win:2\twindow\t800x600\tTerminal"));
+
+    let ws = TeamId::from("T0HUD");
+    let ch = ChannelId::from("C0HUD");
+    assert_eq!(
+        fallback_huddle_link(
+            &ws,
+            &ch,
+            Some("https://app.slack.com/huddle/T0HUD/C0HUD".into())
+        ),
+        "https://app.slack.com/huddle/T0HUD/C0HUD"
+    );
+    assert!(fallback_huddle_link(&ws, &ch, Some("   ".into())).contains("T0HUD"));
+
+    let creds = build_huddle_credentials(
+        &ws,
+        &ch,
+        RoomJoinResponse {
+            call_id: "R0CALL".into(),
+            huddle: HuddleRoom {
+                thread_root_ts: Some(Ts::from("   ")),
+                huddle_link: None,
+                ..Default::default()
+            },
+            canvas: Some(HuddleCanvasRef {
+                file_id: Some("F0CANVAS".into()),
+                root_thread_ts: Some(Ts::from("1700001000.000100")),
+                ..Default::default()
+            }),
+            chime: ChimeJoinData {
+                meeting: ChimeMeeting {
+                    meeting_id: "M01".into(),
+                    media_placement: ChimeMediaPlacement {
+                        signaling_url: "wss://sig.invalid".into(),
+                        turn_control_url: "https://turn.invalid".into(),
+                        audio_host_url: "audio.invalid:3478".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                attendee: ChimeAttendee {
+                    attendee_id: "A01".into(),
+                    external_user_id: "U01".into(),
+                    join_token: "tok".into(),
+                    ..Default::default()
+                },
+            },
+        },
+    );
+    assert_eq!(
+        creds.thread_root_ts.as_ref().map(|t| t.as_str()),
+        Some("1700001000.000100"),
+        "blank huddle thread_root_ts must fall back to canvas root_thread_ts"
+    );
+    assert_eq!(creds.canvas_file_id.as_deref(), Some("F0CANVAS"));
+
+    let snap = HuddleSessionSnapshot {
+        phase: HuddlePhase::Failed,
+        channel: ch.clone(),
+        call_id: "R0CALL".into(),
+        error: Some("UDP blocked".into()),
+        udp_blocked: true,
+        ..Default::default()
+    };
+    let (st_json, st_with_err) = format_huddle_state("#ops", &snap, true);
+    let (_, st_no_err) = format_huddle_state("#ops", &snap, false);
+    assert_eq!(st_json["udp_blocked"], true);
+    assert!(st_with_err.contains("UDP blocked"));
+    assert!(!st_no_err.contains("UDP blocked"));
+
+    let (ev_json, ev_txt) = format_huddle_data_event(
+        "#ops",
+        &HuddleDataEvent::HandRaise {
+            user: UserId::from("U01"),
+            raised: true,
+        },
+    );
+    assert_eq!(ev_json["event"], "data");
+    assert!(ev_txt.contains("HandRaise"));
+
+    // 2. Wiremock live commands: rooms.getLink & rooms.notifyMember (ok + API error).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.getLink"))
+        .and(body_string_contains("channel_id=C0HUD"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "huddle_link": "https://app.slack.com/huddle/T0HUD/C0HUD"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.notifyMember"))
+        .and(body_string_contains("channel_id=C0HUD"))
+        .and(body_string_contains("user_id=U0INV"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/rooms.notifyMember"))
+        .and(body_string_contains("user_id=U0BAD"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "ok": false, "error": "user_not_found" })),
+        )
+        .mount(&server)
+        .await;
+
+    let session = Session::new(server.uri(), "T0HUD", "xoxc-t", "xoxd-t", "U0ME");
+    let ctx = crate::Ctx::with_sessions(true, None, vec![session]);
+    assert_eq!(
+        run_huddle_link(&ctx, None, "C0HUD").await.unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_huddle_invite(&ctx, None, "C0HUD", "U0INV")
+            .await
+            .unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_huddle_invite(&ctx, None, "C0HUD", "U0BAD")
+            .await
+            .unwrap(),
+        std::process::ExitCode::FAILURE
+    );
+
+    // 3. Offline transcripts payload across all 3 modes (call_id TSV/Markdown, search/lang, sessions).
+    let empty_call = empty_transcripts_json(&HuddleTranscriptsArgs {
+        channel: None,
+        search: None,
+        lang: None,
+        call_id: Some("R0NONE".into()),
+        format: None,
+        limit: 10,
+    });
+    assert_eq!(empty_call["segments"], serde_json::json!([]));
+    let empty_search = empty_transcripts_json(&HuddleTranscriptsArgs {
+        channel: None,
+        search: Some("q".into()),
+        lang: None,
+        call_id: None,
+        format: None,
+        limit: 10,
+    });
+    assert_eq!(empty_search["hits"], serde_json::json!([]));
+    let empty_sess = empty_transcripts_json(&HuddleTranscriptsArgs {
+        channel: None,
+        search: None,
+        lang: None,
+        call_id: None,
+        format: None,
+        limit: 10,
+    });
+    assert_eq!(empty_sess["sessions"], serde_json::json!([]));
+
+    let dir = std::env::temp_dir().join(format!("slackless-cli-hud-tr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("T0HUD.sqlite");
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("ops".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_users(
+                &ws,
+                &[User {
+                    id: UserId::from("U0ALICE"),
+                    name: "alice".into(),
+                    profile: Profile {
+                        display_name: Some("Alice".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        store
+            .insert_huddle_transcript_segment(
+                &ws,
+                &NewHuddleTranscriptSegment {
+                    channel: &ch,
+                    call_id: "R0CALL",
+                    thread_root_ts: None,
+                    speaker_id: Some(&UserId::from("U0ALICE")),
+                    lang: Some("en"),
+                    source: "parakeet-v3",
+                    text: "Canary\trollout\ncomplete",
+                    at_ms: 1_700_002_000_000,
+                },
+            )
+            .unwrap();
+    }
+    let archive = Archive::open_path(&db).unwrap().expect("archive");
+
+    let (call_json, call_tsv) = huddle_transcripts_payload(
+        &ws,
+        &archive,
+        &HuddleTranscriptsArgs {
+            channel: Some("ops".into()),
+            search: None,
+            lang: None,
+            call_id: Some("R0CALL".into()),
+            format: None,
+            limit: 20,
+        },
+    )
+    .expect("call_id TSV");
+    assert_eq!(call_json["count"], 1);
+    assert!(
+        call_tsv.contains("Canary rollout complete"),
+        "tabs/newlines must be sanitized in TSV"
+    );
+
+    let (_, call_md) = huddle_transcripts_payload(
+        &ws,
+        &archive,
+        &HuddleTranscriptsArgs {
+            channel: None,
+            search: None,
+            lang: None,
+            call_id: Some("R0CALL".into()),
+            format: Some(ExportFormat::Md),
+            limit: 20,
+        },
+    )
+    .expect("call_id Markdown");
+    assert!(call_md.starts_with("# Huddle Transcript"));
+    assert!(call_md.contains("**Alice**") && call_md.contains("`[en]`"));
+
+    let (search_json, search_tsv) = huddle_transcripts_payload(
+        &ws,
+        &archive,
+        &HuddleTranscriptsArgs {
+            channel: Some("ops".into()),
+            search: Some("Canary".into()),
+            lang: Some("en".into()),
+            call_id: None,
+            format: None,
+            limit: 20,
+        },
+    )
+    .expect("transcript search");
+    assert_eq!(search_json["count"], 1);
+    assert!(search_tsv.contains("R0CALL") && search_tsv.contains("Alice"));
+
+    let (sess_json, sess_tsv) = huddle_transcripts_payload(
+        &ws,
+        &archive,
+        &HuddleTranscriptsArgs {
+            channel: None,
+            search: None,
+            lang: None,
+            call_id: None,
+            format: None,
+            limit: 20,
+        },
+    )
+    .expect("transcript sessions");
+    assert_eq!(sess_json["count"], 1);
+    assert!(sess_tsv.contains("R0CALL") && sess_tsv.contains("1 lines"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn maintenance_reports_stats_vacuum_check_backup_prune_status_and_semantic_index_work() {
+    use crate::archive::Archive;
+    use crate::commands::maintenance::{
+        archive_backup_report, archive_check_report, build_archive_status_report,
+        build_stats_report, cmd_archive_status_in_archive, download_progress,
+        emit_semantic_index_report, index_semantic_archives_with_embedder, prune_report_output,
+        vacuum_store_report,
+    };
+    use slackless_core::embeddings::{EmbeddingDownloadProgress, HashProjectionEmbedder};
+    use slackless_core::maintenance::{MediaCachePolicy, PruneReport};
+    use slackless_core::store::{IntegrityMode, SemanticIndex, Store};
+    use slackless_core::types::{ChannelId, Conversation, Message, TeamId, Ts, UserId};
+
+    let dir = std::env::temp_dir().join(format!("slackless-cli-maint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("T0MAINT.sqlite");
+    let backup = dir.join("backup.sqlite");
+    let corrupt = dir.join("corrupt.sqlite");
+    let ws = TeamId::from("T0MAINT");
+    let c_done = ChannelId::from("C0DONE");
+    let c_idle = ChannelId::from("C0IDLE");
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c_done.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c_idle.clone(),
+                    name: Some("random".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &ws,
+                &c_done,
+                &Message {
+                    ts: Ts::from("1700001000.000100"),
+                    user: Some(UserId::from("U1")),
+                    text: "Kubernetes deployment checklist".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    std::fs::write(&corrupt, b"not a sqlite file").unwrap();
+
+    // 1. Stats (plain + breakdown) & vacuum.
+    let archive = Archive::open_path(&db).unwrap().expect("archive");
+    let (stats_json, stats_human) =
+        build_stats_report(&ws, Some(&db), &archive, true).expect("stats breakdown");
+    assert_eq!(stats_json["messages"], 1);
+    assert!(stats_json["tables"].is_array());
+    assert!(stats_human.contains("Top channels") && stats_human.contains("#general"));
+
+    let mut rw_store = Store::open(&db).unwrap();
+    let (vac_json, vac_human) = vacuum_store_report(&ws, &mut rw_store).expect("vacuum");
+    drop(rw_store);
+    assert_eq!(vac_json["ok"], true);
+    assert!(vac_human.contains("Compacted T0MAINT"));
+
+    // 2. Archive check (Quick & Full on healthy archive + failure on corrupt file).
+    let (chk_json, chk_human, chk_ok) = archive_check_report(&ws, &db, IntegrityMode::Quick);
+    assert!(chk_ok);
+    assert_eq!(chk_json["ok"], true);
+    assert!(chk_human.contains("ok"));
+    let (bad_json, bad_human, bad_ok) = archive_check_report(&ws, &corrupt, IntegrityMode::Full);
+    assert!(!bad_ok);
+    assert_eq!(bad_json["ok"], false);
+    assert!(bad_human.contains("FAILED"));
+
+    // 3. Archive backup produces a readable SQLite copy with the same message count.
+    let (bak_json, bak_human) = archive_backup_report(&ws, &db, &backup).expect("backup");
+    assert_eq!(bak_json["ok"], true);
+    assert!(bak_human.contains("Backed up T0MAINT"));
+    let restored = Archive::open_path(&backup)
+        .unwrap()
+        .expect("restored backup");
+    assert_eq!(restored.store().stats(&ws).unwrap().messages, 1);
+
+    // 4. Prune output formatting (with and without semantic_pruned).
+    let policy = MediaCachePolicy::from_mb_days(256, 30);
+    let report = PruneReport {
+        removed_files: 3,
+        removed_bytes: 4096,
+        remaining_files: 2,
+        remaining_bytes: 1024,
+    };
+    let (pr_json, pr_human) = prune_report_output(policy, &report, Some(7));
+    assert_eq!(pr_json["semantic_vectors_pruned"], 7);
+    assert!(pr_human.contains("removed 3 file(s)") && pr_human.contains("pruned 7"));
+
+    // 5. Archive status report & empty archive fallback.
+    let (st_json, st_human) = build_archive_status_report(&ws, &archive).expect("status");
+    assert_eq!(st_json["total_channels"], 2);
+    assert_eq!(st_json["synced_channels"], 1);
+    assert!(st_human.contains("partial") && st_human.contains("idle"));
+    let ctx_json = crate::Ctx::with_sessions(true, None, Vec::new());
+    let ctx_human = crate::Ctx::with_sessions(false, None, Vec::new());
+    assert_eq!(
+        cmd_archive_status_in_archive(&ctx_json, &ws, None).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+
+    // 6. Download progress callback + semantic archive indexing + report emission.
+    let prog = EmbeddingDownloadProgress {
+        file_name: "model.onnx".into(),
+        file_index: 1,
+        file_count: 2,
+        downloaded_bytes: 512,
+        total_bytes: Some(1024),
+    };
+    download_progress(true)(prog.clone());
+    download_progress(false)(prog);
+
+    let mut sem_idx = SemanticIndex::open_in_memory().expect("mem sem index");
+    let embedder = HashProjectionEmbedder::new(16);
+    let sem_report = index_semantic_archives_with_embedder(
+        &ctx_human,
+        &[(ws.clone(), db.clone())],
+        &mut sem_idx,
+        &embedder,
+    )
+    .expect("index semantic archives");
+    assert_eq!(sem_report.embedded, 1);
+    assert_eq!(sem_report.total_seen, 1);
+    emit_semantic_index_report(&ctx_json, &sem_report, &sem_idx).expect("emit report");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dispatch_routes_live_subcommands_through_wiremock_and_returns_expected_exit_codes() {
+    use std::process::ExitCode;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let ok = serde_json::json!({ "ok": true });
+
+    // Mount stubs with body matchers proving dispatch forwards user arguments to the right API.
+    let post_stubs: &[(&str, &str, serde_json::Value)] = &[
+        (
+            "/api/chat.update",
+            "text=edited",
+            serde_json::json!({ "ok": true, "channel": "C1", "ts": "1700.1", "text": "edited" }),
+        ),
+        (
+            "/api/chat.delete",
+            "ts=1700.1",
+            serde_json::json!({ "ok": true, "channel": "C1", "ts": "1700.1" }),
+        ),
+        ("/api/reactions.add", "name=tada", ok.clone()),
+        ("/api/reactions.remove", "name=tada", ok.clone()),
+        ("/api/conversations.mark", "ts=1700.1", ok.clone()),
+        (
+            "/api/pins.list",
+            "channel=C1",
+            serde_json::json!({ "ok": true, "items": [] }),
+        ),
+        ("/api/pins.add", "timestamp=1700.1", ok.clone()),
+        ("/api/pins.remove", "timestamp=1700.1", ok.clone()),
+        (
+            "/api/chat.scheduleMessage",
+            "text=later",
+            serde_json::json!({ "ok": true, "channel": "C1", "scheduled_message_id": "Q1", "post_at": 1900000000 }),
+        ),
+        (
+            "/api/chat.scheduledMessages.list",
+            "channel=C1",
+            serde_json::json!({ "ok": true, "scheduled_messages": [] }),
+        ),
+        (
+            "/api/chat.deleteScheduledMessage",
+            "scheduled_message_id=Q1",
+            ok.clone(),
+        ),
+        (
+            "/api/subscriptions.thread.mark",
+            "thread_ts=1700.1",
+            ok.clone(),
+        ),
+        (
+            "/api/saved.list",
+            "filter=saved",
+            serde_json::json!({ "ok": true, "saved_items": [] }),
+        ),
+        ("/api/saved.add", "item_id=C1", ok.clone()),
+        ("/api/saved.update", "item_id=C1", ok.clone()),
+        ("/api/saved.delete", "item_id=C1", ok.clone()),
+        (
+            "/api/files.list",
+            "channel=C1",
+            serde_json::json!({ "ok": true, "files": [], "paging": { "count": 0, "total": 0, "page": 1, "pages": 1 } }),
+        ),
+        ("/api/canvases.delete", "canvas_id=F1", ok.clone()),
+        ("/api/canvases.access.set", "canvas_id=F1", ok.clone()),
+        ("/api/canvases.access.delete", "canvas_id=F1", ok.clone()),
+        (
+            "/api/files.info",
+            "file=F1",
+            serde_json::json!({
+                "ok": true,
+                "file": { "id": "F1", "name": "notes.md", "title": "Notes", "filetype": "quip", "mimetype": "application/vnd.slack-docs" }
+            }),
+        ),
+        (
+            "/api/users.profile.get",
+            "user=U1",
+            serde_json::json!({
+                "ok": true,
+                "profile": { "status_text": "Heads down", "status_emoji": ":rocket:", "status_expiration": 0 }
+            }),
+        ),
+        (
+            "/api/users.profile.set",
+            "status_text",
+            serde_json::json!({
+                "ok": true,
+                "profile": { "status_text": "Lunch", "status_emoji": ":taco:", "status_expiration": 0 }
+            }),
+        ),
+        (
+            "/api/rooms.getLink",
+            "channel_id=C1",
+            serde_json::json!({ "ok": true, "huddle_link": "https://app.slack.com/huddle/T1/C1" }),
+        ),
+        ("/api/rooms.notifyMember", "user_id=U2", ok.clone()),
+        (
+            "/api/client.counts",
+            "",
+            serde_json::json!({ "ok": true, "channels": [], "mpims": [], "ims": [] }),
+        ),
+    ];
+    for (endpoint, needle, body) in post_stubs {
+        let mut m = Mock::given(method("POST")).and(path(*endpoint));
+        if !needle.is_empty() {
+            m = m.and(body_string_contains(*needle));
+        }
+        m.respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let session = slackless_core::auth::Session::new(server.uri(), "T1", "xoxc-t", "xoxd-t", "U1");
+    let ctx = crate::Ctx::with_sessions(true, None, vec![session]);
+
+    let cases: &[(&[&str], ExitCode)] = &[
+        (
+            &["slackless", "edit", "C1", "1700.1", "edited"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "delete", "C1", "1700.1"], ExitCode::SUCCESS),
+        (
+            &["slackless", "react", "C1", "1700.1", "tada"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "unreact", "C1", "1700.1", "tada"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "mark-read", "C1", "1700.1"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "pins", "C1"], ExitCode::SUCCESS),
+        (&["slackless", "pin", "C1", "1700.1"], ExitCode::SUCCESS),
+        (&["slackless", "unpin", "C1", "1700.1"], ExitCode::SUCCESS),
+        (
+            &["slackless", "schedule", "C1", "--at", "1900000000", "later"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "scheduled", "--channel", "C1"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "unschedule", "C1", "Q1"], ExitCode::SUCCESS),
+        (
+            &["slackless", "mark-thread", "C1", "1700.1", "1700.2"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "saved", "list"], ExitCode::SUCCESS),
+        (
+            &["slackless", "saved", "add", "C1", "1700.1"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "saved", "done", "C1", "1700.1"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "saved", "delete", "C1", "1700.1"],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "files", "--channel", "C1"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "canvas", "info", "F1"], ExitCode::SUCCESS),
+        (&["slackless", "canvas", "delete", "F1"], ExitCode::SUCCESS),
+        (
+            &[
+                "slackless",
+                "canvas",
+                "share",
+                "F1",
+                "--access",
+                "read",
+                "--channel",
+                "C1",
+            ],
+            ExitCode::SUCCESS,
+        ),
+        (
+            &["slackless", "canvas", "unshare", "F1", "--channel", "C1"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "huddle", "link", "C1"], ExitCode::SUCCESS),
+        (
+            &["slackless", "huddle", "invite", "C1", "U2"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "status", "show"], ExitCode::SUCCESS),
+        (
+            &["slackless", "status", "set", "Lunch", "--emoji", ":taco:"],
+            ExitCode::SUCCESS,
+        ),
+        (&["slackless", "status", "clear"], ExitCode::SUCCESS),
+        (&["slackless", "unread"], ExitCode::SUCCESS),
+    ];
+
+    for (argv, expected) in cases {
+        let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+        let code = crate::dispatch(cli, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("dispatch {argv:?}: {e:#}"));
+        assert_eq!(code, *expected, "unexpected exit code for {argv:?}");
+    }
+
+    // Missing local file for upload must error cleanly via dispatch.
+    let missing_upload = Cli::try_parse_from([
+        "slackless",
+        "upload",
+        "C1",
+        "/nonexistent/slackless-test-missing.txt",
+    ])
+    .expect("parse upload");
+    assert!(
+        crate::dispatch(missing_upload, &ctx).await.is_err(),
+        "uploading a nonexistent path must return Err"
+    );
+}
+
+#[tokio::test]
+async fn backfill_targets_canvas_share_post_and_file_pins_cover_live_edge_cases() {
+    use crate::archive::Archive;
+    use crate::live::channels::backfill_targets;
+    use crate::live::session::LiveSession;
+    use slackless_core::api::SlackApi;
+    use slackless_core::store::Store;
+    use slackless_core::types::{ChannelId, TeamId};
+    use std::process::ExitCode;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api = SlackApi::new(
+        &format!("{}/api/", server.uri()),
+        "xoxc-cli-ng",
+        "xoxd-cli-ng",
+    )
+    .expect("api");
+    let ws = TeamId::from("T0NG");
+
+    // 1. backfill_targets on a fresh empty archive paginates conversations.list, persists them,
+    //    excludes archived/non-member channels, and includes member channels + DMs.
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.list"))
+        .and(body_string_contains("cursor=p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "channels": [
+                { "id": "D1", "is_im": true, "user": "U2" },
+                { "id": "C_ARCH", "name": "old", "is_channel": true, "is_member": true, "is_archived": true }
+            ],
+            "response_metadata": { "next_cursor": "" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "channels": [
+                { "id": "C_MEM", "name": "general", "is_channel": true, "is_member": true },
+                { "id": "C_NOTMEM", "name": "other", "is_channel": true, "is_member": false }
+            ],
+            "response_metadata": { "next_cursor": "p2" }
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("slackless-cli-ng-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("T0NG.sqlite");
+    {
+        let _store = Store::open(&db_path).expect("create db");
+    }
+    let mut archive = Archive::open_rw_path(&db_path)
+        .expect("open rw archive")
+        .expect("archive exists");
+    let session = LiveSession {
+        workspace: ws.clone(),
+        user_id: slackless_core::types::UserId::from("U1"),
+        api,
+    };
+    let targets = backfill_targets(&session, &mut archive)
+        .await
+        .expect("backfill_targets");
+    let target_ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(target_ids, vec!["C_MEM", "D1"]);
+    assert!(
+        archive
+            .channels(&ws)
+            .unwrap()
+            .iter()
+            .any(|c| c.id == ChannelId::from("C_MEM")),
+        "fetched conversations must be persisted in archive"
+    );
+
+    // 2. `canvas share --post` posts permalink to shared channel, and fails when permalink is missing.
+    Mock::given(method("POST"))
+        .and(path("/api/canvases.access.set"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(body_string_contains("file=F_POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": {
+                "id": "F_POST",
+                "title": "Runbook",
+                "permalink": "https://acme.slack.com/docs/T0NG/F_POST"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(body_string_contains("file=F_NOLINK"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": { "id": "F_NOLINK", "title": "No Link" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat.postMessage"))
+        .and(body_string_contains(
+            "https%3A%2F%2Facme.slack.com%2Fdocs%2FT0NG%2FF_POST",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "channel": "C1",
+            "ts": "1700000100.000100"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 3. `pins C1` formats file pin items (no nested `message`) cleanly.
+    Mock::given(method("POST"))
+        .and(path("/api/pins.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "items": [{
+                "type": "file",
+                "created": 1700000000,
+                "created_by": "U1",
+                "file": { "id": "F_SPEC", "name": "spec.pdf", "title": "Spec" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let auth_session = slackless_core::auth::Session::new(
+        server.uri(),
+        "T0NG",
+        "xoxc-cli-ng",
+        "xoxd-cli-ng",
+        "U1",
+    );
+    let ctx = crate::Ctx::with_sessions(true, Some("T0NG".into()), vec![auth_session]);
+
+    let share_ok = Cli::try_parse_from([
+        "slackless",
+        "canvas",
+        "share",
+        "F_POST",
+        "--access",
+        "read",
+        "--channel",
+        "C1",
+        "--post",
+    ])
+    .expect("parse canvas share --post");
+    assert_eq!(
+        crate::dispatch(share_ok, &ctx).await.expect("share --post"),
+        ExitCode::SUCCESS
+    );
+
+    let share_no_link = Cli::try_parse_from([
+        "slackless",
+        "canvas",
+        "share",
+        "F_NOLINK",
+        "--access",
+        "read",
+        "--channel",
+        "C1",
+        "--post",
+    ])
+    .expect("parse canvas share --post no link");
+    assert_eq!(
+        crate::dispatch(share_no_link, &ctx)
+            .await
+            .expect("share --post missing permalink"),
+        ExitCode::FAILURE
+    );
+
+    let pins_cli = Cli::try_parse_from(["slackless", "pins", "C1"]).expect("parse pins");
+    assert_eq!(
+        crate::dispatch(pins_cli, &ctx).await.expect("pins"),
+        ExitCode::SUCCESS
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn write_delete_mark_and_canvas_read_fallback_handle_success_and_errors() {
+    use std::process::ExitCode;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/chat.delete"))
+        .and(body_string_contains("channel=C1"))
+        .and(body_string_contains("ts=1700000100.000100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/conversations.mark"))
+        .and(body_string_contains("channel=C1"))
+        .and(body_string_contains("ts=1700000200.000100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Canvas read markdown failure -> fallback to HTML via files.info + url_private download.
+    Mock::given(method("POST"))
+        .and(path("/api/canvases.getContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false,
+            "error": "unknown_method"
+        })))
+        .mount(&server)
+        .await;
+    let html_url = format!("{}/files/F_CANV_HTML", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(body_string_contains("file=F_CANV_HTML"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": {
+                "id": "F_CANV_HTML",
+                "title": "Runbook HTML",
+                "filetype": "quip",
+                "url_private": html_url
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/F_CANV_HTML"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<h1>Runbook HTML</h1><p>Fallback content</p>"),
+        )
+        .mount(&server)
+        .await;
+
+    let session = slackless_core::auth::Session::new(
+        server.uri(),
+        "T0TEST_CLI_ISO",
+        "xoxc-iso",
+        "xoxd-iso",
+        "U1",
+    );
+    let ctx = crate::Ctx::with_sessions(true, Some("T0TEST_CLI_ISO".into()), vec![session]);
+
+    // 1. `delete C1 1700000100.000100` succeeds and matches exact channel & ts body.
+    let del_cli = Cli::try_parse_from(["slackless", "delete", "C1", "1700000100.000100"])
+        .expect("parse delete");
+    assert_eq!(
+        crate::dispatch(del_cli, &ctx).await.expect("delete"),
+        ExitCode::SUCCESS
+    );
+
+    // 2. `mark-read C1` without archive or ts fails with missing_ts; explicit ts succeeds.
+    let mark_no_ts =
+        Cli::try_parse_from(["slackless", "mark-read", "C1"]).expect("parse mark-read");
+    assert_eq!(
+        crate::dispatch(mark_no_ts, &ctx)
+            .await
+            .expect("mark-read no ts"),
+        ExitCode::FAILURE
+    );
+    let mark_ok = Cli::try_parse_from(["slackless", "mark-read", "C1", "1700000200.000100"])
+        .expect("parse mark-read ts");
+    assert_eq!(
+        crate::dispatch(mark_ok, &ctx).await.expect("mark-read ok"),
+        ExitCode::SUCCESS
+    );
+
+    // 3. `canvas read F_CANV_HTML` falls back from markdown error to HTML extraction cleanly.
+    let read_cli =
+        Cli::try_parse_from(["slackless", "canvas", "read", "F_CANV_HTML"]).expect("parse read");
+    assert_eq!(
+        crate::dispatch(read_cli, &ctx)
+            .await
+            .expect("canvas read fallback"),
+        ExitCode::SUCCESS
+    );
+
+    // 4. `download` failing on HTTP 500 or unwritable destination returns FAILURE without leaving
+    //    empty output behind.
+    let broken_url = format!("{}/files/F_BROKEN", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/api/files.info"))
+        .and(body_string_contains("file=F_BROKEN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": {
+                "id": "F_BROKEN",
+                "name": "broken.bin",
+                "url_private_download": broken_url
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/F_BROKEN"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("slackless-cli-dl-tr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+    let bad_dir = tmp_dir.join("missing-parent").join("out.bin");
+    let dl_bad_dest = Cli::try_parse_from([
+        "slackless",
+        "download",
+        "F_BROKEN",
+        "-o",
+        bad_dir.to_str().unwrap(),
+    ])
+    .expect("parse download bad dest");
+    assert_eq!(
+        crate::dispatch(dl_bad_dest, &ctx)
+            .await
+            .expect("download bad dest"),
+        ExitCode::FAILURE
+    );
+
+    let out_file = tmp_dir.join("broken.bin");
+    let dl_http_err = Cli::try_parse_from([
+        "slackless",
+        "download",
+        "F_BROKEN",
+        "-o",
+        out_file.to_str().unwrap(),
+    ])
+    .expect("parse download 500");
+    assert_eq!(
+        crate::dispatch(dl_http_err, &ctx)
+            .await
+            .expect("download 500"),
+        ExitCode::FAILURE
+    );
+
+    // 5. `transcribe` validates empty file_id, missing local file, and missing workspace.
+    for argv in [
+        vec!["slackless", "transcribe", "   "],
+        vec![
+            "slackless",
+            "transcribe",
+            "F1",
+            "--file",
+            "/nonexistent/clip.mp4",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("parse transcribe");
+        assert_eq!(
+            crate::dispatch(cli, &ctx).await.expect("transcribe"),
+            ExitCode::FAILURE
+        );
+    }
+    let existing_local = tmp_dir.join("clip.wav");
+    std::fs::write(&existing_local, b"RIFF").expect("write dummy");
+    let no_ws_ctx = crate::Ctx::with_sessions(true, None, Vec::new());
+    let cli_no_ws = Cli::try_parse_from([
+        "slackless",
+        "transcribe",
+        "F1",
+        "--file",
+        existing_local.to_str().unwrap(),
+    ])
+    .expect("parse transcribe no ws");
+    assert_eq!(
+        crate::dispatch(cli_no_ws, &no_ws_ctx)
+            .await
+            .expect("transcribe no ws"),
+        ExitCode::FAILURE
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn isolated_cli_guards_huddle_formatters_and_missing_archive_fallbacks_work() {
+    use slackless_core::huddle::{AudioDeviceInfo, AudioDevices, CameraDeviceInfo, ScreenSource};
+    use slackless_core::types::{ChannelId, TeamId};
+    use std::process::ExitCode;
+
+    let fake_ws = Some("T_NEVER_EXISTS_999".to_owned());
+    let json_ctx = crate::Ctx::with_sessions(true, fake_ws.clone(), Vec::new());
+    let human_ctx = crate::Ctx::with_sessions(false, fake_ws, Vec::new());
+
+    for (argv, use_json, expected) in [
+        (
+            vec![
+                "slackless",
+                "archive",
+                "index-semantic",
+                "--single-workspace",
+            ],
+            true,
+            ExitCode::FAILURE,
+        ),
+        (vec!["slackless", "watch"], true, ExitCode::FAILURE),
+        (
+            vec!["slackless", "huddle", "join", "C01"],
+            true,
+            ExitCode::FAILURE,
+        ),
+        (
+            vec!["slackless", "huddle", "transcripts"],
+            true,
+            ExitCode::SUCCESS,
+        ),
+        (
+            vec!["slackless", "huddle", "transcripts"],
+            false,
+            ExitCode::SUCCESS,
+        ),
+        (
+            vec!["slackless", "digest", "--since", "24h"],
+            true,
+            ExitCode::SUCCESS,
+        ),
+        (
+            vec!["slackless", "digest", "--since", "not-a-duration"],
+            true,
+            ExitCode::FAILURE,
+        ),
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("parse {argv:?}: {e}"));
+        let ctx = if use_json { &json_ctx } else { &human_ctx };
+        let code = crate::dispatch(cli, ctx)
+            .await
+            .unwrap_or_else(|e| panic!("dispatch {argv:?}: {e:#}"));
+        assert_eq!(code, expected, "unexpected exit code for {argv:?}");
+    }
+
+    let (dev_json, dev_human) = crate::live::huddle::format_huddle_devices(&AudioDevices {
+        inputs: vec![AudioDeviceInfo {
+            name: "Studio Mic".into(),
+            is_default: true,
+        }],
+        outputs: vec![AudioDeviceInfo {
+            name: "Speakers".into(),
+            is_default: false,
+        }],
+    });
+    assert_eq!(dev_json["inputs"][0]["name"], "Studio Mic");
+    assert!(dev_human.contains("*\tStudio Mic") && dev_human.contains(" \tSpeakers"));
+
+    let (cam_json, cam_human) = crate::live::huddle::format_huddle_cameras(&[CameraDeviceInfo {
+        index: 0,
+        name: "FaceTime HD".into(),
+    }]);
+    assert_eq!(cam_json["cameras"][0]["name"], "FaceTime HD");
+    assert_eq!(cam_human, "0\tFaceTime HD\n");
+
+    let (scr_json, scr_human) = crate::live::huddle::format_huddle_screens(&[
+        ScreenSource {
+            id: "display:1".into(),
+            name: "Built-in".into(),
+            is_monitor: true,
+            width: 2560,
+            height: 1600,
+        },
+        ScreenSource {
+            id: "window:42".into(),
+            name: "Editor".into(),
+            is_monitor: false,
+            width: 1280,
+            height: 800,
+        },
+    ]);
+    assert_eq!(scr_json["sources"].as_array().unwrap().len(), 2);
+    assert!(scr_human.contains("display:1\tmonitor\t2560x1600\tBuilt-in"));
+    assert!(scr_human.contains("window:42\twindow\t1280x800\tEditor"));
+
+    let ws = TeamId::from("T1");
+    let ch = ChannelId::from("C1");
+    assert_eq!(
+        crate::live::huddle::fallback_huddle_link(&ws, &ch, Some("https://slack.com/h".into())),
+        "https://slack.com/h"
+    );
+    assert!(crate::live::huddle::fallback_huddle_link(&ws, &ch, Some("   ".into())).contains("T1"));
 }

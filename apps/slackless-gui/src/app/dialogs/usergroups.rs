@@ -361,6 +361,7 @@ impl Render for UsergroupMembersModal {
                                         .label("Save members"),
                                     cx,
                                 )
+                                .debug_selector(|| "ug-members-save".to_owned())
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         let group_id = this.group.id.clone();
@@ -586,6 +587,7 @@ impl Render for UsergroupFormModal {
                 let rm_id = cid.clone();
                 h_flex()
                     .id(("ug-form-ch-chip", ix))
+                    .debug_selector(move || format!("ug-form-ch-chip-{ix}"))
                     .items_center()
                     .gap_1()
                     .px_2()
@@ -598,6 +600,7 @@ impl Render for UsergroupFormModal {
                     .child(
                         div()
                             .id(("ug-form-ch-rm", ix))
+                            .debug_selector(move || format!("ug-form-ch-rm-{ix}"))
                             .px_1()
                             .rounded_full()
                             .cursor_pointer()
@@ -619,6 +622,7 @@ impl Render for UsergroupFormModal {
                 let toggle_id = cid.clone();
                 h_flex()
                     .id(("ug-form-ch-pick", ix))
+                    .debug_selector(move || format!("ug-form-ch-pick-{ix}"))
                     .items_center()
                     .justify_between()
                     .px_2()
@@ -823,6 +827,7 @@ impl Render for UsergroupFormModal {
                             }),
                             cx,
                         )
+                        .debug_selector(|| "ug-form-submit".to_owned())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let name = this.name_in.read(cx).value().trim().to_owned();
                             let handle = this
@@ -923,6 +928,9 @@ impl Render for AddUsergroupToChannelModal {
                 let target_ch = cid.clone();
                 h_flex()
                     .id(("ug-invite-ch-row", ix))
+                    .when(ix == 0, |el| {
+                        el.debug_selector(|| "ug-invite-ch-row-0".to_owned())
+                    })
                     .items_center()
                     .justify_between()
                     .px_2p5()
@@ -1409,5 +1417,111 @@ mod tests {
 
         let by_handle = filtered_workspace_candidates(&fx, &first.2);
         assert!(by_handle.iter().any(|(id, _, _)| id == &first.0));
+    }
+
+    #[gpui_kit::gpui::test]
+    fn usergroup_form_and_members_modals_toggle_limit_and_preserve_dirty_edits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let peer = fx
+            .people()
+            .find(|u| !u.is_bot && !u.deleted)
+            .map(|u| u.id.clone())
+            .expect("peer");
+        let ch0 = fx.channels[0].id.clone();
+
+        // 1. UsergroupFormModal (create mode): channel toggle + MAX_DEFAULT_CHANNELS guard + initial member chips.
+        let form_slot: Rc<RefCell<Option<Entity<UsergroupFormModal>>>> =
+            Rc::new(RefCell::new(None));
+        let form_in = form_slot.clone();
+        let fx_form = fx.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let modal = cx.new(|cx| {
+                UsergroupFormModal::new(gpui::WeakEntity::new_invalid(), fx_form, None, window, cx)
+            });
+            *form_in.borrow_mut() = Some(modal.clone());
+            Root::new(modal, window, cx)
+        });
+        let form = form_slot.borrow_mut().take().expect("UsergroupFormModal");
+        vcx.update(|window, cx| {
+            form.update(cx, |m, cx| {
+                m.members.push(peer.clone());
+                m.toggle_channel(&ch0, window, cx);
+                assert_eq!(m.channels, vec![ch0.clone()]);
+                m.toggle_channel(&ch0, window, cx);
+                assert!(m.channels.is_empty());
+                for i in 0..MAX_DEFAULT_CHANNELS {
+                    m.toggle_channel(&ChannelId::from(format!("C_UG_{i}")), window, cx);
+                }
+                assert_eq!(m.channels.len(), MAX_DEFAULT_CHANNELS);
+                let before_notif = window.notifications(cx).len();
+                m.toggle_channel(&ChannelId::from("C_UG_OVER"), window, cx);
+                assert_eq!(m.channels.len(), MAX_DEFAULT_CHANNELS);
+                assert!(window.notifications(cx).len() > before_notif);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 2. UsergroupMembersModal: apply_loaded_users updates when clean, preserves edits when dirty,
+        //    and toggle_member / remove_member mutate membership cleanly.
+        let group = Usergroup {
+            id: UsergroupId::from("S0TESTUG"),
+            name: "Oncall".into(),
+            handle: "oncall".into(),
+            ..Default::default()
+        };
+        let mem_slot: Rc<RefCell<Option<Entity<UsergroupMembersModal>>>> =
+            Rc::new(RefCell::new(None));
+        let mem_in = mem_slot.clone();
+        let fx_mem = fx.clone();
+        let (_root2, vcx2) = cx.add_window_view(move |window, cx| {
+            let modal = cx.new(|cx| {
+                UsergroupMembersModal::new(
+                    gpui::WeakEntity::new_invalid(),
+                    fx_mem,
+                    group,
+                    Vec::new(),
+                    true,
+                    window,
+                    cx,
+                )
+            });
+            *mem_in.borrow_mut() = Some(modal.clone());
+            Root::new(modal, window, cx)
+        });
+        let mem = mem_slot.borrow_mut().take().expect("UsergroupMembersModal");
+        vcx2.update(|window, cx| {
+            let _ = window.draw(cx);
+            mem.update(cx, |m, cx| {
+                m.apply_loaded_users(vec![peer.clone(), peer.clone()], cx);
+                assert!(!m.loading);
+                assert_eq!(m.members, vec![peer.clone()]);
+
+                let extra = UserId::from("U_EXTRA_UG");
+                m.toggle_member(&extra, cx);
+                assert!(m.dirty);
+                assert_eq!(m.members, vec![peer.clone(), extra.clone()]);
+
+                // Server refresh while dirty must not overwrite user's local changes.
+                m.apply_loaded_users(vec![UserId::from("U_STALE")], cx);
+                assert_eq!(m.members, vec![peer.clone(), extra.clone()]);
+
+                m.remove_member(&extra, cx);
+                assert_eq!(m.members, vec![peer.clone()]);
+            });
+            let _ = window.draw(cx);
+        });
     }
 }

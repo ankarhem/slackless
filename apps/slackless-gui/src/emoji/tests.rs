@@ -445,3 +445,336 @@ fn slack_shortcode_strictness_normalization_and_autocomplete() {
         );
     }
 }
+
+#[gpui_kit::gpui::test]
+fn emoji_picker_filters_picks_switches_to_gifs_and_syncs_workspace(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use slackless_core::api::GifItem;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx_arc = Arc::new(fx);
+
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let picker_slot: Rc<RefCell<Option<gpui_kit::Entity<EmojiPicker>>>> =
+        Rc::new(RefCell::new(None));
+    let picker_slot_in = picker_slot.clone();
+    let fx_in = fx_arc.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let picker = EmojiPicker::new(fx_in, window, cx);
+        cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+            let tag = match ev {
+                EmojiPickerEvent::Pick(c) => format!("pick:{}", c.name),
+                EmojiPickerEvent::PickGif(g) => format!("gif:{}", g.id),
+                EmojiPickerEvent::SearchGifs(q) => format!("search_gif:{q}"),
+                EmojiPickerEvent::RunGiphy(q) => format!("giphy:{q}"),
+                EmojiPickerEvent::ToneChanged(t) => format!("tone:{t}"),
+            };
+            ev_sub.borrow_mut().push(tag);
+        })
+        .detach();
+        *picker_slot_in.borrow_mut() = Some(picker.clone());
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    let picker = picker_slot
+        .borrow_mut()
+        .take()
+        .expect("mounted EmojiPicker");
+
+    // 1. Open Emoji tab with external Slack Connect notice, search "tada", Enter picks it & updates frequent().
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.set_external_channel(true, cx);
+            p.open_tab(PickerTab::Emoji, true, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_input("tada");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            events.borrow().iter().any(|e| e == "pick:tada"),
+            "pressing Enter on 'tada' must emit EmojiPickerEvent::Pick('tada'), got {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            picker.read(cx).frequent().first().map(String::as_str),
+            Some("tada")
+        );
+    });
+
+    // 2. Open GIFs tab -> emits SearchGifs(""), load results, Enter picks first GIF, then sync_workspace clears.
+    events.borrow_mut().clear();
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.open_tab(PickerTab::Gifs, true, window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"search_gif:".to_owned()),
+        "opening GIFs tab in live mode must emit SearchGifs(''), got {:?}",
+        events.borrow()
+    );
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.set_gif_results(
+                "",
+                vec![
+                    GifItem {
+                        id: "g_party".into(),
+                        title: "Party".into(),
+                        url: "https://media.example/p.gif".into(),
+                        preview_url: "https://media.example/p_p.gif".into(),
+                        still_url: "https://media.example/p_s.gif".into(),
+                    },
+                    GifItem {
+                        id: "g_ship".into(),
+                        title: "Ship it".into(),
+                        url: "https://media.example/s.gif".into(),
+                        preview_url: "https://media.example/s_p.gif".into(),
+                        still_url: "https://media.example/s_s.gif".into(),
+                    },
+                ],
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().contains(&"gif:g_party".to_owned()),
+        "pressing Enter on loaded GIFs must emit PickGif('g_party'), got {:?}",
+        events.borrow()
+    );
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.sync_workspace(fx_arc.clone(), window, cx));
+        let _ = window.draw(cx);
+        assert!(picker.read(cx).gif_results.is_empty());
+    });
+}
+
+#[gpui::test]
+fn emoji_picker_restore_hover_skin_tone_and_cell_pick_emit_events(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    use gpui_kit::VisualTestContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_cb = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(460.), gpui::px(640.)),
+        move |window, cx| {
+            let picker = EmojiPicker::new(fx, window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+                let tag = match ev {
+                    EmojiPickerEvent::Pick(c) => format!("pick:{}", c.name),
+                    EmojiPickerEvent::ToneChanged(t) => format!("tone:{t}"),
+                    _ => "other".to_owned(),
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::base::Root::new(picker, window, cx)
+        },
+    );
+    let picker = slot.borrow_mut().take().expect("EmojiPicker");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.restore(Some(vec!["rocket".into(), "tada".into()]), Some(2), cx);
+            p.open_tab(PickerTab::Emoji, true, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert_eq!(picker.read(cx).frequent(), ["rocket", "tada"]);
+    });
+
+    // Hover and click cell (1, 0) (first emoji under Frequently Used) -> emits Pick and updates hovered preview.
+    let cell_pt = vcx
+        .debug_bounds("emoji-cell-1-0")
+        .expect("emoji-cell-1-0")
+        .center();
+    vcx.simulate_mouse_move(cell_pt, None, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            picker.read(cx).hovered_name().is_some(),
+            "hovering emoji cell must populate footer preview"
+        );
+    });
+    vcx.simulate_click(cell_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().iter().any(|e| e == "pick:rocket"),
+        "clicking rocket cell must emit Pick(rocket), got {:?}",
+        events.borrow()
+    );
+
+    // Open skin tone selector -> pick tone 4 -> emits ToneChanged(4) and closes tone strip.
+    let tone_open = vcx
+        .debug_bounds("emoji-skin-tone")
+        .expect("emoji-skin-tone")
+        .center();
+    vcx.simulate_click(tone_open, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let tone4 = vcx
+        .debug_bounds("emoji-tone-4")
+        .expect("emoji-tone-4")
+        .center();
+    vcx.simulate_click(tone4, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().iter().any(|e| e == "tone:4"),
+        "selecting tone 4 must emit ToneChanged(4), got {:?}",
+        events.borrow()
+    );
+    assert!(
+        vcx.debug_bounds("emoji-skin-tone").is_some(),
+        "picking a tone must collapse tone strip back to skin-tone button"
+    );
+}
+
+#[gpui::test]
+fn gif_picker_live_results_debounce_eviction_and_preset_filtering_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::VisualTestContext;
+    use slackless_core::api::GifItem;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx = Arc::new(fx);
+
+    let searches: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let search_cb = searches.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(420.), gpui::px(520.)),
+        move |window, cx| {
+            let picker = EmojiPicker::new(fx, window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+                if let EmojiPickerEvent::SearchGifs(q) = ev {
+                    search_cb.borrow_mut().push(q.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::base::Root::new(picker, window, cx)
+        },
+    );
+    let picker = slot.borrow_mut().take().expect("EmojiPicker");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // Opening GIFs tab in live mode emits immediate featured SearchGifs("").
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.open_tab(PickerTab::Gifs, true, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(searches.borrow().as_slice(), &[""]);
+
+    let gif1 = GifItem {
+        id: "g1".into(),
+        title: "Party".into(),
+        still_url: "https://example.invalid/g1_still.gif".into(),
+        preview_url: "https://example.invalid/g1_anim.gif".into(),
+        url: "https://example.invalid/g1.gif".into(),
+    };
+    let gif2 = GifItem {
+        id: "g2".into(),
+        title: "Dance".into(),
+        still_url: "https://example.invalid/g2_still.gif".into(),
+        preview_url: "https://example.invalid/g2_anim.gif".into(),
+        url: "https://example.invalid/g2.gif".into(),
+    };
+
+    // Stale query results are ignored; matching query populates grid and tracks stale URLs on replace.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.set_gif_results("other", vec![gif1.clone()], cx);
+            assert!(p.gif_results.is_empty());
+
+            p.set_gif_results("", vec![gif1.clone()], cx);
+            assert_eq!(p.gif_results.len(), 1);
+            assert!(!p.gif_loading);
+
+            p.active_anim_url = Some(gif1.preview_url.clone());
+            p.hovered_gif = Some(0);
+            p.set_gif_results("", vec![gif2.clone()], cx);
+            assert_eq!(p.gif_results.len(), 1);
+            assert_eq!(p.gif_results[0].id, "g2");
+            assert!(
+                p.stale_gif_urls.contains(&gif1.still_url)
+                    && p.stale_gif_urls.contains(&gif1.preview_url),
+                "replacing gif results must queue previous URLs for eviction"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+
+    // Debounced search fires after 200ms timer elapses.
+    vcx.update(|_, cx| {
+        picker.update(cx, |p, cx| {
+            p.gif_query = "cats".into();
+            p.request_gifs(true, cx);
+        });
+    });
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    assert_eq!(searches.borrow().as_slice(), &["", "cats"]);
+
+    // release_gifs clears all state and drains stale URLs cleanly.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.release_gifs(window, cx);
+            assert!(p.gif_results.is_empty());
+            assert!(p.stale_gif_urls.is_empty());
+            assert!(p.active_anim_url.is_none());
+            assert!(p.gif_loaded_query.is_none());
+        });
+    });
+
+    // Offline preset filter is case-insensitive and matches substrings.
+    let matches = super::gifs::filter_gif_presets("DANC");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].0, "Dancing");
+    assert_eq!(super::gifs::filter_gif_presets("").len(), 12);
+}

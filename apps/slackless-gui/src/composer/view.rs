@@ -69,6 +69,7 @@ impl Composer {
                                     let active = ix == sel;
                                     div()
                                         .id(("clip-thumb", ix))
+                                        .debug_selector(move || format!("clip-thumb-{ix}"))
                                         .cursor_pointer()
                                         .rounded(px(4.))
                                         .overflow_hidden()
@@ -96,6 +97,7 @@ impl Composer {
                             .child(
                                 div()
                                     .id("clip-review-discard")
+                                    .debug_selector(|| "clip-review-discard".to_owned())
                                     .px_2()
                                     .py_1()
                                     .rounded(px(5.))
@@ -112,6 +114,7 @@ impl Composer {
                             .child(
                                 div()
                                     .id("clip-review-attach")
+                                    .debug_selector(|| "clip-review-attach".to_owned())
                                     .px_2p5()
                                     .py_1()
                                     .rounded(px(5.))
@@ -468,6 +471,7 @@ impl Render for Composer {
                 .child(
                     div()
                         .id("composer-upload-warn-close")
+                        .debug_selector(|| "composer-upload-warn-close".to_owned())
                         .cursor_pointer()
                         .child("\u{2715}")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -516,6 +520,7 @@ impl Render for Composer {
                             let guess_c = guess.clone();
                             div()
                                 .id(("spell-fix", ix))
+                                .debug_selector(move || format!("spell-fix-{ix}"))
                                 .px_1p5()
                                 .py(px(1.))
                                 .rounded_sm()
@@ -532,6 +537,7 @@ impl Render for Composer {
                         .child(
                             div()
                                 .id("spell-learn")
+                                .debug_selector(|| "spell-learn".to_owned())
                                 .px_1p5()
                                 .py(px(1.))
                                 .rounded_sm()

@@ -862,6 +862,7 @@ impl SearchMenu {
         let (link, link_hover, hover) = (theme.link, theme.link_hover, theme.accent);
         h_flex()
             .id("search-menu-more")
+            .debug_selector(|| "search-menu-more".to_owned())
             .px_3()
             .py_1()
             .rounded_md()
@@ -1305,5 +1306,380 @@ mod tests {
         assert_eq!(all.includes_user.as_deref(), Some("U1"));
         assert_eq!(all.has, vec![Has::Link]);
         assert!(all.threads_only);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn search_menu_navigation_filters_history_and_confirm_emit_events(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Keystroke};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let first_ch = fx.channels[0].id.clone();
+        let second_ch = fx
+            .channels
+            .get(1)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| first_ch.clone());
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let menu_slot: Rc<RefCell<Option<Entity<SearchMenu>>>> = Rc::new(RefCell::new(None));
+        let menu_slot_in = menu_slot.clone();
+        let fx_in = fx.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            let menu = SearchMenu::new(fx_in, input, cx);
+            cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
+                let tag = match ev {
+                    SearchMenuEvent::Open(ch) => format!("open:{}", ch.as_str()),
+                    SearchMenuEvent::OpenThreads => "threads".into(),
+                    SearchMenuEvent::Search(q) => format!("search:{q}"),
+                    SearchMenuEvent::Dismiss => "dismiss".into(),
+                    SearchMenuEvent::SetHistoryShown(_) => "hist_toggle".into(),
+                    SearchMenuEvent::SetFiltersShown(_) => "filter_toggle".into(),
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *menu_slot_in.borrow_mut() = Some(menu.clone());
+            gpui_kit::base::Root::new(menu, window, cx)
+        });
+        let menu = menu_slot.borrow_mut().take().expect("mounted SearchMenu");
+
+        // Open with snapshot containing many unreads (to show "Show N more"), recents, history, and filters enabled.
+        let extra_unreads: Vec<ChannelId> =
+            fx.channels.iter().take(6).map(|c| c.id.clone()).collect();
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.set_history(vec!["deploy".into(), "release".into()], cx);
+                m.set_history_shown(true, cx);
+                m.set_filters_shown(true, cx);
+                m.open(
+                    Snapshot {
+                        unreads: extra_unreads,
+                        recents: vec![second_ch.clone()],
+                        mentions: vec![(first_ch.clone(), 1)],
+                        threads: (true, 2),
+                    },
+                    "",
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(menu.read(cx).history_shown());
+            assert!(menu.read(cx).filters_shown());
+        });
+        // Click "Show N more" if rendered so expand() runs through the click handler.
+        if let Some(more_bounds) = vcx.debug_bounds("search-menu-more") {
+            vcx.simulate_click(more_bounds.center(), gpui_kit::Modifiers::default());
+            vcx.run_until_parked();
+        }
+        vcx.update(|window, cx| {
+            // Type a rich query with filter tokens (in:#, from:@, has:link) so
+            // ghost_leading, filter_chip, mention_pill, channel_tile, and conversation_row render.
+            menu.update(cx, |m, cx| {
+                m.expand(cx);
+                m.set_query("in:#general from:@me has:link deploy", cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                !menu.read(cx).rows.is_empty(),
+                "filtered query must populate search menu rows"
+            );
+            // Reset query back to empty so subsequent placeholder assertions hold.
+            menu.update(cx, |m, cx| m.set_query("", cx));
+        });
+
+        // Arrow down moves selection and updates ghost_placeholder; Enter confirms; Escape dismisses.
+        let down = Keystroke::parse("down").expect("down");
+        let up = Keystroke::parse("up").expect("up");
+        let enter = Keystroke::parse("enter").expect("enter");
+        let esc = Keystroke::parse("escape").expect("escape");
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                assert!(m.handle_key(&down, cx));
+                assert!(m.ghost_placeholder().is_some());
+                assert!(m.handle_key(&up, cx));
+                assert!(m.handle_key(&enter, cx));
+                assert!(m.handle_key(&esc, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|e| e.starts_with("open:") || e == "threads" || e.starts_with("search:")),
+            "Enter must activate the selected row, got {:?}",
+            events.borrow()
+        );
+        assert!(
+            events.borrow().contains(&"dismiss".to_owned()),
+            "Escape must emit SearchMenuEvent::Dismiss"
+        );
+
+        // Typing a query switches to search rows; confirming emits Search(query).
+        events.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.set_query("canary", cx);
+                m.record_search("canary", cx);
+                assert!(m.handle_key(&enter, cx));
+            });
+            let _ = window.draw(cx);
+            assert_eq!(
+                menu.read(cx).history().first().map(String::as_str),
+                Some("canary")
+            );
+        });
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().contains(&"search:canary".to_owned()),
+            "confirming typed query must emit Search('canary'), got {:?}",
+            events.borrow()
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn search_menu_unreads_dm_handles_threads_ghost_preview_and_expand_work(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Keystroke, Modifiers, point, size};
+        use slackless_core::types::Conversation;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        let peer_uid = fx
+            .people()
+            .find(|u| u.id != fx.self_user && !u.name.is_empty())
+            .map(|u| u.id.clone())
+            .expect("fixture peer user");
+        let self_uid = fx.self_user.clone();
+
+        let pub_id = ChannelId::new("C0SM_PUB");
+        let priv_id = ChannelId::new("C0SM_PRIV");
+        let dm_id = ChannelId::new("D0SM_PEER");
+        let self_dm_id = ChannelId::new("D0SM_SELF");
+        let mpim_id = ChannelId::new("G0SM_MPIM");
+        let recent_id = ChannelId::new("C0SM_RECENT");
+
+        fx.channels.push(Conversation {
+            id: pub_id.clone(),
+            name: Some("public-alerts".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        fx.channels.push(Conversation {
+            id: priv_id.clone(),
+            name: Some("secret-ops".into()),
+            is_channel: true,
+            is_private: true,
+            ..Default::default()
+        });
+        fx.channels.push(Conversation {
+            id: recent_id.clone(),
+            name: Some("recent-room".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let mut unreads = vec![
+            pub_id.clone(),
+            priv_id.clone(),
+            dm_id.clone(),
+            self_dm_id.clone(),
+            mpim_id.clone(),
+        ];
+        for ix in 0..7 {
+            let cid = ChannelId::new(format!("C0SM_EX{ix}"));
+            fx.channels.push(Conversation {
+                id: cid.clone(),
+                name: Some(format!("extra-room-{ix}")),
+                is_channel: true,
+                ..Default::default()
+            });
+            unreads.push(cid);
+        }
+        fx.dms.push(Conversation {
+            id: dm_id.clone(),
+            is_im: true,
+            user: Some(peer_uid),
+            ..Default::default()
+        });
+        fx.dms.push(Conversation {
+            id: self_dm_id.clone(),
+            is_im: true,
+            user: Some(self_uid.clone()),
+            ..Default::default()
+        });
+        fx.dms.push(Conversation {
+            id: mpim_id.clone(),
+            name: Some("mpdm-a--b-1".into()),
+            is_mpim: true,
+            is_private: true,
+            ..Default::default()
+        });
+        let fx_arc = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let menu_slot: Rc<RefCell<Option<Entity<SearchMenu>>>> = Rc::new(RefCell::new(None));
+        let menu_in = menu_slot.clone();
+        let fx_in = fx_arc.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            let menu = SearchMenu::new(fx_in, input, cx);
+            cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
+                let tag = match ev {
+                    SearchMenuEvent::Open(ch) => format!("open:{}", ch.as_str()),
+                    SearchMenuEvent::OpenThreads => "threads".into(),
+                    SearchMenuEvent::Search(q) => format!("search:{q}"),
+                    SearchMenuEvent::Dismiss => "dismiss".into(),
+                    SearchMenuEvent::SetHistoryShown(v) => format!("hist:{v}"),
+                    SearchMenuEvent::SetFiltersShown(v) => format!("filt:{v}"),
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *menu_in.borrow_mut() = Some(menu.clone());
+            gpui_kit::base::Root::new(menu, window, cx)
+        });
+        let menu = menu_slot.borrow_mut().take().expect("mounted SearchMenu");
+
+        let pill = Bounds::new(point(px(12.), px(8.)), size(px(420.), px(28.)));
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.set_pill_bounds(pill);
+                assert_eq!(m.pill_bounds(), pill);
+                m.set_filters_shown(true, cx);
+                m.open(
+                    Snapshot {
+                        unreads,
+                        recents: vec![recent_id.clone()],
+                        mentions: vec![(pub_id.clone(), 4)],
+                        threads: (true, 2),
+                    },
+                    "",
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let m = menu.read(cx);
+            assert_eq!(m.hidden_unreads, 2);
+            match m.conversation_row(&self_dm_id) {
+                Some(Row::Conversation { label, handle, .. }) => {
+                    assert!(
+                        label.ends_with(" (you)"),
+                        "self DM must append (you): {label}"
+                    );
+                    assert!(handle.is_some(), "self DM must include handle");
+                }
+                _ => panic!("self DM conversation_row missing"),
+            }
+            match m.conversation_row(&pub_id) {
+                Some(Row::Conversation { mentions, .. }) => assert_eq!(mentions, 4),
+                _ => panic!("public channel row missing"),
+            }
+        });
+
+        let down = Keystroke::parse("down").expect("down");
+        let up = Keystroke::parse("up").expect("up");
+        let enter = Keystroke::parse("enter").expect("enter");
+        let ctrl_down = Keystroke::parse("ctrl-down").expect("ctrl-down");
+
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                assert!(!m.handle_key(&ctrl_down, cx));
+            });
+            let mut seen_placeholders = Vec::new();
+            for step in 0..6 {
+                menu.update(cx, |m, cx| {
+                    assert!(m.handle_key(&down, cx));
+                    if step == 0 {
+                        assert!(m.handle_key(&enter, cx));
+                    }
+                    if let Some(p) = m.ghost_placeholder() {
+                        seen_placeholders.push(p.to_string());
+                    }
+                });
+                let _ = window.draw(cx);
+            }
+            assert_eq!(
+                seen_placeholders.first().map(String::as_str),
+                Some("Threads"),
+                "first down step must highlight Threads row"
+            );
+            assert!(
+                seen_placeholders.iter().any(|p| p.ends_with(" (you)")),
+                "stepping through unreads must ghost self-DM placeholder, got {seen_placeholders:?}"
+            );
+
+            menu.update(cx, |m, cx| {
+                assert!(m.handle_key(&enter, cx));
+                assert!(m.handle_key(&up, cx));
+                m.filters = Filters {
+                    in_channel: true,
+                    from_me: true,
+                    includes_me: true,
+                    has_link: true,
+                    threads_only: true,
+                };
+                let sf = m.search_filters(&pub_id, &self_uid);
+                assert_eq!(sf.in_channels, vec![pub_id.as_str()]);
+                assert_eq!(sf.from_users, vec![self_uid.as_str()]);
+                assert_eq!(sf.includes_user.as_deref(), Some(self_uid.as_str()));
+                assert!(sf.threads_only);
+            });
+            let _ = window.draw(cx);
+        });
+
+        let more_bounds = vcx
+            .debug_bounds("search-menu-more")
+            .expect("Show 2 more link must render when unreads exceed UNREADS_SHOWN");
+        vcx.simulate_click(more_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(menu.read(cx).hidden_unreads, 0);
+            menu.update(cx, |m, cx| {
+                m.set_history(vec!["incident-42".into()], cx);
+                m.set_history_shown(true, cx);
+                assert!(m.handle_key(&enter, cx));
+                m.set_fixtures(fx_arc.clone(), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("search-menu-more").is_none(),
+            "clicking Show N more must hide the link"
+        );
+        vcx.run_until_parked();
+        let emitted = events.borrow();
+        assert!(
+            emitted.contains(&"threads".to_owned()),
+            "confirming Threads row must emit OpenThreads, got {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|e| e.starts_with("open:")),
+            "confirming conversation row must emit Open, got {emitted:?}"
+        );
+        assert!(
+            emitted.contains(&"search:incident-42".to_owned()),
+            "confirming history row must emit Search('incident-42'), got {emitted:?}"
+        );
     }
 }

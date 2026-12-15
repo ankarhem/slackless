@@ -283,6 +283,7 @@ pub(super) fn render_section_actions_button(
     Button::new(SharedString::from(format!(
         "canvas-sec-actions-{key}-{block_ix}"
     )))
+    .debug_selector(|| format!("canvas-sec-actions-{key}-{block_ix}"))
     .ghost()
     .with_size(Size::XSmall)
     .icon(IconName::EllipsisVertical)
@@ -468,6 +469,7 @@ pub(super) fn render_inline_section_actions_bar(
             Button::new(SharedString::from(format!(
                 "canvas-kb-sec-copy-{key}-{block_ix}"
             )))
+            .debug_selector(|| format!("canvas-kb-sec-copy-{key}-{block_ix}"))
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::Copy)
@@ -500,6 +502,7 @@ pub(super) fn render_inline_section_actions_bar(
                     Button::new(SharedString::from(format!(
                         "canvas-kb-sec-up-{key}-{block_ix}"
                     )))
+                    .debug_selector(|| format!("canvas-kb-sec-up-{key}-{block_ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::ArrowUp)
@@ -525,6 +528,7 @@ pub(super) fn render_inline_section_actions_bar(
                     Button::new(SharedString::from(format!(
                         "canvas-kb-sec-dn-{key}-{block_ix}"
                     )))
+                    .debug_selector(|| format!("canvas-kb-sec-dn-{key}-{block_ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::ArrowDown)
@@ -549,6 +553,7 @@ pub(super) fn render_inline_section_actions_bar(
                 Button::new(SharedString::from(format!(
                     "canvas-kb-sec-dup-{key}-{block_ix}"
                 )))
+                .debug_selector(|| format!("canvas-kb-sec-dup-{key}-{block_ix}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .label("Duplicate")
@@ -574,6 +579,7 @@ pub(super) fn render_inline_section_actions_bar(
                 Button::new(SharedString::from(format!(
                     "canvas-kb-sec-del-{key}-{block_ix}"
                 )))
+                .debug_selector(|| format!("canvas-kb-sec-del-{key}-{block_ix}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Trash)
@@ -830,6 +836,7 @@ pub(super) fn render_block(
                             Button::new(SharedString::from(format!(
                                 "canvas-img-alt-save-{key}-{block_ix}"
                             )))
+                            .debug_selector(|| format!("canvas-img-alt-save-{key}-{block_ix}"))
                             .primary()
                             .with_size(Size::XSmall)
                             .label("Save")
@@ -851,6 +858,7 @@ pub(super) fn render_block(
                             Button::new(SharedString::from(format!(
                                 "canvas-img-alt-cancel-{key}-{block_ix}"
                             )))
+                            .debug_selector(|| format!("canvas-img-alt-cancel-{key}-{block_ix}"))
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(IconName::X)
@@ -874,6 +882,7 @@ pub(super) fn render_block(
                     Button::new(SharedString::from(format!(
                         "canvas-img-alt-edit-{key}-{block_ix}"
                     )))
+                    .debug_selector(|| format!("canvas-img-alt-edit-{key}-{block_ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::Pencil)
@@ -1398,6 +1407,7 @@ fn render_checklist_block(
                         Button::new(SharedString::from(format!(
                             "canvas-chk-save-{key}-{block_ix}"
                         )))
+                        .debug_selector(|| format!("canvas-chk-save-{key}-{block_ix}"))
                         .primary()
                         .with_size(Size::XSmall)
                         .label("Add")
@@ -1444,6 +1454,7 @@ fn render_checklist_block(
                     Button::new(SharedString::from(format!(
                         "canvas-chk-add-{key}-{block_ix}"
                     )))
+                    .debug_selector(|| format!("canvas-chk-add-{key}-{block_ix}"))
                     .ghost()
                     .with_size(Size::XSmall)
                     .icon(IconName::Plus)

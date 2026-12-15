@@ -2410,6 +2410,7 @@ impl App {
                             .child(
                                 preferences::form_button(
                                     Button::new("add-to-list-submit")
+                                        .debug_selector(|| "add-to-list-submit".to_owned())
                                         .primary()
                                         .label("Add to list"),
                                     cx,

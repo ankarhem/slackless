@@ -30,6 +30,7 @@ pub(super) fn render_live_detail_drawer(
             let on_archive = actions.on_archive_item.clone();
             let mut panel = v_flex()
                 .id("list-live-detail")
+                .debug_selector(|| "list-live-detail".to_owned())
                 .w(px(340.))
                 .flex_none()
                 .h_full()
@@ -61,6 +62,7 @@ pub(super) fn render_live_detail_drawer(
                                     let key_share = list_key.clone();
                                     let rec_id_share = rec.id.clone();
                                     Button::new("list-live-detail-share")
+                                        .debug_selector(|| "list-live-detail-share".to_owned())
                                         .ghost()
                                         .with_size(Size::XSmall)
                                         .icon(IconName::UserPlus)
@@ -78,6 +80,9 @@ pub(super) fn render_live_detail_drawer(
                                 .when_some(on_archive, |row, arch| {
                                     row.child(
                                         Button::new("list-live-detail-archive")
+                                            .debug_selector(|| {
+                                                "list-live-detail-archive".to_owned()
+                                            })
                                             .ghost()
                                             .with_size(Size::XSmall)
                                             .icon(IconName::Archive)
@@ -102,6 +107,7 @@ pub(super) fn render_live_detail_drawer(
                                 .when_some(on_delete, |row, del| {
                                     row.child(
                                         Button::new("list-live-detail-delete")
+                                            .debug_selector(|| "list-live-detail-delete".to_owned())
                                             .ghost()
                                             .with_size(Size::XSmall)
                                             .icon(IconName::Trash)
@@ -123,6 +129,7 @@ pub(super) fn render_live_detail_drawer(
                                 })
                                 .child(
                                     Button::new("list-live-detail-close")
+                                        .debug_selector(|| "list-live-detail-close".to_owned())
                                         .ghost()
                                         .with_size(Size::XSmall)
                                         .icon(IconName::X)
@@ -152,6 +159,7 @@ pub(super) fn render_live_detail_drawer(
                             let checked = matches!(val, Some(SlackListCellValue::Checkbox(true)));
                             h_flex()
                                 .id(SharedString::from(format!("list-det-chk-{col_ix}")))
+                                .debug_selector(move || format!("list-det-chk-{col_ix}"))
                                 .items_center()
                                 .gap_1p5()
                                 .cursor_pointer()
@@ -198,6 +206,7 @@ pub(super) fn render_live_detail_drawer(
                             };
                             let choices = col.choices.clone();
                             Button::new(SharedString::from(format!("list-det-sel-{col_ix}")))
+                                .debug_selector(move || format!("list-det-sel-{col_ix}"))
                                 .outline()
                                 .with_size(Size::XSmall)
                                 .label(current_label)
@@ -270,6 +279,7 @@ pub(super) fn render_live_detail_drawer(
                                 .map(|u| (u.id.clone(), fixtures.user_name(&u.id).to_owned()))
                                 .collect();
                             Button::new(SharedString::from(format!("list-det-usr-{col_ix}")))
+                                .debug_selector(move || format!("list-det-usr-{col_ix}"))
                                 .outline()
                                 .with_size(Size::XSmall)
                                 .icon(IconName::User)
@@ -333,6 +343,9 @@ pub(super) fn render_live_detail_drawer(
                                                 Button::new(SharedString::from(format!(
                                                     "list-det-cancel-{col_ix}"
                                                 )))
+                                                .debug_selector(move || {
+                                                    format!("list-det-cancel-{col_ix}")
+                                                })
                                                 .ghost()
                                                 .with_size(Size::XSmall)
                                                 .label("Cancel")
@@ -349,6 +362,9 @@ pub(super) fn render_live_detail_drawer(
                                                 Button::new(SharedString::from(format!(
                                                     "list-det-save-{col_ix}"
                                                 )))
+                                                .debug_selector(move || {
+                                                    format!("list-det-save-{col_ix}")
+                                                })
                                                 .primary()
                                                 .with_size(Size::XSmall)
                                                 .label("Save")
@@ -421,6 +437,7 @@ pub(super) fn render_live_detail_drawer(
                                 let hover = theme.secondary.opacity(0.4);
                                 h_flex()
                                     .id(SharedString::from(format!("list-det-edit-{col_ix}")))
+                                    .debug_selector(move || format!("list-det-edit-{col_ix}"))
                                     .w_full()
                                     .items_center()
                                     .justify_between()
@@ -531,6 +548,9 @@ pub(super) fn render_live_detail_drawer(
                                     Button::new(SharedString::from(format!(
                                         "list-det-subtask-arch-{sub_ix}"
                                     )))
+                                    .debug_selector(move || {
+                                        format!("list-det-subtask-arch-{sub_ix}")
+                                    })
                                     .ghost()
                                     .with_size(Size::XSmall)
                                     .icon(IconName::Archive)

@@ -101,6 +101,7 @@ impl Preferences {
                     let active = self.settings.schedule_custom_days[ix];
                     div()
                         .id(("schedule-day-chip", ix))
+                        .debug_selector(move || format!("schedule-day-chip-{ix}"))
                         .px_2()
                         .py_1()
                         .rounded_md()
@@ -420,6 +421,7 @@ impl Preferences {
                     .child(
                         div()
                             .id(("smart-rule-toggle", ix))
+                            .debug_selector(move || format!("smart-rule-toggle-{ix}"))
                             .size(px(16.))
                             .flex_none()
                             .rounded(px(3.))
@@ -509,6 +511,7 @@ impl Preferences {
                             .child(
                                 self.btn(
                                     Button::new(("smart-rule-delete", ix))
+                                        .debug_selector(move || format!("smart-rule-delete-{ix}"))
                                         .ghost()
                                         .small()
                                         .label("Delete"),
@@ -527,6 +530,7 @@ impl Preferences {
         let add_btn = h_flex().child(
             self.btn(
                 Button::new("smart-rule-add")
+                    .debug_selector(|| "smart-rule-add".to_owned())
                     .outline()
                     .label(if self.rule_editor.open {
                         "New rule"
@@ -608,6 +612,7 @@ impl Preferences {
                         let active = self.rule_editor.action == act;
                         div()
                             .id(("rule-action-chip", ix))
+                            .debug_selector(|| format!("rule-action-chip-{ix}"))
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -638,6 +643,7 @@ impl Preferences {
                             let active = self.rule_editor.semantic_threshold_idx == ix;
                             div()
                                 .id(("rule-sem-thresh", ix))
+                                .debug_selector(|| format!("rule-sem-thresh-{ix}"))
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
@@ -906,7 +912,12 @@ impl Preferences {
                     h_flex()
                         .gap_2()
                         .child(
-                            self.btn(Button::new("smart-rule-save").primary().label("Save rule"))
+                            self.btn(
+                                Button::new("smart-rule-save")
+                                    .debug_selector(|| "smart-rule-save".to_owned())
+                                    .primary()
+                                    .label("Save rule"),
+                            )
                                 .disabled(!can_save)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_rule_draft(cx);
@@ -914,6 +925,7 @@ impl Preferences {
                         )
                         .child(
                             self.btn(Button::new("smart-rule-cancel").outline().label("Cancel"))
+                                .debug_selector(|| "smart-rule-cancel".to_owned())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.rule_editor.open = false;
                                     this.rule_editor.editing_id = None;

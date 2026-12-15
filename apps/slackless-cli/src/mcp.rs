@@ -4087,4 +4087,397 @@ mod tests {
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0]["id"].as_str(), Some("C1"));
     }
+
+    #[tokio::test]
+    async fn live_reply_thread_add_reaction_and_find_decisions_channel_prompt_work_end_to_end() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("C_ENG"))
+            .and(body_string_contains("1700000100.000100"))
+            .and(body_string_contains("Shipped"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "channel": "C_ENG",
+                "ts": "1700000200.000200",
+                "message": {
+                    "ts": "1700000200.000200",
+                    "thread_ts": "1700000100.000100",
+                    "user": "U1",
+                    "text": "Shipped fix"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/reactions.add"))
+            .and(body_string_contains("C_ENG"))
+            .and(body_string_contains("1700000200.000200"))
+            .and(body_string_contains("tada"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("mcp-write-prompt");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_conversation(&ws, &conv("C_ENG", "eng"))
+                .expect("upsert conv");
+            store
+                .upsert_message(
+                    &ws,
+                    &ChannelId::from("C_ENG"),
+                    &msg(
+                        "1700000100.000100",
+                        Some("U1"),
+                        "We decided to cut v2 tomorrow.",
+                    ),
+                )
+                .expect("upsert msg");
+        }
+
+        let live_session = Session {
+            team_id: ws.clone(),
+            user_id: UserId::from("U1"),
+            workspace_url: server.uri(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            vec![live_session],
+            Some("T1".into()),
+            false,
+        );
+
+        // 1. reply_thread posts live reply, echoes into local SQLite store, and returns ts.
+        let reply_args: Args<ReplyThreadArgs> = serde_json::from_value(json!({
+            "channel": "#eng",
+            "thread_ts": "1700000100.000100",
+            "text": "Shipped fix",
+            "reply_broadcast": false
+        }))
+        .expect("reply args");
+        let reply_res = match mcp.reply_thread(Parameters(reply_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("reply_thread failed: {:?}", err.0),
+        };
+        let reply_json: Value =
+            serde_json::from_str(reply_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(reply_json["ok"], true);
+        assert_eq!(reply_json["ts"], "1700000200.000200");
+
+        // Local store must have echoed the posted reply.
+        let store = Store::open(&db).expect("reopen store");
+        let thread = store
+            .thread_replies(
+                &ws,
+                &ChannelId::from("C_ENG"),
+                &Ts::from("1700000100.000100"),
+            )
+            .expect("thread_replies");
+        assert!(
+            thread
+                .iter()
+                .any(|r| r.message.ts.as_str() == "1700000200.000200"),
+            "record_echo must persist posted reply in local SQLite"
+        );
+
+        // 2. add_reaction normalizes colons (`:tada:` -> `tada`) and rejects empty emoji.
+        let react_args: Args<AddReactionArgs> = serde_json::from_value(json!({
+            "channel": "#eng",
+            "ts": "1700000200.000200",
+            "emoji": ":tada:"
+        }))
+        .expect("react args");
+        let react_res = match mcp.add_reaction(Parameters(react_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("add_reaction failed: {:?}", err.0),
+        };
+        let react_json: Value =
+            serde_json::from_str(react_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(react_json["name"], "tada");
+        let bad_react: Args<AddReactionArgs> = serde_json::from_value(json!({
+            "channel": "#eng",
+            "ts": "1700000200.000200",
+            "emoji": "  ::  "
+        }))
+        .expect("bad react args");
+        assert!(mcp.add_reaction(Parameters(bad_react)).await.is_err());
+
+        // 3. prompt_find_decisions channel-only branch reads channel messages directly.
+        let mut prompt_args = Map::new();
+        prompt_args.insert("channel".into(), json!("#eng"));
+        let prompt = mcp
+            .prompt_find_decisions(&prompt_args)
+            .expect("find_decisions prompt");
+        let combined = format!("{:?}", prompt.messages);
+        assert!(combined.contains("We decided to cut v2 tomorrow."));
+        assert!(combined.contains("C_ENG"));
+
+        // 4. resolve_scope_workspaces handles conflict, explicit workspace, and multi-workspace defaults.
+        assert_eq!(
+            mcp.resolve_scope_workspaces(Some("T1"), Some(true))
+                .expect_err("conflict must error")
+                .0,
+            "invalid_args"
+        );
+        let (is_all, list) = mcp
+            .resolve_scope_workspaces(Some("T1"), Some(false))
+            .expect("explicit ws");
+        assert!(!is_all && list == vec![TeamId::from("T1")]);
+        let (is_all_true, all_list) = mcp
+            .resolve_scope_workspaces(None, Some(true))
+            .expect("all_workspaces true");
+        assert!(is_all_true && all_list.contains(&TeamId::from("T1")));
+        let empty_mcp = McpServer::for_test(dir.path().join("empty-ws"), Vec::new(), None, false);
+        assert_eq!(
+            empty_mcp
+                .resolve_scope_workspaces(None, Some(false))
+                .expect_err("no workspace must error")
+                .0,
+            "no_workspace"
+        );
+        let (empty_all, empty_ids) = empty_mcp
+            .resolve_scope_workspaces(None, None)
+            .expect("none falls back to all_workspace_ids");
+        assert!(empty_all && empty_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_prompt_parsers_channel_filters_and_missing_archive_paths_work() {
+        // 1. Table-driven prompt argument parser validation & clamping.
+        let mut map = Map::new();
+        map.insert("empty_s".into(), json!("   "));
+        map.insert("non_s".into(), json!(42));
+        map.insert("ok_s".into(), json!("  hello "));
+        map.insert("null_v".into(), Value::Null);
+        map.insert("neg_n".into(), json!(-5));
+        map.insert("big_n".into(), json!(9999));
+        map.insert("ok_n".into(), json!(7));
+        map.insert("bad_num_s".into(), json!("abc"));
+        map.insert("empty_num_s".into(), json!(" "));
+        map.insert("ok_num_s".into(), json!("12"));
+        map.insert("bool_v".into(), json!(true));
+
+        assert_eq!(prompt_req_str(&map, "ok_s").unwrap(), "  hello ");
+        for bad_key in ["empty_s", "non_s", "missing"] {
+            assert!(
+                prompt_req_str(&map, bad_key).is_err(),
+                "prompt_req_str({bad_key}) must reject invalid value"
+            );
+        }
+
+        assert_eq!(prompt_opt_str(&map, "null_v").unwrap(), None);
+        assert_eq!(prompt_opt_str(&map, "empty_s").unwrap(), None);
+        assert_eq!(
+            prompt_opt_str(&map, "ok_s").unwrap().as_deref(),
+            Some("hello")
+        );
+        assert!(prompt_opt_str(&map, "non_s").is_err());
+
+        for (ws_val, expected_ok) in [
+            (None, Some(None)),
+            (Some(Value::Null), Some(None)),
+            (Some(json!("   ")), Some(None)),
+            (Some(json!("T1")), Some(Some("T1".to_owned()))),
+            (Some(json!(123)), None),
+            (Some(json!("../bad")), None),
+        ] {
+            let mut ws_map = Map::new();
+            if let Some(v) = ws_val {
+                ws_map.insert("workspace".into(), v);
+            }
+            let res = prompt_opt_workspace(&ws_map);
+            assert_eq!(res.ok(), expected_ok);
+        }
+
+        for (key, expected) in [
+            ("missing", 10),
+            ("null_v", 10),
+            ("ok_n", 7),
+            ("big_n", 50),
+            ("empty_num_s", 10),
+            ("ok_num_s", 12),
+        ] {
+            assert_eq!(prompt_opt_usize(&map, key, 10, 1, 50).unwrap(), expected);
+        }
+        for bad_key in ["neg_n", "bad_num_s", "bool_v"] {
+            assert!(
+                prompt_opt_usize(&map, bad_key, 10, 1, 50).is_err(),
+                "prompt_opt_usize({bad_key}) must error"
+            );
+        }
+
+        // 2. transcript_duration_secs handles NaN/negative end_secs fallback to start_secs.
+        let cues = vec![
+            TranscriptCue {
+                start_secs: 4.5,
+                end_secs: f64::NAN,
+                text: "fallback start".into(),
+            },
+            TranscriptCue {
+                start_secs: -1.0,
+                end_secs: -2.0,
+                text: "invalid".into(),
+            },
+            TranscriptCue {
+                start_secs: 1.0,
+                end_secs: 9.25,
+                text: "valid end".into(),
+            },
+        ];
+        assert_eq!(transcript_duration_secs(&cues), Some(9.25));
+        assert_eq!(transcript_duration_secs(&cues[..1]), Some(4.5));
+        assert_eq!(transcript_duration_secs(&cues[1..2]), None);
+
+        // 3. list_channels_payload missing archive + topic/user filtering + archive exclusion.
+        let dir = TempDir::new("mcp-prompt-filters");
+        let empty_mcp = McpServer::for_test(dir.path().to_path_buf(), Vec::new(), None, false);
+        let missing_payload = empty_mcp
+            .list_channels_payload(&TeamId::from("T_NONE"), ChannelKind::All, None, false, 50)
+            .expect("missing archive payload");
+        assert_eq!(missing_payload["archive_exists"], false);
+        assert_eq!(missing_payload["count"], 0);
+
+        // Search with no workspace configured and all_workspaces=false returns `no_workspace`.
+        let search_args: Args<SearchMessagesArgs> = serde_json::from_value(json!({
+            "query": "deploy",
+            "all_workspaces": false
+        }))
+        .expect("search args");
+        let err = empty_mcp
+            .search_messages(Parameters(search_args))
+            .await
+            .expect_err("must fail with no_workspace");
+        let err_text = err.0.content[0]
+            .as_text()
+            .expect("error text")
+            .text
+            .as_str();
+        assert!(
+            err_text.contains("no_workspace"),
+            "unexpected err: {err_text}"
+        );
+
+        // Populate archive with channels (one archived, one with topic) and a DM + file transcript.
+        let ws = TeamId::from("T_FLT");
+        let db = dir.path().join("T_FLT.sqlite");
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_user(
+                    &ws,
+                    &User {
+                        id: UserId::from("U_A"),
+                        name: "alice".into(),
+                        profile: slackless_core::types::Profile {
+                            display_name: Some("Alice Smith".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ChannelId::from("C_ACT"),
+                        name: Some("ops".into()),
+                        is_channel: true,
+                        topic: Some(slackless_core::types::TopicPurpose {
+                            value: "oncall rotation".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ChannelId::from("C_ARC"),
+                        name: Some("legacy".into()),
+                        is_channel: true,
+                        is_archived: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ChannelId::from("D_A"),
+                        is_im: true,
+                        user: Some(UserId::from("U_A")),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut msg = Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(UserId::from("U_A")),
+                text: "audio note".into(),
+                ..Default::default()
+            };
+            msg.files.push(slackless_core::types::File {
+                id: FileId::from("F_NOTE"),
+                ..Default::default()
+            });
+            store
+                .upsert_messages(&ws, &ChannelId::from("C_ACT"), &[msg])
+                .unwrap();
+            store
+                .upsert_file_transcript(&ws, &FileId::from("F_NOTE"), "whisper", "oncall handoff")
+                .unwrap();
+        }
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some(ws.to_string()),
+            false,
+        );
+
+        let by_topic = mcp
+            .list_channels_payload(&ws, ChannelKind::All, Some("rotation"), false, 50)
+            .expect("topic filter");
+        assert_eq!(by_topic["count"], 1);
+        assert_eq!(by_topic["channels"][0]["id"], "C_ACT");
+
+        let by_dm_user = mcp
+            .list_channels_payload(&ws, ChannelKind::Dms, Some("alice"), false, 50)
+            .expect("dm user filter");
+        assert_eq!(by_dm_user["count"], 1);
+        assert_eq!(by_dm_user["channels"][0]["label"], "@Alice Smith");
+
+        let with_archived = mcp
+            .list_channels_payload(&ws, ChannelKind::Channels, None, true, 50)
+            .expect("include archived");
+        assert_eq!(with_archived["count"], 2);
+
+        let transcripts = mcp
+            .collect_transcripts(
+                std::slice::from_ref(&ws),
+                TranscriptKind::File,
+                Some("#ops"),
+                None,
+                10,
+            )
+            .expect("collect file transcripts in #ops");
+        assert_eq!(transcripts.len(), 1);
+        assert_eq!(transcripts[0].id, "F_NOTE");
+    }
 }

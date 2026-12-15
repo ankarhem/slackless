@@ -720,6 +720,12 @@ impl Preferences {
         self.storage_stats.clone()
     }
 
+    /// Currently selected Preferences section.
+    #[cfg(test)]
+    pub(crate) fn active_section(&self) -> Section {
+        self.section
+    }
+
     /// Update the cached off-thread semantic model & vector index snapshot.
     pub fn set_semantic_snapshot(
         &mut self,

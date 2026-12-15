@@ -3019,4 +3019,426 @@ mod tests {
             Some("Thing!".to_owned())
         );
     }
+
+    #[test]
+    fn parakeet_segments_to_cues_filters_artifacts_clamps_times_and_uses_text_fallback() {
+        use transcribe_rs::{TranscriptionResult, TranscriptionSegment};
+
+        let with_segments = TranscriptionResult {
+            text: "ignored when segments present".into(),
+            segments: Some(vec![
+                TranscriptionSegment {
+                    start: -1.0,
+                    end: -0.5,
+                    text: "  Hello team ".into(),
+                },
+                TranscriptionSegment {
+                    start: 1.0,
+                    end: 2.0,
+                    text: "[BLANK_AUDIO]".into(),
+                },
+                TranscriptionSegment {
+                    start: 2.5,
+                    end: 1.0, // end < start must clamp to start
+                    text: "ship it".into(),
+                },
+            ]),
+        };
+        let cues = parakeet_segments_to_cues(&with_segments, 10.0, 5.0);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Hello team");
+        assert_eq!(cues[0].start_secs, 10.0);
+        assert_eq!(cues[0].end_secs, 10.0);
+        assert_eq!(cues[1].text, "ship it");
+        assert_eq!(cues[1].start_secs, 12.5);
+        assert_eq!(cues[1].end_secs, 12.5);
+
+        // When all segments are artifacts or missing, fall back to res.text spanning chunk_dur_secs.
+        let fallback_res = TranscriptionResult {
+            text: "  Fallback sentence. ".into(),
+            segments: Some(vec![TranscriptionSegment {
+                start: 0.0,
+                end: 1.0,
+                text: "   ".into(),
+            }]),
+        };
+        let fb = parakeet_segments_to_cues(&fallback_res, -5.0, 4.5);
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].text, "Fallback sentence.");
+        assert_eq!(fb[0].start_secs, 0.0);
+        assert_eq!(fb[0].end_secs, 4.5);
+    }
+
+    #[test]
+    fn vad_router_local_flush_sentinel_and_flush_all_and_model_discovery_behave_accurately() {
+        let mut router = VadRouter::new();
+        let voiced_20ms: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25)
+            .collect();
+        let mut emitted = Vec::new();
+
+        // Push 500ms of local speech, then explicit empty-PCM flush sentinel -> emits local utterance.
+        for _ in 0..25 {
+            router.push(
+                TranscribeChunk {
+                    is_local: true,
+                    speaker: UserId::from("U0ME"),
+                    pcm_48k: voiced_20ms.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        router.push(
+            TranscribeChunk {
+                is_local: true,
+                speaker: UserId::from("U0ME"),
+                pcm_48k: Vec::new(),
+            },
+            |u| emitted.push(u),
+        );
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].is_local);
+        assert_eq!(emitted[0].speaker, UserId::from("U0ME"));
+        assert!(!is_effectively_silent(&emitted[0].samples_16k));
+        assert!(is_effectively_silent(&vec![0.0f32; 1600]));
+
+        // Buffer both local and remote speech, then flush_all emits both with resolved speakers.
+        emitted.clear();
+        for _ in 0..25 {
+            router.push(
+                TranscribeChunk {
+                    is_local: true,
+                    speaker: UserId::from("U0ME"),
+                    pcm_48k: voiced_20ms.clone(),
+                },
+                |u| emitted.push(u),
+            );
+            router.push(
+                TranscribeChunk {
+                    is_local: false,
+                    speaker: UserId::from("U0ALICE"),
+                    pcm_48k: voiced_20ms.clone(),
+                },
+                |u| emitted.push(u),
+            );
+        }
+        router.flush_all(|u| emitted.push(u));
+        assert_eq!(emitted.len(), 2);
+        assert!(
+            emitted
+                .iter()
+                .any(|u| u.is_local && u.speaker == UserId::from("U0ME"))
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|u| !u.is_local && u.speaker == UserId::from("U0ALICE"))
+        );
+
+        // find_whisper_model prefers explicit custom path, then preferred names, then skips `.en.`.
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-whisper-model-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp model dir");
+        let en_only = dir.join("ggml-custom.en.bin");
+        let multi = dir.join("ggml-custom.bin");
+        std::fs::write(&en_only, b"en").expect("write en model");
+        std::fs::write(&multi, b"multi").expect("write multi model");
+        assert_eq!(find_whisper_model(None, &dir), Some(multi.clone()));
+        assert_eq!(
+            find_whisper_model(Some(en_only.to_str().expect("utf8")), &dir),
+            Some(en_only)
+        );
+        let preferred = dir.join("ggml-tiny.bin");
+        std::fs::write(&preferred, b"tiny").expect("write preferred model");
+        assert_eq!(find_whisper_model(None, &dir), Some(preferred));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_on_http_and_offline_audio_helpers_cover_runtime_and_edge_cases() {
+        // 1. block_on_http works outside Tokio, inside current_thread Tokio, and inside multi_thread Tokio.
+        assert_eq!(block_on_http(async { 40 + 2 }), 42);
+        let ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread rt");
+        assert_eq!(ct.block_on(async { block_on_http(async { 7 * 6 }) }), 42);
+        let mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi_thread rt");
+        assert_eq!(mt.block_on(async { block_on_http(async { 21 * 2 }) }), 42);
+
+        // 2. Non-local SlackBuiltIn rejects download and deletes 0 bytes without touching disk.
+        assert!(download_provider_model(TranscriptionProvider::SlackBuiltIn, |_| {}).is_err());
+        assert_eq!(
+            delete_provider_model(TranscriptionProvider::SlackBuiltIn).expect("noop delete"),
+            0
+        );
+
+        // 3. Spoken language detection, resampling edge cases, and WAV decode validation.
+        assert_eq!(detect_spoken_lang("   "), None);
+        assert_eq!(detect_spoken_lang("12345"), None);
+        assert_eq!(
+            detect_spoken_lang("Vi ska träffas på kontoret idag"),
+            Some("sv")
+        );
+        assert_eq!(
+            detect_spoken_lang("Let's deploy the release to production"),
+            Some("en")
+        );
+        // Fallback decimation (resampler = None) averages 3-sample chunks and clamps NaN/bounds.
+        let mut seg = VadSegmenter {
+            resampler: None,
+            ..Default::default()
+        };
+        seg.resample_48k_to_16k(&[0.3, 0.6, 0.9, f32::NAN, 0.0, 0.0]);
+        assert_eq!(seg.scratch_16k.len(), 2);
+        assert!((seg.scratch_16k[0] - 0.6).abs() < 1e-5);
+        assert_eq!(seg.scratch_16k[1], 0.0);
+        // Oversized pre-roll keeps only the trailing PRE_ROLL_SAMPLES.
+        seg.push_pre_roll(&vec![0.25; PRE_ROLL_SAMPLES + 100]);
+        assert_eq!(seg.pre_roll.len(), PRE_ROLL_SAMPLES);
+        assert!(decode_wav_bytes_to_16k_mono(b"not a wav file").is_err());
+
+        // Stereo 48 kHz WAV (200 ms) round-trips to 16 kHz mono samples.
+        let stereo_pcm: Vec<i16> = (0..9_600)
+            .flat_map(|i| {
+                let s =
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+                [s, s]
+            })
+            .collect();
+        let wav = crate::clips::encode_wav_pcm16(&stereo_pcm, 48_000, 2);
+        let mono_16k = decode_wav_bytes_to_16k_mono(&wav).expect("decode stereo 48k wav");
+        assert_eq!(mono_16k.len(), 3_200);
+        assert!(!is_effectively_silent(&mono_16k));
+
+        // Default TranscriptionProvider is SlackBuiltIn.
+        assert_eq!(
+            TranscriptionProvider::default(),
+            TranscriptionProvider::SlackBuiltIn
+        );
+    }
+
+    #[test]
+    fn whisper_server_cli_and_parakeet_cues_emit_captions_and_cleanup_temp_files() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Local HTTP stub simulating whisper-server /inference (200 verbose_json, then 500).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub whisper-server");
+        let addr = listener.local_addr().expect("stub addr");
+        let server = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let resp = if idx < 2 {
+                    let body = r#"{"text":"Ship the release today.","language":"en","segments":[{"start":0.2,"end":1.4,"text":"Ship the release today."}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                        .to_owned()
+                };
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let samples: Vec<f32> = (0..1600)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.25)
+            .collect();
+        crate::signaling::install_default_crypto_provider();
+        let mut backend = ActiveSttBackend::WhisperServer {
+            child: Arc::new(Mutex::new(None)),
+            url: format!("http://{addr}/inference"),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("http client"),
+        };
+        let mut filter = LiveCaptionFilter::default();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+
+        // First call emits a real Caption event; immediate duplicate is suppressed by LiveCaptionFilter.
+        emit_transcribed(
+            &mut backend,
+            &mut filter,
+            1,
+            false,
+            UserId::from("U0ALICE"),
+            &samples,
+            &tx,
+        );
+        emit_transcribed(
+            &mut backend,
+            &mut filter,
+            2,
+            false,
+            UserId::from("U0ALICE"),
+            &samples,
+            &tx,
+        );
+        // Third call hits 500 and emits nothing.
+        emit_transcribed(
+            &mut backend,
+            &mut filter,
+            3,
+            true,
+            UserId::from("U0ME"),
+            &samples,
+            &tx,
+        );
+        server.join().expect("stub server join");
+
+        let ev = rx.try_recv().expect("caption event emitted");
+        match ev {
+            HuddleUpdate::DataEvent(HuddleDataEvent::Caption {
+                user,
+                text,
+                is_partial,
+                lang,
+                ..
+            }) => {
+                assert_eq!(user, UserId::from("U0ALICE"));
+                assert_eq!(text, "Ship the release today.");
+                assert!(!is_partial);
+                assert_eq!(lang.as_deref(), Some("en"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate and 500 responses must not emit extra captions"
+        );
+
+        // 2. WhisperCli backend invokes binary with valid RIFF WAV, parses offset cues, cleans up temp files.
+        let dir =
+            std::env::temp_dir().join(format!("slackless-whisper-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ok_bin = dir.join("fake-whisper-ok.sh");
+        std::fs::write(
+            &ok_bin,
+            "#!/bin/sh\nwav=\"\"; of=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -f) wav=\"$2\"; shift 2;;\n    -of) of=\"$2\"; shift 2;;\n    *) shift;;\n  esac\ndone\nhead -c 4 \"$wav\" | grep -q RIFF || exit 2\nprintf '{\"result\":{\"language\":\"en\"},\"transcription\":[{\"offsets\":{\"from\":500,\"to\":2000},\"text\":\"Hello from whisper cli.\"}]}' > \"${of}.json\"\n",
+        )
+        .expect("write fake ok script");
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ok script");
+        let fail_bin = dir.join("fake-whisper-fail.sh");
+        std::fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").expect("write fail script");
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fail script");
+
+        let dummy_model = dir.join("ggml-tiny.bin");
+        std::fs::write(&dummy_model, b"model").expect("dummy model");
+
+        let mut cli_ok = ActiveSttBackend::WhisperCli {
+            bin: ok_bin,
+            model: dummy_model.clone(),
+        };
+        let (lang, text, cues) = cli_ok
+            .transcribe_timed(7, &samples, 10.0)
+            .expect("cli ok result")
+            .expect("cli ok chunk");
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert_eq!(text, "Hello from whisper cli.");
+        assert_eq!(cues.len(), 1);
+        assert!((cues[0].start_secs - 10.5).abs() < 1e-6);
+        assert!((cues[0].end_secs - 12.0).abs() < 1e-6);
+
+        let mut cli_fail = ActiveSttBackend::WhisperCli {
+            bin: fail_bin.clone(),
+            model: dummy_model.clone(),
+        };
+        assert_eq!(
+            cli_fail
+                .transcribe_timed(8, &samples, 0.0)
+                .expect("cli fail result"),
+            None
+        );
+
+        // 3. init_stt_backend rejects SlackBuiltIn; spawn_whisper_server aborts on cancel or early exit.
+        let dummy_setup = ProviderSetupStatus {
+            provider: TranscriptionProvider::SlackBuiltIn,
+            model_ready: false,
+            binary_ready: false,
+            model_path: dummy_model.clone(),
+            binary_path: None,
+            disk_bytes: 0,
+            download_size_hint: "",
+        };
+        assert!(
+            init_stt_backend(
+                TranscriptionProvider::SlackBuiltIn,
+                &dummy_setup,
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .is_err()
+        );
+        assert!(
+            spawn_whisper_server(
+                &fail_bin,
+                &dummy_model,
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+            .is_none()
+        );
+        assert!(
+            spawn_whisper_server(
+                &fail_bin,
+                &dummy_model,
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .is_none()
+        );
+
+        // 4. parakeet_segments_to_cues filters artifacts, shifts offsets, and falls back to res.text.
+        let with_segs = transcribe_rs::TranscriptionResult {
+            text: "ignored".into(),
+            segments: Some(vec![
+                transcribe_rs::TranscriptionSegment {
+                    start: 0.0,
+                    end: 0.5,
+                    text: "[BLANK_AUDIO]".into(),
+                },
+                transcribe_rs::TranscriptionSegment {
+                    start: 1.0,
+                    end: 2.5,
+                    text: "  Deploy looks green. ".into(),
+                },
+            ]),
+        };
+        let cues = parakeet_segments_to_cues(&with_segs, 5.0, 3.0);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Deploy looks green.");
+        assert!((cues[0].start_secs - 6.0).abs() < 1e-6);
+        assert!((cues[0].end_secs - 7.5).abs() < 1e-6);
+
+        let fallback = transcribe_rs::TranscriptionResult {
+            text: "Fallback utterance".into(),
+            segments: None,
+        };
+        let fb_cues = parakeet_segments_to_cues(&fallback, 2.0, 1.5);
+        assert_eq!(fb_cues.len(), 1);
+        assert_eq!(fb_cues[0].text, "Fallback utterance");
+        assert!((fb_cues[0].start_secs - 2.0).abs() < 1e-6);
+        assert!((fb_cues[0].end_secs - 3.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

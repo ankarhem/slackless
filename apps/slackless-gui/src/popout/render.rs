@@ -190,6 +190,7 @@ impl PopoutWindow {
                             .justify_end()
                             .child(
                                 Button::new("popout-edit-cancel")
+                                    .debug_selector(|| "popout-edit-cancel".to_owned())
                                     .outline()
                                     .with_size(Size::XSmall)
                                     .label("Cancel")
@@ -200,6 +201,7 @@ impl PopoutWindow {
                             )
                             .child(
                                 Button::new("popout-edit-save")
+                                    .debug_selector(|| "popout-edit-save".to_owned())
                                     .primary()
                                     .with_size(Size::XSmall)
                                     .label("Save Changes")
@@ -409,6 +411,7 @@ impl PopoutWindow {
                 let ts = item.ts.clone();
                 v_flex()
                     .id(SharedString::from(format!("popout-later-{ix}")))
+                    .debug_selector(move || format!("popout-later-{ix}"))
                     .gap_1()
                     .p_3()
                     .rounded_md()

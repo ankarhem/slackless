@@ -19,13 +19,23 @@ pub(super) fn demo(results: &Entity<SearchView>, window: &mut Window, cx: &mut C
     let Ok(demo) = std::env::var("SLACKLESS_GUI_DEMO") else {
         return;
     };
-    if matches!(demo.as_str(), "blockkit" | "emoji") {
+    apply_demo(&demo, results, window, cx);
+}
+
+pub(super) fn apply_demo(
+    demo_name: &str,
+    results: &Entity<SearchView>,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) {
+    if matches!(demo_name, "blockkit" | "emoji") {
+        let open_emoji = demo_name == "emoji";
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |app, cx| {
                     app.select("C0ENG".into(), cx);
-                    if demo == "emoji" {
+                    if open_emoji {
                         // Where the composer's emoji button sits in the default 1200x800 window.
                         let anchor = point(px(340.), px(730.));
                         app.open_picker(PickerTarget::Composer, anchor, window, cx);
@@ -36,7 +46,7 @@ pub(super) fn demo(results: &Entity<SearchView>, window: &mut Window, cx: &mut C
         return;
     }
     if matches!(
-        demo.as_str(),
+        demo_name,
         "prefs"
             | "prefs:nav"
             | "prefs:advanced"
@@ -77,6 +87,7 @@ pub(super) fn demo(results: &Entity<SearchView>, window: &mut Window, cx: &mut C
             | "typing"
             | "message"
     ) {
+        let demo = demo_name.to_owned();
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             if let Some(this) = this.upgrade() {
@@ -429,7 +440,7 @@ pub(super) fn demo(results: &Entity<SearchView>, window: &mut Window, cx: &mut C
         });
         return;
     }
-    let surface = match demo.as_str() {
+    let surface = match demo_name {
         "canvas" => Some(ConversationTab::Canvas),
         "list" => Some(ConversationTab::List),
         _ => None,
@@ -448,14 +459,14 @@ pub(super) fn demo(results: &Entity<SearchView>, window: &mut Window, cx: &mut C
                 });
             }
         });
-    } else if demo == "browser" {
+    } else if demo_name == "browser" {
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |app, cx| app.open_browser(window, cx));
             }
         });
-    } else if let Some(query) = demo.strip_prefix("search:") {
+    } else if let Some(query) = demo_name.strip_prefix("search:") {
         let query = query.to_owned();
         results.update(cx, |results, cx| results.run(query, cx));
         let this = cx.weak_entity();

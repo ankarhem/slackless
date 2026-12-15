@@ -392,6 +392,40 @@ mod tests {
             .map(|entry| entry.expect("dir entry").file_name())
             .collect();
         assert_eq!(names, ["model.bin"]);
+
+        // Net-log capture on AssetClient::get records both HTTP 200 and transport errors.
+        struct NetLogReset(bool);
+        impl Drop for NetLogReset {
+            fn drop(&mut self) {
+                crate::set_net_log_enabled(self.0);
+            }
+        }
+        let _reset = NetLogReset(crate::net_log_enabled());
+        crate::clear_net_log();
+        crate::set_net_log_enabled(true);
+        let ok_bytes = client.get(&url).await.expect("asset get with net log");
+        assert_eq!(ok_bytes.len() as u64, len);
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        assert!(
+            client
+                .get(&format!("http://{dead_addr}/offline.bin"))
+                .await
+                .is_err()
+        );
+        let entries = crate::net_log_snapshot();
+        assert!(
+            entries.iter().any(|e| e.status == Some(200)),
+            "net log must record 200 AssetClient GET: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.status.is_none() && e.error.is_some()),
+            "net log must record failed AssetClient GET: {entries:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

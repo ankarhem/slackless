@@ -1301,3 +1301,2554 @@ fn legacy_opsgenie_attachment_actions_render_dispatch_confirm_and_reset_on_updat
     vcx.run_until_parked();
     assert_eq!(dispatched.borrow().len(), 2);
 }
+
+#[gpui::test]
+fn renders_data_viz_video_call_workflow_table_pickers_and_unfurl_attachments(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Render, Window};
+    use slackless_core::types::{Attachment, AttachmentField, Message};
+
+    struct RichKitHost {
+        fixtures: std::sync::Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        blocks: Vec<Json>,
+        message: Message,
+    }
+    impl Render for RichKitHost {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let ts = Ts::from("1700000888.000100");
+            prepare_raw_inputs(&self.kit, &ts, &self.blocks, window, cx);
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &ts);
+            v_flex()
+                .size_full()
+                .p_4()
+                .gap_3()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+                .children(attachments::attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let blocks = vec![
+        json!({
+            "type": "data_visualization",
+            "title": { "type": "plain_text", "text": "Deploy Latency" },
+            "chart_type": "bar",
+            "series": [{ "name": "p95", "data": [{ "label": "Mon", "value": 12.0 }, { "label": "Tue", "value": 18.0 }] }]
+        }),
+        json!({
+            "type": "data_visualization",
+            "title": { "type": "plain_text", "text": "Error Rate" },
+            "chart_type": "line",
+            "series": [{ "name": "err", "data": [{ "label": "10:00", "value": 0.2 }, { "label": "11:00", "value": 0.5 }] }]
+        }),
+        json!({
+            "type": "data_visualization",
+            "title": { "type": "plain_text", "text": "Traffic Split" },
+            "chart_type": "pie",
+            "series": [{ "name": "env", "data": [{ "label": "US", "value": 60.0 }, { "label": "EU", "value": 40.0 }] }]
+        }),
+        json!({
+            "type": "call",
+            "call_id": "R0ZOOM",
+            "call": {
+                "v1": {
+                    "id": "R0ZOOM",
+                    "app_id": "A0ZOOM",
+                    "name": "Sprint Planning",
+                    "join_url": "https://zoom.us/j/123",
+                    "date_start": 1_700_000_000,
+                    "active_participants": [{ "slack_id": "U0ALICE" }]
+                }
+            }
+        }),
+        json!({
+            "type": "table",
+            "rows": [
+                [{ "type": "raw_text", "text": "Service" }, { "type": "raw_text", "text": "Status" }],
+                [{ "type": "raw_text", "text": "Checkout" }, { "type": "raw_text", "text": "Healthy" }]
+            ]
+        }),
+        json!({
+            "type": "actions",
+            "block_id": "b_acts",
+            "elements": [
+                {
+                    "type": "workflow_button",
+                    "action_id": "wf1",
+                    "text": { "type": "plain_text", "text": "Run Deploy" },
+                    "workflow": { "trigger": { "url": "https://slack.com/shortcuts/Ft01/abc" } }
+                },
+                {
+                    "type": "overflow",
+                    "action_id": "ov1",
+                    "options": [{ "text": { "type": "plain_text", "text": "Archive" }, "value": "arch" }]
+                }
+            ]
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_dp",
+            "label": { "type": "plain_text", "text": "Date" },
+            "element": { "type": "datepicker", "action_id": "dp1", "initial_date": "2026-12-15" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_dtp",
+            "optional": true,
+            "label": { "type": "plain_text", "text": "DateTime" },
+            "element": { "type": "datetimepicker", "action_id": "dtp1", "initial_date_time": 1_700_000_000 }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_tp",
+            "label": { "type": "plain_text", "text": "Time" },
+            "element": { "type": "timepicker", "action_id": "tp1", "initial_time": "14:30" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_chk",
+            "label": { "type": "plain_text", "text": "Flags" },
+            "element": {
+                "type": "checkboxes",
+                "action_id": "chk1",
+                "options": [{ "text": { "type": "plain_text", "text": "Notify team" }, "value": "yes" }],
+                "initial_options": [{ "text": { "type": "plain_text", "text": "Notify team" }, "value": "yes" }]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_rad",
+            "label": { "type": "plain_text", "text": "Rollout" },
+            "element": {
+                "type": "radio_buttons",
+                "action_id": "rad1",
+                "options": [{ "text": { "type": "plain_text", "text": "Canary" }, "value": "canary" }],
+                "initial_option": { "text": { "type": "plain_text", "text": "Canary" }, "value": "canary" }
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_file",
+            "label": { "type": "plain_text", "text": "Logs" },
+            "element": { "type": "file_input", "action_id": "fi1", "filetypes": ["txt", "log"], "max_files": 2 }
+        }),
+    ];
+
+    let message = Message {
+        ts: Ts::from("1700000888.000100"),
+        attachments: vec![
+            // Link unfurl
+            Attachment {
+                title: Some("Slackless Repo".into()),
+                title_link: Some("https://github.com/ankarhem/slackless".into()),
+                service_name: Some("GitHub".into()),
+                text: Some("Native Slack desktop client in Rust.".into()),
+                from_url: Some("https://github.com/ankarhem/slackless".into()),
+                fields: vec![AttachmentField {
+                    title: Some("Stars".into()),
+                    value: Some("100".into()),
+                    short: true,
+                }],
+                ..Default::default()
+            },
+            // Message unfurl (is_msg_unfurl)
+            Attachment {
+                is_msg_unfurl: true,
+                author_name: Some("Alice".into()),
+                text: Some("Quoted earlier message.".into()),
+                footer: Some("Posted in #engineering".into()),
+                from_url: Some("https://acme.slack.com/archives/C0ENG/p1700000001000100".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let fixtures = std::sync::Arc::new(crate::fixtures::load());
+    let mut kit_slot = None;
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(2400.)),
+        |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            kit_slot = Some(kit.clone());
+            let host = cx.new(|_| RichKitHost {
+                fixtures,
+                kit,
+                blocks: blocks.clone(),
+                message,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let kit = kit_slot.expect("mounted BlockKitState");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Every rendered block & attachment type must paint non-empty bounds.
+    for (label, selector) in [
+        ("bar data_visualization", "bk-dataviz-Deploy Latency"),
+        ("line data_visualization", "bk-dataviz-Error Rate"),
+        ("pie data_visualization", "bk-dataviz-Traffic Split"),
+        ("call Join button", "bk-call-join-1700000888.000100-3"),
+        ("table block", "bk-table-1700000888.000100-4"),
+        ("checkboxes control", "bk-1700000888.000100/b_chk/chk1-yes"),
+        (
+            "radio_buttons control",
+            "bk-1700000888.000100/b_rad/rad1-canary",
+        ),
+        ("link unfurl attachment", "bk-link-unfurl-0"),
+        ("message unfurl attachment", "bk-msg-unfurl-1"),
+    ] {
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{label} ({selector}) must render"));
+        assert!(
+            bounds.size.width > gpui::px(0.) && bounds.size.height > gpui::px(0.),
+            "{label} must have non-zero bounds"
+        );
+    }
+
+    // Dismissing the link unfurl updates dismissed_unfurls and hides only the dismissed card.
+    let dismiss_pt = vcx
+        .debug_bounds("bk-1700000888.000100-unfurl-0-dismiss")
+        .expect("link unfurl dismiss button")
+        .center();
+    vcx.simulate_click(dismiss_pt, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            kit.read(cx)
+                .dismissed_unfurls
+                .contains("1700000888.000100-unfurl-0"),
+            "clicking dismiss must record the unfurl key in dismissed_unfurls"
+        );
+    });
+    assert!(
+        vcx.debug_bounds("bk-link-unfurl-0").is_none(),
+        "dismissed link unfurl must no longer render"
+    );
+    assert!(
+        vcx.debug_bounds("bk-msg-unfurl-1").is_some(),
+        "sibling message unfurl must remain visible"
+    );
+
+    // Datepicker calendar interaction: open popover, navigate prev/next month, pick a day -> updates choice and closes.
+    let dp_key = "1700000888.000100/b_dp/dp1";
+    assert!(
+        vcx.debug_bounds("bk-cal-1700000888.000100/b_dp/dp1-2026-12-20")
+            .is_none(),
+        "calendar popover must start closed"
+    );
+    let dp_trigger = vcx
+        .debug_bounds("bk-1700000888.000100/b_dp/dp1")
+        .expect("datepicker trigger button")
+        .center();
+    vcx.simulate_click(dp_trigger, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let prev_btn = vcx
+        .debug_bounds("bk-cal-prev-1700000888.000100/b_dp/dp1")
+        .expect("calendar prev-month button")
+        .center();
+    vcx.simulate_click(prev_btn, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            kit.read(cx)
+                .calendar_months
+                .get(dp_key)
+                .map(|d| (d.year(), d.month())),
+            Some((2026, 11)),
+            "clicking prev month must move calendar from Dec 2026 to Nov 2026"
+        );
+    });
+    let next_btn = vcx
+        .debug_bounds("bk-cal-next-1700000888.000100/b_dp/dp1")
+        .expect("calendar next-month button")
+        .center();
+    vcx.simulate_click(next_btn, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let day20 = vcx
+        .debug_bounds("bk-cal-1700000888.000100/b_dp/dp1-2026-12-20")
+        .expect("calendar day 2026-12-20 cell")
+        .center();
+    vcx.simulate_click(day20, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            kit.read(cx).choices.get(dp_key).map(String::as_str),
+            Some("2026-12-20"),
+            "clicking day cell must store chosen ISO date"
+        );
+    });
+    assert!(
+        vcx.debug_bounds("bk-cal-1700000888.000100/b_dp/dp1-2026-12-20")
+            .is_none(),
+        "picking a date must close the calendar popover"
+    );
+
+    vcx.update(|_, cx| {
+        let ts = Ts::from("1700000888.000100");
+        // Required file_input with no files attached must fail validation with an error on b_file.
+        let errs = collect_modal_state_errors(&ts, &blocks, &kit, cx)
+            .expect_err("required empty file_input must report validation error");
+        assert!(
+            errs.contains_key("b_file"),
+            "expected validation error on b_file, got: {errs:?}"
+        );
+
+        // Once b_file is optional, hydrated picker/input values collect cleanly into modal state.
+        let mut optional_blocks = blocks.clone();
+        optional_blocks.last_mut().expect("b_file block")["optional"] = json!(true);
+        let state =
+            collect_modal_state_errors(&ts, &optional_blocks, &kit, cx).expect("valid modal state");
+        assert_eq!(state["b_dp"]["dp1"]["selected_date"], "2026-12-20");
+        assert_eq!(state["b_tp"]["tp1"]["selected_time"], "14:30");
+        assert_eq!(
+            state["b_chk"]["chk1"]["selected_options"][0]["value"],
+            "yes"
+        );
+        assert_eq!(state["b_rad"]["rad1"]["selected_option"]["value"], "canary");
+    });
+}
+
+#[gpui::test]
+fn interactive_blocks_selects_video_workflow_and_attachments_emit_expected_outcomes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, Render, Window};
+    use slackless_core::types::{
+        Attachment, AttachmentAction, AttachmentActionOption, AttachmentField, Message,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. `collapsed` truncates at 5 lines and at word boundaries past 700 chars.
+    let six_lines = "l1\nl2\nl3\nl4\nl5\nl6";
+    assert_eq!(blocks::collapsed(six_lines), "l1\nl2\nl3\nl4\nl5…");
+    let long_prose = format!("{} tailword", "alpha ".repeat(130));
+    let cut = blocks::collapsed(&long_prose);
+    assert!(cut.ends_with('…') && cut.chars().count() <= 702);
+    assert!(!cut.contains("tailword"));
+
+    struct InteractiveKitHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        blocks: Vec<Json>,
+        message: Message,
+        on_action: actions::ActionHandler,
+        on_suggest: SuggestHandler,
+        on_workflow_details: WorkflowDetailsHandler,
+        links: LinkHandler,
+    }
+    impl Render for InteractiveKitHost {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let ts = self.message.ts.clone();
+            prepare_raw_inputs(&self.kit, &ts, &self.blocks, window, cx);
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &ts)
+                .with_links(self.links.clone())
+                .dispatching_actions(self.on_action.clone())
+                .with_suggestions(self.on_suggest.clone())
+                .with_workflow_details(self.on_workflow_details.clone());
+            v_flex()
+                .size_full()
+                .p_4()
+                .gap_2()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+                .children(attachments::attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let ts = Ts::from("1700000777.000100");
+    let blocks = vec![
+        // ix 0: layout with nested columns containing canvas, list_record, and context chips
+        json!({
+            "type": "layout",
+            "columns": [
+                {
+                    "blocks": [
+                        {
+                            "type": "canvas",
+                            "title": "Launch Plan",
+                            "preview": "Rollout milestones",
+                            "url": "https://acme.slack.com/docs/T01/F0CAN"
+                        },
+                        {
+                            "type": "list_record",
+                            "title": "Ship v2",
+                            "list_title": "Q4 Roadmap",
+                            "status": "In Progress",
+                            "url": "https://acme.slack.com/lists/T01/F0LIST"
+                        }
+                    ]
+                },
+                {
+                    "blocks": [{
+                        "type": "context",
+                        "elements": [
+                            { "type": "color", "value": "#2BAC76" },
+                            { "type": "work_object", "title": "INC-42", "url": "https://jira.example/INC-42" },
+                            { "type": "workflow", "title": "Deploy Prod", "trigger": { "id": "Ft09DEPLOY", "url": "https://slack.com/shortcuts/Ft09DEPLOY/xyz" } },
+                            { "type": "url_source", "text": "Runbook", "url": "https://docs.example/runbook" },
+                            { "type": "tag", "text": "P1", "color": "danger" },
+                            { "type": "citation", "label": "1", "url": "https://docs.example/cite" }
+                        ]
+                    }]
+                }
+            ]
+        }),
+        // ix 1: direct MP4 video with provider icon + thumbnail
+        json!({
+            "type": "video",
+            "title": { "type": "plain_text", "text": "Demo Clip" },
+            "description": { "type": "plain_text", "text": "Short walkthrough" },
+            "provider_name": "Loom",
+            "provider_icon_url": "https://example.com/icon.png",
+            "thumbnail_url": "https://example.com/thumb.png",
+            "video_url": "https://files.slack.com/files/demo.mp4"
+        }),
+        // ix 2: external video URL (routes via LinkHandler)
+        json!({
+            "type": "video",
+            "title": { "type": "plain_text", "text": "External Talk" },
+            "thumbnail_url": "https://example.com/ext.png",
+            "title_url": "https://youtube.com/watch?v=abc"
+        }),
+        // ix 3: alert, card, task_card, data_table
+        json!({ "type": "alert", "title": "Heads up", "text": "Maintenance window", "style": "warning" }),
+        json!({
+            "type": "card",
+            "title": "Service Card",
+            "subtitle": "Production",
+            "blocks": [{ "type": "section", "text": { "type": "mrkdwn", "text": "*Healthy*" } }]
+        }),
+        json!({
+            "type": "task_card",
+            "title": "Verify migrations",
+            "status": "complete",
+            "details": "All 12 applied"
+        }),
+        json!({
+            "type": "data_table",
+            "columns": [{ "key": "svc", "label": "Service" }, { "key": "ms", "label": "p95" }],
+            "rows": [{ "svc": "checkout", "ms": "18ms" }]
+        }),
+        // ix 7: interactive actions (external_select with min_query_length, multi_static_select, checkboxes, radios)
+        json!({
+            "type": "actions",
+            "block_id": "act_blk",
+            "elements": [
+                {
+                    "type": "external_select",
+                    "action_id": "ext1",
+                    "min_query_length": 2,
+                    "placeholder": { "type": "plain_text", "text": "Pick issue" },
+                    "initial_option": { "text": { "type": "plain_text", "text": "Bug #1" }, "value": "b1" }
+                },
+                {
+                    "type": "multi_static_select",
+                    "action_id": "ms1",
+                    "placeholder": { "type": "plain_text", "text": "Tags" },
+                    "options": [
+                        { "text": { "type": "plain_text", "text": "Backend" }, "value": "be" },
+                        { "text": { "type": "plain_text", "text": "GUI" }, "value": "gui" }
+                    ],
+                    "initial_options": [{ "text": { "type": "plain_text", "text": "Backend" }, "value": "be" }]
+                },
+                {
+                    "type": "checkboxes",
+                    "action_id": "chk1",
+                    "options": [
+                        {
+                            "text": { "type": "mrkdwn", "text": "*Notify* channel" },
+                            "value": "notify",
+                            "description": { "type": "plain_text", "text": "Posts a summary" }
+                        }
+                    ]
+                },
+                {
+                    "type": "radio_buttons",
+                    "action_id": "rad1",
+                    "options": [
+                        {
+                            "text": { "type": "mrkdwn", "text": "*Canary* rollout" },
+                            "value": "canary",
+                            "description": { "type": "plain_text", "text": "5% traffic first" }
+                        },
+                        {
+                            "text": { "type": "plain_text", "text": "Full rollout" },
+                            "value": "full"
+                        }
+                    ],
+                    "initial_option": { "text": { "type": "plain_text", "text": "Canary rollout" }, "value": "canary" }
+                }
+            ]
+        }),
+    ];
+
+    let message = Message {
+        ts: ts.clone(),
+        attachments: vec![
+            Attachment {
+                is_msg_unfurl: true,
+                author_name: Some("Alice".into()),
+                author_icon: Some("https://example.com/alice.png".into()),
+                ts: Some("1700000100.000100".into()),
+                text: Some("Original message".into()),
+                image_url: Some("https://example.com/snap.png".into()),
+                from_url: Some("https://acme.slack.com/archives/C01/p1700000100000100".into()),
+                footer: Some("Posted in #eng".into()),
+                ..Default::default()
+            },
+            Attachment {
+                service_name: Some("YouTube".into()),
+                service_icon: Some("https://example.com/yt.png".into()),
+                title: Some("Rust GPUI Talk".into()),
+                title_link: Some("https://youtube.com/watch?v=gpui".into()),
+                text: Some("Deep dive into GPUI layout.".into()),
+                from_url: Some("https://youtube.com/watch?v=gpui".into()),
+                thumb_url: Some("https://example.com/yt-thumb.png".into()),
+                footer: Some("YouTube".into()),
+                ..Default::default()
+            },
+            Attachment {
+                id: Some(1),
+                callback_id: Some("cb_legacy".into()),
+                color: Some("#2BAC76".into()),
+                pretext: Some("Alert pretext".into()),
+                author_name: Some("Ops".into()),
+                author_link: Some("https://ops.example".into()),
+                title: Some("Incident #9".into()),
+                title_link: Some("https://ops.example/9".into()),
+                text: Some(six_lines.to_owned()),
+                thumb_url: Some("https://ops.example/thumb.png".into()),
+                fields: vec![AttachmentField {
+                    title: Some("Owner".into()),
+                    value: Some("Core".into()),
+                    short: true,
+                }],
+                actions: vec![
+                    AttachmentAction {
+                        id: Some("1".into()),
+                        name: "assign".into(),
+                        text: "Assign".into(),
+                        kind: "select".into(),
+                        options: vec![AttachmentActionOption {
+                            text: "Alice".into(),
+                            value: "alice".into(),
+                            description: None,
+                        }],
+                        ..Default::default()
+                    },
+                    AttachmentAction {
+                        id: Some("2".into()),
+                        name: "ext_owner".into(),
+                        text: "Find owner".into(),
+                        kind: "select".into(),
+                        data_source: Some("external".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let dispatched: Rc<RefCell<Vec<actions::MessageAction>>> = Rc::new(RefCell::new(Vec::new()));
+    let dispatched_cb = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        dispatched_cb.borrow_mut().push(act);
+    });
+    let suggests: Rc<RefCell<Vec<SuggestRequest>>> = Rc::new(RefCell::new(Vec::new()));
+    let suggests_cb = suggests.clone();
+    let on_suggest: SuggestHandler = Rc::new(move |req, _| {
+        suggests_cb.borrow_mut().push(req);
+    });
+    let wf_reqs: Rc<RefCell<Vec<WorkflowDetailsRequest>>> = Rc::new(RefCell::new(Vec::new()));
+    let wf_cb = wf_reqs.clone();
+    let on_workflow_details: WorkflowDetailsHandler = Rc::new(move |req, _, _| {
+        wf_cb.borrow_mut().push(req);
+    });
+    let links_opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let links_cb = links_opened.clone();
+    let links: LinkHandler = Rc::new(move |target, _, _| {
+        if let LinkTarget::Url(u) = target {
+            links_cb.borrow_mut().push(u.to_string());
+        }
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit_slot: Rc<RefCell<Option<Entity<BlockKitState>>>> = Rc::new(RefCell::new(None));
+    let kit_slot_in = kit_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(3600.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            *kit_slot_in.borrow_mut() = Some(kit.clone());
+            let host = cx.new(|_| InteractiveKitHost {
+                fixtures,
+                kit,
+                blocks: blocks.clone(),
+                message,
+                on_action,
+                on_suggest,
+                on_workflow_details,
+                links,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let kit = kit_slot.borrow_mut().take().expect("mounted BlockKitState");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 2. Workflow chip info button invokes WorkflowDetailsHandler and copy button writes clipboard.
+    let wf_info_pt = vcx
+        .debug_bounds("bk-wf-info-1700000777.000100-211")
+        .expect("workflow info button")
+        .center();
+    vcx.simulate_click(wf_info_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(wf_reqs.borrow().len(), 1);
+    assert_eq!(
+        wf_reqs.borrow()[0].trigger_id.as_deref(),
+        Some("Ft09DEPLOY")
+    );
+
+    let wf_copy_pt = vcx
+        .debug_bounds("bk-wf-copy-1700000777.000100-211")
+        .expect("workflow copy button")
+        .center();
+    vcx.simulate_click(wf_copy_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let copied = vcx.read(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(
+        copied.as_deref(),
+        Some("https://slack.com/shortcuts/Ft09DEPLOY/xyz")
+    );
+
+    // 3. Clicking checkbox and radio updates BlockKitState and dispatches BlockAction payloads.
+    let chk_key = "1700000777.000100/act_blk/chk1";
+    let chk_pt = vcx
+        .debug_bounds("bk-1700000777.000100/act_blk/chk1-notify")
+        .expect("checkbox")
+        .center();
+    vcx.simulate_click(chk_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| {
+        kit.read(cx)
+            .checked
+            .get(chk_key)
+            .is_some_and(|s| s.contains("notify"))
+    }));
+
+    let rad_key = "1700000777.000100/act_blk/rad1";
+    let rad_pt = vcx
+        .debug_bounds("bk-1700000777.000100/act_blk/rad1-full")
+        .expect("radio button")
+        .center();
+    vcx.simulate_click(rad_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| kit.read(cx).choices.get(rad_key).cloned()),
+        Some("full".to_owned())
+    );
+    assert_eq!(
+        dispatched.borrow().len(),
+        2,
+        "checkbox and radio clicks must dispatch two BlockAction events"
+    );
+
+    // 4. External select honors min_query_length=2, then emits SuggestRequest and updates loading state.
+    let ext_key = "1700000777.000100/act_blk/ext1";
+    let ext_btn = vcx
+        .debug_bounds("bk-ext-load-1700000777.000100/act_blk/ext1")
+        .expect("external select search button")
+        .center();
+    vcx.simulate_click(ext_btn, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        suggests.borrow().is_empty(),
+        "empty query below min_query_length=2 must not trigger blocks.suggestions"
+    );
+    vcx.update(|window, cx| {
+        let q = kit
+            .read(cx)
+            .suggestion_queries
+            .get(ext_key)
+            .cloned()
+            .expect("prepared external_select query input");
+        q.update(cx, |inp, cx| inp.set_value("rust", window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_click(ext_btn, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(suggests.borrow().len(), 1);
+    assert_eq!(suggests.borrow()[0].value, "rust");
+    assert!(vcx.read(|cx| kit.read(cx).suggestions_loading.contains(ext_key)));
+
+    // 5. Legacy external attachment select emits SuggestRequest with legacy_attachment metadata.
+    let leg_btn = vcx
+        .debug_bounds("bk-att-ext-load-1700000777.000100-att-2-act-1")
+        .expect("legacy external select load button")
+        .center();
+    vcx.simulate_click(leg_btn, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(suggests.borrow().len(), 2);
+    assert_eq!(
+        suggests.borrow()[1]
+            .legacy_attachment
+            .as_ref()
+            .map(|t| t.callback_id.as_str()),
+        Some("cb_legacy")
+    );
+
+    // 6. External video thumbnail routes URL via LinkHandler; direct MP4 activates inline player controls.
+    let ext_vid_pt = vcx
+        .debug_bounds("bk-video-thumb-1700000777.000100-2")
+        .expect("external video thumbnail")
+        .center();
+    vcx.simulate_click(ext_vid_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        links_opened.borrow().as_slice(),
+        ["https://youtube.com/watch?v=abc"]
+    );
+
+    // Clicking a direct MP4 thumbnail without a signed-in fetcher does not start playback;
+    // once an inline video session is active, its player controls render and Close stops it.
+    let vid_id = "bk-video-1700000777.000100-1";
+    let mp4_vid_pt = vcx
+        .debug_bounds("bk-video-thumb-1700000777.000100-1")
+        .expect("direct mp4 video thumbnail")
+        .center();
+    vcx.simulate_click(mp4_vid_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| crate::media::inline_video_snapshot(vid_id, cx).is_none()),
+        "signed-out direct MP4 click must not start playback"
+    );
+
+    vcx.update(|window, cx| {
+        crate::media::seed_inline_video_for_test(
+            crate::media::InlineVideoMeta {
+                file_id: vid_id.to_owned(),
+                title: "Demo Clip".to_owned(),
+                url: "https://files.slack.com/files/demo.mp4".to_owned(),
+                ext: "mp4".to_owned(),
+                ..Default::default()
+            },
+            true,
+            true,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.read(|cx| crate::media::inline_video_snapshot(vid_id, cx).is_some()),
+        "seeded inline video must render active player snapshot"
+    );
+    let close_pt = vcx
+        .debug_bounds("bk-video-close-1700000777.000100-1")
+        .expect("video close button")
+        .center();
+    vcx.simulate_click(close_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| crate::media::inline_video_snapshot(vid_id, cx).is_none()),
+        "clicking close must stop the inline video player"
+    );
+}
+
+#[gpui::test]
+fn message_unfurl_variants_and_legacy_selects_render_and_route_links(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{AppContext as _, Modifiers, ParentElement as _, Styled as _};
+    use slackless_core::types::{
+        Attachment, AttachmentAction, AttachmentActionOption, AttachmentActionOptionGroup,
+        Conversation, Message,
+    };
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let arch_ch = ChannelId::from("C0ARCH1");
+    let priv_ch = ChannelId::from("C0PRIV1");
+    fx.channels.push(Conversation {
+        id: arch_ch.clone(),
+        name: Some("old-releases".into()),
+        is_channel: true,
+        is_archived: true,
+        ..Default::default()
+    });
+    fx.channels.push(Conversation {
+        id: priv_ch.clone(),
+        name: Some("secret-ops".into()),
+        is_channel: true,
+        is_private: true,
+        ..Default::default()
+    });
+    let fx = Arc::new(fx);
+    let ts = Ts::from("1700009999.000100");
+
+    let mut unfurl_arch = Attachment {
+        is_msg_unfurl: true,
+        channel_id: Some(arch_ch.clone()),
+        author_name: Some("External Bot".into()),
+        author_icon: Some("https://avatars.slack-edge.com/ext.png".into()),
+        text: Some("Archived release announcement".into()),
+        ts: Some(serde_json::json!("1700000100.000100")),
+        ..Default::default()
+    };
+    unfurl_arch
+        .extra
+        .insert("author_id".into(), serde_json::json!("U0EXT999"));
+    unfurl_arch
+        .extra
+        .insert("is_thread_root_unfurl".into(), serde_json::json!(true));
+
+    let mut unfurl_priv = Attachment {
+        is_msg_unfurl: true,
+        channel_id: Some(priv_ch.clone()),
+        author_name: Some("Alice".into()),
+        blocks: vec![
+            serde_json::from_value(serde_json::json!({
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": "*Private thread reply*" }
+            }))
+            .expect("section block"),
+        ],
+        ..Default::default()
+    };
+    unfurl_priv
+        .extra
+        .insert("is_reply_unfurl".into(), serde_json::json!(true));
+
+    let legacy_card = Attachment {
+        id: Some(7),
+        callback_id: Some("cb_triage".into()),
+        title: Some("Incident Triage".into()),
+        text: Some("Pick severity and owner".into()),
+        color: Some("#e01e5a".into()),
+        actions: vec![
+            AttachmentAction {
+                id: Some("1".into()),
+                name: "severity".into(),
+                text: "Severity".into(),
+                kind: "select".into(),
+                option_groups: vec![AttachmentActionOptionGroup {
+                    text: "Priority".into(),
+                    options: vec![
+                        AttachmentActionOption {
+                            text: "SEV-1".into(),
+                            value: "sev1".into(),
+                            description: None,
+                        },
+                        AttachmentActionOption {
+                            text: "SEV-2".into(),
+                            value: "sev2".into(),
+                            description: None,
+                        },
+                    ],
+                }],
+                selected_options: vec![AttachmentActionOption {
+                    text: "SEV-1".into(),
+                    value: "sev1".into(),
+                    description: None,
+                }],
+                ..Default::default()
+            },
+            AttachmentAction {
+                id: Some("2".into()),
+                name: "owner".into(),
+                text: "Pick owner".into(),
+                kind: "select".into(),
+                data_source: Some("users".into()),
+                ..Default::default()
+            },
+            AttachmentAction {
+                id: Some("3".into()),
+                name: "dest".into(),
+                text: "Pick channel".into(),
+                kind: "select".into(),
+                data_source: Some("channels".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let attachments = vec![unfurl_arch, unfurl_priv, legacy_card];
+    let routed_links: Rc<RefCell<Vec<crate::messages::LinkTarget>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let links_cb = routed_links.clone();
+
+    struct AttHost {
+        fx: Arc<Fixtures>,
+        kit: gpui::Entity<BlockKitState>,
+        ts: Ts,
+        attachments: Vec<Attachment>,
+        links: crate::messages::LinkHandler,
+    }
+    impl gpui::Render for AttHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let mut kcx = KitCx::new(&self.fx, Some(&self.kit), &self.ts);
+            kcx.on_action = Some(Rc::new(|_, _, _| {}));
+            kcx.links = Some(self.links.clone());
+            let msg = Message {
+                ts: self.ts.clone(),
+                attachments: self.attachments.clone(),
+                ..Default::default()
+            };
+            gpui::div()
+                .size_full()
+                .children(crate::blockkit::attachments(&msg, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(820.), gpui::px(760.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            let links: crate::messages::LinkHandler = Rc::new(move |target, _, _| {
+                links_cb.borrow_mut().push(target);
+            });
+            let host = cx.new(|_| AttHost {
+                fx,
+                kit,
+                ts,
+                attachments,
+                links,
+            });
+            gpui_kit::component::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    for sel in [
+        "bk-msg-unfurl-0",
+        "bk-msg-unfurl-1",
+        "bk-att-sel-1700009999.000100-att-2-act-0",
+        "bk-att-sel-1700009999.000100-att-2-act-1",
+        "bk-att-sel-1700009999.000100-att-2-act-2",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "expected attachment element {sel} to render"
+        );
+    }
+
+    // Clicking the archived channel "Thread in #old-releases (archived)" routes LinkTarget::Channel(arch_ch).
+    let posted_in_pt = vcx
+        .debug_bounds("bk-1700009999.000100-att-0-posted-in")
+        .expect("unfurl posted-in link")
+        .center();
+    vcx.simulate_click(posted_in_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        routed_links
+            .borrow()
+            .iter()
+            .any(|t| matches!(t, crate::messages::LinkTarget::Channel(ch) if *ch == arch_ch)),
+        "clicking posted-in link must route LinkTarget::Channel(arch_ch)"
+    );
+
+    // Open the severity legacy select dropdown to exercise its lazy option_groups builder.
+    let sel_pt = vcx
+        .debug_bounds("bk-att-sel-1700009999.000100-att-2-act-0")
+        .expect("severity select")
+        .center();
+    vcx.simulate_click(sel_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui::test]
+fn blockkit_buttons_workflow_buttons_confirm_dialog_and_overflow_menus_dispatch_actions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let me = fx.self_user.as_str().to_owned();
+    let ts = Ts::from("1700009950.000100");
+    let blocks = vec![json!({
+        "type": "actions",
+        "block_id": "act_btns",
+        "elements": [
+            {
+                "type": "button",
+                "action_id": "btn_primary",
+                "style": "primary",
+                "value": "approve",
+                "text": { "type": "plain_text", "text": "Approve" },
+                "accessibility_label": "Approve request"
+            },
+            {
+                "type": "button",
+                "action_id": "btn_confirm",
+                "style": "danger",
+                "value": "nuke",
+                "text": { "type": "plain_text", "text": "Delete" },
+                "confirm": {
+                    "title": { "type": "plain_text", "text": "Are you sure?" },
+                    "text": { "type": "mrkdwn", "text": "This cannot be undone." },
+                    "confirm": { "type": "plain_text", "text": "Yes, delete" },
+                    "deny": { "type": "plain_text", "text": "Cancel" }
+                }
+            },
+            {
+                "type": "workflow_button",
+                "action_id": "wf_hidden",
+                "text": { "type": "plain_text", "text": "Hidden WF" },
+                "workflow": {
+                    "trigger": {
+                        "url": "https://slack.com/shortcuts/FtHIDE/abc",
+                        "visible_to_user_ids": ["U_SOMEONE_ELSE"]
+                    }
+                }
+            },
+            {
+                "type": "workflow_button",
+                "action_id": "wf_url",
+                "style": "primary",
+                "text": { "type": "plain_text", "text": "Run Deploy" },
+                "workflow": {
+                    "trigger": {
+                        "url": "https://slack.com/shortcuts/FtRUN/xyz",
+                        "visible_to_user_ids": [me]
+                    }
+                }
+            },
+            {
+                "type": "workflow_button",
+                "action_id": "wf_action",
+                "style": "danger",
+                "text": { "type": "plain_text", "text": "Trigger Local" }
+            },
+            {
+                "type": "overflow",
+                "action_id": "ovf_1",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Archive" }, "value": "arch" },
+                    {
+                        "text": { "type": "plain_text", "text": "Open Docs" },
+                        "value": "docs",
+                        "url": "https://docs.example.test"
+                    }
+                ]
+            }
+        ]
+    })];
+
+    let actions_fired: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let act_cb = actions_fired.clone();
+    let links_fired: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let lnk_cb = links_fired.clone();
+
+    struct BtnHost {
+        fx: Arc<Fixtures>,
+        kit: gpui::Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        on_action: crate::actions::ActionHandler,
+        links: crate::messages::LinkHandler,
+    }
+    impl gpui::Render for BtnHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let mut kcx = KitCx::new(&self.fx, Some(&self.kit), &self.ts);
+            kcx.on_action = Some(self.on_action.clone());
+            kcx.links = Some(self.links.clone());
+            kcx.on_workflow_details = Some(Rc::new(|_, _, _| {}));
+            gpui::div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(820.), gpui::px(500.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            let on_action: crate::actions::ActionHandler = Rc::new(move |act, _, _| {
+                if let crate::actions::MessageAction::BlockAction { action, .. } = act {
+                    act_cb
+                        .borrow_mut()
+                        .push(action["action_id"].as_str().unwrap_or("").to_owned());
+                }
+            });
+            let links: crate::messages::LinkHandler = Rc::new(move |target, _, _| {
+                if let crate::messages::LinkTarget::Url(u) = target {
+                    lnk_cb.borrow_mut().push(u.to_string());
+                }
+            });
+            let host = cx.new(|_| BtnHost {
+                fx,
+                kit,
+                ts,
+                blocks,
+                on_action,
+                links,
+            });
+            gpui_kit::component::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Hidden workflow button must NOT render for another user.
+    assert!(
+        vcx.debug_bounds("bk-wf-1700009950.000100/act_btns/wf_hidden")
+            .is_none(),
+        "workflow_button restricted to another user must not render"
+    );
+
+    // 1. Primary button dispatches BlockAction immediately.
+    let btn0 = vcx
+        .debug_bounds("bk-1700009950.000100/act_btns/btn_primary")
+        .expect("primary button")
+        .center();
+    vcx.simulate_click(btn0, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(actions_fired.borrow().contains(&"btn_primary".to_owned()));
+
+    // 2. Danger button with confirm opens a confirmation dialog.
+    let btn1 = vcx
+        .debug_bounds("bk-1700009950.000100/act_btns/btn_confirm")
+        .expect("confirm button")
+        .center();
+    vcx.simulate_click(btn1, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "button with confirm object must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+    });
+
+    // 3. Visible workflow_button with trigger URL routes LinkTarget::Url; local workflow_button dispatches BlockAction.
+    let wf_url_pt = vcx
+        .debug_bounds("bk-wf-1700009950.000100/act_btns/wf_url")
+        .expect("workflow url button")
+        .center();
+    vcx.simulate_click(wf_url_pt, Modifiers::default());
+    let wf_act_pt = vcx
+        .debug_bounds("bk-wf-1700009950.000100/act_btns/wf_action")
+        .expect("workflow action button")
+        .center();
+    vcx.simulate_click(wf_act_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(links_fired.borrow().iter().any(|u| u.contains("FtRUN")));
+    assert!(actions_fired.borrow().contains(&"wf_action".to_owned()));
+
+    // 4. Open workflow options dropdown & overflow menu dropdown.
+    let wf_more = vcx
+        .debug_bounds("bk-wf-more-1700009950.000100/act_btns/wf_url")
+        .expect("workflow more dropdown")
+        .center();
+    vcx.simulate_click(wf_more, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    let ovf_pt = vcx
+        .debug_bounds("bk-1700009950.000100/act_btns/ovf_1")
+        .expect("overflow menu button")
+        .center();
+    vcx.simulate_click(ovf_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui::test]
+fn blockkit_validation_rich_cards_tables_file_input_and_video_call_unfurls_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement, Modifiers, Render};
+    use slackless_core::types::{Attachment, AttachmentField, Message, Ts};
+    use std::cell::RefCell;
+
+    // 1. Table-driven validation tests for plain_text, email, url, and number Block Kit inputs.
+    let validation_cases: &[(Json, &str, bool)] = &[
+        (
+            serde_json::json!({"type": "plain_text_input", "min_length": 4, "max_length": 8}),
+            "abc",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "plain_text_input", "min_length": 4, "max_length": 8}),
+            "123456789",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "plain_text_input", "min_length": 4, "max_length": 8}),
+            "hello",
+            true,
+        ),
+        (
+            serde_json::json!({"type": "email_text_input"}),
+            "bad-email",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "email_text_input"}),
+            "ops@example.com",
+            true,
+        ),
+        (
+            serde_json::json!({"type": "url_text_input"}),
+            "ftp://invalid",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "url_text_input"}),
+            "https://example.com/path",
+            true,
+        ),
+        (
+            serde_json::json!({"type": "number_input", "is_decimal_allowed": false, "min_value": "1", "max_value": "10"}),
+            "3.5",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "number_input", "is_decimal_allowed": true, "min_value": 1.0, "max_value": 10.0}),
+            "0.5",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "number_input", "is_decimal_allowed": true, "min_value": 1.0, "max_value": 10.0}),
+            "12.5",
+            false,
+        ),
+        (
+            serde_json::json!({"type": "number_input", "is_decimal_allowed": true, "min_value": 1.0, "max_value": 10.0}),
+            "4.5",
+            true,
+        ),
+    ];
+    for (el, val, expect_ok) in validation_cases {
+        let err = super::elements::validate_text_input(el, val);
+        assert_eq!(
+            err.is_none(),
+            *expect_ok,
+            "validate_text_input({el}, {val:?}) returned {err:?}"
+        );
+    }
+
+    // 2. Render alert, card, task_card, file, data_visualization, layout, table, file_input,
+    //    and video/call link unfurls, and assert click routing + file_input clearing.
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let ts = Ts::from("1700009980.000100");
+    let blocks: Vec<Json> = vec![
+        serde_json::json!({
+            "type": "alert",
+            "style": "danger",
+            "title": "Deployment blocked",
+            "text": "Smoke suite failed.",
+            "blocks": [{"type": "divider"}]
+        }),
+        serde_json::json!({
+            "type": "alert",
+            "severity": "warning",
+            "text": {"type": "mrkdwn", "text": "High latency"}
+        }),
+        serde_json::json!({
+            "type": "alert",
+            "variant": "success",
+            "message": "All checks green"
+        }),
+        serde_json::json!({
+            "type": "card",
+            "title": "Release Checklist",
+            "title_url": "https://example.invalid/release",
+            "slack_icon": "canvas",
+            "subtitle": "v2.4",
+            "fields": [{"type": "mrkdwn", "text": "*Owner*\nCore"}]
+        }),
+        serde_json::json!({
+            "type": "card",
+            "title": "Icon Card",
+            "icon_url": "https://example.invalid/icon.png",
+            "icon": "warning"
+        }),
+        serde_json::json!({
+            "type": "task_card",
+            "task_id": "t1",
+            "title": "Run migration",
+            "status": "complete",
+            "details": {"type": "plain_text", "text": "Zero downtime"},
+            "output": {"type": "plain_text", "text": "12 tables migrated"}
+        }),
+        serde_json::json!({
+            "type": "file",
+            "external_id": "EXT1",
+            "source": "remote"
+        }),
+        serde_json::json!({
+            "type": "data_visualization",
+            "title": "Errors",
+            "data": [{"label": "5xx", "value": 3}]
+        }),
+        serde_json::json!({
+            "type": "layout",
+            "elements": [
+                {"type": "canvas", "title": "Spec", "url": "https://example.invalid/canvas/F1"},
+                {"type": "list_record", "title": "Fix bug", "url": "https://example.invalid/list/L1"},
+                {"type": "work_object", "title": "PROJ-12", "url": "https://example.invalid/jira/12"},
+                {"type": "workflow_link", "title": "Deploy", "url": "https://slack.com/shortcuts/Ft1"},
+                {"type": "url_source", "title": "Docs", "url": "https://example.invalid/docs"},
+                {"type": "tag", "text": "P1"},
+                {"type": "citation", "title": "RFC-1", "url": "https://example.invalid/rfc"}
+            ]
+        }),
+        serde_json::json!({
+            "type": "table",
+            "rows": [
+                [{"type": "raw_text", "text": "Service"}, {"type": "raw_text", "text": "Status"}],
+                [{"type": "raw_text", "text": "API"}, {"type": "raw_text", "text": "OK"}]
+            ]
+        }),
+        serde_json::json!({
+            "type": "input",
+            "block_id": "file_blk",
+            "label": {"type": "plain_text", "text": "Logs"},
+            "element": {"type": "file_input", "action_id": "log_files", "max_files": 3}
+        }),
+    ];
+    let mut video_extra = serde_json::Map::new();
+    video_extra.insert("video_html".into(), serde_json::json!("<iframe/>"));
+    let msg = Message {
+        ts: ts.clone(),
+        attachments: vec![
+            Attachment {
+                title: Some("Sprint Standup".into()),
+                from_url: Some("https://us02web.zoom.us/j/123456789".into()),
+                title_link: Some("https://us02web.zoom.us/j/123456789".into()),
+                text: Some("Daily sync call".into()),
+                service_name: Some("Zoom".into()),
+                thumb_url: Some("https://example.invalid/zoom.png".into()),
+                extra: video_extra,
+                ..Default::default()
+            },
+            Attachment {
+                title: Some("Build report".into()),
+                fields: vec![AttachmentField {
+                    title: Some("Branch".into()),
+                    value: Some("main".into()),
+                    short: true,
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    struct RichKitHost {
+        fx: Arc<crate::fixtures::Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        msg: Message,
+        links: LinkHandler,
+    }
+    impl Render for RichKitHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let kcx =
+                KitCx::new(&self.fx, Some(&self.kit), &self.ts).with_links(self.links.clone());
+            let mut root =
+                v_flex()
+                    .size_full()
+                    .gap_2()
+                    .child(render_raw_blocks(&self.blocks, &kcx, cx));
+            if let Some(el) = attachments(&self.msg, &kcx, cx) {
+                root = root.child(el);
+            }
+            root
+        }
+    }
+
+    let links_opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let links_cb = links_opened.clone();
+    let links: LinkHandler = Rc::new(move |target, _, _| {
+        if let LinkTarget::Url(u) = target {
+            links_cb.borrow_mut().push(u.to_string());
+        }
+    });
+    let kit_slot = Rc::new(RefCell::new(None));
+    let kit_slot_in = kit_slot.clone();
+    let file_key = format!("{}/file_blk/log_files", ts.as_str());
+    let file_key_in = file_key.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1000.), gpui::px(2400.)),
+        move |window, cx| {
+            let fx = Arc::new(crate::fixtures::load());
+            let kit = cx.new(|_| {
+                let mut st = BlockKitState::default();
+                st.files.insert(file_key_in, vec!["trace.log".into()]);
+                st
+            });
+            *kit_slot_in.borrow_mut() = Some(kit.clone());
+            let host = cx.new(|_| RichKitHost {
+                fx,
+                kit,
+                ts,
+                blocks,
+                msg,
+                links,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let kit = kit_slot.borrow_mut().take().expect("BlockKitState");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Click Zoom call join button and video unfurl play overlay -> both route the Zoom URL.
+    for sel in [
+        "bk-1700009980.000100-att-0-call-join",
+        "bk-1700009980.000100-att-0-play",
+    ] {
+        let pt = vcx.debug_bounds(sel).expect(sel).center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        links_opened
+            .borrow()
+            .iter()
+            .filter(|u| u.contains("zoom.us"))
+            .count(),
+        2,
+        "clicking Zoom join button and video play overlay must both route Zoom URL"
+    );
+
+    // Click file_input clear button -> removes seeded files from BlockKitState.
+    let clear_sel: &'static str = Box::leak(format!("bk-file-clear-{file_key}").into_boxed_str());
+    let clear_pt = vcx.debug_bounds(clear_sel).expect(clear_sel).center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| !kit.read(cx).files.contains_key(&file_key)),
+        "clicking file_input clear button must clear selected files"
+    );
+}
+
+#[gpui::test]
+fn blockkit_multi_and_single_selects_dispatch_typed_payloads(cx: &mut gpui::TestAppContext) {
+    use gpui::Modifiers;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("1700009991.000100");
+    let blocks = vec![json!({
+        "type": "actions",
+        "block_id": "blk_sel",
+        "elements": [
+            {
+                "type": "multi_static_select",
+                "action_id": "ms_static",
+                "placeholder": { "type": "plain_text", "text": "Tags" },
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Alpha" }, "value": "alpha" },
+                    { "text": { "type": "plain_text", "text": "Beta" }, "value": "beta" }
+                ]
+            },
+            {
+                "type": "multi_users_select",
+                "action_id": "ms_users",
+                "placeholder": { "type": "plain_text", "text": "Reviewers" }
+            },
+            {
+                "type": "multi_conversations_select",
+                "action_id": "ms_convs",
+                "placeholder": { "type": "plain_text", "text": "Conversations" }
+            },
+            {
+                "type": "multi_channels_select",
+                "action_id": "ms_chans",
+                "placeholder": { "type": "plain_text", "text": "Channels" }
+            },
+            {
+                "type": "static_select",
+                "action_id": "ss_static",
+                "placeholder": { "type": "plain_text", "text": "Env" },
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Prod" }, "value": "prod" }
+                ]
+            },
+            {
+                "type": "users_select",
+                "action_id": "ss_users",
+                "placeholder": { "type": "plain_text", "text": "Owner" }
+            },
+            {
+                "type": "conversations_select",
+                "action_id": "ss_convs",
+                "placeholder": { "type": "plain_text", "text": "Target" }
+            },
+            {
+                "type": "channels_select",
+                "action_id": "ss_chans",
+                "placeholder": { "type": "plain_text", "text": "Channel" }
+            }
+        ]
+    })];
+
+    let dispatched: Rc<RefCell<Vec<Json>>> = Rc::new(RefCell::new(Vec::new()));
+    let disp_in = dispatched.clone();
+    struct SelectHost {
+        fx: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        on_action: crate::actions::ActionHandler,
+    }
+    impl gpui::Render for SelectHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let mut kcx = KitCx::new(&self.fx, Some(&self.kit), &self.ts);
+            kcx.on_action = Some(self.on_action.clone());
+            gpui::div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(700.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            let on_action: crate::actions::ActionHandler = Rc::new(move |act, _, _| {
+                if let crate::actions::MessageAction::BlockAction { action, .. } = act {
+                    disp_in.borrow_mut().push(action);
+                }
+            });
+            let host = cx.new(|_| SelectHost {
+                fx,
+                kit,
+                ts,
+                blocks,
+                on_action,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let cases = [
+        (
+            "bk-1700009991.000100/blk_sel/ms_static",
+            "ms_static",
+            "selected_options",
+            Some("alpha"),
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ms_users",
+            "ms_users",
+            "selected_users",
+            None,
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ms_convs",
+            "ms_convs",
+            "selected_conversations",
+            None,
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ms_chans",
+            "ms_chans",
+            "selected_channels",
+            None,
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ss_static",
+            "ss_static",
+            "selected_option",
+            Some("prod"),
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ss_users",
+            "ss_users",
+            "selected_user",
+            None,
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ss_convs",
+            "ss_convs",
+            "selected_conversation",
+            None,
+        ),
+        (
+            "bk-1700009991.000100/blk_sel/ss_chans",
+            "ss_chans",
+            "selected_channel",
+            None,
+        ),
+    ];
+    for (sel, action_id, payload_key, exact_val) in cases {
+        let before = dispatched.borrow().len();
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("select control {sel} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let list = dispatched.borrow();
+        assert_eq!(list.len(), before + 1);
+        let ev = &list[before];
+        assert_eq!(ev["action_id"].as_str(), Some(action_id));
+        assert_eq!(ev["block_id"].as_str(), Some("blk_sel"));
+        let val = &ev[payload_key];
+        assert!(!val.is_null(), "{action_id} missing `{payload_key}`: {ev}");
+        if let Some(arr) = val.as_array() {
+            assert_eq!(arr.len(), 1);
+            if let Some(expected) = exact_val {
+                assert_eq!(arr[0]["value"].as_str(), Some(expected));
+            }
+        } else if let Some(expected) = exact_val {
+            assert_eq!(val["value"].as_str(), Some(expected));
+        } else {
+            assert!(val.as_str().is_some_and(|s| !s.is_empty()));
+        }
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn legacy_attachment_external_and_static_selects_suggest_and_dispatch(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::cell::RefCell;
+
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(gpui_kit::init);
+    cx.update(crate::theme::init);
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let dispatched: Rc<RefCell<Vec<actions::AttachmentActionClick>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let cap_act = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        if let actions::MessageAction::AttachmentAction(click) = act {
+            cap_act.borrow_mut().push(click);
+        }
+    });
+    let suggests: Rc<RefCell<Vec<SuggestRequest>>> = Rc::new(RefCell::new(Vec::new()));
+    let cap_sug = suggests.clone();
+    let on_suggest: SuggestHandler = Rc::new(move |req, _| {
+        cap_sug.borrow_mut().push(req);
+    });
+
+    let ts = "1700009995.000100";
+    let msg: Message = serde_json::from_str(&format!(
+        r#"{{
+          "ts": "{ts}",
+          "bot_id": "B0LEG",
+          "attachments": [{{
+            "id": 1,
+            "callback_id": "cb_legacy",
+            "title": "Legacy Selects",
+            "actions": [
+              {{
+                "id": "1",
+                "name": "static_pick",
+                "text": "Pick severity",
+                "type": "select",
+                "options": [
+                  {{"text": "Sev 1", "value": "sev1"}},
+                  {{"text": "Sev 2", "value": "sev2"}}
+                ]
+              }},
+              {{
+                "id": "2",
+                "name": "ext_owner",
+                "text": "Pick owner",
+                "type": "select",
+                "data_source": "external"
+              }}
+            ]
+          }}]
+        }}"#
+    ))
+    .expect("parse legacy select message");
+
+    struct Host {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        message: Message,
+        on_action: actions::ActionHandler,
+        on_suggest: SuggestHandler,
+    }
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.message.ts)
+                .dispatching_actions(self.on_action.clone())
+                .with_suggestions(self.on_suggest.clone());
+            div().p_2().children(attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    let kit_handle = kit.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let host = cx.new(|_| Host {
+            fixtures,
+            kit: kit_handle,
+            message: msg,
+            on_action,
+            on_suggest,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Static select dropdown click -> dispatches AttachmentAction with value "sev1".
+    let st_pt = vcx
+        .debug_bounds("bk-att-sel-1700009995.000100-att-0-act-0")
+        .expect("static select must render")
+        .center();
+    vcx.simulate_click(st_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    assert!(
+        dispatched.borrow().iter().any(|c| {
+            c.action["name"].as_str() == Some("static_pick")
+                && c.action["selected_options"][0]["value"].as_str() == Some("sev1")
+        }),
+        "static legacy select must dispatch sev1; got={:?}",
+        dispatched.borrow()
+    );
+
+    // 2. External select Load button -> invokes on_suggest with LegacySuggestTarget; populating
+    //    suggestions enables dropdown and selecting option dispatches AttachmentAction("alice").
+    let load_pt = vcx
+        .debug_bounds("bk-att-ext-load-1700009995.000100-att-0-act-1")
+        .expect("external load button must render")
+        .center();
+    vcx.simulate_click(load_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let req = suggests
+        .borrow()
+        .first()
+        .cloned()
+        .expect("clicking Load must fire SuggestRequest");
+    assert_eq!(req.action_id, "ext_owner");
+    assert_eq!(
+        req.legacy_attachment
+            .as_ref()
+            .map(|l| l.callback_id.as_str()),
+        Some("cb_legacy")
+    );
+
+    vcx.update(|window, cx| {
+        kit.update(cx, |s, cx| {
+            s.set_suggestions(req.key, vec![("Alice".into(), "alice".into())]);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let ext_pt = vcx
+        .debug_bounds("bk-att-sel-1700009995.000100-att-0-act-1")
+        .expect("external select dropdown")
+        .center();
+    vcx.simulate_click(ext_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert!(
+        dispatched.borrow().iter().any(|c| {
+            c.action["name"].as_str() == Some("ext_owner")
+                && c.action["selected_options"][0]["value"].as_str() == Some("alice")
+        }),
+        "external legacy select must dispatch alice; got={:?}",
+        dispatched.borrow()
+    );
+}
+
+#[gpui::test]
+fn blockkit_elements_variants_picture_open_and_fixture_log_actions_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, Modifiers, Render, Window};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fx = crate::fixtures::load();
+    let img_url = fx
+        .block_images
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "https://example.com/demo.png".to_owned());
+    let fixtures = Arc::new(fx);
+    let kit = cx.update(|cx| cx.new(|_| BlockKitState::default()));
+    let opened_images: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let oi_cb = opened_images.clone();
+    let on_open: crate::image_viewer::ImageClick = Rc::new(move |origin, _, _| {
+        if let crate::image_viewer::ImageOrigin::Url(u) = origin {
+            oi_cb.borrow_mut().push(u);
+        }
+    });
+
+    let ts = Ts::from("1700009996.000100");
+    let raw_blocks = vec![
+        serde_json::json!({
+            "type": "image",
+            "block_id": "img_open",
+            "image_url": img_url,
+            "alt_text": "Architecture diagram",
+            "title": { "type": "plain_text", "text": "Architecture" }
+        }),
+        serde_json::json!({
+            "type": "context",
+            "block_id": "ctx_mix",
+            "elements": [
+                { "type": "image", "image_url": img_url, "alt_text": "Mini icon" },
+                { "type": "tag", "text": "v2.4", "color": "blue" },
+                { "type": "citation", "url": "https://example.com/cite", "label": "1" },
+                { "type": "color", "value": "#36C5F0" },
+                { "type": "file", "file": { "name": "trace.log", "filetype": "text" } },
+                { "type": "canvas_unfurl", "title": "Release Canvas", "url": "https://example.slack.com/docs/T1/F1" },
+                { "type": "list_record", "title": "Track Launch", "url": "https://example.slack.com/lists/T1/F2" },
+                { "type": "work_object", "title": "ENG-42", "url": "https://jira.example.com/ENG-42" },
+                { "type": "workflow", "title": "Deploy Prod", "url": "https://example.slack.com/workflows/W1" },
+                { "type": "url_source", "title": "Docs", "url": "https://docs.example.com" },
+                { "type": "custom_unknown_widget" }
+            ]
+        }),
+        serde_json::json!({
+            "type": "actions",
+            "block_id": "act_log",
+            "elements": [
+                {
+                    "type": "button",
+                    "action_id": "btn_demo",
+                    "value": "go",
+                    "text": { "type": "plain_text", "text": "Run :rocket:" }
+                }
+            ]
+        }),
+    ];
+
+    struct VarHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        on_open: Option<crate::image_viewer::ImageClick>,
+    }
+    impl Render for VarHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            if let Some(open) = self.on_open.clone() {
+                kcx = kcx.opening_images(open);
+            }
+            div().p_2().child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_h = kit.clone();
+    let fx_h = fixtures.clone();
+    let (root, vcx) = cx.add_window_view(move |window, cx| {
+        let host = cx.new(|_| VarHost {
+            fixtures: fx_h,
+            kit: kit_h,
+            ts,
+            blocks: raw_blocks,
+            on_open: Some(on_open),
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let _ = root;
+    use gpui_kit::component::WindowExt as _;
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let before_notifs = window.notifications(cx).len();
+        // Exercise fixture-mode button & legacy attachment action logging helpers directly.
+        elements::log_button(
+            &serde_json::json!({
+                "action_id": "btn_demo",
+                "value": "go",
+                "text": { "type": "plain_text", "text": "Run :rocket:" }
+            }),
+            window,
+            cx,
+        );
+        elements::log_attachment_action(
+            &serde_json::json!({
+                "name": "approve",
+                "text": "Approve",
+                "value": "yes"
+            }),
+            window,
+            cx,
+        );
+        elements::log_attachment_action(
+            &serde_json::json!({
+                "name": "pick",
+                "text": "Severity",
+                "selected_options": [{ "value": "sev1" }]
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            window.notifications(cx).len() >= before_notifs + 3,
+            "log_button and log_attachment_action must push toast notifications"
+        );
+    });
+    let btn_pt = vcx
+        .debug_bounds("bk-1700009996.000100/act_log/btn_demo")
+        .expect("demo button must render")
+        .center();
+    let before_click = vcx.update(|window, cx| window.notifications(cx).len());
+    vcx.simulate_click(btn_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(
+            window.notifications(cx).len() > before_click,
+            "clicking fixture-mode Block Kit button must push a toast notification"
+        );
+    });
+    assert!(
+        opened_images.borrow().is_empty(),
+        "clicking action button must not invoke image_open callback"
+    );
+}
+
+#[gpui::test]
+fn prepare_message_inputs_external_attachment_selects_and_routed_link_work(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton};
+    use slackless_core::types::{Attachment, AttachmentAction, Message, Ts};
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fx = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("1700009998.000100");
+    let msg = Message {
+        ts: ts.clone(),
+        attachments: vec![Attachment {
+            actions: vec![
+                AttachmentAction {
+                    kind: "select".into(),
+                    data_source: Some("external".into()),
+                    min_query_length: Some(2),
+                    text: "Pick user".into(),
+                    ..Default::default()
+                },
+                AttachmentAction {
+                    kind: "select".into(),
+                    data_source: Some("external".into()),
+                    min_query_length: None,
+                    text: "Project".into(),
+                    ..Default::default()
+                },
+                AttachmentAction {
+                    kind: "select".into(),
+                    data_source: Some("external".into()),
+                    min_query_length: None,
+                    text: String::new(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let clicked_urls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let clicked_cb = clicked_urls.clone();
+    struct LinkHost {
+        fx: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        links: crate::messages::LinkHandler,
+    }
+    impl gpui::Render for LinkHost {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let kcx =
+                KitCx::new(&self.fx, Some(&self.kit), &self.ts).with_links(self.links.clone());
+            gpui::div().size_full().p_4().child(
+                super::routed_link(
+                    "bk-test-routed-link".into(),
+                    "Open PR".into(),
+                    "https://github.com/ankarhem/slackless".into(),
+                    &kcx,
+                    gpui::FontWeight::SEMIBOLD,
+                    cx,
+                )
+                .debug_selector(|| "bk-test-routed-link".to_owned()),
+            )
+        }
+    }
+
+    let kit_slot = Rc::new(RefCell::new(None));
+    let kit_in = kit_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(600.), gpui::px(300.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            *kit_in.borrow_mut() = Some(kit.clone());
+            let links: crate::messages::LinkHandler = Rc::new(move |target, _, _| {
+                if let crate::messages::LinkTarget::Url(u) = target {
+                    clicked_cb.borrow_mut().push(u.to_string());
+                }
+            });
+            let host = cx.new(|_| LinkHost { fx, kit, ts, links });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let kit = kit_slot.borrow_mut().take().expect("BlockKitState");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    vcx.update(|window, cx| {
+        super::prepare_inputs(&kit, &msg, window, cx);
+        super::prepare_inputs(&kit, &msg, window, cx);
+        let st = kit.read(cx);
+        for ix in 0..3 {
+            let key = format!("1700009998.000100-att-0-act-{ix}");
+            assert!(
+                st.suggestion_queries.contains_key(&key),
+                "missing prepared suggestion input for {key}"
+            );
+        }
+        let _ = window.draw(cx);
+    });
+
+    let link_pt = vcx
+        .debug_bounds("bk-test-routed-link")
+        .expect("routed link must render")
+        .center();
+    vcx.simulate_mouse_move(link_pt, None, Modifiers::default());
+    vcx.simulate_mouse_move(
+        gpui::point(gpui::px(1.), gpui::px(1.)),
+        None,
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_down(link_pt, MouseButton::Right, Modifiers::default());
+    vcx.simulate_mouse_up(link_pt, MouseButton::Right, Modifiers::default());
+    vcx.simulate_click(link_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        clicked_urls.borrow().as_slice(),
+        &["https://github.com/ankarhem/slackless"]
+    );
+}
+
+#[gpui::test]
+fn task_card_actions_empty_data_viz_and_mixed_tables_render_and_dispatch(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::actions::{ActionHandler, MessageAction};
+    use gpui::{
+        AppContext as _, Context, IntoElement, Modifiers, ParentElement as _, Render, Styled as _,
+        Window,
+    };
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx = Arc::new(fx);
+    let ts = Ts::from("1700009999.000100");
+    let blocks = vec![
+        serde_json::json!({
+            "type": "task_card",
+            "block_id": "tc1",
+            "title": "Run migration",
+            "status": "in_progress",
+            "details": {
+                "type": "rich_text",
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [{ "type": "text", "text": "Checking schema" }]
+                }]
+            },
+            "output": "2 tables updated",
+            "sources": [{ "url": "https://example.com/run/1", "text": "Run log" }],
+            "actions": [{
+                "type": "button",
+                "action_id": "tc_retry",
+                "value": "retry_now",
+                "text": { "type": "plain_text", "text": "Retry" }
+            }]
+        }),
+        serde_json::json!({
+            "type": "data_visualization",
+            "block_id": "dv_empty",
+            "title": "EmptyMetrics",
+            "subtitle": "Last 24h",
+            "data": []
+        }),
+        serde_json::json!({
+            "type": "data_table",
+            "block_id": "dt_mix",
+            "columns": [
+                { "label": "Name" },
+                { "label": "Count" },
+                { "label": "Active" },
+                { "label": "Note" }
+            ],
+            "rows": [
+                ["alpha", 42, true, null]
+            ]
+        }),
+        serde_json::json!({
+            "type": "table",
+            "block_id": "tbl_rt",
+            "column_settings": [{ "align": "left" }, { "align": "right" }],
+            "rows": [
+                [{ "type": "raw_text", "text": "Metric" }, { "type": "raw_text", "text": "Value" }],
+                [
+                    {
+                        "type": "rich_text",
+                        "elements": [{
+                            "type": "rich_text_section",
+                            "elements": [{ "type": "text", "text": "Latency" }]
+                        }]
+                    },
+                    { "type": "raw_text", "text": "12ms" }
+                ]
+            ]
+        }),
+    ];
+
+    let dispatched: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let disp_cb = dispatched.clone();
+    let handler: ActionHandler = Rc::new(move |act, _, _| {
+        if let MessageAction::BlockAction { action, .. } = act {
+            disp_cb.borrow_mut().push(format!(
+                "{}:{:?}",
+                action["action_id"].as_str().unwrap_or_default(),
+                action["value"].as_str()
+            ));
+        }
+    });
+
+    struct MixedHost {
+        fx: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        handler: ActionHandler,
+    }
+    impl Render for MixedHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut kcx = KitCx::new(&self.fx, Some(&self.kit), &self.ts);
+            kcx.on_action = Some(self.handler.clone());
+            gpui::div()
+                .size_full()
+                .p_3()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(800.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            let host = cx.new(|_| MixedHost {
+                fx,
+                kit,
+                ts,
+                blocks,
+                handler,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    for sel in [
+        "bk-dataviz-EmptyMetrics",
+        "bk-table-1700009999.000100-2",
+        "bk-table-1700009999.000100-3",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "expected block selector {sel} to render"
+        );
+    }
+    let retry_pt = vcx
+        .debug_bounds("bk-1700009999.000100/tc1/tc_retry")
+        .expect("task_card retry button must render")
+        .center();
+    vcx.simulate_click(retry_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        dispatched.borrow().as_slice(),
+        &["tc_retry:Some(\"retry_now\")"]
+    );
+}
+
+#[gpui::test]
+fn feedback_icon_file_input_dispatch_text_and_image_block_work(cx: &mut gpui::TestAppContext) {
+    use crate::actions::{ActionHandler, MessageAction};
+    use gpui::{
+        AppContext as _, Context, Image, ImageFormat, IntoElement, Modifiers, ParentElement as _,
+        Render, Styled as _, Window,
+    };
+    use gpui_kit::component::WindowExt as _;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let img_url = "https://files.slack.com/pri/diagram.png";
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let sample_img = fx.block_images.values().next().cloned().unwrap_or_else(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+        ))
+    });
+    fx.block_images.insert(img_url.to_owned(), sample_img);
+    let fx = Arc::new(fx);
+    let ts = Ts::from("1700011111.000100");
+    let blocks = vec![
+        serde_json::json!({
+            "type": "actions",
+            "block_id": "fb",
+            "elements": [
+                {
+                    "type": "feedback_buttons",
+                    "action_id": "fb_act",
+                    "positive_button": {
+                        "text": { "type": "plain_text", "text": "Good" },
+                        "value": "pos"
+                    },
+                    "negative_button": {
+                        "action_id": "fb_neg",
+                        "text": { "type": "plain_text", "text": "Bad" },
+                        "value": "neg"
+                    }
+                },
+                {
+                    "type": "icon_button",
+                    "action_id": "ib1",
+                    "accessibility_label": "Bookmark",
+                    "value": "bm"
+                },
+                { "type": "mystery_widget" }
+            ]
+        }),
+        serde_json::json!({
+            "type": "input",
+            "block_id": "fi",
+            "label": { "type": "plain_text", "text": "Attachments" },
+            "element": {
+                "type": "file_input",
+                "action_id": "fi1",
+                "max_files": 3
+            }
+        }),
+        serde_json::json!({
+            "type": "input",
+            "block_id": "ti",
+            "dispatch_action": true,
+            "label": { "type": "plain_text", "text": "Title" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "ti1",
+                "min_length": 2,
+                "initial_value": "Launch"
+            }
+        }),
+        serde_json::json!({
+            "type": "input",
+            "block_id": "rti",
+            "dispatch_action": true,
+            "label": { "type": "plain_text", "text": "Notes" },
+            "element": {
+                "type": "rich_text_input",
+                "action_id": "rti1"
+            }
+        }),
+        serde_json::json!({
+            "type": "image",
+            "block_id": "img1",
+            "title": { "type": "plain_text", "text": "Architecture" },
+            "image_url": img_url,
+            "alt_text": "Architecture diagram",
+            "image_width": 120,
+            "image_height": 80
+        }),
+    ];
+
+    let msg = Message {
+        ts: ts.clone(),
+        blocks: blocks
+            .iter()
+            .map(|b| serde_json::from_value(b.clone()).expect("Block"))
+            .collect(),
+        ..Default::default()
+    };
+
+    let dispatched: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let disp_cb = dispatched.clone();
+    let handler: ActionHandler = Rc::new(move |act, _, _| {
+        if let MessageAction::BlockAction { action, .. } = act {
+            disp_cb.borrow_mut().push(format!(
+                "{}:{:?}",
+                action["action_id"].as_str().unwrap_or_default(),
+                action["value"].as_str()
+            ));
+        }
+    });
+
+    struct ElemHost {
+        fx: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        handler: ActionHandler,
+        with_image_open: bool,
+    }
+    impl Render for ElemHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut kcx = KitCx::new(&self.fx, Some(&self.kit), &self.ts);
+            kcx.on_action = Some(self.handler.clone());
+            if self.with_image_open {
+                kcx.image_open = Some(Rc::new(|_, _, _| {}));
+            }
+            gpui::div()
+                .size_full()
+                .p_3()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_slot: Rc<RefCell<Option<Entity<BlockKitState>>>> = Rc::new(RefCell::new(None));
+    let kit_in = kit_slot.clone();
+    let host_slot: Rc<RefCell<Option<Entity<ElemHost>>>> = Rc::new(RefCell::new(None));
+    let host_in = host_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(900.), gpui::px(900.)),
+        move |window, cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            prepare_inputs(&kit, &msg, window, cx);
+            kit.update(cx, |s, _| {
+                s.files.insert(
+                    "1700011111.000100/fi/fi1".into(),
+                    vec!["/tmp/report.pdf".into()],
+                );
+            });
+            let host = cx.new(|_| ElemHost {
+                fx,
+                kit: kit.clone(),
+                ts,
+                blocks,
+                handler,
+                with_image_open: true,
+            });
+            *kit_in.borrow_mut() = Some(kit);
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let kit = kit_slot.borrow_mut().take().expect("kit");
+    let host = host_slot.borrow_mut().take().expect("host");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let state = kit.read(cx);
+        assert!(state.inputs.contains_key("1700011111.000100/ti/ti1"));
+        assert!(state.inputs.contains_key("1700011111.000100/rti/rti1"));
+    });
+
+    for sel in [
+        "bk-1700011111.000100/fb/fb_act-fb0",
+        "bk-1700011111.000100/fb/fb_act-fb1",
+        "bk-1700011111.000100/fb/ib1",
+    ] {
+        let pt = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("{sel} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+    }
+    let clear_pt = vcx
+        .debug_bounds("bk-file-clear-1700011111.000100/fi/fi1")
+        .expect("file clear button must render when files are attached")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        dispatched.borrow().as_slice(),
+        &[
+            "fb_act:Some(\"pos\")",
+            "fb_neg:Some(\"neg\")",
+            "ib1:Some(\"bm\")",
+        ]
+    );
+    assert!(
+        kit.read_with(&vcx, |s, _| !s
+            .files
+            .contains_key("1700011111.000100/fi/fi1")),
+        "clicking bk-file-clear must remove attached files"
+    );
+
+    // Static image block (without image_open) + fixture fallback log_button / log_attachment_action.
+    vcx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.with_image_open = false;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+
+        let before = window.notifications(cx).len();
+        elements::log_button(
+            &serde_json::json!({
+                "action_id": "act_log",
+                "text": { "type": "plain_text", "text": "Approve" },
+                "value": "ok"
+            }),
+            window,
+            cx,
+        );
+        elements::log_attachment_action(
+            &serde_json::json!({
+                "name": "att_sel",
+                "text": "Assign",
+                "selected_options": [{ "value": "u1" }]
+            }),
+            window,
+            cx,
+        );
+        elements::log_attachment_action(
+            &serde_json::json!({
+                "name": "att_btn",
+                "text": "Ack",
+                "value": "ack"
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            window.notifications(cx).len() >= before + 3,
+            "log_button and log_attachment_action must emit toast notifications"
+        );
+    });
+}

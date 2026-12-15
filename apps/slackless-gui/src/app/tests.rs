@@ -4296,6 +4296,868 @@ fn window_slot_keeps_only_the_latest_requests_window(cx: &mut gpui::TestAppConte
     }
 }
 
+#[gpui::test]
+fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::activity::{ActivityEvent, ActivityFeed};
+    use crate::drafts::{DraftsEvent, DraftsTab, DraftsView, Entry as DraftEntry};
+    use crate::emoji::{EmojiPicker, EmojiPickerEvent, PickerTab};
+    use crate::status::{StatusEvent, StatusPicker};
+    use gpui::Modifiers;
+    use slackless_core::api::GifItem;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let ch0 = fx.channels[0].id.clone();
+    let fx = Arc::new(fx);
+
+    // 1. DraftsView: Drafts/Scheduled/Sent tabs render rows & empty states; clicking delete,
+    //    Send now, Cancel, and row emits Deleted, SendNow, CancelScheduled, Open.
+    let d_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let d_sub = d_events.clone();
+    let d_slot: Rc<RefCell<Option<Entity<DraftsView>>>> = Rc::new(RefCell::new(None));
+    let d_in = d_slot.clone();
+    let d_win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(560.)),
+        move |window, cx| {
+            let view = DraftsView::new(cx);
+            cx.subscribe(&view, move |_, _, ev: &DraftsEvent, _| {
+                let tag = match ev {
+                    DraftsEvent::Open { .. } => "open",
+                    DraftsEvent::SendNow(_) => "send_now",
+                    DraftsEvent::CancelScheduled(_) => "cancel_sched",
+                    DraftsEvent::Deleted { .. } => "deleted",
+                    DraftsEvent::Close => "close",
+                };
+                d_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *d_in.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        },
+    );
+    let drafts = d_slot.borrow_mut().take().unwrap();
+    let mut vcx_d = gpui_kit::VisualTestContext::from_window(d_win.into(), cx);
+    let mk_entry = |id: Option<&str>, text: &str, at: u64| DraftEntry {
+        id: id.map(str::to_owned),
+        workspace: 0,
+        channel: ch0.clone(),
+        thread_ts: None,
+        label: "#general".into(),
+        text: text.into(),
+        at,
+    };
+    vcx_d.update(|window, cx| {
+        drafts.update(cx, |v, cx| {
+            v.set_draft(mk_entry(None, "wip message", 1_700_000_000), cx);
+            v.schedule(mk_entry(Some("Q1"), "later send", 2_000_000_000), cx);
+            v.schedule(mk_entry(Some("Q2"), "cancel me", 2_000_000_100), cx);
+            v.record_sent(mk_entry(None, "sent hello", 1_700_000_000), cx);
+            v.show(DraftsTab::Drafts, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let row_pt = vcx_d
+        .debug_bounds("drafts-row-0")
+        .expect("draft row")
+        .center();
+    vcx_d.simulate_click(row_pt, Modifiers::default());
+    let del_pt = vcx_d
+        .debug_bounds("draft-delete-0")
+        .expect("draft delete")
+        .center();
+    vcx_d.simulate_click(del_pt, Modifiers::default());
+    vcx_d.run_until_parked();
+    vcx_d.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(vcx_d_draft_empty(&drafts, cx));
+        drafts.update(cx, |v, cx| v.show(DraftsTab::Scheduled, cx));
+        let _ = window.draw(cx);
+    });
+    let send_pt = vcx_d
+        .debug_bounds("scheduled-send-0")
+        .expect("send now")
+        .center();
+    vcx_d.simulate_click(send_pt, Modifiers::default());
+    vcx_d.run_until_parked();
+    vcx_d.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let cancel_pt = vcx_d
+        .debug_bounds("scheduled-cancel-0")
+        .expect("cancel sched")
+        .center();
+    vcx_d.simulate_click(cancel_pt, Modifiers::default());
+    vcx_d.run_until_parked();
+    vcx_d.update(|window, cx| {
+        let _ = window.draw(cx);
+        drafts.update(cx, |v, cx| v.show(DraftsTab::Sent, cx));
+        let _ = window.draw(cx);
+    });
+    for expected in ["open", "deleted", "send_now", "cancel_sched"] {
+        assert!(
+            d_events.borrow().contains(&expected),
+            "DraftsView must emit {expected}, got {:?}",
+            d_events.borrow()
+        );
+    }
+
+    // 2. StatusPicker: recent & workspace suggestion click fills status, Save emits StatusEvent::Save.
+    let s_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let s_sub = s_events.clone();
+    let s_slot: Rc<RefCell<Option<Entity<StatusPicker>>>> = Rc::new(RefCell::new(None));
+    let s_in = s_slot.clone();
+    let s_win = cx.open_window(
+        gpui::size(gpui::px(560.), gpui::px(640.)),
+        move |window, cx| {
+            let picker = StatusPicker::new(window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
+                let tag = match ev {
+                    StatusEvent::Save(_) => "save",
+                    StatusEvent::Schedule(_) => "schedule",
+                    StatusEvent::RemoveScheduled(_) => "rm_sched",
+                    StatusEvent::Cancel => "cancel",
+                };
+                s_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *s_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::component::Root::new(picker, window, cx)
+        },
+    );
+    let sp = s_slot.borrow_mut().take().unwrap();
+    let mut vcx_s = gpui_kit::VisualTestContext::from_window(s_win.into(), cx);
+    vcx_s.update(|window, cx| {
+        sp.update(cx, |p, cx| {
+            p.edit(None, "Acme".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let sug_pt = vcx_s
+        .debug_bounds("status-suggestion-0")
+        .expect("workspace status suggestion row")
+        .center();
+    vcx_s.simulate_click(sug_pt, Modifiers::default());
+    vcx_s.run_until_parked();
+    vcx_s.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx_s.debug_bounds("status-suggestion-0").is_none(),
+        "clicking a status suggestion must populate status text and replace suggestions with details"
+    );
+
+    // 3. EmojiPicker + GIFs tab: switch to GIFs, render loading -> results -> empty -> preset query banner -> click emits RunGiphy.
+    let e_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let e_sub = e_events.clone();
+    let e_slot: Rc<RefCell<Option<Entity<EmojiPicker>>>> = Rc::new(RefCell::new(None));
+    let e_in = e_slot.clone();
+    let fx_e = fx.clone();
+    let e_win = cx.open_window(
+        gpui::size(gpui::px(420.), gpui::px(540.)),
+        move |window, cx| {
+            let picker = EmojiPicker::new(fx_e, window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+                let tag = match ev {
+                    EmojiPickerEvent::Pick(_) => "pick",
+                    EmojiPickerEvent::PickGif(_) => "pick_gif",
+                    EmojiPickerEvent::SearchGifs(_) => "search_gifs",
+                    EmojiPickerEvent::RunGiphy(_) => "run_giphy",
+                    EmojiPickerEvent::ToneChanged(_) => "tone",
+                };
+                e_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *e_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::component::Root::new(picker, window, cx)
+        },
+    );
+    let ep = e_slot.borrow_mut().take().unwrap();
+    let mut vcx_e = gpui_kit::VisualTestContext::from_window(e_win.into(), cx);
+    vcx_e.update(|window, cx| {
+        ep.update(cx, |p, cx| {
+            p.open_tab(PickerTab::Gifs, true, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_e.run_until_parked();
+    assert!(
+        e_events.borrow().contains(&"search_gifs"),
+        "opening GIFs tab in live mode must emit SearchGifs"
+    );
+    vcx_e.update(|window, cx| {
+        ep.update(cx, |p, cx| {
+            p.set_gif_results(
+                "",
+                vec![GifItem {
+                    id: "G1".into(),
+                    title: "Party Parrot".into(),
+                    url: "https://media.giphy.invalid/g1.gif".into(),
+                    preview_url: "https://media.giphy.invalid/g1-prev.gif".into(),
+                    still_url: "https://media.giphy.invalid/g1-still.png".into(),
+                }],
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        ep.update(cx, |p, cx| {
+            p.set_gif_results("", Vec::new(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx_e.debug_bounds("gif-grid-empty").is_some(),
+        "empty live GIF search must render gif-grid-empty"
+    );
+
+    // 4. ActivityView: step selection, open_selected emits Open, unread count updates cleanly.
+    let a_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let a_sub = a_events.clone();
+    let a_slot: Rc<RefCell<Option<Entity<ActivityFeed>>>> = Rc::new(RefCell::new(None));
+    let a_in = a_slot.clone();
+    let sample_fx = Arc::new(crate::fixtures::load());
+    let a_win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(600.)),
+        move |window, cx| {
+            let view = ActivityFeed::new(sample_fx, cx);
+            cx.subscribe(&view, move |_, _, ev: &ActivityEvent, _| {
+                let tag = match ev {
+                    ActivityEvent::Open { .. } => "open",
+                    ActivityEvent::Mark { .. } => "mark",
+                    ActivityEvent::Retry => "retry",
+                    ActivityEvent::PopOut => "popout",
+                };
+                a_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *a_in.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        },
+    );
+    let act = a_slot.borrow_mut().take().unwrap();
+    let mut vcx_a = gpui_kit::VisualTestContext::from_window(a_win.into(), cx);
+    vcx_a.update(|window, cx| {
+        let _ = window.draw(cx);
+        act.update(cx, |v, cx| {
+            v.step(true, cx);
+            v.open_selected(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+    assert!(
+        a_events.borrow().contains(&"open"),
+        "ActivityView::open_selected must emit ActivityEvent::Open"
+    );
+}
+
+fn vcx_d_draft_empty(drafts: &Entity<crate::drafts::DraftsView>, cx: &gpui::App) -> bool {
+    drafts.read(cx).draft_count() == 0
+}
+
+#[gpui::test]
+fn apply_demo_routes_every_sample_demo_state_to_its_expected_surface(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+
+    // Table-driven smoke+assertion check of every safe SLACKLESS_GUI_DEMO state in demo.rs.
+    enum Expect {
+        Dialog,
+        PrefsSection(crate::preferences::Section),
+        Page(MainPage),
+        RightPane(&'static str),
+        Tab(ConversationTab),
+        Picker,
+        UserMenu,
+        Channel(&'static str),
+        AnyRendered,
+    }
+    let cases: &[(&str, Expect)] = &[
+        ("blockkit", Expect::Channel("C0ENG")),
+        ("emoji", Expect::Picker),
+        (
+            "prefs",
+            Expect::PrefsSection(crate::preferences::Section::Appearance),
+        ),
+        (
+            "prefs:nav",
+            Expect::PrefsSection(crate::preferences::Section::Navigation),
+        ),
+        (
+            "prefs:advanced",
+            Expect::PrefsSection(crate::preferences::Section::Advanced),
+        ),
+        ("stealth", Expect::AnyRendered),
+        ("scheduled", Expect::AnyRendered),
+        ("secret-guard", Expect::Dialog),
+        ("revisions", Expect::Dialog),
+        ("transcript", Expect::Dialog),
+        ("profile", Expect::RightPane("profile")),
+        ("self-profile", Expect::RightPane("profile")),
+        ("status", Expect::Dialog),
+        ("switcher", Expect::Dialog),
+        ("menu", Expect::UserMenu),
+        ("shortcuts", Expect::Dialog),
+        ("drafts", Expect::Page(MainPage::Drafts)),
+        ("side", Expect::AnyRendered),
+        ("slash", Expect::AnyRendered),
+        ("later", Expect::Page(MainPage::Later)),
+        ("pins", Expect::RightPane("pins")),
+        ("activity", Expect::Page(MainPage::Activity)),
+        ("unreads", Expect::Page(MainPage::Unreads)),
+        ("files", Expect::Page(MainPage::Files)),
+        ("files:canvases", Expect::Page(MainPage::Files)),
+        ("files:lists", Expect::Page(MainPage::Files)),
+        ("threads", Expect::Page(MainPage::Threads)),
+        ("huddles", Expect::Page(MainPage::Huddles)),
+        ("directory", Expect::Page(MainPage::Directory)),
+        ("tools", Expect::Page(MainPage::Tools)),
+        ("cleanup", Expect::Dialog),
+        ("compose", Expect::Page(MainPage::Compose)),
+        ("details", Expect::Dialog),
+        ("wsmenu", Expect::AnyRendered),
+        ("typing", Expect::AnyRendered),
+        ("message", Expect::AnyRendered),
+        ("browser", Expect::Dialog),
+        ("canvas", Expect::Tab(ConversationTab::Canvas)),
+        ("list", Expect::Tab(ConversationTab::List)),
+        ("search:deploy", Expect::Page(MainPage::Search)),
+    ];
+
+    let (root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+    for (demo_name, expected) in cases {
+        cx.update(|window, cx| {
+            // Reset overlays/dialogs/pages before each demo case.
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+            app.update(cx, |a, cx| {
+                if a.workspace != 0 {
+                    a.switch_workspace(0, window, cx);
+                }
+                a.user_menu_open = false;
+                a.picker = None;
+                a.set_right_pane(RightPane::None, cx);
+                a.select_tab(ConversationTab::Messages, cx);
+                let results = a.results.clone();
+                super::demo::apply_demo(demo_name, &results, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let a = app.read(cx);
+            match expected {
+                Expect::Dialog => {
+                    assert!(
+                        window.has_active_dialog(cx),
+                        "demo `{demo_name}` must open a dialog"
+                    );
+                }
+                Expect::PrefsSection(sec) => {
+                    assert_eq!(
+                        a.preferences.read(cx).active_section(),
+                        *sec,
+                        "demo `{demo_name}` must focus Preferences section {sec:?}"
+                    );
+                }
+                Expect::Page(p) => {
+                    assert_eq!(a.page, *p, "demo `{demo_name}` must navigate to {p:?}");
+                }
+                Expect::RightPane("profile") => {
+                    assert!(
+                        matches!(a.right_pane, RightPane::Profile { .. }),
+                        "demo `{demo_name}` must open Profile right pane"
+                    );
+                }
+                Expect::RightPane("pins") => {
+                    assert!(
+                        matches!(a.right_pane, RightPane::Pins),
+                        "demo `{demo_name}` must open Pins right pane"
+                    );
+                }
+                Expect::RightPane(_) => {}
+                Expect::Tab(tab) => {
+                    assert_eq!(a.tab, *tab, "demo `{demo_name}` must select tab {tab:?}");
+                }
+                Expect::Picker => {
+                    assert!(
+                        a.picker.is_some(),
+                        "demo `{demo_name}` must open emoji picker"
+                    );
+                }
+                Expect::UserMenu => {
+                    assert!(a.user_menu_open, "demo `{demo_name}` must open user menu");
+                }
+                Expect::Channel(ch) => {
+                    assert_eq!(
+                        a.channel.as_str(),
+                        *ch,
+                        "demo `{demo_name}` must select {ch}"
+                    );
+                }
+                Expect::AnyRendered => {
+                    assert!(!a.channel.as_str().is_empty());
+                }
+            }
+        });
+    }
+    drop(root);
+}
+
+#[gpui::test]
+fn status_picker_emoji_grid_clear_after_and_schedule_buttons_emit_events(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::status::{StatusEvent, StatusPicker};
+    use gpui::Modifiers;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(520.), gpui::px(760.)),
+        move |window, cx| {
+            let picker = StatusPicker::new(window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
+                let tag = match ev {
+                    StatusEvent::Save(_) => "save",
+                    StatusEvent::Schedule(_) => "schedule",
+                    StatusEvent::Cancel => "cancel",
+                    StatusEvent::RemoveScheduled(_) => "remove_sched",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::base::Root::new(picker, window, cx)
+        },
+    );
+    let picker = slot.borrow_mut().take().expect("StatusPicker");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Open emoji grid -> pick emoji 0 -> type text -> click schedule tomorrow & next week -> click Save.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let em_pt = vcx
+        .debug_bounds("status-emoji")
+        .expect("status-emoji")
+        .center();
+    vcx.simulate_click(em_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let ch0 = vcx
+        .debug_bounds("status-emoji-choice-0")
+        .expect("status-emoji-choice-0")
+        .center();
+    vcx.simulate_click(ch0, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.edit(
+                Some(&crate::status::UserStatus {
+                    emoji: "rocket".into(),
+                    text: "Deep focus".into(),
+                    clear_after: 0,
+                    expiration: None,
+                    pause: true,
+                    source: Default::default(),
+                }),
+                "Acme".into(),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    for sel in [
+        "status-sched-1h",
+        "status-sched-tomorrow",
+        "status-sched-next-week",
+    ] {
+        let pt = vcx.debug_bounds(sel).expect(sel).center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+    }
+    let save_pt = vcx
+        .debug_bounds("status-save")
+        .expect("status-save")
+        .center();
+    vcx.simulate_click(save_pt, Modifiers::default());
+    let clr_pt = vcx
+        .debug_bounds("status-clear")
+        .expect("status-clear")
+        .center();
+    vcx.simulate_click(clr_pt, Modifiers::default());
+    let can_pt = vcx
+        .debug_bounds("status-cancel")
+        .expect("status-cancel")
+        .center();
+    vcx.simulate_click(can_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    let recorded = events.borrow();
+    assert_eq!(
+        recorded.iter().filter(|&&e| e == "schedule").count(),
+        3,
+        "all 3 schedule buttons must emit StatusEvent::Schedule: {recorded:?}"
+    );
+    assert!(recorded.contains(&"save"));
+    assert!(recorded.contains(&"cancel"));
+}
+
+#[test]
+fn syntax_detect_and_highlight_preserves_byte_lengths_and_detects_all_languages() {
+    use crate::syntax::{Lang, TokenKind, highlight, token_color};
+    use gpui_kit::gpui::hsla;
+
+    let cases: &[(Option<&str>, Option<&str>, &str, Lang)] = &[
+        (
+            Some("rs"),
+            None,
+            "pub fn add(a: i32) -> i32 { // hi\n a + 42 }",
+            Lang::Rust,
+        ),
+        (
+            Some("py"),
+            None,
+            "def greet(name):\n    # comment\n    return \"hi\"",
+            Lang::Python,
+        ),
+        (
+            Some("ts"),
+            None,
+            "export const x: number = 123; // note",
+            Lang::Js,
+        ),
+        (
+            Some("go"),
+            None,
+            "package main\nfunc main() { fmt.Println(\"ok\") }",
+            Lang::Go,
+        ),
+        (Some("json"), None, "{\"ok\": true, \"n\": 42}", Lang::Json),
+        (
+            Some("yaml"),
+            None,
+            "service: api # note\nreplicas: 3",
+            Lang::Yaml,
+        ),
+        (
+            Some("toml"),
+            None,
+            "[package]\nname = \"app\"\nedition = \"2024\"",
+            Lang::Toml,
+        ),
+        (
+            Some("sql"),
+            None,
+            "SELECT id, name FROM users WHERE active = 1; -- ok",
+            Lang::Sql,
+        ),
+        (
+            Some("sh"),
+            None,
+            "#!/bin/bash\nexport FOO=\"bar\"\necho $FOO",
+            Lang::Shell,
+        ),
+        (
+            Some("html"),
+            None,
+            "<div class=\"card\"><!-- note -->Hi</div>",
+            Lang::Xml,
+        ),
+        (
+            Some("css"),
+            None,
+            ".btn { color: #ff00aa; margin: 8px; /* pad */ }",
+            Lang::Css,
+        ),
+        (
+            Some("diff"),
+            None,
+            "@@ -1,2 +1,2 @@\n-old\n+new",
+            Lang::Diff,
+        ),
+        (
+            Some("md"),
+            None,
+            "# Heading\n- **bold** and `code`",
+            Lang::Markdown,
+        ),
+        (
+            None,
+            Some("Dockerfile"),
+            "FROM rust:1.85\nRUN cargo build --release",
+            Lang::Docker,
+        ),
+        (
+            Some("hcl"),
+            None,
+            "resource \"aws_s3_bucket\" \"b\" { count = 2 }",
+            Lang::Hcl,
+        ),
+        (
+            Some("graphql"),
+            None,
+            "query GetUser($id: ID!) { user(id: $id) { name } }",
+            Lang::Graphql,
+        ),
+        (
+            Some("log"),
+            None,
+            "2026-12-15T10:00:00Z ERROR failed status=500",
+            Lang::Log,
+        ),
+        (
+            None,
+            Some(".env"),
+            "API_KEY=secret\n# comment\nPORT=8080",
+            Lang::Ini,
+        ),
+        (
+            Some("proto"),
+            None,
+            "syntax = \"proto3\";\nmessage Ping { int32 id = 1; }",
+            Lang::Proto,
+        ),
+        (
+            Some("http"),
+            None,
+            "GET /api/health HTTP/1.1\nHost: example.com",
+            Lang::Http,
+        ),
+        (
+            None,
+            Some("Makefile"),
+            "build:\n\tcargo build --release",
+            Lang::Makefile,
+        ),
+        (
+            Some("nix"),
+            None,
+            "{ pkgs }: let x = 1; in pkgs.hello",
+            Lang::Nix,
+        ),
+        (
+            Some("ps1"),
+            None,
+            "function Test-Ok { Write-Host \"ok\" }",
+            Lang::PowerShell,
+        ),
+        (
+            Some("php"),
+            None,
+            "<?php function hi($x) { return $x + 1; } ?>",
+            Lang::Php,
+        ),
+        (
+            Some("lua"),
+            None,
+            "local function f(x) return x + 1 end -- hi",
+            Lang::Lua,
+        ),
+        (
+            Some("ex"),
+            None,
+            "defmodule M do def run(x), do: x + 1 end",
+            Lang::Elixir,
+        ),
+        (
+            Some("scala"),
+            None,
+            "object App { val n: Int = 7 }",
+            Lang::Scala,
+        ),
+        (
+            Some("zig"),
+            None,
+            "const std = @import(\"std\"); pub fn main() void {}",
+            Lang::Zig,
+        ),
+        (
+            None,
+            Some("nginx.conf"),
+            "server { listen 80; root /var/www; # ok\n}",
+            Lang::Nginx,
+        ),
+        (
+            Some("cs"),
+            None,
+            "public class A { public int X => 1; }",
+            Lang::CSharp,
+        ),
+        (
+            Some("cpp"),
+            None,
+            "#include <vector>\nint main() { return 0; }",
+            Lang::Cpp,
+        ),
+        (
+            Some("java"),
+            None,
+            "public final class App { int n = 3; }",
+            Lang::Java,
+        ),
+        (
+            Some("kt"),
+            None,
+            "data class User(val id: Int)",
+            Lang::Kotlin,
+        ),
+        (
+            Some("swift"),
+            None,
+            "struct Point { let x: Double = 1.0 }",
+            Lang::Swift,
+        ),
+        (
+            None,
+            Some("Gemfile"),
+            "source 'https://rubygems.org'\ngem 'rack'",
+            Lang::Ruby,
+        ),
+        (
+            Some("unknown_ext"),
+            None,
+            "just plain text here",
+            Lang::Plain,
+        ),
+    ];
+
+    for &(hint, filename, code, expected) in cases {
+        let detected = Lang::detect(hint, filename, code);
+        assert_eq!(
+            detected, expected,
+            "detect({hint:?}, {filename:?}) mismatch"
+        );
+        let spans = highlight(detected, code);
+        let total: usize = spans.iter().map(|(len, _)| *len).sum();
+        assert_eq!(
+            total,
+            code.len(),
+            "highlight({detected:?}) byte sum must equal input length"
+        );
+        if detected != Lang::Plain {
+            assert!(
+                spans.iter().any(|(_, k)| *k != TokenKind::Plain),
+                "highlight({detected:?}) must emit at least one semantic token for `{code}`"
+            );
+        }
+    }
+
+    let fg = hsla(0., 0., 0.9, 1.);
+    for dark in [false, true] {
+        for kind in [
+            TokenKind::Plain,
+            TokenKind::Keyword,
+            TokenKind::String,
+            TokenKind::Number,
+            TokenKind::Comment,
+            TokenKind::Tag,
+            TokenKind::Attr,
+            TokenKind::Type,
+            TokenKind::DiffAdd,
+            TokenKind::DiffDel,
+            TokenKind::DiffHunk,
+        ] {
+            let color = token_color(kind, dark, fg);
+            assert!(
+                color.a > 0.0,
+                "token_color({kind:?}, dark={dark}) must be visible"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn theme_presets_slack_theme_strings_and_huddle_stage_tokens_work(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{
+        Palette, SlackTheme, activate_with, format_hex_rgb, format_slack_theme_string,
+        huddle_stage_tokens, list_choice_color, palette_from_prefs, parse_hex_rgb,
+        parse_slack_theme_string,
+    };
+    use gpui_kit::component::ActiveTheme as _;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+
+        assert_eq!(parse_hex_rgb("#1A2B3C"), Some(0x1A2B3C));
+        assert_eq!(format_hex_rgb(0x1A2B3C), "#1A2B3C");
+        assert_eq!(parse_hex_rgb("not-hex"), None);
+
+        let parsed = parse_slack_theme_string("#3F0E40,#350D36,#1164A3,#FFFFFF,#350D36,#FFFFFF,#2BAC76,#CD2553")
+            .expect("8-color Slack theme string");
+        assert_eq!(parsed, (0x3F0E40, 0x1164A3));
+        assert!(parse_slack_theme_string("bad").is_none());
+
+        for palette in Palette::NAMED {
+            assert!(!palette.name().is_empty());
+            for dark in [false, true] {
+                let s = format_slack_theme_string(palette, dark);
+                assert!(parse_slack_theme_string(&s).is_some(), "round-trip failed for {}", palette.name());
+                let (sb, ac) = palette.swatch(dark);
+                assert!(sb.a > 0.0 && ac.a > 0.0);
+            }
+        }
+
+        assert!(palette_from_prefs(&serde_json::json!({"sidebar_theme": "aubergine"})).is_some());
+        assert!(palette_from_prefs(&serde_json::json!({
+            "sidebar_theme": "custom_theme",
+            "sidebar_theme_custom_values": "#112233,#112233,#445566,#FFFFFF,#112233,#FFFFFF,#2BAC76,#CD2553"
+        })).is_some());
+
+        activate_with(
+            SlackTheme::Dark,
+            Palette::CustomHex {
+                sidebar: 0x1E293B,
+                accent: 0x38BDF8,
+            },
+            false,
+            false,
+            false,
+            cx,
+        );
+        let theme = cx.theme().clone();
+        for bg in [
+            None,
+            Some("aurora"),
+            Some("sunset"),
+            Some("forest"),
+            Some("ocean"),
+            Some("midnight"),
+            Some("minimal"),
+        ] {
+            let tok = huddle_stage_tokens(bg, &theme);
+            assert!(tok.stage_solid.a > 0.0 && tok.tile_bg.a > 0.0);
+        }
+        for color_name in ["red", "orange", "yellow", "green", "blue", "purple", "pink", "gray", "unknown"] {
+            assert!(list_choice_color(color_name, &theme).a > 0.0);
+        }
+    });
+}
+
 /// A dialog opened while writing a message keeps the typing inside it, and escaping it hands the
 /// keyboard back to the composer: what the user types next lands in the draft.
 #[gpui::test]

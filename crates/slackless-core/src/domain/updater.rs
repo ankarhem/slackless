@@ -402,7 +402,7 @@ fn build_updater_client(user_agent: &str, timeout: Duration) -> Result<reqwest::
         .map_err(|e| format!("failed to build updater HTTP client: {e}"))
 }
 
-async fn fetch_release_from_url_for_channel(
+pub async fn fetch_release_from_url_for_channel(
     url: &str,
     channel: UpdateChannel,
     target: ReleaseTarget,
@@ -1836,5 +1836,259 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tar_gz_swap_app_bundle_and_install_cli_symlink_work_end_to_end() {
+        let root =
+            std::env::temp_dir().join(format!("slackless-updater-e2e-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_app = root.join("src/Slackless.app");
+        let cli_bin = src_app.join("Contents/MacOS/slackless");
+        std::fs::create_dir_all(cli_bin.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&cli_bin, b"#!/bin/sh\necho v2\n").expect("write cli");
+
+        // 1. Pack & extract_tar_gz round-trip + error on corrupt archive.
+        let tarball = root.join("release.tar.gz");
+        let tar_status = std::process::Command::new("/usr/bin/tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .arg("-C")
+            .arg(root.join("src"))
+            .arg("Slackless.app")
+            .status()
+            .expect("run tar");
+        assert!(tar_status.success());
+
+        let extract_dir = root.join("extracted");
+        std::fs::create_dir_all(&extract_dir).expect("mkdir extract");
+        extract_tar_gz(&tarball, &extract_dir).expect("extract valid tarball");
+        assert_eq!(
+            std::fs::read(extract_dir.join("Slackless.app/Contents/MacOS/slackless"))
+                .expect("read extracted cli"),
+            b"#!/bin/sh\necho v2\n"
+        );
+        let bad_tar = root.join("corrupt.tar.gz");
+        std::fs::write(&bad_tar, b"not a gzip archive").expect("write corrupt");
+        assert!(extract_tar_gz(&bad_tar, &extract_dir).is_err());
+
+        // 2. swap_app_bundle replaces an existing bundle and cleans up `.prev`; restores on missing src.
+        #[cfg(target_os = "macos")]
+        {
+            let target_app = root.join("Applications/Slackless.app");
+            std::fs::create_dir_all(target_app.join("Contents/MacOS")).expect("mkdir old");
+            std::fs::write(target_app.join("Contents/MacOS/slackless"), b"old").expect("write old");
+
+            // Missing source must fail and restore the existing target_app cleanly.
+            let missing_src = root.join("does-not-exist.app");
+            assert!(swap_app_bundle(&missing_src, &target_app).is_err());
+            assert_eq!(
+                std::fs::read(target_app.join("Contents/MacOS/slackless")).expect("restored"),
+                b"old"
+            );
+
+            // Real swap installs new bundle and removes `.app.prev`.
+            let new_bundle = extract_dir.join("Slackless.app");
+            swap_app_bundle(&new_bundle, &target_app).expect("swap bundle");
+            assert_eq!(
+                std::fs::read(target_app.join("Contents/MacOS/slackless")).expect("new cli"),
+                b"#!/bin/sh\necho v2\n"
+            );
+            assert!(!target_app.with_extension("app.prev").exists());
+
+            // 3. install_cli_symlink_at creates & refreshes symlink, rejects bundle missing CLI.
+            let link = root.join("bin/slackless");
+            let linked = install_cli_symlink_at(&target_app, &link).expect("create symlink");
+            assert_eq!(linked, link);
+            assert_eq!(
+                std::fs::read_link(&link).expect("read_link"),
+                target_app.join("Contents/MacOS/slackless")
+            );
+            // Re-running replaces existing symlink cleanly.
+            install_cli_symlink_at(&target_app, &link).expect("refresh symlink");
+            assert!(install_cli_symlink_at(&root, &link).is_err());
+        }
+
+        // 4. dir_in_path checks PATH entries.
+        let path_sample = std::env::var_os("PATH").and_then(|v| std::env::split_paths(&v).next());
+        if let Some(first) = path_sample {
+            assert!(dir_in_path(&first));
+        }
+        assert!(!dir_in_path(Path::new(
+            "/definitely/not/in/path/slackless-test"
+        )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fetch_release_from_url_for_channel_parses_stable_beta_and_errors_via_wiremock() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let target = ReleaseTarget::MacosArm64;
+        let asset = format!("Slackless-v2.4.0{}", target.asset_suffix());
+        let stable_body = serde_json::json!({
+            "tag_name": "v2.4.0",
+            "html_url": "https://github.com/example/slackless/releases/tag/v2.4.0",
+            "body": "## Highlights\n- Faster search\n- Lower memory",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {
+                    "name": asset,
+                    "browser_download_url": format!("{}/dl/{asset}", server.uri()),
+                    "size": 1024
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{}/dl/SHA256SUMS.txt", server.uri()),
+                    "size": 128
+                }
+            ]
+        });
+        let beta_asset = format!("Slackless-v2.5.0-beta.1{}", target.asset_suffix());
+        let beta_body = serde_json::json!([
+            {
+                "tag_name": "v2.5.0-beta.1",
+                "html_url": "https://github.com/example/slackless/releases/tag/v2.5.0-beta.1",
+                "body": "### What's Changed\n* Beta feature",
+                "prerelease": true,
+                "draft": false,
+                "assets": [
+                    {
+                        "name": beta_asset,
+                        "browser_download_url": format!("{}/dl/{beta_asset}", server.uri()),
+                        "size": 2048
+                    }
+                ]
+            }
+        ]);
+
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .and(header("accept", "application/vnd.github+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&stable_body))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&beta_body))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/fail"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let stable = fetch_release_from_url_for_channel(
+            &format!("{}/releases/latest", server.uri()),
+            UpdateChannel::Stable,
+            target,
+            false,
+            "slackless-test/1.0",
+        )
+        .await
+        .expect("stable fetch")
+        .expect("stable release");
+        assert_eq!(stable.version, "v2.4.0");
+        assert!(stable.sha256_url.is_some());
+
+        let beta = fetch_release_from_url_for_channel(
+            &format!("{}/releases", server.uri()),
+            UpdateChannel::Beta,
+            target,
+            true,
+            "slackless-test/1.0",
+        )
+        .await
+        .expect("beta fetch")
+        .expect("beta release");
+        assert_eq!(beta.version, "v2.5.0-beta.1");
+        assert!(beta.is_prerelease);
+
+        let err = fetch_release_from_url_for_channel(
+            &format!("{}/fail", server.uri()),
+            UpdateChannel::Stable,
+            target,
+            false,
+            "slackless-test/1.0",
+        )
+        .await
+        .expect_err("HTTP 503 must error");
+        assert!(err.contains("503"), "unexpected err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_app_bundle_and_install_cli_symlink_at_handle_fresh_replace_and_errors() {
+        let root = std::env::temp_dir().join(format!("slackless-upd-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        // 1. Missing source bundle fails cleanly.
+        let target = root.join("Slackless.app");
+        let missing_err = swap_app_bundle(&root.join("missing.app"), &target)
+            .expect_err("missing source must error");
+        assert!(missing_err.contains("does not exist"), "err={missing_err}");
+
+        // 2. Fresh install into nonexistent target moves source into place.
+        let v1 = root.join("v1.app");
+        std::fs::create_dir_all(v1.join("Contents/MacOS")).expect("mkdir v1");
+        std::fs::write(v1.join("Contents/MacOS/slackless"), b"v1-cli").expect("write v1");
+        swap_app_bundle(&v1, &target).expect("fresh swap");
+        assert!(!v1.exists());
+        assert_eq!(
+            std::fs::read(target.join("Contents/MacOS/slackless")).unwrap(),
+            b"v1-cli"
+        );
+
+        // 3. Replacing an existing bundle swaps atomically and removes `.prev`.
+        let v2 = root.join("v2.app");
+        std::fs::create_dir_all(v2.join("Contents/MacOS")).expect("mkdir v2");
+        std::fs::write(v2.join("Contents/MacOS/slackless"), b"v2-cli").expect("write v2");
+        swap_app_bundle(&v2, &target).expect("replace swap");
+        assert_eq!(
+            std::fs::read(target.join("Contents/MacOS/slackless")).unwrap(),
+            b"v2-cli"
+        );
+        assert!(
+            !root.join("Slackless.app.prev").exists(),
+            "backup .prev dir must be cleaned up after successful swap"
+        );
+
+        // 4. install_cli_symlink_at rejects bundle without CLI binary, creates symlink, and replaces existing symlink.
+        let no_cli = root.join("Empty.app");
+        std::fs::create_dir_all(&no_cli).expect("mkdir empty");
+        let link = root.join("bin/slackless");
+        assert!(
+            install_cli_symlink_at(&no_cli, &link)
+                .expect_err("missing cli binary")
+                .contains("bundled CLI")
+        );
+        let created = install_cli_symlink_at(&target, &link).expect("create symlink");
+        assert_eq!(created, link);
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            target.join("Contents/MacOS/slackless")
+        );
+        let replaced = install_cli_symlink_at(&target, &link).expect("replace existing symlink");
+        assert_eq!(replaced, link);
+
+        // 5. Read-only candidate/target bundle resolution returns sane paths.
+        assert!(!cli_candidate_dirs().is_empty());
+        if let Some(resolved) = resolve_target_app_bundle() {
+            assert!(
+                resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".app")),
+                "resolved={resolved:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

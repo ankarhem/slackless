@@ -225,6 +225,7 @@ impl App {
                     ns: settings.huddle_ns,
                     agc: settings.huddle_agc,
                     transcription_provider: settings.transcription_provider(),
+                    trace_path: None,
                 },
                 settings.huddle_auto_captions,
                 settings.huddle_auto_open_window,

@@ -1284,6 +1284,7 @@ impl App {
             root.child(
                 div()
                     .id("user-menu-scrim")
+                    .debug_selector(|| "user-menu-scrim".to_owned())
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .absolute()
@@ -1326,6 +1327,7 @@ impl App {
                 root.child(
                     div()
                         .id("emoji-picker-scrim")
+                        .debug_selector(|| "emoji-picker-scrim".to_owned())
                         .occlude()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .absolute()
@@ -1364,6 +1366,7 @@ impl App {
                         .child(
                             div()
                                 .id("remind-menu-overlay")
+                                .debug_selector(|| "remind-menu-overlay".to_owned())
                                 .occlude()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(menu),
@@ -1587,6 +1590,7 @@ impl App {
                                 .child(
                                     h_flex()
                                         .id("video-pip-title")
+                                        .debug_selector(|| "video-pip-title".to_owned())
                                         .flex_1()
                                         .min_w_0()
                                         .items_center()
@@ -1628,6 +1632,7 @@ impl App {
                                             row.child(
                                                 div()
                                                     .id("video-pip-jump")
+                                                    .debug_selector(|| "video-pip-jump".to_owned())
                                                     .size(px(22.))
                                                     .rounded_sm()
                                                     .flex()
@@ -1654,6 +1659,7 @@ impl App {
                                         .child(
                                             div()
                                                 .id("video-pip-expand")
+                                                .debug_selector(|| "video-pip-expand".to_owned())
                                                 .size(px(22.))
                                                 .rounded_sm()
                                                 .flex()
@@ -1697,6 +1703,7 @@ impl App {
                                         .child(
                                             div()
                                                 .id("video-pip-close")
+                                                .debug_selector(|| "video-pip-close".to_owned())
                                                 .size(px(22.))
                                                 .rounded_sm()
                                                 .flex()
@@ -1721,6 +1728,7 @@ impl App {
                         .child(
                             div()
                                 .id("video-pip-stage")
+                                .debug_selector(|| "video-pip-stage".to_owned())
                                 .relative()
                                 .w_full()
                                 .h(px(pip_stage_h))
@@ -1788,6 +1796,7 @@ impl App {
                                 .child(
                                     div()
                                         .id("video-pip-play")
+                                        .debug_selector(|| "video-pip-play".to_owned())
                                         .size(px(24.))
                                         .flex_none()
                                         .rounded_sm()
@@ -1834,6 +1843,7 @@ impl App {
                                 .child(
                                     div()
                                         .id("video-pip-mute")
+                                        .debug_selector(|| "video-pip-mute".to_owned())
                                         .size(px(24.))
                                         .flex_none()
                                         .rounded_sm()

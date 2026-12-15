@@ -80,3 +80,47 @@ fn status_line(p: &ModelProgress) -> String {
         pct
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_line_formats_percentage_clamping_and_unknown_totals() {
+        let with_pct = status_line(&ModelProgress {
+            file_name: "model.onnx".into(),
+            file_index: 2,
+            file_count: 3,
+            downloaded_bytes: 512 * 1024,
+            total_bytes: Some(1024 * 1024),
+        });
+        assert!(with_pct.starts_with("[2/3] model.onnx (") && with_pct.ends_with(" · 50%)"));
+
+        let clamped = status_line(&ModelProgress {
+            file_name: "weights.bin".into(),
+            file_index: 1,
+            file_count: 1,
+            downloaded_bytes: 2048,
+            total_bytes: Some(1024),
+        });
+        assert!(clamped.ends_with(" · 100%)"));
+
+        let no_total = status_line(&ModelProgress {
+            file_name: "vocab.txt".into(),
+            file_index: 1,
+            file_count: 2,
+            downloaded_bytes: 128,
+            total_bytes: None,
+        });
+        assert!(!no_total.contains('%'));
+
+        let zero_total = status_line(&ModelProgress {
+            file_name: "empty.bin".into(),
+            file_index: 1,
+            file_count: 1,
+            downloaded_bytes: 0,
+            total_bytes: Some(0),
+        });
+        assert!(!zero_total.contains('%'));
+    }
+}

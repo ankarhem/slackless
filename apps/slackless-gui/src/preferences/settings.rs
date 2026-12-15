@@ -84,7 +84,7 @@ impl AppearanceMode {
 }
 
 /// The Preferences sections, in Slack's order.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Notifications,
     Navigation,

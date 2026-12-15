@@ -4535,4 +4535,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn highlight_covers_css_vars_log_timestamps_nix_escapes_and_shell_make_vars() {
+        let has_token = |lang: Lang, code: &str, needle: &str, expected: TokenKind| {
+            let mut offset = 0usize;
+            for (len, kind) in highlight(lang, code) {
+                if &code[offset..offset + len] == needle && kind == expected {
+                    return true;
+                }
+                offset += len;
+            }
+            false
+        };
+
+        // CSS: Sass `$var`, custom property `--prop`, hex color inside `{ }`, `#id` selector.
+        let css = "#hero { color: #ff8800; --brand-fg: $accent-1; }";
+        assert!(has_token(Lang::Css, css, "#hero", TokenKind::Type));
+        assert!(has_token(Lang::Css, css, "#ff8800", TokenKind::Number));
+        assert!(has_token(Lang::Css, css, "--brand-fg", TokenKind::Attr));
+        assert!(has_token(Lang::Css, css, "$accent-1", TokenKind::Attr));
+
+        let log = "2026-12-15T10:30:00.123+01:00 INFO ok\n10:30:01,456 WARN retry";
+        assert!(has_token(
+            Lang::Log,
+            log,
+            "2026-12-15T10:30:00.123+01:00",
+            TokenKind::Comment
+        ));
+        assert!(has_token(
+            Lang::Log,
+            log,
+            "10:30:01,456",
+            TokenKind::Comment
+        ));
+
+        // Nix: indented string with `'''`, `''$`, and `''\n` escapes.
+        let nix = "let s = ''line ''' ''$ ''\\n end''; in s";
+        assert!(has_token(
+            Lang::Nix,
+            nix,
+            "''line ''' ''$ ''\\n end''",
+            TokenKind::String
+        ));
+
+        // Shell: braced `${VAR}` variable expansion.
+        let sh = "echo ${BUILD_TARGET} $HOME";
+        assert!(has_token(
+            Lang::Shell,
+            sh,
+            "${BUILD_TARGET}",
+            TokenKind::Attr
+        ));
+
+        // Makefile: `$(VAR)`, `${VAR}`, and automatic `$@`.
+        let mk = "all:\n\techo $(CC) ${FLAGS} $@";
+        assert!(has_token(Lang::Makefile, mk, "$(CC)", TokenKind::Attr));
+        assert!(has_token(Lang::Makefile, mk, "${FLAGS}", TokenKind::Attr));
+        assert!(has_token(Lang::Makefile, mk, "$@", TokenKind::Attr));
+    }
 }
