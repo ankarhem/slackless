@@ -20,6 +20,7 @@ mod update;
 mod write;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -102,7 +103,13 @@ fn main() -> ExitCode {
         .enable_all()
         .build();
     let result = match runtime {
-        Ok(rt) => rt.block_on(dispatch(cli, &ctx)),
+        Ok(rt) => {
+            let result = rt.block_on(dispatch(cli, &ctx));
+            // A blocking task stuck in an OS call (an audio device, say) must not keep a finished
+            // command from exiting.
+            rt.shutdown_timeout(Duration::from_secs(5));
+            result
+        }
         Err(err) => Err(anyhow::anyhow!("starting the async runtime: {err}")),
     };
     result.unwrap_or_else(|err| match err.downcast_ref::<CmdError>() {

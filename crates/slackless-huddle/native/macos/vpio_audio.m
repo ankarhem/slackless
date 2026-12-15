@@ -311,3 +311,30 @@ void slackless_vpio_stop(SlacklessVpio *vpio) {
     free(vpio->capture_buf);
     free(vpio);
 }
+
+// ---------------------------------------------------------------------------
+// Microphone Permission (TCC)
+// ---------------------------------------------------------------------------
+
+// Opening a microphone input while the permission prompt is up blocks inside CoreAudio until the
+// user answers it, so ask first. Returns 1 when access is granted, 0 when it is denied or
+// restricted, and -1 when the prompt went unanswered for `timeout_ms`.
+int32_t slackless_microphone_access(uint32_t timeout_ms) {
+    @autoreleasepool {
+        AVAuthorizationStatus status =
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (status == AVAuthorizationStatusAuthorized) return 1;
+        if (status != AVAuthorizationStatusNotDetermined) return 0;
+        dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+        __block BOOL granted = NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                 completionHandler:^(BOOL ok) {
+                                     granted = ok;
+                                     dispatch_semaphore_signal(answered);
+                                 }];
+        dispatch_time_t deadline =
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC);
+        if (dispatch_semaphore_wait(answered, deadline) != 0) return -1;
+        return granted ? 1 : 0;
+    }
+}

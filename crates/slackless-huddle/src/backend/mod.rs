@@ -17,6 +17,7 @@ pub(crate) mod portable;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
@@ -166,6 +167,50 @@ pub type AudioCaptureCallback = Arc<dyn Fn(&[f32]) + Send + Sync>;
 /// Callback invoked by an OS-native hardware audio engine to pull 48 kHz mono playback samples.
 pub type AudioRenderCallback = Arc<dyn Fn(&mut [f32]) + Send + Sync>;
 
+/// Whether the app may record from the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneAccess {
+    Granted,
+    /// Denied or restricted: an input still opens, and records silence.
+    Denied,
+    /// The permission prompt is still up: opening an input would block until it is answered.
+    Unanswered,
+}
+
+/// How long opening a microphone waits for the user to answer the permission prompt.
+pub const MICROPHONE_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Opening an input while the microphone permission prompt is up blocks inside the OS until the
+/// user answers it, so call this first, off the UI thread, before opening any microphone. It
+/// fails when nobody answers; a denied microphone still opens and records silence.
+pub fn ensure_microphone_answered() -> Result<()> {
+    match platform_backend().microphone_access(MICROPHONE_PROMPT_TIMEOUT) {
+        MicrophoneAccess::Granted => Ok(()),
+        MicrophoneAccess::Denied => {
+            tracing::warn!("microphone access is denied; recording silence");
+            Ok(())
+        }
+        MicrophoneAccess::Unanswered => Err(crate::HuddleError::Audio(
+            "the microphone permission prompt went unanswered; answer it, then try again".into(),
+        )),
+    }
+}
+
+/// [`ensure_microphone_answered`] for a recording that is useless silent (a clip): a denied
+/// microphone fails too.
+pub fn ensure_microphone_granted() -> Result<()> {
+    match platform_backend().microphone_access(MICROPHONE_PROMPT_TIMEOUT) {
+        MicrophoneAccess::Granted => Ok(()),
+        MicrophoneAccess::Denied => Err(crate::HuddleError::Audio(
+            "microphone access is denied; allow it in System Settings > Privacy & Security > Microphone"
+                .into(),
+        )),
+        MicrophoneAccess::Unanswered => Err(crate::HuddleError::Audio(
+            "the microphone permission prompt went unanswered; answer it, then try again".into(),
+        )),
+    }
+}
+
 /// Pluggable OS media backend factory.
 pub trait MediaBackend: Send + Sync {
     /// Human-readable backend name for diagnostics and logging.
@@ -312,6 +357,12 @@ pub trait MediaBackend: Send + Sync {
         _on_render: AudioRenderCallback,
     ) -> Option<Result<Box<dyn HwAudioDuplexHandle>>> {
         None
+    }
+
+    /// Ask for microphone access if the user has not decided yet, waiting up to `timeout` for the
+    /// answer.
+    fn microphone_access(&self, _timeout: Duration) -> MicrophoneAccess {
+        MicrophoneAccess::Granted
     }
 }
 

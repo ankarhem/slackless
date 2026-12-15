@@ -14,8 +14,8 @@ use super::portable::{LazyOpenH264Decoder, SoftwareAv1Decoder, SoftwareScreenSha
 use super::{
     AudioDeviceChangeKind, AudioDeviceMonitorHandle, AudioLoopHandle, CameraConfig, CameraHandle,
     CameraPreviewConfig, CameraPreviewHandle, HwAudioDuplexConfig, HwAudioDuplexHandle,
-    MediaBackend, MediaCapabilities, ScreenShareConfig, ScreenShareHandle, SystemAudioTapHandle,
-    VideoDecoderHandle, VideoFrameSink,
+    MediaBackend, MediaCapabilities, MicrophoneAccess, ScreenShareConfig, ScreenShareHandle,
+    SystemAudioTapHandle, VideoDecoderHandle, VideoFrameSink,
 };
 use crate::audio::ring::SpscRing;
 use crate::macos::{
@@ -635,6 +635,16 @@ impl MediaBackend for MacOsMediaBackend {
             )
             .map(|v| Box::new(v) as Box<dyn HwAudioDuplexHandle>),
         )
+    }
+
+    fn microphone_access(&self, timeout: std::time::Duration) -> MicrophoneAccess {
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: takes and returns plain integers, and blocks for at most `timeout_ms`.
+        match unsafe { crate::macos::ffi::slackless_microphone_access(timeout_ms) } {
+            1 => MicrophoneAccess::Granted,
+            0 => MicrophoneAccess::Denied,
+            _ => MicrophoneAccess::Unanswered,
+        }
     }
 
     fn extract_audio_16k_mono(

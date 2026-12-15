@@ -17,6 +17,13 @@ use crate::{HuddleAudioConfig, HuddleCredentials, HuddleError, HuddleSessionSnap
 
 const HANDSHAKE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the join waits for the local audio devices to open: 30 s past the time the audio
+/// engine gives the user to answer the microphone permission prompt, so an unanswered prompt
+/// reports itself. A device stuck in an OS call ends the join with an error instead of leaving it
+/// connecting forever.
+const AUDIO_START_TIMEOUT: Duration =
+    Duration::from_secs(crate::backend::MICROPHONE_PROMPT_TIMEOUT.as_secs() + 30);
+
 pub(super) struct HandshakeResult<S, R, M> {
     pub(super) signal: S,
     pub(super) peer: R,
@@ -60,8 +67,13 @@ impl<M: MediaDevices + Send + 'static> AudioStartGuard<M> {
             )));
         };
         // Await by mutable reference so `self.handle` remains `Some` if this future is cancelled
-        // mid-flight, allowing `Drop` to spawn cleanup and stop the audio engine.
-        let res = handle.await;
+        // mid-flight or times out, allowing `Drop` to spawn cleanup and stop the audio engine.
+        let Ok(res) = tokio::time::timeout(AUDIO_START_TIMEOUT, handle).await else {
+            return Err(LoopExit::Fatal(HuddleError::Audio(format!(
+                "the audio devices did not start within {} s",
+                AUDIO_START_TIMEOUT.as_secs()
+            ))));
+        };
         self.handle = None;
         match res {
             Ok(Ok(media)) => Ok(media),
@@ -71,12 +83,20 @@ impl<M: MediaDevices + Send + 'static> AudioStartGuard<M> {
     }
 
     async fn cancel_and_stop(mut self) {
-        if let Some(handle) = self.handle.as_mut() {
-            let res = handle.await;
-            self.handle = None;
-            if let Ok(Ok(mut media)) = res {
-                media.stop_audio().await;
-            }
+        // A failed join waits only briefly for audio that is about to start. A start still
+        // running after that (a stuck device, an unanswered microphone prompt) is left to
+        // `Drop`, which stops the engine if it ever starts, so the join fails and reconnects at
+        // once.
+        const CANCEL_WAIT: Duration = Duration::from_secs(2);
+        let Some(handle) = self.handle.as_mut() else {
+            return;
+        };
+        let Ok(res) = tokio::time::timeout(CANCEL_WAIT, handle).await else {
+            return;
+        };
+        self.handle = None;
+        if let Ok(Ok(mut media)) = res {
+            media.stop_audio().await;
         }
     }
 }

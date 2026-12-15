@@ -191,6 +191,7 @@ impl MicLevelProbe {
             .name("slackless-mic-probe".to_owned())
             .spawn(move || {
                 let start = (|| -> Result<Stream> {
+                    crate::backend::ensure_microphone_answered()?;
                     let device = select_input_device(device_name.as_deref())?;
                     let supported = device
                         .default_input_config()

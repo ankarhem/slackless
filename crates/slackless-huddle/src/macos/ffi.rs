@@ -222,6 +222,7 @@ unsafe extern "C" {
         enable_agc: bool,
     );
     pub(crate) fn slackless_vpio_stop(vpio: *mut SlacklessVpio);
+    pub(crate) fn slackless_microphone_access(timeout_ms: u32) -> i32;
 
     pub(crate) fn slackless_audio_file_play_oneshot(
         path: *const c_char,

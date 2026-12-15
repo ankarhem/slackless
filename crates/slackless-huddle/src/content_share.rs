@@ -262,6 +262,14 @@ impl ContentShareSession {
             let _ = std::thread::Builder::new()
                 .name("slackless-screen-audio".to_owned())
                 .spawn(move || {
+                    if let Err(err) = crate::backend::ensure_microphone_answered() {
+                        tracing::warn!(%err, "screen share plays no audio");
+                        return;
+                    }
+                    // The share may have ended while the permission prompt was up.
+                    if !loopback_capture_running.load(Ordering::Acquire) {
+                        return;
+                    }
                     let host = cpal::default_host();
                     let Some(dev) = host.input_devices().ok().and_then(|mut it| {
                         it.find(|d| {

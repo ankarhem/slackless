@@ -15,7 +15,7 @@ use super::streams::{
     AudioIoBackend, CaptureRing, open_hw_duplex, open_input_stream, open_output_stream,
 };
 use super::{FRAME_10MS, FRAME_20MS, PlayoutRing, SAMPLE_RATE};
-use crate::backend::{AudioDeviceChangeKind, platform_backend};
+use crate::backend::{AudioDeviceChangeKind, ensure_microphone_answered, platform_backend};
 use crate::rtc::InboundAudioPacket;
 use crate::{HuddleAudioConfig, HuddleError, Result};
 
@@ -116,6 +116,10 @@ impl AudioEngine {
             .name("slackless-huddle-audio".to_owned())
             .spawn(move || {
                 worker_capture.register_worker();
+                if let Err(err) = ensure_microphone_answered() {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
                 let io_backend: Result<AudioIoBackend> = if let Some(hw) = open_hw_duplex(
                     in_name.as_deref(),
                     out_name.as_deref(),

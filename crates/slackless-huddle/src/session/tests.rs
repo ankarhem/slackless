@@ -3340,7 +3340,7 @@ mod handshake_and_connected_loop_tests {
         assert_eq!(log.audio_stop_count.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn handshake_failure_paths_tear_down_audio_peer_and_signal_cleanly() {
         let cfg = HuddleAudioConfig::default();
         let snap = HuddleSessionSnapshot::default();
@@ -3460,6 +3460,39 @@ mod handshake_and_connected_loop_tests {
             1,
             "AudioStartGuard::drop must still stop the delayed audio engine"
         );
+
+        // 9. Audio devices that never finish opening (a device stuck in an OS call) end the join
+        //    with an error instead of hanging it, still close the peer and send LEAVE, and the
+        //    engine is stopped if it ever does start.
+        let (mut f, _, log) = MockFactory::ok_default();
+        f.audio_script = AudioStartScript::DelayedOk(Duration::from_secs(3600));
+        assert!(matches!(
+            perform_handshake_with(&mut f, &c, &cfg, &snap, false).await,
+            Err(LoopExit::Fatal(HuddleError::Audio(m))) if m.contains("did not start")
+        ));
+        assert_eq!(log.peer_close_count.load(Ordering::SeqCst), 1);
+        assert_eq!(log.leave_and_close_count.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(log.audio_stop_count.load(Ordering::SeqCst), 1);
+
+        // 10. A join that fails while the audio devices are still stuck opening gives up on them
+        //     within the same bound, and still stops the engine if it ever starts.
+        let (mut f, _, log) = MockFactory::ok_default();
+        f.audio_script = AudioStartScript::DelayedOk(Duration::from_secs(3600));
+        f.create_rtc_err = Some(HuddleError::WebRtc("no relay".into()));
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            perform_handshake_with(&mut f, &c, &cfg, &snap, true).await,
+            Err(LoopExit::Reconnect { .. })
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the failed join waited {:?} for stuck audio devices",
+            started.elapsed()
+        );
+        assert_eq!(log.leave_and_close_count.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(log.audio_stop_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

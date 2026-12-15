@@ -50,6 +50,7 @@ fn push_downmixed_rt(data: &[f32], channels: usize, ring: &SpscRing<f32>) {
 impl AudioClipRecorder {
     /// Start capturing audio from the default input microphone.
     pub fn start() -> Result<Self> {
+        crate::backend::ensure_microphone_granted()?;
         let host = cpal::default_host();
         let device = host
             .default_input_device()

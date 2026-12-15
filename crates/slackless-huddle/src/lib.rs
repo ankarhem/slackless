@@ -46,6 +46,7 @@ pub use audio::{
     AudioDeviceInfo, AudioDevices, HuddleChime, MicLevelProbe, list_audio_devices,
     play_huddle_chime, play_speaker_test_tone,
 };
+pub use backend::{ensure_microphone_answered, ensure_microphone_granted};
 pub use clips::{
     AudioClipRecorder, ClipVideoSource, MAX_CLIP_DURATION_MS, VideoClipRecorder, finish_audio_clip,
 };
