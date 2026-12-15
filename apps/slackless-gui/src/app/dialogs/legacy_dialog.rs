@@ -132,7 +132,9 @@ impl LegacyDialogView {
         }
 
         if let Some(first) = first_input {
-            first.read(cx).focus_handle(cx).focus(window, cx);
+            // Focused once the dialog is up, so the dialog hands focus back on close.
+            let focus = first.read(cx).focus_handle(cx);
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
 
         Self {

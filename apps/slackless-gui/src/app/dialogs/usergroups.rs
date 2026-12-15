@@ -46,7 +46,9 @@ impl UsergroupMembersModal {
                 .placeholder("Search workspace members to add or remove…")
                 .auto_grow(1, 1)
         });
-        filter.read(cx).focus_handle(cx).focus(window, cx);
+        // Focused once the dialog is up, so the dialog hands focus back on close.
+        let focus = filter.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         let subscriptions = vec![cx.subscribe(
             &filter,
             |_: &mut UsergroupMembersModal, _, _: &gpui_kit::component::input::InputEvent, cx| {
@@ -501,7 +503,9 @@ impl UsergroupFormModal {
         } else {
             None
         };
-        name_in.read(cx).focus_handle(cx).focus(window, cx);
+        // Focused once the dialog is up, so the dialog hands focus back on close.
+        let focus = name_in.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         let channels = editing
             .as_ref()
             .map(usergroup_default_channels)
@@ -882,7 +886,9 @@ impl AddUsergroupToChannelModal {
                 .placeholder("Search channels\u{2026}")
                 .auto_grow(1, 1)
         });
-        filter.read(cx).focus_handle(cx).focus(window, cx);
+        // Focused once the dialog is up, so the dialog hands focus back on close.
+        let focus = filter.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         let subscriptions = vec![cx.subscribe(
             &filter,
             |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),

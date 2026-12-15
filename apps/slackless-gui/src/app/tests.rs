@@ -4292,3 +4292,64 @@ fn window_slot_keeps_only_the_latest_requests_window(cx: &mut gpui::TestAppConte
         cx.run_until_parked();
     }
 }
+
+/// A dialog opened while writing a message keeps the typing inside it, and escaping it hands the
+/// keyboard back to the composer: what the user types next lands in the draft.
+#[gpui::test]
+fn escaping_a_dialog_returns_typing_to_the_composer(cx: &mut gpui::TestAppContext) {
+    type Open = fn(&gpui::Entity<App>, &mut gpui::Window, &mut gpui::App);
+    let dialogs: [(&str, Open); 4] = [
+        ("add a bookmark", |app, window, cx| {
+            app.update(cx, |app, cx| app.open_link_dialog(window, cx))
+        }),
+        ("create a user group", |app, window, cx| {
+            app.update(cx, |app, cx| app.open_create_usergroup_dialog(window, cx))
+        }),
+        ("create a section", |app, window, cx| {
+            let sidebar = app.read(cx).sidebar.clone();
+            sidebar.update(cx, |sidebar, cx| sidebar.open_section_dialog(window, cx));
+        }),
+        ("channel details", |app, window, cx| {
+            app.update(cx, |app, cx| {
+                let channel = app.channel.clone();
+                app.open_channel_details(
+                    &channel,
+                    crate::channel_details::DetailsTab::About,
+                    window,
+                    cx,
+                );
+            })
+        }),
+    ];
+    for (case, open) in dialogs {
+        let (_root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+        let draft = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| app.read(cx).composer.read(cx).text())
+        };
+        cx.update(|window, cx| {
+            let composer = app.read(cx).composer.clone();
+            composer.update(cx, |composer, cx| composer.focus_input(window, cx));
+        });
+        cx.simulate_input("abc");
+        cx.update(|window, cx| open(&app, window, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "{case}: opens"
+        );
+        cx.simulate_input("x");
+        assert_eq!(draft(cx), "abc", "{case}: the dialog keeps the typing");
+
+        cx.simulate_keystrokes("escape");
+        // The kit hands focus back once the dialog's exit animation has run.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "{case}: Escape closes it"
+        );
+        cx.simulate_input("Z");
+        assert_eq!(draft(cx), "abcZ", "{case}: typing is back in the draft");
+    }
+}

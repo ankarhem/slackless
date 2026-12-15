@@ -61,8 +61,8 @@ impl Composer {
                 .placeholder("Paste or type your snippet...")
                 .auto_grow(6, 14)
         });
-        body.read(cx).focus_handle(cx).focus(window, cx);
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let initial_focus = body.read(cx).focus_handle(cx);
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
             let theme = cx.theme();
             let (border, muted, bg, secondary, fg) = (
                 theme.border,

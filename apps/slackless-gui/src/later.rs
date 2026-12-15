@@ -64,8 +64,8 @@ pub fn open_custom_datetime_dialog(
         s.set_value(default_time, window, cx);
         s
     });
-    time_state.read(cx).focus_handle(cx).focus(window, cx);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let initial_focus = time_state.read(cx).focus_handle(cx);
+    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
         let theme = cx.theme();
         let (muted, bg) = (theme.muted_foreground, theme.background);
         let (date_state, time_state, on_confirm) =

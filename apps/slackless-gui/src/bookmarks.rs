@@ -325,13 +325,13 @@ pub fn open_add_dialog(
             .placeholder("https://…")
             .auto_grow(1, 1)
     });
-    link.read(cx).focus_handle(cx).focus(window, cx);
+    let initial_focus = link.read(cx).focus_handle(cx);
     let title = cx.new(|cx| {
         TextareaState::new(window, cx)
             .placeholder("Title")
             .auto_grow(1, 1)
     });
-    window.open_dialog(cx, move |dialog, _, cx| {
+    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
         let (link, title, on_add) = (link.clone(), title.clone(), on_add.clone());
         dialog.title("Add a bookmark").w(px(460.)).child(
             v_flex()

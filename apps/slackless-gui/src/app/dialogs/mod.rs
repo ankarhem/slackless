@@ -782,10 +782,14 @@ impl App {
                 );
             }
             let messages = self.messages.downgrade();
+            let app_focus = self.focus.clone();
             menu.separator().item(
                 PopupMenuItem::new("Custom\u{2026}")
                     .icon(IconName::Calendar)
                     .on_click(move |_, window, cx| {
+                        // The dialog hands focus back to what had it when it opened: the app,
+                        // not this menu, which is about to close.
+                        app_focus.focus(window, cx);
                         let _ = messages.update(cx, |list, cx| {
                             list.focus_action(MessageAction::RemindCustom, window, cx)
                         });
@@ -806,7 +810,10 @@ impl App {
 
     pub(super) fn close_remind_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.remind_menu.take().is_some() {
-            self.focus.focus(window, cx);
+            // "Custom…" opened a dialog that now has focus.
+            if !window.has_active_dialog(cx) {
+                self.focus.focus(window, cx);
+            }
             cx.notify();
         }
     }

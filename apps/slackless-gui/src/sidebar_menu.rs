@@ -165,13 +165,13 @@ impl SectionNameForm {
         })
     }
 
-    /// Clear and focus the name field; call when the dialog opens.
+    /// Clear the name field and focus it once the dialog is up; call when the dialog opens.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = false;
         self.set_value("", window, cx);
-        self.name.update(cx, |state, cx| {
-            state.focus_handle(cx).focus(window, cx);
-        });
+        // Focused once the dialog is up, so the dialog hands focus back on close.
+        let focus = self.name.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         cx.notify();
     }
 
@@ -179,9 +179,9 @@ impl SectionNameForm {
     pub fn open_editing(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = true;
         self.set_value(name, window, cx);
-        self.name.update(cx, |state, cx| {
-            state.focus_handle(cx).focus(window, cx);
-        });
+        // Focused once the dialog is up, so the dialog hands focus back on close.
+        let focus = self.name.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         cx.notify();
     }
 

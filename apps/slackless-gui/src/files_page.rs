@@ -1005,9 +1005,9 @@ fn open_single_input_dialog(
             .placeholder(spec.placeholder)
             .auto_grow(1, 1)
     });
-    input_state.read(cx).focus_handle(cx).focus(window, cx);
+    let initial_focus = input_state.read(cx).focus_handle(cx);
     let make_event = std::rc::Rc::new(make_event);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
         let theme = cx.theme();
         let (bg, muted) = (theme.background, theme.muted_foreground);
         let input_c = input_state.clone();

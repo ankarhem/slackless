@@ -21,8 +21,8 @@ impl App {
                 .auto_grow(1, 3)
         });
         let is_private = cx.new(|_| false);
-        name_state.read(cx).focus_handle(cx).focus(window, cx);
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let initial_focus = name_state.read(cx).focus_handle(cx);
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
             let m = preferences::control_metrics(cx);
             let theme = cx.theme();
             let (input_border, muted, bg, fg, accent) = (
@@ -253,13 +253,13 @@ impl App {
                 .auto_grow(1, 1)
         });
         let selected = cx.new(|_| Vec::<UserId>::new());
-        filter_state.read(cx).focus_handle(cx).focus(window, cx);
+        let initial_focus = filter_state.read(cx).focus_handle(cx);
         let title = if is_dm {
             "Add people to this DM".to_owned()
         } else {
             format!("Add people to {}", self.label(&channel))
         };
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
             let theme = cx.theme();
             let (muted, bg, fg, hover, accent) = (
                 theme.muted_foreground,
@@ -493,9 +493,10 @@ impl App {
             None
         };
         let details = self.details.clone();
-        let focus_find_people = Rc::new(Cell::new(true));
+        let focus_find_people = Rc::new(Cell::new(tab == channel_details::DetailsTab::Members));
         window.open_dialog(cx, move |dialog, window, cx| {
-            // Slack puts the caret in "Find people" as the dialog opens.
+            // Slack puts the caret in "Find people" as the dialog opens on the Members tab; the
+            // About tab has no such field.
             if focus_find_people.replace(false) {
                 details.read(cx).find_people_focus(cx).focus(window, cx);
             }
@@ -708,9 +709,9 @@ impl App {
                 .auto_grow(1, 1)
         });
         let limited = Rc::new(Cell::new(true));
-        email_in.read(cx).focus_handle(cx).focus(window, cx);
+        let initial_focus = email_in.read(cx).focus_handle(cx);
         let app_weak = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
             let theme = cx.theme();
             let (muted, bg, border) = (theme.muted_foreground, theme.background, theme.border);
             let is_limited = limited.get();
@@ -847,9 +848,9 @@ impl App {
             st
         });
         let private = Rc::new(Cell::new(default_private));
-        name_in.read(cx).focus_handle(cx).focus(window, cx);
+        let initial_focus = name_in.read(cx).focus_handle(cx);
         let app_weak = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
             let theme = cx.theme();
             let (muted, bg, border) = (theme.muted_foreground, theme.background, theme.border);
             let is_priv = private.get();
