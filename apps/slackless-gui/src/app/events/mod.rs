@@ -448,7 +448,7 @@ impl App {
             visible: show_menu_bar_icon,
             unread_mentions: total_dock,
             has_unreads: any_unreads,
-            dnd_active: self.self_state.paused(),
+            dnd_active: self.ws.self_state.paused(),
             workspaces: status_workspaces,
         };
         if self.last_status_bar.as_ref() != Some(&status_bar_state) {

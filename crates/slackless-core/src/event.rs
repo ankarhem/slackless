@@ -173,8 +173,17 @@ pub enum Event {
         channel: ChannelId,
         canvas_id: String,
     },
-    /// The signed-in user's DND/snooze status after `dnd.setSnooze` / `dnd.endSnooze`.
+    /// The signed-in user's DND/snooze status as Slack pushed it (`dnd_updated`): a change on
+    /// another device, or an echo of this app's own write.
     SelfDndUpdated(crate::types::DndStatus),
+    /// Slack's answer to this app's `dnd.setSnooze` / `dnd.endSnooze`, or why the write failed
+    /// (Slack's error code, such as `too_long`, when Slack refused it). Answers arrive in the
+    /// order the writes were sent.
+    SelfDndAnswered(Result<crate::types::DndStatus, String>),
+    /// The signed-in user's DND/snooze status read from Slack (`dnd.info`) for
+    /// [`WorkspaceCommand::ReadDnd`](crate::WorkspaceCommand::ReadDnd), after the writes sent
+    /// before it (`None`: the read failed).
+    SelfDndRead(Option<crate::types::DndStatus>),
     /// Pending scheduled messages from `chat.scheduledMessages.list`.
     ScheduledMessagesLoaded(Result<Vec<api::ScheduledMessage>, String>),
     /// A message was queued via `chat.scheduleMessage`.

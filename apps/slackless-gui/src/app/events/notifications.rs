@@ -70,6 +70,7 @@ impl App {
         cx: &mut Context<Self>,
     ) -> bool {
         self.system_notification_with_sound(
+            self.workspace,
             tag,
             title,
             body,
@@ -80,9 +81,12 @@ impl App {
         )
     }
 
+    /// Show a notification for workspace `ws_index`; its dock bounce and sound follow that
+    /// workspace's pause and focus mode.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn system_notification_with_sound(
         &mut self,
+        ws_index: usize,
         tag: &str,
         title: &str,
         body: &str,
@@ -119,14 +123,17 @@ impl App {
                 settings.notifications_allowed_now(),
             )
         };
-        let bounce_suppressed = !breakthrough
-            && (self.self_state.paused() || self.self_state.focused() || !allowed_now);
+        let quiet = self
+            .self_state(ws_index)
+            .is_some_and(|state| state.paused() || state.focused());
+        let bounce_suppressed = !breakthrough && (quiet || !allowed_now);
         if bounce && !bounce_suppressed {
             self.os.request_attention(!bounce_once);
         }
         self.play_notification_sound_with_breakthrough(
             is_direct_or_mention,
             breakthrough,
+            quiet,
             sound_override,
             cx,
         );
@@ -424,6 +431,7 @@ impl App {
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
         let shown = self.system_notification_with_sound(
+            self.workspace,
             &tag,
             &title,
             &body,
@@ -578,19 +586,21 @@ impl App {
             kind: self.conversation_kind(channel, message),
             level: self.fixtures.notify_levels.get(channel).copied(),
             on_screen_active: on_screen && window.is_window_active(),
-            paused: self.self_state.paused(),
-            focused: self.self_state.focused(),
+            paused: self.ws.self_state.paused(),
+            focused: self.ws.self_state.focused(),
             settings,
             rule_eval,
         })
     }
 
-    /// Play the notification sound chosen in Preferences, unless muted or in quiet hours / DND
+    /// Play the notification sound chosen in Preferences, unless muted, `quiet` (the
+    /// workspace's notifications are paused or in focus mode) or in quiet hours
     /// (`F-SHELL-180`); `breakthrough` skips the focus, pause and schedule checks.
     pub(in crate::app) fn play_notification_sound_with_breakthrough(
         &mut self,
         is_direct_or_mention: bool,
         breakthrough: bool,
+        quiet: bool,
         sound_override: Option<usize>,
         cx: &mut Context<Self>,
     ) {
@@ -598,11 +608,7 @@ impl App {
         if settings.mute_sounds {
             return;
         }
-        if !breakthrough
-            && (self.self_state.paused()
-                || self.self_state.focused()
-                || !settings.notifications_allowed_now())
-        {
+        if !breakthrough && (quiet || !settings.notifications_allowed_now()) {
             return;
         }
         let choice = sound_override.unwrap_or(if is_direct_or_mention {

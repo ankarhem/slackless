@@ -25,6 +25,16 @@ impl App {
 
     /// Apply what the app honors from Preferences: the theme (Light / Dark / Sync with OS,
     /// tinted by the color theme), Enter-to-send, and the schedule shown in the user menu.
+    /// The focus-mode look follows the shown workspace's focus mode.
+    pub(super) fn sync_focus_theme(&mut self, cx: &mut Context<Self>) {
+        let focus = self.ws.self_state.focused();
+        let (theme, palette, darker_sidebars, window_gradient, shown) = self.applied_theme;
+        if shown != focus {
+            self.applied_theme.4 = focus;
+            theme::activate_with(theme, palette, darker_sidebars, window_gradient, focus, cx);
+        }
+    }
+
     pub(super) fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_usergroup_router(cx);
         let settings = self.preferences.read(cx).settings().clone();
@@ -36,6 +46,19 @@ impl App {
         {
             self.play_sound(settings.sound, cx);
         }
+        // Turning "pause notifications on a status" on or off applies to the statuses set now,
+        // in every workspace.
+        if self
+            .pause_on_status
+            .replace(settings.status_pauses_notifications)
+            .is_some_and(|before| before != settings.status_pauses_notifications)
+        {
+            let (pause_on_status, now) = (
+                settings.status_pauses_notifications,
+                crate::messages::now_secs(),
+            );
+            self.for_each_self(cx, |state| state.resync(pause_on_status, now));
+        }
         let theme = settings.mode.resolve(window.appearance());
         if self
             .color_mode
@@ -46,13 +69,12 @@ impl App {
                 cx.background_executor().spawn(write).detach();
             }
         }
-        let focus = self.self_state.focused();
         let theme_key = (
             theme,
             settings.palette,
             settings.darker_sidebars,
             settings.window_gradient,
-            focus,
+            self.applied_theme.4,
         );
         if self.applied_theme != theme_key {
             self.applied_theme = theme_key;
@@ -61,10 +83,11 @@ impl App {
                 settings.palette,
                 settings.darker_sidebars,
                 settings.window_gradient,
-                focus,
+                self.applied_theme.4,
                 cx,
             );
         }
+        self.sync_focus_theme(cx);
         if crate::zoom::set_level(settings.zoom, cx)
             && let Some(write) = self.bridge.remember(&ZOOM, &settings.zoom)
         {
@@ -460,30 +483,17 @@ impl App {
                 self.user_menu_open = false;
                 self.open_status_picker(window, cx);
             }
-            UserMenuEvent::ClearStatus => {
-                self.self_state.set_status(None);
-                self.send_status_to_slack(None);
-            }
+            UserMenuEvent::ClearStatus => self.set_own_status(None, cx),
             UserMenuEvent::SetAway(away) => {
-                self.self_state.away = *away;
+                self.ws.self_state.away = *away;
                 if !self.fixtures.sample {
                     self.bridge
                         .send(WorkspaceCommand::SetPresence { away: *away });
                 }
             }
             UserMenuEvent::Pause(until) => {
-                self.self_state.paused_until = *until;
                 self.user_menu_open = false;
-                if !self.fixtures.sample {
-                    match *until {
-                        Some(ts) => {
-                            let secs = ts.saturating_sub(now_secs() as i64).max(0) as u64;
-                            let minutes = secs.div_ceil(60).max(1) as u32;
-                            self.bridge.send(WorkspaceCommand::SetDndSnooze { minutes });
-                        }
-                        None => self.bridge.send(WorkspaceCommand::EndDndSnooze),
-                    }
-                }
+                self.set_manual_dnd(*until, cx);
             }
             UserMenuEvent::OpenProfile => {
                 self.user_menu_open = false;
@@ -579,10 +589,10 @@ impl App {
 
     pub(super) fn open_status_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_card(cx);
-        let status = self.self_state.status.clone();
+        let status = self.ws.self_state.status.clone();
         let workspace = SharedString::from(self.team().name.clone());
         let presets = self.fixtures.status_presets.clone();
-        let scheduled = self.self_state.scheduled_statuses.clone();
+        let scheduled = self.ws.self_state.scheduled_statuses.clone();
         self.status_picker.update(cx, |picker, cx| {
             picker.set_presets(presets, cx);
             picker.set_scheduled(scheduled, cx);

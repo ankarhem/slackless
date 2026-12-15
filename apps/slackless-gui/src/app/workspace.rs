@@ -157,20 +157,7 @@ pub(super) fn subscribe_workspace(
                 }
                 SidebarEvent::ToggleFocus => this.toggle_focus(window, cx),
                 SidebarEvent::FocusDuration(preset) => {
-                    let auto_status = this.preferences.read(cx).settings().focus_auto_status;
-                    this.self_state
-                        .start_focus_with_status(*preset, auto_status);
-                    if !this.fixtures.sample {
-                        let minutes = crate::status::FOCUS_DURATIONS
-                            .get(*preset)
-                            .and_then(|(_, secs)| *secs)
-                            .map(|secs| ((secs + 59) / 60).clamp(1, 1440) as u32)
-                            .unwrap_or(480);
-                        this.bridge.send(WorkspaceCommand::SetDndSnooze { minutes });
-                        if auto_status {
-                            this.send_status_to_slack(this.self_state.status.as_ref());
-                        }
-                    }
+                    this.set_focus(Some(*preset), cx);
                     this.apply_preferences(window, cx);
                 }
                 SidebarEvent::OpenUserMenu => {

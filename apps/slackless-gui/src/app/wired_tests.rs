@@ -4136,6 +4136,333 @@ fn keybindings_have_no_collisions_or_unsupported_actions_across_platforms(
     }
 }
 
+/// Slack's do-not-disturb follows whoever paused notifications. A status that pauses them
+/// snoozes until it clears (a day at a time while it never does), and clearing it ends that
+/// snooze; a pause the user takes or focus mode holds outranks it, and focus mode ending hands
+/// do-not-disturb back to a status that still pauses.
+#[gpui::test]
+fn do_not_disturb_follows_whoever_paused_notifications(cx: &mut gpui::TestAppContext) {
+    use crate::status::{SelfState, StatusSource, UserStatus};
+    use slackless_core::{Command, WorkspaceCommand};
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Set a status: whether it pauses notifications, and minutes until it clears.
+        Status(bool, Option<i64>),
+        Clear,
+        /// The "pause notifications on a status" preference.
+        Preference(bool),
+        /// The user pauses notifications for these minutes.
+        Pause(i64),
+        /// Toggle focus mode.
+        Focus,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sent {
+        Snooze(u32),
+        End,
+    }
+    use Sent::{End, Snooze};
+    use Step::{Clear, Focus, Pause, Preference, Status};
+
+    let people = [user("U0ME", "me")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace("T0ST", "Status Co", &[("C0ST", "general")], &people, cx)
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, app, cx) = mount_wired(fx, vec![bridge], cx);
+    let set_preference = |on: bool, cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            let prefs = app.read(cx).preferences.clone();
+            prefs.update(cx, |prefs, cx| {
+                let mut settings = prefs.settings().clone();
+                settings.status_pauses_notifications = on;
+                prefs.load_settings(settings, window, cx);
+            });
+            app.update(cx, |app, cx| app.apply_preferences(window, cx));
+        });
+    };
+    // (case, steps, what Slack is sent, notifications paused at the end)
+    let cases: [(&str, &[Step], &[Sent], bool); 10] = [
+        (
+            "a pausing status, cleared",
+            &[Status(true, Some(30)), Clear],
+            &[Snooze(30), End],
+            false,
+        ),
+        (
+            "any status with the preference, cleared",
+            &[Preference(true), Status(false, Some(30)), Clear],
+            &[Snooze(30), End],
+            false,
+        ),
+        (
+            "a pausing status that never clears",
+            &[Status(true, None)],
+            &[Snooze(1440)],
+            true,
+        ),
+        (
+            "a plain status, cleared",
+            &[Status(false, None), Clear],
+            &[],
+            false,
+        ),
+        (
+            "the user's own pause outranks the status",
+            &[Status(true, Some(30)), Pause(240), Clear],
+            &[Snooze(30), Snooze(240)],
+            true,
+        ),
+        (
+            "focus mode outranks the status",
+            &[Status(true, Some(30)), Focus, Clear],
+            &[Snooze(30), Snooze(1440)],
+            true,
+        ),
+        (
+            "focus mode ending hands back to the status with one command",
+            &[Status(true, Some(30)), Focus, Focus],
+            &[Snooze(30), Snooze(1440), Snooze(30)],
+            true,
+        ),
+        (
+            "the preference turned on and off under a status",
+            &[Status(false, None), Preference(true), Preference(false)],
+            &[Snooze(1440), End],
+            false,
+        ),
+        (
+            "a pausing status leaves the user's own pause alone",
+            &[Pause(240), Status(true, Some(30))],
+            &[Snooze(240)],
+            true,
+        ),
+        (
+            "a pausing status leaves focus mode's pause alone",
+            &[Focus, Status(true, None)],
+            &[Snooze(1440)],
+            true,
+        ),
+    ];
+    for (case, steps, expected, paused) in cases {
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.ws.self_state = SelfState::default();
+            })
+        });
+        set_preference(false, cx);
+        let _ = core.drain_commands();
+        for step in steps {
+            match *step {
+                Status(pause, minutes) => cx.update(|_, cx| {
+                    let expiration =
+                        minutes.map(|minutes| crate::messages::now_secs() + minutes * 60);
+                    let status = UserStatus {
+                        emoji: "palm_tree".into(),
+                        text: "OOO".into(),
+                        clear_after: 0,
+                        pause,
+                        expiration,
+                        source: StatusSource::Manual,
+                    };
+                    app.update(cx, |app, cx| app.set_own_status(Some(status), cx));
+                }),
+                Clear => cx.update(|_, cx| app.update(cx, |app, cx| app.set_own_status(None, cx))),
+                Preference(on) => set_preference(on, cx),
+                Pause(minutes) => cx.update(|_, cx| {
+                    let until = crate::messages::now_secs() + minutes * 60;
+                    app.update(cx, |app, cx| app.set_manual_dnd(Some(until), cx));
+                }),
+                Focus => {
+                    cx.update(|window, cx| app.update(cx, |app, cx| app.toggle_focus(window, cx)))
+                }
+            }
+        }
+        let sent: Vec<Sent> = core
+            .drain_commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Workspace(WorkspaceCommand::SetDndSnooze { minutes }) => {
+                    Some(Snooze(*minutes))
+                }
+                Command::Workspace(WorkspaceCommand::EndDndSnooze) => Some(End),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, expected, "{case}: sent to Slack");
+        let is_paused = app.read_with(cx, |app, _| app.ws.self_state.paused());
+        assert_eq!(is_paused, paused, "{case}: paused");
+    }
+}
+
+/// Each workspace pauses its own notifications: Slack reporting a snooze in one silences that
+/// workspace's notifications only, and its status and pause reach its own Slack.
+#[gpui::test]
+fn each_workspace_pauses_its_own_notifications(cx: &mut gpui::TestAppContext) {
+    use crate::status::{StatusSource, UserStatus};
+    use slackless_core::types::DndStatus;
+    use slackless_core::{Command, WorkspaceCommand};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (b1, c1) =
+        cx.update(|cx| make_wired_workspace("T0ONE", "One", &[("C0OPEN", "open")], &people, cx));
+    let (b2, c2) = cx
+        .update(|cx| make_wired_workspace("T0TWO", "Two", &[("C0BG", "background")], &people, cx));
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (_root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.preferences.update(cx, |prefs, cx| {
+                let mut s = prefs.settings().clone();
+                s.desktop_notifications = true;
+                s.schedule_enabled = false;
+                s.notify_level = 0;
+                prefs.load_settings(s, window, cx);
+            });
+        });
+    });
+    let snooze = |on: bool| {
+        Event::SelfDndRead(Some(DndStatus {
+            dnd_enabled: on,
+            snooze_enabled: on,
+            snooze_endtime: on.then(|| crate::messages::now_secs() + 3_600),
+            ..Default::default()
+        }))
+    };
+    let background_message_notifies = |ts: &str, cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| app.recent_notified_tags.clear());
+            c2.emit(
+                Event::MessagePosted {
+                    channel: ChannelId::from("C0BG"),
+                    message: Box::new(Message {
+                        ts: Ts::from(ts),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "hello".into(),
+                        ..Default::default()
+                    }),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            app.read(cx)
+                .recent_notified_tags
+                .iter()
+                .any(|(tag, _)| tag.contains(ts))
+        })
+    };
+
+    cx.update(|_, cx| c1.emit(snooze(true), cx));
+    cx.run_until_parked();
+    assert!(
+        background_message_notifies("1700000300.000100", cx),
+        "the shown workspace's pause leaves the other's notifications on"
+    );
+
+    cx.update(|_, cx| {
+        c1.emit(snooze(false), cx);
+        c2.emit(snooze(true), cx);
+    });
+    cx.run_until_parked();
+    let (shown, other) = app.read_with(cx, |app, _| {
+        (
+            app.ws.self_state.paused(),
+            app.self_state(1).is_some_and(|state| state.paused()),
+        )
+    });
+    assert!(!shown && other, "only the reporting workspace pauses");
+    assert!(
+        !background_message_notifies("1700000301.000100", cx),
+        "a paused workspace's notifications stay quiet while another is shown"
+    );
+
+    // A status set on another device reaches the workspace that is not shown.
+    let mut me = user("U0ME", "me");
+    me.profile.status_text = Some("Lunch".into());
+    me.profile.status_emoji = Some(":sandwich:".into());
+    c2.store()
+        .lock()
+        .expect("store")
+        .upsert_user(&TeamId::from("T0TWO"), &me)
+        .expect("store the status");
+    cx.update(|_, cx| c2.emit(Event::UsersChanged(vec![UserId::from("U0ME")]), cx));
+    cx.run_until_parked();
+    let status = app.read_with(cx, |app, _| {
+        app.self_state(1)
+            .and_then(|state| state.status.as_ref())
+            .map(|status| status.text.clone())
+    });
+    assert_eq!(
+        status.as_deref(),
+        Some("Lunch"),
+        "the other workspace takes it"
+    );
+
+    // A workspace connecting (again) reads what its own Slack holds.
+    let _ = (c1.drain_commands(), c2.drain_commands());
+    cx.update(|_, cx| {
+        c2.emit(
+            Event::Connection(slackless_core::rtm::ConnectionState::Connected {
+                fast_reconnect: false,
+            }),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let reads = |cmds: Vec<Command>| {
+        cmds.iter()
+            .filter(|c| matches!(c, Command::Workspace(WorkspaceCommand::ReadDnd)))
+            .count()
+    };
+    assert_eq!(
+        (reads(c1.drain_commands()), reads(c2.drain_commands())),
+        (0, 1)
+    );
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let status = UserStatus {
+                emoji: "palm_tree".into(),
+                text: "OOO".into(),
+                clear_after: 0,
+                pause: true,
+                expiration: None,
+                source: StatusSource::Manual,
+            };
+            let out = app
+                .self_state_mut(1)
+                .expect("second workspace")
+                .set_own_status(Some(status), false, crate::messages::now_secs());
+            app.deliver_self(1, out, cx);
+        });
+    });
+    cx.run_until_parked();
+    let sent = |cmds: Vec<Command>| -> Vec<&'static str> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::Workspace(WorkspaceCommand::UpdateProfile { .. }) => Some("status"),
+                Command::Workspace(WorkspaceCommand::SetDndSnooze { .. }) => Some("snooze"),
+                Command::Workspace(WorkspaceCommand::EndDndSnooze) => Some("end"),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        sent(c1.drain_commands()),
+        Vec::<&str>::new(),
+        "nothing reaches the shown workspace"
+    );
+    assert_eq!(
+        sent(c2.drain_commands()),
+        ["status", "snooze"],
+        "the status and its pause reach their own workspace's Slack"
+    );
+}
+
 /// A reload of the open conversation drops the older-history read in flight (here a jump's),
 /// so the top of the list asks for that page again instead of never loading it.
 #[gpui::test]

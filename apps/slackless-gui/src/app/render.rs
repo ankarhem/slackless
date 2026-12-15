@@ -1423,7 +1423,7 @@ impl App {
                     .snap_to_window_with_margin(Edges::all(px(8.)))
                     .child(hover_card::card(
                         &self.fixtures,
-                        &self.self_state,
+                        &self.ws.self_state,
                         &trigger.user,
                         &actions,
                         cx,

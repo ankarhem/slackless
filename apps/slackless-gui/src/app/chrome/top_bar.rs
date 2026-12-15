@@ -417,6 +417,7 @@ impl App {
         // Slack's top-right status button: the status emoji (a plain face while none is set)
         // and a chevron, opening the status picker. The avatar lives at the rail's foot.
         let status_glyph = self
+            .ws
             .self_state
             .status
             .as_ref()

@@ -556,6 +556,8 @@ pub(crate) struct Core<B: Backend> {
     draft_pending_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
     /// Per-channel async mutexes serializing `SyncDraft` so concurrent edits never double-create.
     draft_locks: Arc<Mutex<HashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// The last do-not-disturb write still running: the next waits for it (see `spawn_dnd`).
+    dnd_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Whether the RTM websocket is currently disconnected or reconnecting.
     is_offline: bool,
     /// Becomes `true` after the first RTM `Connected` transition so subsequent reconnects refresh
@@ -692,6 +694,7 @@ impl<B: Backend> Core<B> {
             draft_dirty_seq: Arc::new(Mutex::new(HashMap::new())),
             draft_pending_seq: Arc::new(Mutex::new(HashMap::new())),
             draft_locks: Arc::new(Mutex::new(HashMap::new())),
+            dnd_order: Arc::new(Mutex::new(None)),
             is_offline: false,
             has_connected_once: false,
             offline_queue: persisted,
@@ -719,6 +722,30 @@ impl<B: Backend> Core<B> {
         F: Future<Output = Result<(), CoreError>> + Send + 'static,
     {
         spawn_tracked(&self.tasks, &self.events, context, task);
+    }
+
+    /// [`Self::spawn`] for a do-not-disturb write: each starts once the one sent before it has
+    /// finished, so Slack applies `dnd.setSnooze` / `dnd.endSnooze` in the order they were sent
+    /// and the last one wins.
+    fn spawn_dnd<F>(&self, context: &'static str, task: F)
+    where
+        F: Future<Output = Result<(), CoreError>> + Send + 'static,
+    {
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let previous = self
+            .dnd_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(finished);
+        self.spawn(context, async move {
+            if let Some(previous) = previous {
+                // Ends once the previous write finished, failed or was aborted.
+                let _ = previous.await;
+            }
+            let result = task.await;
+            drop(done);
+            result
+        });
     }
 
     async fn shutdown(&mut self) {

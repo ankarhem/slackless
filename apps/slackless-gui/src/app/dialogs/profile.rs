@@ -82,27 +82,212 @@ pub(crate) fn detect_locked_profile_fields(
 }
 
 impl App {
-    /// Sync the signed-in user's custom status (or clear it with `None`) to Slack via
-    /// `users.profile.set`.
-    pub(in crate::app) fn send_status_to_slack(&self, status: Option<&crate::status::UserStatus>) {
-        if self.fixtures.sample {
-            return;
+    /// Whether Preferences pauses notifications on a status.
+    pub(in crate::app) fn pause_on_status(&self, cx: &gpui_kit::gpui::App) -> bool {
+        self.preferences
+            .read(cx)
+            .settings()
+            .status_pauses_notifications
+    }
+
+    /// The signed-in user's status and pause in workspace `ix`.
+    pub(in crate::app) fn self_state(&self, ix: usize) -> Option<&SelfState> {
+        if ix == self.workspace {
+            Some(&self.ws.self_state)
+        } else {
+            self.slots.get(ix).map(|slot| &slot.state.self_state)
         }
-        let update = match status {
-            Some(s) => slackless_core::api::ProfileUpdate {
-                status_text: Some(s.text.clone()),
-                status_emoji: Some(format!(":{}:", s.emoji.trim_matches(':'))),
-                status_expiration: Some(s.clears_at().unwrap_or(0)),
-                ..Default::default()
-            },
-            None => slackless_core::api::ProfileUpdate {
-                status_text: Some(String::new()),
-                status_emoji: Some(String::new()),
-                status_expiration: Some(0),
-                ..Default::default()
-            },
+    }
+
+    /// [`Self::self_state`], to change.
+    pub(in crate::app) fn self_state_mut(&mut self, ix: usize) -> Option<&mut SelfState> {
+        if ix == self.workspace {
+            Some(&mut self.ws.self_state)
+        } else {
+            self.slots
+                .get_mut(ix)
+                .map(|slot| &mut slot.state.self_state)
+        }
+    }
+
+    /// Send what workspace `ix`'s Slack still has to be told, through that workspace's own
+    /// connection (none for a sample workspace); remember the state for the next launch when
+    /// it changed, and show it.
+    pub(in crate::app) fn deliver_self(
+        &mut self,
+        ix: usize,
+        out: Vec<Outgoing>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = ix == self.workspace;
+        let state = if active {
+            Some(&mut self.ws)
+        } else {
+            self.slots.get_mut(ix).map(|slot| &mut slot.state)
         };
-        self.bridge.send(WorkspaceCommand::UpdateProfile { update });
+        let Some(state) = state else {
+            return;
+        };
+        let saved = state.self_state.saved();
+        let changed = state.remembered_self.as_ref() != Some(&saved);
+        if changed {
+            state.remembered_self = Some(saved.clone());
+        }
+        let bridge = if active {
+            (!self.fixtures.sample).then_some(&self.bridge)
+        } else {
+            self.slots.get(ix).and_then(|slot| slot.bridge.as_ref())
+        };
+        if let Some(bridge) = bridge {
+            for outgoing in &out {
+                bridge.send(match outgoing {
+                    Outgoing::Status(status) => WorkspaceCommand::UpdateProfile {
+                        update: profile_update(status.as_ref()),
+                    },
+                    Outgoing::Snooze(minutes) => {
+                        WorkspaceCommand::SetDndSnooze { minutes: *minutes }
+                    }
+                    Outgoing::EndSnooze => WorkspaceCommand::EndDndSnooze,
+                    Outgoing::ReadDnd => WorkspaceCommand::ReadDnd,
+                });
+            }
+            if changed && let Some(write) = bridge.remember(&crate::bridge::SELF_STATE, &saved) {
+                cx.background_spawn(write).detach();
+            }
+        }
+        if changed || !out.is_empty() {
+            if active {
+                self.push_self_state(cx);
+                self.sync_focus_theme(cx);
+            }
+            self.sync_badge(cx);
+        }
+    }
+
+    /// Run `op` on the signed-in user's state in every workspace, delivering what each returns.
+    pub(in crate::app) fn for_each_self(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut op: impl FnMut(&mut SelfState) -> Vec<Outgoing>,
+    ) {
+        for ix in 0..self.slots.len() {
+            if let Some(state) = self.self_state_mut(ix) {
+                let out = op(state);
+                self.deliver_self(ix, out, cx);
+            }
+        }
+    }
+
+    /// Slack reports workspace `ix`'s do-not-disturb snooze: an answer to a write, a read, or
+    /// a push.
+    pub(in crate::app) fn dnd_event(&mut self, ix: usize, event: &Event, cx: &mut Context<Self>) {
+        use crate::status::{DndReport, snooze_end};
+        let now = crate::messages::now_secs();
+        let report = match event {
+            Event::SelfDndAnswered(Ok(status)) => DndReport::Answered(snooze_end(status, now)),
+            Event::SelfDndAnswered(Err(error)) => DndReport::Failed {
+                too_long: error == "too_long",
+            },
+            Event::SelfDndRead(Some(status)) => DndReport::Read(snooze_end(status, now)),
+            Event::SelfDndRead(None) => DndReport::ReadFailed,
+            Event::SelfDndUpdated(status) => DndReport::Pushed(snooze_end(status, now)),
+            _ => return,
+        };
+        let pause_on_status = self.pause_on_status(cx);
+        if let Some(state) = self.self_state_mut(ix) {
+            let out = state.dnd_report(report, pause_on_status, now);
+            self.deliver_self(ix, out, cx);
+        }
+    }
+
+    /// Workspace `ix`'s websocket connected (at launch, or again): read what Slack holds.
+    pub(in crate::app) fn dnd_connected(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let now = crate::messages::now_secs();
+        if let Some(state) = self.self_state_mut(ix) {
+            let out = state.connected(now);
+            self.deliver_self(ix, out, cx);
+        }
+    }
+
+    /// People changed in background workspace `ix`: when the signed-in user is one, take
+    /// Slack's copy of their status there (the shown workspace takes it from its snapshot).
+    pub(in crate::app) fn background_users_changed(
+        &mut self,
+        ix: usize,
+        users: &[UserId],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.slots.get(ix).and_then(|slot| slot.bridge.as_ref()) else {
+            return;
+        };
+        let Some(me) = bridge
+            .self_user_id()
+            .filter(|me| users.contains(me))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(read) = bridge.users(vec![me]) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let users = cx.background_executor().spawn(read).await;
+            let Some(user) = users.first() else {
+                return;
+            };
+            let remote = crate::status::UserStatus::from_profile(&user.profile);
+            let _ = this.update(cx, |app, cx| {
+                // Shown meanwhile, the workspace takes the status from its snapshot.
+                if ix == app.workspace {
+                    return;
+                }
+                let pause_on_status = app.pause_on_status(cx);
+                if let Some(state) = app.self_state_mut(ix) {
+                    let (_, out) =
+                        state.remote_status(remote, pause_on_status, crate::messages::now_secs());
+                    app.deliver_self(ix, out, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The user sets or clears their status: the status picker, the user menu, `/status clear`.
+    pub(in crate::app) fn set_own_status(
+        &mut self,
+        status: Option<crate::status::UserStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        let pause_on_status = self.pause_on_status(cx);
+        let out =
+            self.ws
+                .self_state
+                .set_own_status(status, pause_on_status, crate::messages::now_secs());
+        self.deliver_self(self.workspace, out, cx);
+    }
+
+    /// The user pauses notifications until `until` (Unix seconds), or resumes them with `None`:
+    /// `/dnd`, Pause in the user menu, or the menu bar.
+    pub(in crate::app) fn set_manual_dnd(&mut self, until: Option<i64>, cx: &mut Context<Self>) {
+        let pause_on_status = self.pause_on_status(cx);
+        let out = self
+            .ws
+            .self_state
+            .pause(until, pause_on_status, crate::messages::now_secs());
+        self.deliver_self(self.workspace, out, cx);
+    }
+
+    /// Focus mode on with `preset` (an index into `FOCUS_DURATIONS`), or off with `None`.
+    pub(in crate::app) fn set_focus(&mut self, preset: Option<usize>, cx: &mut Context<Self>) {
+        let pause_on_status = self.pause_on_status(cx);
+        let auto_status = self.preferences.read(cx).settings().focus_auto_status;
+        let now = crate::messages::now_secs();
+        let state = &mut self.ws.self_state;
+        let out = match preset {
+            Some(preset) => state.start_focus(preset, auto_status, pause_on_status, now),
+            None => state.stop_focus(pause_on_status, now),
+        };
+        self.deliver_self(self.workspace, out, cx);
     }
 
     /// Open Slack's "Edit your profile" dialog for the signed-in user (display name, title,
@@ -849,6 +1034,33 @@ async fn read_profile_photo(path: std::path::PathBuf) -> Result<Vec<u8>, PhotoRe
             Ok(bytes) if bytes.len() as u64 <= MAX_PROFILE_PHOTO_BYTES => Ok(bytes),
             Ok(_) => Err(PhotoReadError::TooLarge),
             Err(err) => Err(PhotoReadError::Unreadable(err)),
+        },
+    }
+}
+
+/// The status as `users.profile.set` takes it (`None` clears it).
+fn profile_update(
+    status: Option<&crate::status::UserStatus>,
+) -> slackless_core::api::ProfileUpdate {
+    match status {
+        Some(s) => {
+            let emoji = s.emoji.trim_matches(':');
+            slackless_core::api::ProfileUpdate {
+                status_text: Some(s.text.clone()),
+                status_emoji: Some(if emoji.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{emoji}:")
+                }),
+                status_expiration: Some(s.expiration.unwrap_or(0)),
+                ..Default::default()
+            }
+        }
+        None => slackless_core::api::ProfileUpdate {
+            status_text: Some(String::new()),
+            status_emoji: Some(String::new()),
+            status_expiration: Some(0),
+            ..Default::default()
         },
     }
 }

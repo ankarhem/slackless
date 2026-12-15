@@ -618,37 +618,10 @@ fn wire_feature_view_subscriptions(
             window,
             |this: &mut App, _, event: &StatusEvent, window, cx| {
                 match event {
-                    StatusEvent::Save(status) => {
-                        this.self_state.set_status(status.clone());
-                        this.send_status_to_slack(this.self_state.status.as_ref());
-                        if this
-                            .preferences
-                            .read(cx)
-                            .settings()
-                            .status_pauses_notifications
-                        {
-                            if let Some(st) = status {
-                                let now = crate::messages::now_secs();
-                                let mins = st
-                                    .expiration
-                                    .map(|until| {
-                                        ((until.saturating_sub(now) + 59) / 60).clamp(1, 1440)
-                                            as u32
-                                    })
-                                    .unwrap_or(60);
-                                this.self_state.paused_until = Some(now + i64::from(mins) * 60);
-                                this.bridge
-                                    .send(WorkspaceCommand::SetDndSnooze { minutes: mins });
-                            } else if this.self_state.paused() {
-                                this.self_state.paused_until = None;
-                                this.bridge.send(WorkspaceCommand::EndDndSnooze);
-                            }
-                        }
-                        this.push_self_state(cx);
-                        this.sync_badge(cx);
-                    }
+                    StatusEvent::Save(status) => this.set_own_status(status.clone(), cx),
                     StatusEvent::Schedule(sched) => {
-                        this.self_state.scheduled_statuses.push(sched.clone());
+                        this.ws.self_state.scheduled_statuses.push(sched.clone());
+                        this.deliver_self(this.workspace, Vec::new(), cx);
                         let when = crate::messages::clock(sched.starts_at, None);
                         notify(
                             "Status scheduled",
@@ -659,12 +632,14 @@ fn wire_feature_view_subscriptions(
                     }
                     StatusEvent::RemoveScheduled(target) => {
                         if let Some(pos) = this
+                            .ws
                             .self_state
                             .scheduled_statuses
                             .iter()
                             .position(|s| s == target)
                         {
-                            this.self_state.scheduled_statuses.remove(pos);
+                            this.ws.self_state.scheduled_statuses.remove(pos);
+                            this.deliver_self(this.workspace, Vec::new(), cx);
                             notify(
                                 "Scheduled status removed",
                                 "Cancelled upcoming scheduled status.",
@@ -1628,21 +1603,9 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
                     StatusBarAction::ToggleDnd => {
                         let _ = status_window.update(cx, |_, _, cx| {
                             let _ = status_app.update(cx, |app, cx| {
-                                if app.self_state.paused() {
-                                    app.self_state.paused_until = None;
-                                    if !app.fixtures.sample {
-                                        app.bridge.send(WorkspaceCommand::EndDndSnooze);
-                                    }
-                                } else {
-                                    app.self_state.paused_until =
-                                        Some(crate::messages::now_secs() + 3_600);
-                                    if !app.fixtures.sample {
-                                        app.bridge
-                                            .send(WorkspaceCommand::SetDndSnooze { minutes: 60 });
-                                    }
-                                }
-                                app.push_self_state(cx);
-                                app.sync_badge(cx);
+                                let until = (!app.ws.self_state.paused())
+                                    .then(|| crate::messages::now_secs() + 3_600);
+                                app.set_manual_dnd(until, cx);
                             });
                         });
                     }
@@ -1837,12 +1800,18 @@ impl App {
                 fixtures.rail_workspaces().to_vec()
             };
             let mut slots: Vec<WorkspaceSlot> = (teams.into_iter().enumerate())
-                .map(|(ix, team)| WorkspaceSlot {
-                    team,
-                    bridge: if ix == 0 { None } else { background.next() },
-                    parked: None,
-                    state: WorkspaceState::default(),
-                    activity_unread: 0,
+                .map(|(ix, team)| {
+                    let bridge = if ix == 0 { None } else { background.next() };
+                    let saved_self = bridge
+                        .as_ref()
+                        .and_then(|bridge| bridge.read_local(&crate::bridge::SELF_STATE));
+                    WorkspaceSlot {
+                        team,
+                        bridge,
+                        parked: None,
+                        state: WorkspaceState::default().with_self(saved_self),
+                        activity_unread: 0,
+                    }
                 })
                 .collect();
             let rail = (0..slots.len()).collect();
@@ -2092,7 +2061,8 @@ impl App {
                     app_counts: cached_app_counts,
                     outbox: initial_outbox,
                     ..Default::default()
-                },
+                }
+                .with_self(crate::bridge::SELF_STATE.read(&local)),
                 channel,
                 sidebar,
                 messages,
@@ -2128,8 +2098,6 @@ impl App {
                 color_mode,
                 saved_settings,
                 profile,
-                self_state: SelfState::default(),
-                calendar_status_active: false,
                 calendar_sync_ticks: 0,
                 idle_presence: crate::status::IdlePresenceTracker::default(),
                 status_picker,
@@ -2200,6 +2168,7 @@ impl App {
                 sound: None,
                 sound_fetch: gpui::Task::ready(()),
                 sound_choice: None,
+                pause_on_status: None,
                 focus,
                 main_selection_pane: crate::messages::SelectionPaneId::default(),
                 side_selection_pane: crate::messages::SelectionPaneId::new(),

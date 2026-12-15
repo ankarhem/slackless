@@ -600,6 +600,11 @@ impl SlackApi {
         Ok(self.call(method::DND_INFO, params).await?.data)
     }
 
+    /// `dnd.info` for the signed-in user (no `user`: Slack defaults to the caller).
+    pub async fn self_dnd_info(&self) -> Result<DndStatus> {
+        Ok(self.call(method::DND_INFO, Vec::new()).await?.data)
+    }
+
     /// `dnd.setSnooze`: pause the signed-in user's notifications for `num_minutes`.
     pub async fn dnd_set_snooze(&self, num_minutes: u32) -> Result<DndStatus> {
         let params = vec![("num_minutes", num_minutes.to_string())];

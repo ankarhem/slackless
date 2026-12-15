@@ -431,67 +431,63 @@ impl App {
     /// Slack's focus mode (the rail's moon): on with Slack's default "Don't turn off", or off.
     /// Syncs DND snooze & automatic focus status with Slack in live mode (`F-SHELL-036`).
     pub(in crate::app) fn toggle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let auto_status = self.preferences.read(cx).settings().focus_auto_status;
-        if self.self_state.focused() {
-            self.self_state.end_focus();
-            if !self.fixtures.sample {
-                self.bridge.send(WorkspaceCommand::EndDndSnooze);
-                self.send_status_to_slack(self.self_state.status.as_ref());
-            }
-        } else {
-            self.self_state
-                .start_focus_with_status(FOCUS_UNTIL_OFF, auto_status);
-            if !self.fixtures.sample {
-                // Default 8-hour DND snooze for indefinite focus mode.
-                self.bridge
-                    .send(WorkspaceCommand::SetDndSnooze { minutes: 480 });
-                if auto_status {
-                    self.send_status_to_slack(self.self_state.status.as_ref());
-                }
-            }
-        }
+        let preset = (!self.ws.self_state.focused()).then_some(FOCUS_UNTIL_OFF);
+        self.set_focus(preset, cx);
         self.apply_preferences(window, cx);
     }
 
-    /// End a timed focus mode or expired custom status once its Duration ran out, and activate
-    /// any scheduled statuses whose start time has arrived (checked on the reminder poll).
+    /// The 10-second poll, in every workspace: focus mode or a status ran out, a scheduled
+    /// status is due, and Slack's snooze is renewed while a pause outlasts it.
     pub(in crate::app) fn expire_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.self_state.focus_until.is_some() && !self.self_state.focused() {
-            self.self_state.end_focus();
-            self.apply_preferences(window, cx);
-        }
-        if self.self_state.expire_status() {
-            self.push_self_state(cx);
-        }
-        if let Some(activated) = self.self_state.activate_due_scheduled() {
-            if !self.fixtures.sample {
-                self.send_status_to_slack(Some(&activated));
+        let pause_on_status = self.pause_on_status(cx);
+        let now = crate::messages::now_secs();
+        let offset = crate::messages::local_offset_now();
+        for ix in 0..self.slots.len() {
+            let Some(state) = self.self_state_mut(ix) else {
+                continue;
+            };
+            let (out, activated) = state.tick(pause_on_status, now, offset);
+            self.deliver_self(ix, out, cx);
+            if ix == self.workspace
+                && let Some(activated) = activated
+            {
+                notify(
+                    "Scheduled status active",
+                    format!("{} {}", activated.glyph(), activated.text),
+                    window,
+                    cx,
+                );
             }
-            self.push_self_state(cx);
-            notify(
-                "Scheduled status active",
-                format!("{} {}", activated.glyph(), activated.text),
-                window,
-                cx,
-            );
         }
     }
 
-    /// Send a presence `tickle` to every signed-in live workspace (active + parked slots) so
-    /// non-focused workspaces don't silently go auto-away while the user is actively using the app.
+    /// Send a presence `tickle` to every signed-in live workspace (active + parked slots) the
+    /// user is not manually away in, so none silently goes auto-away while the app is in use.
     fn broadcast_tickle(&self, reason: slackless_core::rtm::TickleReason) {
-        if !self.fixtures.sample {
+        if !self.fixtures.sample && !self.ws.self_state.away {
             self.bridge.send(WorkspaceCommand::Tickle {
                 reason: reason.clone(),
             });
         }
         for slot in &self.slots {
-            if let Some(bridge) = &slot.bridge {
+            if let Some(bridge) = &slot.bridge
+                && !slot.state.self_state.away
+            {
                 bridge.send(WorkspaceCommand::Tickle {
                     reason: reason.clone(),
                 });
             }
         }
+    }
+
+    /// Whether the user is manually away in every workspace, so no keep-alive is due.
+    fn away_everywhere(&self) -> bool {
+        self.ws.self_state.away
+            && self
+                .slots
+                .iter()
+                .filter(|slot| slot.bridge.is_some())
+                .all(|slot| slot.state.self_state.away)
     }
 
     /// Record explicit user activity (window focus / input) and emit a throttled websocket
@@ -500,9 +496,10 @@ impl App {
         &mut self,
         reason: slackless_core::rtm::TickleReason,
     ) {
+        let away = self.away_everywhere();
         if let Some(reason) =
             self.idle_presence
-                .on_activity(std::time::Instant::now(), self.self_state.away, reason)
+                .on_activity(std::time::Instant::now(), away, reason)
         {
             self.broadcast_tickle(reason);
         }
@@ -513,9 +510,10 @@ impl App {
     /// OS idle exceeds Slack's 10-minute auto-away threshold.
     pub(in crate::app) fn poll_idle_presence(&mut self) {
         let idle_secs = slackless_platform::system_idle_seconds();
-        if let Some(reason) =
-            self.idle_presence
-                .on_poll(std::time::Instant::now(), self.self_state.away, idle_secs)
+        let away = self.away_everywhere();
+        if let Some(reason) = self
+            .idle_presence
+            .on_poll(std::time::Instant::now(), away, idle_secs)
         {
             self.broadcast_tickle(reason);
         }
@@ -523,36 +521,25 @@ impl App {
 
     /// Opt-in native macOS Calendar busy-event status sync (`F-SHELL-024`): probes Calendar.app
     /// once per minute off the UI thread when `Settings.calendar_status_sync` is enabled, setting
-    /// `:spiral_calendar_pad:` `"In a meeting"` while a non-all-day event is active and clearing
-    /// it once the meeting ends (never overwriting a manual user status or active Focus mode).
+    /// `:spiral_calendar_pad:` `"In a meeting"` in every workspace while a non-all-day event is
+    /// active and clearing it once the meeting ends (never overwriting a status the user set, or
+    /// focus mode).
     pub(in crate::app) fn poll_calendar_status(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pause_on_status = self.pause_on_status(cx);
         let enabled = self.preferences.read(cx).settings().calendar_status_sync;
         if !enabled {
-            if self.calendar_status_active {
-                self.calendar_status_active = false;
-                if self
-                    .self_state
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.text == "In a meeting" && s.emoji == "spiral_calendar_pad")
-                {
-                    self.self_state.set_status(None);
-                    if !self.fixtures.sample {
-                        self.send_status_to_slack(None);
-                    }
-                    self.push_self_state(cx);
-                }
-            }
+            let now = crate::messages::now_secs();
+            self.for_each_self(cx, |state| state.calendar_off(pause_on_status, now));
             return;
         }
         let tick = self.calendar_sync_ticks;
         self.calendar_sync_ticks = self.calendar_sync_ticks.wrapping_add(1);
         // Probe immediately on first enabled tick, then once every 60s (6 × 10s).
-        if !tick.is_multiple_of(6) || self.self_state.focused() {
+        if !tick.is_multiple_of(6) {
             return;
         }
         use slackless_platform::CalendarProvider as _;
@@ -568,40 +555,12 @@ impl App {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.self_state.focused()
-                    || !app.preferences.read(cx).settings().calendar_status_sync
-                {
+                if !app.preferences.read(cx).settings().calendar_status_sync {
                     return;
                 }
-                if is_busy {
-                    if app.self_state.status.is_none() {
-                        let status = crate::status::UserStatus {
-                            emoji: "spiral_calendar_pad".to_owned(),
-                            text: "In a meeting".to_owned(),
-                            clear_after: 0,
-                            pause: false,
-                            expiration: None,
-                            source: crate::status::StatusSource::Calendar,
-                        };
-                        app.self_state.set_status(Some(status.clone()));
-                        app.calendar_status_active = true;
-                        if !app.fixtures.sample {
-                            app.send_status_to_slack(Some(&status));
-                        }
-                        app.push_self_state(cx);
-                    }
-                } else if app.calendar_status_active {
-                    app.calendar_status_active = false;
-                    if app.self_state.status.as_ref().is_some_and(|s| {
-                        s.text == "In a meeting" && s.emoji == "spiral_calendar_pad"
-                    }) {
-                        app.self_state.set_status(None);
-                        if !app.fixtures.sample {
-                            app.send_status_to_slack(None);
-                        }
-                        app.push_self_state(cx);
-                    }
-                }
+                let pause_on_status = app.pause_on_status(cx);
+                let now = crate::messages::now_secs();
+                app.for_each_self(cx, |state| state.calendar(is_busy, pause_on_status, now));
             });
         })
         .detach();

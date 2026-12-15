@@ -2,6 +2,7 @@
 //! the [`UserMenu`] dropped from the title-bar avatar, the [`PausePicker`] custom pause dialog,
 //! and [`self_avatar`], the avatar with its presence / DND badge.
 
+mod dnd;
 mod menu;
 mod pause;
 mod picker;
@@ -11,12 +12,15 @@ mod tests;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{App, Div, FontWeight, Hsla, ParentElement as _, Styled as _, div, px};
+use serde::{Deserialize, Serialize};
+use slackless_core::domain::mrkdwn::unescape_mrkdwn;
 
 use crate::avatars::user_chip;
 use crate::emoji::glyph as emoji_glyph;
 use crate::fixtures::Fixtures;
 use crate::messages::{clock, local_offset_now, now_secs};
 
+pub use dnd::{DndReport, DndState, Outgoing, SavedSelf, snooze_end};
 pub use menu::{UserMenu, UserMenuEvent};
 pub use picker::{StatusEvent, StatusPicker};
 
@@ -87,7 +91,7 @@ impl PauseLength {
 }
 
 /// How an active custom status was set (`F-SHELL-020`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusSource {
     #[default]
     Manual,
@@ -157,7 +161,7 @@ pub fn infer_profile_status_source(
 }
 
 /// A custom status: emoji shortcode (no colons), text, and when it clears.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct UserStatus {
     pub emoji: String,
     pub text: String,
@@ -290,7 +294,7 @@ impl UserStatus {
 }
 
 /// A future status scheduled to activate automatically at `starts_at` (`F-SHELL-018`, `F-SHELL-019`).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ScheduledStatus {
     pub emoji: String,
     pub text: String,
@@ -313,6 +317,15 @@ pub struct SelfState {
     pub focus_preset: usize,
     /// Pending scheduled statuses that activate automatically when `starts_at <= now` (`F-SHELL-018`).
     pub scheduled_statuses: Vec<ScheduledStatus>,
+    /// The status was set here (not on another device), so Preferences' "pause notifications on
+    /// a status" applies to it.
+    pub status_here: bool,
+    /// Calendar sync set the status for the meeting under way.
+    pub calendar_status: bool,
+    /// Slack's do-not-disturb snooze and the user's own pause.
+    pub dnd: DndState,
+    /// The status last sent to Slack, until Slack's copy catches up.
+    pub echo: StatusEcho,
 }
 
 /// Focus mode's Duration choices: label and length in seconds (`None`: "Don't turn off").
@@ -325,6 +338,56 @@ pub const FOCUS_DURATIONS: [(&str, Option<i64>); 4] = [
 
 /// The Duration focus mode starts with, as Slack's does: "Don't turn off".
 pub const FOCUS_UNTIL_OFF: usize = 3;
+
+/// Whether two statuses show the same on Slack, which keeps only their text (trimmed, with its
+/// `&`, `<` and `>` possibly escaped), emoji and expiration.
+pub fn shows_same(a: Option<&UserStatus>, b: Option<&UserStatus>) -> bool {
+    // Slack shows its default emoji for a status set without one.
+    let emoji = |status: &UserStatus| {
+        let emoji = status.emoji.trim_matches(':');
+        if emoji.is_empty() {
+            EMOJI_CHOICES[0].to_owned()
+        } else {
+            emoji.to_owned()
+        }
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            emoji(a) == emoji(b)
+                && unescape_mrkdwn(a.text.trim()) == unescape_mrkdwn(b.text.trim())
+                && a.expiration == b.expiration
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The status this app last sent Slack, until Slack's copy catches up: a snapshot read before
+/// Slack stored the change still holds the previous status.
+#[derive(Clone, Debug, Default)]
+pub struct StatusEcho(Option<(Option<UserStatus>, i64)>);
+
+impl StatusEcho {
+    /// How long a copy that differs from what was sent counts as stale.
+    const WAIT_SECS: i64 = 30;
+
+    pub fn sent(&mut self, status: Option<UserStatus>, now: i64) {
+        self.0 = Some((status, now));
+    }
+
+    /// Whether to take `remote`, Slack's copy of the status at `now`. A copy that differs from
+    /// what was sent is stale until the echo arrives or the wait runs out.
+    pub fn accepts(&mut self, remote: Option<&UserStatus>, now: i64) -> bool {
+        let Some((sent, at)) = &self.0 else {
+            return true;
+        };
+        if shows_same(sent.as_ref(), remote) || now - at >= Self::WAIT_SECS {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+}
 
 /// The status focus mode shows while no other is set: Slack's automatic "In focus mode"
 /// with the telescope.
@@ -345,13 +408,17 @@ impl SelfState {
     }
 
     pub fn focused(&self) -> bool {
-        self.focus_until.is_some_and(|until| until > now_secs())
+        self.focused_at(now_secs())
+    }
+
+    fn focused_at(&self, now: i64) -> bool {
+        self.focus_until.is_some_and(|until| until > now)
     }
 
     /// Turn focus mode on with `preset` (out-of-range falls back to [`FOCUS_UNTIL_OFF`]),
     /// optionally setting the automatic `"In focus mode"` status when `auto_status` is true
-    /// (`F-SHELL-037`, `F-SHELL-039`).
-    pub fn start_focus_with_status(&mut self, preset: usize, auto_status: bool) {
+    /// (`F-SHELL-037`, `F-SHELL-039`). Returns whether it set that status.
+    pub fn start_focus_with_status(&mut self, preset: usize, auto_status: bool, now: i64) -> bool {
         let clamped = if preset < FOCUS_DURATIONS.len() {
             preset
         } else {
@@ -359,10 +426,12 @@ impl SelfState {
         };
         let duration = FOCUS_DURATIONS.get(clamped).and_then(|(_, secs)| *secs);
         self.focus_preset = clamped;
-        self.focus_until = Some(duration.map_or(i64::MAX, |secs| now_secs() + secs));
-        if auto_status && self.status.is_none() {
+        self.focus_until = Some(duration.map_or(i64::MAX, |secs| now + secs));
+        let set_status = auto_status && self.status.is_none();
+        if set_status {
             self.status = Some(focus_status());
         }
+        set_status
     }
 
     /// Pop and activate the earliest due scheduled status whose `starts_at <= now` using
@@ -389,22 +458,22 @@ impl SelfState {
         Some(status)
     }
 
-    /// Pop and activate the earliest due scheduled status whose `starts_at <= now`, if any (`F-SHELL-018`).
-    pub fn activate_due_scheduled(&mut self) -> Option<UserStatus> {
-        self.activate_due_scheduled_at(now_secs(), local_offset_now())
-    }
-
     /// Turn focus mode off, clearing its automatic status (a status the user set stays).
-    pub fn end_focus(&mut self) {
+    /// Returns whether it cleared that status.
+    pub fn end_focus(&mut self) -> bool {
         self.focus_until = None;
-        if self.status == Some(focus_status()) {
+        let clear = self.status == Some(focus_status());
+        if clear {
             self.status = None;
         }
+        clear
     }
 
     /// The focus card's subtitle: `Notifications paused` or `Notifications paused until 4:30 PM`.
     pub fn focus_label(&self) -> String {
-        match self.focus_until.filter(|until| *until != i64::MAX) {
+        // A longer pause than focus mode's keeps notifications paused past it.
+        let until = self.paused_until.or(self.focus_until);
+        match until.filter(|until| *until != i64::MAX) {
             Some(until) => format!("Notifications paused until {}", clock(until, None)),
             None => "Notifications paused".to_owned(),
         }
@@ -419,12 +488,19 @@ impl SelfState {
         {
             new.expiration = new.clears_at();
         }
-        if let Some(new) = status.as_ref().filter(|status| status.pause) {
-            self.paused_until = Some(new.clears_at().unwrap_or(i64::MAX));
-        } else if self.status.as_ref().is_some_and(|old| old.pause) {
-            self.paused_until = None;
-        }
         self.status = status;
+    }
+
+    /// Take the status Slack reports for the signed-in user. Slack keeps only the text, emoji
+    /// and expiration, so a status it echoes back unchanged keeps what only this app knows:
+    /// whether it pauses notifications, its clear-after choice, and where it came from. Returns
+    /// whether the status changed.
+    pub fn sync_remote_status(&mut self, remote: Option<UserStatus>) -> bool {
+        let changed = !shows_same(self.status.as_ref(), remote.as_ref());
+        if changed {
+            self.set_status(remote);
+        }
+        changed
     }
 
     /// Clear the custom status if its expiration timestamp has passed at `now`. Returns `true` if cleared.
@@ -436,11 +512,6 @@ impl SelfState {
         } else {
             false
         }
-    }
-
-    /// Clear the custom status if its expiration timestamp has passed. Returns `true` if cleared.
-    pub fn expire_status(&mut self) -> bool {
-        self.expire_status_at(now_secs())
     }
 
     /// Pure version of [`Self::pause_label`] against explicit `now` and UTC `offset`.

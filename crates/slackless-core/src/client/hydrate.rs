@@ -317,27 +317,6 @@ async fn run_hydrate<B: Backend>(
     // asks for it with bodies when it opens).
     spawn_fetch_activity(&tasks, ctx.backend.clone(), ctx.events.clone(), false);
     spawn_fetch_saved(&tasks, ctx.backend.clone(), ctx.events.clone());
-    let me = self_user_id
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if let Some(me) = me {
-        let (backend, events) = (ctx.backend, ctx.events);
-        spawn_tracked(&tasks, &events.clone(), "dnd.info (self)", async move {
-            match backend.dnd_info(me).await {
-                Ok(status) if status.snooze_enabled => {
-                    events.emit(Event::SelfDndUpdated(status));
-                    Ok(())
-                }
-                Ok(_) => Ok(()),
-                Err(e) if e.is_auth_expired() => Err(e.into()),
-                Err(e) => {
-                    tracing::debug!(%e, "hydrate dnd.info (self) failed");
-                    Ok(())
-                }
-            }
-        });
-    }
 }
 
 fn spawn_fetch_saved<B: Backend>(tasks: &TaskTracker, backend: B, events: Emitter) {

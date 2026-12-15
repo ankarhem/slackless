@@ -162,6 +162,12 @@ struct FakeState {
     pin_calls: Vec<(ChannelId, Ts, bool)>,
     canvas_creations: Vec<ChannelId>,
     snooze_calls: Vec<Option<u32>>,
+    /// How long `dnd.setSnooze` takes to answer.
+    snooze_delay: Option<Duration>,
+    /// `dnd.endSnooze` fails.
+    end_snooze_fails: bool,
+    /// What `dnd.info` reports for the signed-in user.
+    self_dnd: DndStatus,
     scheduled: Vec<api::ScheduledMessage>,
     /// Every tab load (`pins.list`, `bookmarks.list`, `files.list`) fails.
     fail_tab_loads: bool,
@@ -1630,7 +1636,15 @@ impl crate::backend::UsersBackend for FakeBackend {
         Ok(state.dnd.get(&user).cloned().unwrap_or_default())
     }
 
+    async fn self_dnd_info(&self) -> api::Result<DndStatus> {
+        Ok(self.state.lock().unwrap().self_dnd.clone())
+    }
+
     async fn set_dnd_snooze(&self, minutes: u32) -> api::Result<DndStatus> {
+        let delay = self.state.lock().unwrap().snooze_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.state.lock().unwrap().snooze_calls.push(Some(minutes));
         Ok(DndStatus {
             snooze_enabled: true,
@@ -1640,7 +1654,12 @@ impl crate::backend::UsersBackend for FakeBackend {
     }
 
     async fn end_dnd_snooze(&self) -> api::Result<DndStatus> {
-        self.state.lock().unwrap().snooze_calls.push(None);
+        let mut state = self.state.lock().unwrap();
+        state.snooze_calls.push(None);
+        if state.end_snooze_fails {
+            return Err(ApiError::Slack("snooze_not_active".to_owned()));
+        }
+        drop(state);
         Ok(DndStatus {
             snooze_enabled: false,
             ..Default::default()
@@ -1649,6 +1668,25 @@ impl crate::backend::UsersBackend for FakeBackend {
 
     async fn usergroups(&self) -> api::Result<Vec<crate::types::Usergroup>> {
         Ok(self.state.lock().unwrap().usergroups.clone())
+    }
+
+    async fn create_usergroup(
+        &self,
+        name: String,
+        handle: String,
+        description: String,
+        _channels: Vec<ChannelId>,
+    ) -> api::Result<crate::types::Usergroup> {
+        let mut state = self.state.lock().unwrap();
+        let ug = crate::types::Usergroup {
+            id: crate::types::UsergroupId::from(format!("S_NEW_{}", state.usergroups.len() + 1)),
+            name,
+            handle,
+            description: Some(description),
+            ..Default::default()
+        };
+        state.usergroups.push(ug.clone());
+        Ok(ug)
     }
 
     async fn disable_usergroup(
@@ -2377,6 +2415,60 @@ async fn set_pinned_calls_the_pin_method_then_refetches_the_list() {
     assert_eq!(fake.pin_calls(), vec![(c1(), ts, true)]);
 }
 
+/// Do-not-disturb writes reach Slack in the order they were sent, each answered in that order
+/// (a failed one with no status), and a read sent after them reports what they left: a slow
+/// `dnd.setSnooze` followed by a `dnd.endSnooze` must not have the end land first and be undone
+/// by the set.
+#[tokio::test(start_paused = true)]
+async fn dnd_writes_reach_slack_in_the_order_sent() {
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.snooze_delay = Some(Duration::from_secs(1));
+        state.end_snooze_fails = true;
+    }
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        store,
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.handle(Command::Workspace(WorkspaceCommand::SetDndSnooze {
+        minutes: 30,
+    }))
+    .await;
+    core.handle(Command::Workspace(WorkspaceCommand::EndDndSnooze))
+        .await;
+    core.handle(Command::Workspace(WorkspaceCommand::ReadDnd))
+        .await;
+    let mut reports = Vec::new();
+    while reports.len() < 3 {
+        match next(&mut rx).await {
+            Event::SelfDndAnswered(Ok(status)) => {
+                reports.push(format!("answer {}", status.snooze_enabled));
+            }
+            Event::SelfDndAnswered(Err(error)) => reports.push(format!("refused {error}")),
+            Event::SelfDndRead(_) => reports.push("read".to_owned()),
+            Event::Error(error) => reports.push(format!("toast {error}")),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        reports,
+        ["answer true", "refused snooze_not_active", "read"],
+        "Slack's answers and the read, in order"
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().snooze_calls,
+        [Some(30), None],
+        "what Slack applied, in order"
+    );
+}
+
 #[tokio::test]
 async fn dnd_snooze_and_scheduled_messages_commands_emit_updates() {
     let fake = FakeBackend::default();
@@ -2394,15 +2486,15 @@ async fn dnd_snooze_and_scheduled_messages_commands_emit_updates() {
         minutes: 30,
     }))
     .await;
-    let Event::SelfDndUpdated(status) = next(&mut rx).await else {
-        panic!("expected SelfDndUpdated");
+    let Event::SelfDndAnswered(Ok(status)) = next(&mut rx).await else {
+        panic!("expected SelfDndAnswered");
     };
     assert!(status.snooze_enabled);
 
     core.handle(Command::Workspace(WorkspaceCommand::EndDndSnooze))
         .await;
-    let Event::SelfDndUpdated(status) = next(&mut rx).await else {
-        panic!("expected SelfDndUpdated");
+    let Event::SelfDndAnswered(Ok(status)) = next(&mut rx).await else {
+        panic!("expected SelfDndAnswered");
     };
     assert!(!status.snooze_enabled);
 
@@ -5984,7 +6076,7 @@ async fn rtm_handlers_dnd_huddles_emoji_unknown_and_posted_subtypes() {
 }
 
 #[tokio::test]
-async fn hydrate_partial_failures_self_user_dnd_and_activity_errors() {
+async fn hydrate_partial_failures_self_user_and_activity_errors() {
     let fake = FakeBackend::default();
     {
         let mut state = fake.state.lock().unwrap();
@@ -6002,14 +6094,6 @@ async fn hydrate_partial_failures_self_user_dnd_and_activity_errors() {
             }),
             ..Default::default()
         });
-        state.dnd.insert(
-            UserId::from("UME"),
-            DndStatus {
-                snooze_enabled: true,
-                snooze_endtime: Some(9_999_999_999),
-                ..Default::default()
-            },
-        );
         state.fail_activity_feed = true;
     }
     let (store, events, mut rx) = fake_core_parts();
@@ -6025,16 +6109,14 @@ async fn hydrate_partial_failures_self_user_dnd_and_activity_errors() {
     core.hydrate().await;
     let mut errors = Vec::new();
     let mut saw_self_user = false;
-    let mut saw_self_dnd = false;
     let mut saw_activity_err = false;
     let mut saw_sidebar = false;
-    while !saw_self_dnd || !saw_activity_err || !saw_sidebar || errors.len() < 3 {
+    while !saw_activity_err || !saw_sidebar || errors.len() < 3 {
         match next(&mut rx).await {
             Event::Error(e) => errors.push(e),
             Event::UsersChanged(ids) if ids.contains(&UserId::from("UME")) => {
                 saw_self_user = true;
             }
-            Event::SelfDndUpdated(s) if s.snooze_enabled => saw_self_dnd = true,
             Event::ActivityView { feed: Err(_) } => saw_activity_err = true,
             Event::SidebarChanged => saw_sidebar = true,
             _ => {}
@@ -6071,9 +6153,18 @@ async fn hydrate_partial_failures_self_user_dnd_and_activity_errors() {
         with_bodies: true,
     }))
     .await;
-    assert!(matches!(next(&mut rx).await, Event::Error(e) if e.contains("messages.list")));
-    let Event::ActivityView { feed: Ok(feed) } = next(&mut rx).await else {
-        panic!("expected ActivityView(Ok)");
+    // Hydrate's own last events may still be on their way.
+    loop {
+        if let Event::Error(e) = next(&mut rx).await
+            && e.contains("messages.list")
+        {
+            break;
+        }
+    }
+    let feed = loop {
+        if let Event::ActivityView { feed: Ok(feed) } = next(&mut rx).await {
+            break feed;
+        }
     };
     assert!(feed.items[0].message.is_none());
 }

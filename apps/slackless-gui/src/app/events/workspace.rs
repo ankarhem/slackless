@@ -65,6 +65,9 @@ impl App {
                 self.sync_badge(cx);
                 cx.notify();
             }
+            Event::SelfDndUpdated(_) | Event::SelfDndAnswered(_) | Event::SelfDndRead(_) => {
+                self.dnd_event(ws_index, event, cx);
+            }
             Event::ActivityView { feed } => {
                 if let Ok(feed) = feed.as_deref() {
                     let unread = feed.items.iter().filter(|item| item.unread).count();
@@ -116,6 +119,7 @@ impl App {
                         None => next,
                     });
                 }
+                self.background_users_changed(ws_index, users, cx);
             }
             Event::FileTranscriptReady {
                 file_id,
@@ -151,7 +155,19 @@ impl App {
             }
             Event::Usergroups(groups) => slot.state.usergroups = groups.clone(),
             Event::AppCommands(commands) => slot.state.app_commands = commands.clone(),
-            Event::Connection(state) => slot.state.connection = Some(state.clone()),
+            Event::Connection(state) => {
+                let became_connected = matches!(
+                    state,
+                    slackless_core::rtm::ConnectionState::Connected { .. }
+                ) && !matches!(
+                    slot.state.connection,
+                    Some(slackless_core::rtm::ConnectionState::Connected { .. })
+                );
+                slot.state.connection = Some(state.clone());
+                if became_connected {
+                    self.dnd_connected(ws_index, cx);
+                }
+            }
             Event::OfflineQueueChanged(count) => slot.state.offline_queued = *count,
             Event::OutboxUpdated(items) => slot.state.outbox = items.clone(),
             Event::BackfillProgress(progress) => {
@@ -398,8 +414,8 @@ impl App {
                 kind: Some(kind),
                 level,
                 on_screen_active: false,
-                paused: self.self_state.paused(),
-                focused: self.self_state.focused(),
+                paused: self.self_state(ws_index).is_some_and(SelfState::paused),
+                focused: self.self_state(ws_index).is_some_and(SelfState::focused),
                 settings,
                 rule_eval,
             })
@@ -475,6 +491,7 @@ impl App {
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
         self.system_notification_with_sound(
+            ws_index,
             &tag,
             &title,
             &body,

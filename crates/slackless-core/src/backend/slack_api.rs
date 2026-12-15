@@ -532,6 +532,9 @@ impl UsersBackend for SlackApi {
     async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
         SlackApi::dnd_info(self, &user).await
     }
+    async fn self_dnd_info(&self) -> api::Result<DndStatus> {
+        SlackApi::self_dnd_info(self).await
+    }
     async fn set_dnd_snooze(&self, minutes: u32) -> api::Result<DndStatus> {
         self.dnd_set_snooze(minutes).await
     }

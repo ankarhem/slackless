@@ -1887,7 +1887,7 @@ fn should_notify_and_system_notification_dedup_cover_all_rules(cx: &mut gpui::Te
 
             // 5. DND / Focus mode blocks normal DMs, but VIP and urgent DM override break through
             //    (including muted channels).
-            app.self_state.paused_until = Some(crate::messages::now_secs() + 3600);
+            app.ws.self_state.paused_until = Some(crate::messages::now_secs() + 3600);
             assert!(!app.should_notify(&dm, &plain_msg(&peer, "normal dm"), window, cx));
 
             app.preferences.update(cx, |p, cx| {
@@ -1912,7 +1912,7 @@ fn should_notify_and_system_notification_dedup_cover_all_rules(cx: &mut gpui::Te
             );
 
             // Clear DND + VIP for remaining checks.
-            app.self_state.paused_until = None;
+            app.ws.self_state.paused_until = None;
             app.preferences.update(cx, |p, cx| {
                 let mut s = p.settings().clone();
                 s.vip_users.clear();
@@ -2143,13 +2143,13 @@ fn run_slash_broadcast_confirmation_and_draft_persistence_across_channels(
                     .ends_with(SHRUG)
             );
 
-            assert!(!app.self_state.away);
+            assert!(!app.ws.self_state.away);
             app.run_slash(&crate::slash::parse("/away").unwrap(), None, window, cx);
-            assert!(app.self_state.away);
+            assert!(app.ws.self_state.away);
             app.run_slash(&crate::slash::parse("/away").unwrap(), None, window, cx);
-            assert!(!app.self_state.away);
+            assert!(!app.ws.self_state.away);
 
-            app.self_state.set_status(Some(crate::status::UserStatus {
+            app.ws.self_state.set_status(Some(crate::status::UserStatus {
                 emoji: "coffee".into(),
                 text: "Break".into(),
                 clear_after: 0,
@@ -2163,11 +2163,11 @@ fn run_slash_broadcast_confirmation_and_draft_persistence_across_channels(
                 window,
                 cx,
             );
-            assert!(app.self_state.status.is_none());
+            assert!(app.ws.self_state.status.is_none());
 
             app.run_slash(&crate::slash::parse("/dnd 30m").unwrap(), None, window, cx);
-            assert!(app.self_state.paused_until.is_some());
-            let prev_until = app.self_state.paused_until;
+            assert!(app.ws.self_state.paused_until.is_some());
+            let prev_until = app.ws.self_state.paused_until;
             app.run_slash(
                 &crate::slash::parse("/dnd invalid_arg").unwrap(),
                 None,
@@ -2175,11 +2175,11 @@ fn run_slash_broadcast_confirmation_and_draft_persistence_across_channels(
                 cx,
             );
             assert_eq!(
-                app.self_state.paused_until, prev_until,
+                app.ws.self_state.paused_until, prev_until,
                 "invalid /dnd usage leaves pause state unchanged"
             );
             app.run_slash(&crate::slash::parse("/dnd off").unwrap(), None, window, cx);
-            assert!(app.self_state.paused_until.is_none());
+            assert!(app.ws.self_state.paused_until.is_none());
 
             // 2. Broadcast confirmation threshold: >= 6 members prompts instead of sending immediately;
             //    < 6 members and DMs send directly.
@@ -2335,11 +2335,11 @@ fn deep_links_permalinks_workspace_switch_focus_leave_and_hover_card_lifecycle(
             assert_eq!(app.composer.read(cx).text(), "ws0 draft");
 
             // 4. toggle_focus toggles focus mode cleanly.
-            assert!(!app.self_state.focused());
+            assert!(!app.ws.self_state.focused());
             app.toggle_focus(window, cx);
-            assert!(app.self_state.focused());
+            assert!(app.ws.self_state.focused());
             app.toggle_focus(window, cx);
-            assert!(!app.self_state.focused());
+            assert!(!app.ws.self_state.focused());
 
             // 5. leave scrubs channel from back/forward/recent and navigates away when active.
             app.select(ChannelId::from("C0ENG"), cx);
@@ -3611,15 +3611,18 @@ fn smart_notification_rules_and_daily_catchup_reminder_in_app(cx: &mut gpui::Tes
                 window,
                 cx
             ));
-            app.self_state
-                .start_focus_with_status(FOCUS_UNTIL_OFF, false);
+            app.ws.self_state.start_focus_with_status(
+                FOCUS_UNTIL_OFF,
+                false,
+                crate::messages::now_secs(),
+            );
             assert!(app.should_notify(
                 &general,
                 &plain_msg(&peer, "SEV-1 while focused"),
                 window,
                 cx
             ));
-            app.self_state.end_focus();
+            app.ws.self_state.end_focus();
 
             // 2. Suppress silences matching messages even when mentioned!
             let mentioned_noise = plain_msg(&peer, &format!("<@{me}> build-noise nightly green"));
@@ -4030,7 +4033,7 @@ fn dock_bounce_matches_official_slack_rules(cx: &mut gpui::TestAppContext) {
                 s.urgent_dm_override = true;
                 prefs.load_settings(s, window, cx);
             });
-            app.self_state.paused_until = Some(i64::MAX);
+            app.ws.self_state.paused_until = Some(i64::MAX);
             app.system_notification("reminder:1", "Reminder", "Check PR", cx);
             assert!(attention.lock().unwrap().is_empty());
 
@@ -4352,4 +4355,29 @@ fn escaping_a_dialog_returns_typing_to_the_composer(cx: &mut gpui::TestAppContex
         cx.simulate_input("Z");
         assert_eq!(draft(cx), "abcZ", "{case}: typing is back in the draft");
     }
+}
+
+/// Focus mode's look follows focus mode, including a timed one running out on the poll.
+#[gpui::test]
+fn a_timed_focus_ending_turns_the_focus_look_off(cx: &mut gpui::TestAppContext) {
+    let (_root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+    let look = |cx: &mut gpui::VisualTestContext| app.read_with(cx, |app, _| app.applied_theme.4);
+    cx.update(|_, cx| app.update(cx, |app, cx| app.set_focus(Some(0), cx)));
+    assert!(look(cx), "focus mode turns the look on");
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.ws.self_state.focus_until = Some(crate::messages::now_secs() - 1);
+            app.expire_focus(window, cx);
+        })
+    });
+    assert!(!look(cx), "its end turns the look off");
+}
+
+/// Every workspace reads what Slack's snooze holds once the app starts, whatever its websocket
+/// reported before the app was listening.
+#[test]
+fn a_workspace_reads_slacks_snooze_at_launch() {
+    let mut ws = WorkspaceState::default().with_self(None);
+    let (out, _) = ws.self_state.tick(false, 1_800_000_000, 0);
+    assert!(out.contains(&Outgoing::ReadDnd));
 }

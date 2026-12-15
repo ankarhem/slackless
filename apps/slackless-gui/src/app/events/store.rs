@@ -286,15 +286,17 @@ impl App {
         // every scroll position, collapsed section and open panel.
         self.sync_all_views_fixtures(fixtures.clone(), cx);
         self.fixtures = fixtures;
-        // Hydrate custom status from Slack's live self profile (preserving active focus mode).
-        if !self.self_state.focused()
-            && let Some(me) = self.fixtures.user(&self.fixtures.self_user)
-        {
+        // Take Slack's copy of the custom status from the live self profile; focus mode's own
+        // status comes back unchanged, one set on another device replaces it.
+        if let Some(me) = self.fixtures.user(&self.fixtures.self_user) {
             let remote = crate::status::UserStatus::from_profile(&me.profile);
-            if self.self_state.status != remote {
-                self.self_state.set_status(remote);
-                self.push_self_state(cx);
-            }
+            let pause_on_status = self.pause_on_status(cx);
+            let (_, out) = self.ws.self_state.remote_status(
+                remote,
+                pause_on_status,
+                crate::messages::now_secs(),
+            );
+            self.deliver_self(self.workspace, out, cx);
         }
         self.sync_connect_orgs(cx);
         self.resolve_users(

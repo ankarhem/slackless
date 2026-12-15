@@ -672,6 +672,8 @@ pub trait UsersBackend: Clone + Send + Sync + 'static {
     }
     /// A user's do-not-disturb state (`dnd.info`). Read-only.
     fn dnd_info(&self, user: UserId) -> impl Future<Output = api::Result<DndStatus>> + Send;
+    /// The signed-in user's DND/snooze status (`dnd.info` with no `user`).
+    fn self_dnd_info(&self) -> impl Future<Output = api::Result<DndStatus>> + Send;
     /// Pause the signed-in user's notifications for `minutes` (`dnd.setSnooze`).
     fn set_dnd_snooze(&self, minutes: u32) -> impl Future<Output = api::Result<DndStatus>> + Send;
     /// End the signed-in user's active notification snooze (`dnd.endSnooze`).

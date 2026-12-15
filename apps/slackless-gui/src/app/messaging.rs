@@ -52,7 +52,7 @@ impl App {
 
     /// Hand the current status / presence / pause / focus mode to the views that show it.
     pub(super) fn push_self_state(&mut self, cx: &mut Context<Self>) {
-        let state = self.self_state.clone();
+        let state = self.ws.self_state.clone();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_self_state(state.clone(), cx));
         let schedule = self.preferences.read(cx).settings().schedule_summary();
@@ -1330,14 +1330,14 @@ impl App {
                 self.send(MessageContent::plain(text), window, cx);
             }
             SlashKind::Away => {
-                self.self_state.away = !self.self_state.away;
+                self.ws.self_state.away = !self.ws.self_state.away;
                 if !self.fixtures.sample {
                     self.bridge.send(WorkspaceCommand::SetPresence {
-                        away: self.self_state.away,
+                        away: self.ws.self_state.away,
                     });
                 }
                 self.push_self_state(cx);
-                let state = if self.self_state.away {
+                let state = if self.ws.self_state.away {
                     "away"
                 } else {
                     "active"
@@ -1345,28 +1345,18 @@ impl App {
                 notify("/away", format!("You are now {state}."), window, cx);
             }
             SlashKind::Status if invocation.args.eq_ignore_ascii_case("clear") => {
-                self.self_state.set_status(None);
-                self.send_status_to_slack(None);
-                self.push_self_state(cx);
+                self.set_own_status(None, cx);
                 notify("/status", "Your status was cleared.", window, cx);
             }
             SlashKind::Status => self.open_status_picker(window, cx),
             SlashKind::Dnd => match parse_dnd_minutes(&invocation.args) {
                 Some(None) => {
-                    self.self_state.paused_until = None;
-                    if !self.fixtures.sample {
-                        self.bridge.send(WorkspaceCommand::EndDndSnooze);
-                    }
-                    self.push_self_state(cx);
+                    self.set_manual_dnd(None, cx);
                     notify("/dnd", "Notifications resumed.", window, cx);
                 }
                 Some(Some(minutes)) => {
                     let until = crate::messages::now_secs() + i64::from(minutes) * 60;
-                    self.self_state.paused_until = Some(until);
-                    if !self.fixtures.sample {
-                        self.bridge.send(WorkspaceCommand::SetDndSnooze { minutes });
-                    }
-                    self.push_self_state(cx);
+                    self.set_manual_dnd(Some(until), cx);
                     notify(
                         "/dnd",
                         format!("Notifications paused for {minutes} minutes."),

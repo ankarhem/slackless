@@ -720,6 +720,9 @@ pub enum WorkspaceCommand {
     SetDndSnooze { minutes: u32 },
     /// Resume the signed-in user's notifications immediately (`dnd.endSnooze`).
     EndDndSnooze,
+    /// Read the signed-in user's do-not-disturb status (`dnd.info`), after the writes sent
+    /// before it.
+    ReadDnd,
     /// Write a global notification preference (`users.prefs.setNotifications` with `global=true`).
     SetGlobalNotificationPref {
         name: String,

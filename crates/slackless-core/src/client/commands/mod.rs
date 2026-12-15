@@ -481,6 +481,7 @@ impl<B: Backend> Core<B> {
             }
             WorkspaceCommand::SetDndSnooze { minutes } => self.set_dnd_snooze(minutes),
             WorkspaceCommand::EndDndSnooze => self.end_dnd_snooze(),
+            WorkspaceCommand::ReadDnd => self.read_dnd(),
             WorkspaceCommand::SetGlobalNotificationPref { name, value, sync } => {
                 self.set_global_notification_pref(name, value, sync);
             }

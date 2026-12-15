@@ -282,6 +282,14 @@ pub(crate) const WORKSPACE_ORDER: LocalKey<[String], Vec<String>> = LocalKey::ne
     json_encode,
     json_decode,
 );
+/// The signed-in user's status, focus mode and notification pause in this workspace.
+pub(crate) const SELF_STATE: LocalKey<crate::status::SavedSelf, crate::status::SavedSelf> =
+    LocalKey::new(
+        "self_state",
+        "status and notification pause",
+        json_encode,
+        json_decode,
+    );
 
 /// Receives core events and re-emits them to subscribed views on the UI thread. The bridge
 /// emits through this entity so subscribers can use gpui's native `subscribe` machinery.

@@ -272,6 +272,9 @@ impl App {
                     self.bridge.send(MessagingCommand::LoadScheduledMessages);
                     crate::media::retry_failed_images(cx, true);
                 }
+                if became_connected {
+                    self.dnd_connected(self.workspace, cx);
+                }
                 cx.notify();
             }
             Event::OfflineQueueChanged(count) => {
@@ -317,13 +320,8 @@ impl App {
                     cx.notify();
                 }
             }
-            Event::SelfDndUpdated(status) => {
-                self.self_state.paused_until = status
-                    .snooze_enabled
-                    .then_some(status.snooze_endtime)
-                    .flatten();
-                self.push_self_state(cx);
-                self.sync_badge(cx);
+            Event::SelfDndUpdated(_) | Event::SelfDndAnswered(_) | Event::SelfDndRead(_) => {
+                self.dnd_event(self.workspace, event, cx);
             }
             Event::MessageScheduled {
                 channel,

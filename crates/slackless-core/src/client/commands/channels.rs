@@ -564,19 +564,44 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn set_dnd_snooze(&self, minutes: u32) {
         let ctx = self.ctx();
-        self.spawn("dnd.setSnooze", async move {
-            let status = ctx.backend.set_dnd_snooze(minutes).await?;
-            ctx.events.emit(Event::SelfDndUpdated(status));
-            Ok(())
+        self.spawn_dnd("dnd.setSnooze", async move {
+            let answer = ctx.backend.set_dnd_snooze(minutes).await;
+            ctx.events.emit(Event::SelfDndAnswered(dnd_answer(&answer)));
+            match answer {
+                Err(e) if !dnd_refusal_recovered(&e) => Err(e.into()),
+                _ => Ok(()),
+            }
         });
     }
 
     pub(super) fn end_dnd_snooze(&self) {
         let ctx = self.ctx();
-        self.spawn("dnd.endSnooze", async move {
-            let status = ctx.backend.end_dnd_snooze().await?;
-            ctx.events.emit(Event::SelfDndUpdated(status));
-            Ok(())
+        self.spawn_dnd("dnd.endSnooze", async move {
+            let answer = ctx.backend.end_dnd_snooze().await;
+            ctx.events.emit(Event::SelfDndAnswered(dnd_answer(&answer)));
+            match answer {
+                Err(e) if !dnd_refusal_recovered(&e) => Err(e.into()),
+                _ => Ok(()),
+            }
+        });
+    }
+
+    /// Read the signed-in user's do-not-disturb status, after the writes sent before it. Every
+    /// read is answered, `None` when it failed.
+    pub(super) fn read_dnd(&self) {
+        let ctx = self.ctx();
+        self.spawn_dnd("dnd.info (self)", async move {
+            let read = ctx.backend.self_dnd_info().await;
+            ctx.events
+                .emit(Event::SelfDndRead(read.as_ref().ok().cloned()));
+            match read {
+                Err(e) if e.is_auth_expired() => Err(e.into()),
+                Err(e) => {
+                    tracing::debug!(%e, "dnd.info (self) failed");
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+            }
         });
     }
 
@@ -1134,4 +1159,22 @@ async fn refresh_conversation_if_ok<B: Backend>(
     }
     ctx.events.emit(Event::Conversations(vec![channel]));
     Ok(())
+}
+
+/// Slack's answer to a do-not-disturb write, for [`Event::SelfDndAnswered`]: the status, or the
+/// error (Slack's own error code when Slack refused the write).
+fn dnd_answer(
+    answer: &crate::api::Result<crate::types::DndStatus>,
+) -> Result<crate::types::DndStatus, String> {
+    match answer {
+        Ok(status) => Ok(status.clone()),
+        Err(crate::api::ApiError::Slack(code)) => Err(code.clone()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Whether the app recovers on its own from Slack refusing a do-not-disturb write, so the user
+/// is not told: a snooze too long (asked again a day at a time), or no snooze left to end.
+fn dnd_refusal_recovered(error: &crate::api::ApiError) -> bool {
+    matches!(error, crate::api::ApiError::Slack(code) if code == "too_long" || code == "snooze_not_active")
 }

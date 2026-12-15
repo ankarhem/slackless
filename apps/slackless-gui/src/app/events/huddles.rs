@@ -242,11 +242,14 @@ impl App {
                         (self.workspace_fixtures(from)).unwrap_or_else(|| self.fixtures.clone());
                     let sender = fixtures.user_name(inviter).to_owned();
                     let tag = format!("huddle-invite:{channel}:{call_id}");
-                    self.system_notification_kind(
+                    self.system_notification_with_sound(
+                        from,
                         &tag,
                         "Incoming huddle",
                         &format!("{sender} invited you to a huddle"),
                         true,
+                        false,
+                        None,
                         cx,
                     );
                 }

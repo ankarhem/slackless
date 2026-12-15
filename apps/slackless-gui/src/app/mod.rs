@@ -84,7 +84,8 @@ use crate::shortcuts::shortcuts_view;
 use crate::sidebar::{NavItem, Sidebar, SidebarEvent, WorkspaceBadge};
 use crate::slash::{Invocation, SlashKind};
 use crate::status::{
-    FOCUS_UNTIL_OFF, SelfState, StatusEvent, StatusPicker, UserMenu, UserMenuEvent,
+    FOCUS_UNTIL_OFF, Outgoing, SavedSelf, SelfState, StatusEvent, StatusPicker, UserMenu,
+    UserMenuEvent,
 };
 use crate::switcher::{QuickSwitcher, SwitcherEvent};
 use crate::tab_views::{self, Loaded};
@@ -333,6 +334,11 @@ impl<K: Clone + Eq + std::hash::Hash, V, const CAP: usize> RecentCache<K, V, CAP
 /// Per-workspace live state swapped atomically when switching workspaces.
 #[derive(Default)]
 pub(super) struct WorkspaceState {
+    /// The signed-in user's status, presence, notification pause, focus mode and scheduled
+    /// statuses in this workspace.
+    pub(super) self_state: SelfState,
+    /// `self_state` as last remembered for the next launch.
+    pub(super) remembered_self: Option<SavedSelf>,
     /// Live mode: Slack's latest read and unread state (`client.counts`).
     pub(super) counts: HashMap<ChannelId, ConversationCounts>,
     /// Highest message ts marked read locally per conversation in this session, so a stale
@@ -445,6 +451,14 @@ pub(super) enum Arrival {
 }
 
 impl WorkspaceState {
+    /// This state with the status and notification pause the last launch remembered, reading
+    /// what Slack holds.
+    pub(super) fn with_self(mut self, saved: Option<SavedSelf>) -> Self {
+        self.remembered_self.clone_from(&saved);
+        self.self_state.launch(saved);
+        self
+    }
+
     /// Fold a `client.counts` snapshot into `self.counts` while honoring `self.marked_read` so an
     /// in-flight snapshot that predates a local `conversations.mark` cannot resurrect unreads.
     /// Returns the channel ids that became unread under this snapshot.
@@ -760,9 +774,6 @@ pub struct App {
     /// Last right-hand panel hidden by `ToggleRightPane` (`Cmd+.`), restored on the next toggle.
     last_right_pane: Option<RightPane>,
     /// The signed-in user's status, presence and notification pause.
-    self_state: SelfState,
-    /// True while macOS Calendar sync set an automatic `"In a meeting"` status (`F-SHELL-024`).
-    calendar_status_active: bool,
     /// Poll counter (10s ticks) so Calendar.app is probed at most once per minute.
     calendar_sync_ticks: u32,
     /// Automatic active/idle presence keep-alive tracker (`F-SHELL-026`).
@@ -907,6 +918,8 @@ pub struct App {
     sound_fetch: gpui::Task<()>,
     /// The sound Preferences last applied: picking another plays it, as in Slack.
     sound_choice: Option<usize>,
+    /// The "pause notifications on a status" preference last applied, to notice it change.
+    pause_on_status: Option<bool>,
     /// Root focus target, so Cmd+K / Cmd+, reach the root with nothing else focused.
     focus: FocusHandle,
     /// Separate window text-selection panes for the main column and right-hand side panel so
