@@ -3599,6 +3599,81 @@ fn task_card_actions_empty_data_viz_and_mixed_tables_render_and_dispatch(
 }
 
 #[gpui::test]
+fn an_image_click_opens_the_viewer_without_reaching_the_row(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        AppContext as _, Context, Image, ImageFormat, InteractiveElement as _, IntoElement,
+        Modifiers, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        Window,
+    };
+    use std::cell::RefCell;
+
+    struct Row {
+        fx: Arc<Fixtures>,
+        blocks: Vec<Json>,
+        clicks: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (opened, row) = (self.clicks.clone(), self.clicks.clone());
+            let ts = Ts::from("1700022222.000100");
+            let kcx = KitCx::new(&self.fx, None, &ts)
+                .opening_images(Rc::new(move |_, _, _| opened.borrow_mut().push("image")));
+            gpui::div()
+                .id("row")
+                .size_full()
+                .on_click(move |_, _, _| row.borrow_mut().push("row"))
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let img_url = "https://files.slack.com/pri/chart.png";
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let image = fx.block_images.values().next().cloned().unwrap_or_else(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+        ))
+    });
+    fx.block_images.insert(img_url.to_owned(), image);
+    let blocks = vec![serde_json::json!({
+        "type": "image",
+        "image_url": img_url,
+        "alt_text": "Chart",
+        "image_width": 120,
+        "image_height": 80
+    })];
+    let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    let (fx, clicks_in) = (Arc::new(fx), clicks.clone());
+    let win = cx.open_window(
+        gpui::size(gpui::px(600.), gpui::px(400.)),
+        move |window, cx| {
+            let row = cx.new(|_| Row {
+                fx,
+                blocks,
+                clicks: clicks_in,
+            });
+            gpui_kit::base::Root::new(row, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let pt = vcx
+        .debug_bounds("img-https://files.slack.com/pri/chart.png")
+        .expect("the image renders")
+        .center();
+    vcx.simulate_click(pt, Modifiers::default());
+    assert_eq!(clicks.borrow().as_slice(), &["image"]);
+}
+
+#[gpui::test]
 fn feedback_icon_file_input_dispatch_text_and_image_block_work(cx: &mut gpui::TestAppContext) {
     use crate::actions::{ActionHandler, MessageAction};
     use gpui::{

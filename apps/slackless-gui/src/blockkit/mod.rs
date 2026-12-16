@@ -291,9 +291,13 @@ impl<'a> KitCx<'a> {
     }
 
     /// Routes this message's image clicks to the image viewer (the transcript provides
-    /// the handler; see [`crate::image_viewer`]).
+    /// the handler; see [`crate::image_viewer`]). The click stops there: a row the message sits
+    /// in (a search hit, a pinned message) must not also take it and navigate away.
     pub fn opening_images(mut self, on_open: crate::image_viewer::ImageClick) -> Self {
-        self.image_open = Some(on_open);
+        self.image_open = Some(std::rc::Rc::new(move |origin, window, cx| {
+            cx.stop_propagation();
+            on_open(origin, window, cx);
+        }));
         self
     }
 

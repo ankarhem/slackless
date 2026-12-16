@@ -373,8 +373,10 @@ pub(super) fn picture(
             // Slack's `.p-file_image_thumbnail__wrapper`: 8px radius, a 1px border of the
             // foreground at 13%, and the zoom cursor.
             let origin = ImageOrigin::Url(url.to_owned());
+            let selector = format!("img-{url}");
             return div()
                 .id(SharedString::from(format!("img-{}", kcx.text_key())))
+                .debug_selector(move || selector)
                 // Hug the image: a column would stretch the frame to its width.
                 .self_start()
                 .cursor_pointer()
