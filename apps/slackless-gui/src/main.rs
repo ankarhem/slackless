@@ -96,6 +96,10 @@ fn main() {
         std::process::exit(sign_in::run_helper());
     }
     let _log_path = platform::init_file_logging("slackless-gui");
+    tracing::info!(
+        limit = ?platform::raise_open_file_limit(),
+        "open-file limit"
+    );
     let startup_urls: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| {

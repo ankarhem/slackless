@@ -32,6 +32,16 @@ const MAX_DISK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const PRUNE_INTERVAL_SECS: i64 = 30 * 60;
 /// Trigger a disk-cache prune check every N disk writes even inside the time window.
 const PRUNE_EVERY_WRITES: u64 = 128;
+/// Downloads (with their disk-cache reads) in flight at once; a burst of image loads (the emoji
+/// picker, an image-heavy channel) queues behind these rather than opening a socket and a file
+/// per image until the process runs out of file descriptors.
+const MAX_CONCURRENT_FETCHES: usize = 16;
+/// Disk-cache writes in flight at once; a write past this is skipped, since the cache only saves
+/// a later re-download.
+const MAX_CONCURRENT_DISK_WRITES: usize = 8;
+/// Disk-cache reads in flight at once. They take no download slot: an image already on disk
+/// never waits behind downloads stuck on a network that hangs instead of failing.
+const MAX_CONCURRENT_DISK_READS: usize = 16;
 
 /// Stable 128-bit FNV-1a hex filename for caching a public asset URL on disk without extra deps.
 fn cache_key(url: &str) -> String {
@@ -53,6 +63,29 @@ pub fn disk_cache_dir() -> Option<PathBuf> {
 
 fn read_disk_cache(dir: &Path, url: &str) -> Option<Vec<u8>> {
     std::fs::read(dir.join(cache_key(url))).ok()
+}
+
+/// Whether `bytes` are an image the GUI can draw, by magic number or SVG markup. A public asset
+/// URL can answer with something else (an HTML challenge or error page); caching that would keep
+/// the image broken for good, retries included.
+fn looks_like_image(bytes: &[u8]) -> bool {
+    const MAGIC: [&[u8]; 5] = [
+        b"\x89PNG",
+        b"\xFF\xD8\xFF",
+        b"GIF8",
+        b"\0\0\x01\0",
+        b"\0\0\x02\0",
+    ];
+    if MAGIC.iter().any(|magic| bytes.starts_with(magic))
+        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+    {
+        return true;
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--"))
+        && head.contains("<svg")
+        && !head.contains("<html")
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -196,6 +229,12 @@ pub struct Fetcher {
     disk_dir: Option<PathBuf>,
     /// URL prefix treated as private authenticated files (never read from or written to `disk_dir`).
     private_prefix: Cow<'static, str>,
+    /// Permits for downloads in flight ([`MAX_CONCURRENT_FETCHES`]), shared across clones.
+    fetch_slots: Arc<tokio::sync::Semaphore>,
+    /// Permits for disk-cache writes in flight ([`MAX_CONCURRENT_DISK_WRITES`]).
+    write_slots: Arc<tokio::sync::Semaphore>,
+    /// Permits for disk-cache reads in flight ([`MAX_CONCURRENT_DISK_READS`]).
+    read_slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct InFlightGuard {
@@ -234,6 +273,9 @@ impl Fetcher {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_dir,
             private_prefix: Cow::Borrowed(SLACK_FILES),
+            fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
+            write_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_WRITES)),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_READS)),
         }
     }
 
@@ -252,6 +294,9 @@ impl Fetcher {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_dir,
             private_prefix: private_prefix.into(),
+            fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
+            write_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_WRITES)),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_READS)),
         }
     }
 
@@ -312,15 +357,30 @@ impl Fetcher {
             url: url.clone(),
         };
         let disk_dir = (!is_private_file).then(|| self.disk_dir.clone()).flatten();
+        let fetch_slots = Arc::clone(&self.fetch_slots);
+        let write_slots = Arc::clone(&self.write_slots);
+        let read_slots = Arc::clone(&self.read_slots);
         let task = self.runtime.spawn(async move {
             let guard = guard;
             let outcome = async {
                 if let Some(ref dir) = disk_dir {
                     let dir_r = dir.clone();
                     let url_r = url.clone();
-                    if let Ok(Some(bytes)) =
-                        tokio::task::spawn_blocking(move || read_disk_cache(&dir_r, &url_r)).await
-                    {
+                    let read_slot = read_slots
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let hit = tokio::task::spawn_blocking(move || {
+                        let hit = read_disk_cache(&dir_r, &url_r);
+                        if hit.as_deref().is_some_and(|bytes| !looks_like_image(bytes)) {
+                            let _ = std::fs::remove_file(dir_r.join(cache_key(&url_r)));
+                            return None;
+                        }
+                        hit
+                    })
+                    .await;
+                    drop(read_slot);
+                    if let Ok(Some(bytes)) = hit {
                         let bytes = Bytes::from(bytes);
                         if bytes.len() <= MAX_SINGLE_ENTRY_BYTES {
                             cache
@@ -331,6 +391,10 @@ impl Fetcher {
                         return Ok(bytes);
                     }
                 }
+                let _slot = fetch_slots
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 // Retry once on transient transport errors (e.g. stale pooled HTTP/2 sockets right
                 // after macOS sleep/wake or a brief network handoff); never retry 4xx/5xx status
                 // codes or URL/size errors.
@@ -355,17 +419,21 @@ impl Fetcher {
                 };
                 if let Ok(ref bytes) = result
                     && bytes.len() <= MAX_SINGLE_ENTRY_BYTES
+                    && (is_private_file || looks_like_image(bytes))
                 {
                     cache
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(url.clone(), bytes.clone());
-                    if let Some(dir) = disk_dir {
+                    if let Some(dir) = disk_dir
+                        && let Ok(write_slot) = Arc::clone(&write_slots).try_acquire_owned()
+                    {
                         let data = bytes.clone();
                         let url_w = url.clone();
                         // Persist asynchronously so disk I/O never stalls the image decode path.
                         tokio::task::spawn_blocking(move || {
                             write_disk_cache(&dir, &url_w, &data);
+                            drop(write_slot);
                         });
                     }
                 }
@@ -422,6 +490,11 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
+
+    /// A body the fetcher takes for an image: `body` behind the PNG signature.
+    fn png(body: &str) -> Vec<u8> {
+        [b"\x89PNG\r\n\x1a\n".as_slice(), body.as_bytes()].concat()
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -516,6 +589,71 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_image_loads_keeps_to_the_download_limit() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // (requests being served, most ever served at once, released)
+        let gate = Arc::new((
+            Mutex::new((0usize, 0usize, false)),
+            std::sync::Condvar::new(),
+        ));
+        let server_gate = Arc::clone(&gate);
+        let srv = spawn_test_server(move |_, _| {
+            let (lock, cv) = &*server_gate;
+            let mut state = lock.lock().unwrap();
+            state.0 += 1;
+            state.1 = state.1.max(state.0);
+            cv.notify_all();
+            let mut state = cv.wait_while(state, |s| !s.2).unwrap();
+            state.0 -= 1;
+            (200, "image/png", vec![1, 2, 3])
+        });
+        let dir = unique_temp_dir("burst");
+        let cached_url = format!("{}/cached.png", srv.base_url);
+        write_disk_cache(&dir, &cached_url, &png("cached"));
+        let fetcher =
+            Fetcher::new_for_test(rt.handle().clone(), None, Some(dir.clone()), SLACK_FILES);
+        let loads: Vec<_> = (0..64)
+            .map(|i| rt.spawn(fetcher.get(format!("{}/img{i}.png", srv.base_url))))
+            .collect();
+        {
+            let (lock, cv) = &*gate;
+            let (state, _) = cv
+                .wait_timeout_while(
+                    lock.lock().unwrap(),
+                    std::time::Duration::from_secs(10),
+                    |s| s.0 < MAX_CONCURRENT_FETCHES,
+                )
+                .unwrap();
+            assert_eq!(state.0, MAX_CONCURRENT_FETCHES, "downloads in flight");
+            assert_eq!(
+                fetcher.fetch_slots.available_permits(),
+                0,
+                "the other loads wait for a download slot"
+            );
+        }
+        // An image already on disk does not queue behind the stuck downloads.
+        let cached = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), fetcher.get(cached_url)).await
+        });
+        assert_eq!(
+            cached
+                .expect("a cached image waits for no download")
+                .unwrap(),
+            png("cached")
+        );
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().2 = true;
+            cv.notify_all();
+        }
+        for load in loads {
+            assert_eq!(rt.block_on(load).unwrap().unwrap(), vec![1u8, 2, 3]);
+        }
+        assert_eq!(gate.0.lock().unwrap().1, MAX_CONCURRENT_FETCHES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn byte_lru_evicts_least_recently_used_under_byte_cap() {
         let mut lru = ByteLru::new(10, 4);
         lru.insert("a".into(), vec![1; 4].into());
@@ -596,7 +734,7 @@ mod tests {
                     b"private-live-bytes".to_vec(),
                 )
             } else {
-                (200, "image/png", b"public-avatar-bytes".to_vec())
+                (200, "image/png", png("public-avatar-bytes"))
             }
         });
 
@@ -634,7 +772,7 @@ mod tests {
         // Public URL DOES write to disk cache and serves cold-start hits without network.
         let public_url = format!("{}/public/avatar.png", srv.base_url);
         let got_pub = fetcher.get(public_url.clone()).await.unwrap();
-        assert_eq!(got_pub, &b"public-avatar-bytes"[..]);
+        assert_eq!(got_pub, png("public-avatar-bytes"));
         // Wait for async spawn_blocking disk write.
         for _ in 0..20 {
             if read_disk_cache(&dir, &public_url).is_some() {
@@ -644,7 +782,7 @@ mod tests {
         }
         assert_eq!(
             read_disk_cache(&dir, &public_url).as_deref(),
-            Some(b"public-avatar-bytes".as_slice())
+            Some(png("public-avatar-bytes").as_slice())
         );
 
         let hits_before = srv.hits.load(Ordering::SeqCst);
@@ -655,7 +793,7 @@ mod tests {
             private_prefix,
         );
         let from_disk = cold_fetcher.get(public_url).await.unwrap();
-        assert_eq!(from_disk, &b"public-avatar-bytes"[..]);
+        assert_eq!(from_disk, png("public-avatar-bytes"));
         assert_eq!(
             srv.hits.load(Ordering::SeqCst),
             hits_before,
@@ -676,7 +814,7 @@ mod tests {
             if path == "/flaky" && fail_srv.load(Ordering::SeqCst) {
                 (500, "text/plain", b"boom".to_vec())
             } else {
-                (200, "image/png", format!("ok:{path}").into_bytes())
+                (200, "image/png", png(&format!("ok:{path}")))
             }
         });
 
@@ -692,7 +830,7 @@ mod tests {
         let cached = fetcher.get(ok_url.clone()).await.unwrap();
         let bodies: Vec<_> = results.into_iter().map(Result::unwrap).collect();
         for body in bodies.iter().chain([&cached]) {
-            assert_eq!(&body[..], b"ok:/avatar.png");
+            assert_eq!(&body[..], png("ok:/avatar.png"));
             assert_eq!(body.as_ptr(), cached.as_ptr(), "a copy per caller");
         }
 
@@ -708,9 +846,58 @@ mod tests {
         // 3. Recovery: after failure, retry is NOT poisoned and succeeds once server recovers.
         fail_flag.store(false, Ordering::SeqCst);
         let recovered = fetcher.get(err_url).await.unwrap();
-        assert_eq!(recovered, &b"ok:/flaky"[..]);
+        assert_eq!(recovered, png("ok:/flaky"));
         assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_image_bytes_count_as_images() {
+        for image in [
+            png("x"),
+            b"\xFF\xD8\xFF\xE0jpeg".to_vec(),
+            b"GIF89a".to_vec(),
+            b"RIFF\0\0\0\0WEBPVP8 ".to_vec(),
+            b"\0\0\x01\0\x02\0ico".to_vec(),
+            b"\xEF\xBB\xBF <svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+            b"<?xml version='1.0'?><svg/>".to_vec(),
+        ] {
+            assert!(looks_like_image(&image), "{image:?}");
+        }
+        for page in [
+            b"<!DOCTYPE html><html><svg/></html>".to_vec(),
+            b"<?xml version='1.0'?><html><body><svg/></body></html>".to_vec(),
+            b"<html>Just a moment...</html>".to_vec(),
+            b"\xFF\xFB\x90\x64mp3".to_vec(),
+            Vec::new(),
+        ] {
+            assert!(!looks_like_image(&page), "{page:?}");
+        }
+    }
+
+    /// A public image URL answering with a web page (a challenge or error page) is fetched again
+    /// on the next load instead of being cached as the image, and a page an earlier build cached is
+    /// dropped rather than served.
+    #[tokio::test]
+    async fn a_web_page_where_an_image_belongs_is_never_cached() {
+        let dir = unique_temp_dir("not-image");
+        let srv = spawn_test_server(|_, _| {
+            (
+                200,
+                "text/html",
+                b"<!DOCTYPE html><html><body>Just a moment...</body></html>".to_vec(),
+            )
+        });
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES);
+        let url = format!("{}/og-image.png", srv.base_url);
+        write_disk_cache(&dir, &url, b"<html>cached by an earlier build</html>");
+        for hits in 1..=2 {
+            fetcher.get(url.clone()).await.unwrap();
+            assert_eq!(srv.hits.load(Ordering::SeqCst), hits);
+        }
+        assert_eq!(read_disk_cache(&dir, &url), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

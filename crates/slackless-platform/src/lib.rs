@@ -34,6 +34,40 @@ pub use macos_overlay::{
     configure_floating_panel,
 };
 
+/// Raises the process's soft open-file limit to its hard limit, capped at macOS's `OPEN_MAX`
+/// (10 240), and returns the soft limit now in force. macOS starts apps at 256, which a burst of
+/// image loads on top of a huddle's sockets can exhaust.
+#[cfg(unix)]
+pub fn raise_open_file_limit() -> Option<u64> {
+    const OPEN_MAX: libc::rlim_t = 10_240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct it is handed.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return None;
+    }
+    let wanted = limit.rlim_max.min(OPEN_MAX);
+    if limit.rlim_cur < wanted {
+        let raised = libc::rlimit {
+            rlim_cur: wanted,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: setrlimit only reads the struct it is handed.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const raised) } == 0 {
+            limit.rlim_cur = wanted;
+        }
+    }
+    Some(limit.rlim_cur)
+}
+
+/// Raises the process's soft open-file limit (a no-op without Unix resource limits).
+#[cfg(not(unix))]
+pub fn raise_open_file_limit() -> Option<u64> {
+    None
+}
+
 /// Direction of a hardware mouse Back/Forward navigation gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseNavDirection {
@@ -524,6 +558,39 @@ pub fn noop() -> impl DesktopPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_file_limit_is_raised_from_the_app_default_up_to_open_max() {
+        let soft_limit = || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit only writes the struct it is handed.
+            let status = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+            assert_eq!(status, 0);
+            limit
+        };
+        let hard = soft_limit().rlim_max;
+        // Start where a launched macOS app starts.
+        let app_default = libc::rlimit {
+            rlim_cur: hard.min(256),
+            rlim_max: hard,
+        };
+        // SAFETY: setrlimit only reads the struct it is handed.
+        let status = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const app_default) };
+        assert_eq!(status, 0);
+
+        let raised = raise_open_file_limit().expect("getrlimit works");
+        assert_eq!(raised, hard.min(10_240));
+        assert_eq!(soft_limit().rlim_cur, raised);
+        assert_eq!(
+            raise_open_file_limit(),
+            Some(raised),
+            "a raised limit stays"
+        );
+    }
 
     /// `current()` and `noop()` must construct on every platform, satisfy `DesktopPlatform`
     /// (including object safety), and allow safe headless calls without panicking.
