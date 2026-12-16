@@ -372,6 +372,9 @@ impl App {
                 self.ws.usergroups = groups.clone();
                 self.reload_live(window, cx);
             }
+            Event::UsergroupCreated(group) => {
+                self.announce_usergroup_created(&group.name, &group.handle, window, cx);
+            }
             Event::AppCommands(commands) => {
                 self.ws.app_commands = commands.clone();
                 self.reload_live(window, cx);

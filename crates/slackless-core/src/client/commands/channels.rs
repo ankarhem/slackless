@@ -775,6 +775,7 @@ impl<B: Backend> Core<B> {
                 .backend
                 .create_usergroup(name, handle, description, channels)
                 .await?;
+            ctx.events.emit(Event::UsergroupCreated(created.clone()));
             let mut member_err = None;
             if !users.is_empty() {
                 match ctx

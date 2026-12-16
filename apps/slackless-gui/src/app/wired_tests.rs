@@ -4194,6 +4194,15 @@ fn wired_usergroup_dialogs_and_actions_emit_expected_commands(cx: &mut gpui::Tes
             !window.has_active_dialog(cx),
             "Create modal must close on submit"
         );
+        assert_eq!(
+            window.notifications(cx).len(),
+            notices,
+            "\"User group created\" waits for Slack to accept the group"
+        );
+        app.update(cx, |app, cx| {
+            app.on_core_event(&Event::UsergroupCreated(group.clone()), window, cx);
+        });
+        assert_eq!(window.notifications(cx).len(), notices + 1);
     });
     let cmds = core.drain_commands();
     assert!(

@@ -236,6 +236,7 @@ struct FakeState {
     /// Hydrate overrides & partial failure flags.
     user_boot_override: Option<UserBoot>,
     fail_dms: bool,
+    fail_usergroup_create: bool,
     fail_emoji: bool,
     custom_emoji_override: Option<HashMap<String, String>>,
     usergroups: Vec<crate::types::Usergroup>,
@@ -1678,6 +1679,9 @@ impl crate::backend::UsersBackend for FakeBackend {
         _channels: Vec<ChannelId>,
     ) -> api::Result<crate::types::Usergroup> {
         let mut state = self.state.lock().unwrap();
+        if state.fail_usergroup_create {
+            return Err(ApiError::Slack("name_already_exists".into()));
+        }
         let ug = crate::types::Usergroup {
             id: crate::types::UsergroupId::from(format!("S_NEW_{}", state.usergroups.len() + 1)),
             name,
@@ -7482,6 +7486,48 @@ fn command_domain_sub_enums_convert_into_command() {
     let _: Command = HuddleCommand::Leave.into();
     let _: Command = crate::HuddleControlCommand::SetMuted(true).into();
     let _: Command = WorkspaceCommand::SignOut.into();
+}
+
+/// "User group created" waits for Slack: a group is announced only once `usergroups.create`
+/// accepted it, and a refused create announces nothing but the error.
+#[tokio::test]
+async fn creating_a_usergroup_announces_it_only_when_slack_accepts() {
+    for refused in [false, true] {
+        let fake = FakeBackend::default();
+        fake.state
+            .lock()
+            .expect("lock fake state")
+            .fail_usergroup_create = refused;
+        let (store, events, mut rx) = fake_core_parts();
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            TeamId::from("T1"),
+            events,
+            test_media_tx(),
+        )
+        .await;
+        core.handle(Command::Workspace(WorkspaceCommand::CreateUsergroup {
+            name: "Design".into(),
+            handle: "design".into(),
+            description: String::new(),
+            channels: Vec::new(),
+            users: Vec::new(),
+        }))
+        .await;
+        let event = next(&mut rx).await;
+        if refused {
+            assert!(
+                matches!(&event, Event::Error(e) if e.starts_with("usergroups.create:")),
+                "{event:?}"
+            );
+        } else {
+            assert!(
+                matches!(&event, Event::UsergroupCreated(g) if g.name == "Design" && g.handle == "design"),
+                "{event:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

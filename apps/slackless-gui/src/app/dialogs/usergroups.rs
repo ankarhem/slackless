@@ -1170,25 +1170,34 @@ impl App {
             description,
             channels,
         } = input;
-        if !self.fixtures.sample {
+        if self.fixtures.sample {
+            self.announce_usergroup_created(&name, &handle, window, cx);
+        } else {
             self.bridge.send(WorkspaceCommand::CreateUsergroup {
-                name: name.clone(),
-                handle: handle.clone(),
+                name,
+                handle,
                 description,
                 channels: channels.unwrap_or_default(),
                 users,
             });
         }
-        notify(
-            "User group created",
-            if handle.is_empty() {
-                name
-            } else {
-                format!("{name} (@{handle})")
-            },
-            window,
-            cx,
-        );
+    }
+
+    /// "User group created", once the group exists: live, on `Event::UsergroupCreated` after
+    /// Slack accepted it, so a refused create shows only its error.
+    pub(in crate::app) fn announce_usergroup_created(
+        &self,
+        name: &str,
+        handle: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if handle.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} (@{handle})")
+        };
+        notify("User group created", label, window, cx);
     }
 
     fn save_usergroup_details(

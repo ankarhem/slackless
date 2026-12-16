@@ -204,6 +204,8 @@ pub enum Event {
     },
     /// Active `@handle` user groups from `usergroups.list`.
     Usergroups(Vec<crate::types::Usergroup>),
+    /// A user group this client created, announced once `usergroups.create` accepted it.
+    UsergroupCreated(crate::types::Usergroup),
     /// Member user IDs of a `@handle` user group (`usergroups.users.list` / `usergroups.users.update`).
     UsergroupUsersLoaded {
         usergroup: UsergroupId,
