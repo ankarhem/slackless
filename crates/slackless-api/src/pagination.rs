@@ -79,6 +79,8 @@ where
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures::StreamExt as _;
+
     use super::*;
 
     #[tokio::test]
@@ -160,7 +162,8 @@ mod tests {
 
     #[tokio::test]
     async fn paginate_at_most_stops_after_max_pages() {
-        // A server handing out a fresh cursor on every page.
+        // A server handing out a fresh cursor on every page (read at most five, so a walk that
+        // ignores the cap fails instead of running forever).
         let items: Vec<u32> = paginate_at_most(3, |cursor| async move {
             let n = cursor.map_or(0, |c| c.parse::<u32>().unwrap());
             Ok(Page {
@@ -168,10 +171,32 @@ mod tests {
                 next_cursor: Some((n + 1).to_string()),
             })
         })
+        .take(5)
         .try_collect()
         .await
         .unwrap();
         assert_eq!(items, [0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn paginate_stops_on_an_empty_cursor() {
+        // Slack ends a walk with `next_cursor: ""`.
+        let fetches = AtomicUsize::new(0);
+        let items: Vec<u32> = paginate(|_cursor| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok(Page {
+                    items: vec![1],
+                    next_cursor: Some(String::new()),
+                })
+            }
+        })
+        .take(3)
+        .try_collect()
+        .await
+        .unwrap();
+        assert_eq!(items, [1]);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

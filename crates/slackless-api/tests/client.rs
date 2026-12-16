@@ -166,17 +166,165 @@ async fn retries_after_429_then_succeeds() {
     assert_eq!(emoji["yay"], "alias:party");
 }
 
+/// Each retry waits out its answer's `Retry-After`; once the retries run out, the error carries
+/// the last one so the caller can wait it out too.
 #[tokio::test]
 async fn gives_up_after_bounded_429_retries() {
+    let retries = u64::from(slackless_api::MAX_RATE_LIMIT_RETRIES);
     let (server, api) = setup().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
-        .expect(u64::from(slackless_api::MAX_RATE_LIMIT_RETRIES) + 1)
+        .up_to_n_times(retries)
+        .expect(retries)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+        .expect(1)
         .mount(&server)
         .await;
 
-    let err = api.emoji_list().await.unwrap_err();
-    assert!(matches!(err, ApiError::RateLimited { .. }), "{err:?}");
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), api.emoji_list())
+        .await
+        .expect("the retries are bounded")
+        .unwrap_err();
+    assert!(
+        matches!(err, ApiError::RateLimited { retry_after } if retry_after.as_secs() == 7),
+        "{err:?}"
+    );
+}
+
+/// Calls that read the raw body (`views.submit`) map a gateway's error page to its HTTP status
+/// and a garbled 200 to a decode error.
+#[tokio::test]
+async fn raw_json_calls_map_error_pages_to_their_status_and_garbled_bodies_to_decode_errors() {
+    let (server, api) = setup().await;
+    for (view, answer) in [
+        (
+            "V_GATEWAY",
+            ResponseTemplate::new(502).set_body_raw("<html>Bad gateway</html>", "text/html"),
+        ),
+        (
+            "V_GARBLED",
+            ResponseTemplate::new(200).set_body_raw(r#"{"ok": tru"#, "application/json"),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/api/views.submit"))
+            .and(body_string_contains(format!("view_id={view}")))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+    }
+    let gateway = api
+        .views_submit("V_GATEWAY", None, &json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(gateway, ApiError::Status { status: 502, .. }),
+        "{gateway:?}"
+    );
+    let garbled = api
+        .views_submit("V_GARBLED", None, &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(garbled, ApiError::Decode(_)), "{garbled:?}");
+}
+
+/// Slack-hosted files come through whole at several megabytes, as bytes and as an HTML export,
+/// fetched with the browser User-Agent; an HTML export that lands on Slack's `/signin` is
+/// refused whatever that page shows.
+#[tokio::test]
+async fn file_downloads_take_multi_megabyte_bodies_and_refuse_a_signin_redirect() {
+    let (server, api) = setup().await;
+    let user_agent = slackless_api::types::endpoints::BROWSER_USER_AGENT;
+    let body: Vec<u8> = b"<p>row</p>\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(2 * 1024 * 1024)
+        .collect();
+    for (file, mime) in [
+        ("T1-F1/clip.mp4", "video/mp4"),
+        ("T1-F2/export.html", "text/html"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/files-pri/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), mime))
+            .mount(&server)
+            .await;
+    }
+    let clip = api
+        .download_file(&format!("{}/files-pri/T1-F1/clip.mp4", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(clip.len(), body.len());
+    let export = api
+        .download_html_file(&format!("{}/files-pri/T1-F2/export.html", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(export.len(), body.len());
+    // Checked on the recorded requests: wiremock's header matcher splits values on commas.
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().all(|r| {
+            r.headers.get("user-agent").and_then(|v| v.to_str().ok()) == Some(user_agent)
+        }),
+        "file hosts get the browser User-Agent"
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/files-pri/T1-F3/canvas.html"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "/signin?redir=%2Ffiles-pri"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/signin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("<html><body>Welcome back</body></html>", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    let err = api
+        .download_html_file(&format!("{}/files-pri/T1-F3/canvas.html", server.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+}
+
+/// `download_file_to_path` does not refuse a file announced past Slack's 1 GB upload cap (a
+/// transcoded copy, say): this 1.5 GiB one is let through and breaks off mid-body instead.
+#[tokio::test]
+async fn download_to_path_admits_files_past_slacks_upload_cap() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        while request.read_line(&mut line)? > 0 && line != "\r\n" {
+            line.clear();
+        }
+        stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1610612736\r\n\r\nftyp",
+        )
+    });
+    let api = SlackApi::new(&format!("http://{addr}/api/"), TOKEN, COOKIE).unwrap();
+    let dest = std::env::temp_dir().join(format!("slackless-api-large-{}.mp4", std::process::id()));
+    let err = api
+        .download_file_to_path(&format!("http://{addr}/files-pri/T1-F9/large.mp4"), &dest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Api(ApiError::Http(_))),
+        "{err:?}"
+    );
+    assert!(!dest.exists());
 }
 
 #[tokio::test]
@@ -362,7 +510,13 @@ async fn channel_sections_stop_when_the_cursor_repeats() {
         .mount(&server)
         .await;
 
-    let sections = api.users_channel_sections_list().await.unwrap();
+    let sections = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        api.users_channel_sections_list(),
+    )
+    .await
+    .expect("the loop guard ends the walk")
+    .unwrap();
     let ids: Vec<_> = sections.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -2605,6 +2759,7 @@ async fn canvas_access_delete_quip_threads_meta_and_comments_round_trips() {
         Mock::given(method("POST"))
             .and(path("/api/conversations.history"))
             .and(body_string_contains("channel=C0CMT1"))
+            .and(body_string_contains("limit=100"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "ok": true,
                 "messages": [
@@ -2644,6 +2799,7 @@ async fn canvas_access_delete_quip_threads_meta_and_comments_round_trips() {
             .and(path("/api/conversations.replies"))
             .and(body_string_contains("channel=C0CMT1"))
             .and(body_string_contains("ts=1700.1"))
+            .and(body_string_contains("limit=200"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "ok": true,
                 "messages": [
@@ -3344,6 +3500,7 @@ async fn slack_lists_access_meta_threads_and_team_connections() {
             .and(path("/api/conversations.replies"))
             .and(body_string_contains("channel=C0LIST1"))
             .and(body_string_contains("ts=F0LIST1-RecFallback"))
+            .and(body_string_contains("limit=100"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "ok": true,
                 "messages": [

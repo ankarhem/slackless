@@ -1,6 +1,9 @@
 //! Behavior-bearing `wiremock` tests for `SlackApi` methods: pagination, cursor cycle stops,
 //! endpoint fallbacks, request parameter invariants, and input validation.
 
+use futures::future::LocalBoxFuture;
+use futures::{FutureExt as _, TryFutureExt as _};
+use serde_json::json;
 use wiremock::matchers::{body_string_contains, method as http_method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -22,6 +25,24 @@ async fn mount_post(server: &MockServer, endpoint: &str, body: Value) {
         .mount(server)
         .await;
 }
+
+/// The form fields of the last request `server` received, which must have posted `endpoint`.
+async fn last_form(server: &MockServer, endpoint: &str) -> HashMap<String, String> {
+    let requests = server.received_requests().await.expect("recorded requests");
+    let last = requests.last().expect("a request was sent");
+    assert_eq!(last.url.path(), format!("/api/{endpoint}"));
+    url::form_urlencoded::parse(&last.body)
+        .into_owned()
+        .collect()
+}
+
+/// One row of a write table: the method the call must post, form fields that request must carry,
+/// and the call itself.
+type Write<'a> = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    LocalBoxFuture<'a, Result<()>>,
+);
 
 #[tokio::test]
 async fn pagination_filtering_batching_and_request_param_invariants() {
@@ -692,4 +713,919 @@ async fn self_dnd_info_asks_for_the_caller_and_returns_the_snooze() {
         !body.split('&').any(|param| param.starts_with("user=")),
         "no user, so Slack reports the caller: {body}"
     );
+}
+
+/// Every write posts its own method with the fields naming its target, optional ones included
+/// when given: a wrapper that skips the call or drops a field fails here.
+#[tokio::test]
+async fn writes_post_their_method_with_the_fields_naming_their_target() {
+    const TS: &str = "1700000001.000100";
+    const ENTRIES: &str = r#"[{"type":"at_user","key":"at_user-C1-1700000001.000100","feed_ts":"1700000002.000200"}]"#;
+    let (server, api) = mock_api().await;
+    Mock::given(http_method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    let (ch, dm, ts, team, bot, user) = (
+        ChannelId::from("C1"),
+        ChannelId::from("D1"),
+        Ts::from(TS),
+        TeamId::from("T1"),
+        BotId::from("B1"),
+        UserId::from("U2"),
+    );
+    let entries = [ActivityEntry {
+        kind: "at_user".into(),
+        key: "at_user-C1-1700000001.000100".into(),
+        feed_ts: Ts::from("1700000002.000200"),
+    }];
+    let container = ActionContainer {
+        channel: ch.clone(),
+        message_ts: ts.clone(),
+        attachment_id: None,
+        is_ephemeral: false,
+        view_id: None,
+    };
+    let action = json!({ "type": "button", "action_id": "approve", "block_id": "b1" });
+    let edit = CanvasEditOp::InsertAtEnd {
+        markdown: "- shipped".into(),
+    };
+
+    let writes: Vec<Write<'_>> = vec![
+        (method::AUTH_REVOKE, &[], api.auth_revoke().boxed_local()),
+        (
+            method::CONVERSATIONS_ADD_TAB,
+            &[("channel_id", "C1"), ("type", "canvas"), ("label", "Specs")],
+            api.conversations_add_tab(&ch, "canvas", Some("Specs"))
+                .boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_REMOVE_TAB,
+            &[("channel_id", "C1"), ("id", "Tb2")],
+            api.conversations_remove_tab(&ch, "Tb2").boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_MOVE_TAB,
+            &[("channel_id", "C1"), ("id", "Tb2"), ("after", "Tb1")],
+            api.conversations_move_tab(&ch, "Tb2", Some("Tb1"))
+                .boxed_local(),
+        ),
+        (
+            method::APPS_HOME_DISPATCH_OPEN_EVENT,
+            &[("id", "D1"), ("type", "home")],
+            api.apps_home_dispatch_open_event(&dm).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_LEAVE,
+            &[("channel", "C1")],
+            api.conversations_leave(&ch).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_MARK,
+            &[("channel", "C1"), ("ts", TS)],
+            api.conversations_mark(&ch, &ts).boxed_local(),
+        ),
+        (
+            method::USERS_MARK_ALL_READ,
+            &[],
+            api.users_mark_all_read().boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_ARCHIVE,
+            &[("channel", "C1")],
+            api.conversations_archive(&ch).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_UNARCHIVE,
+            &[("channel", "C1")],
+            api.conversations_unarchive(&ch).boxed_local(),
+        ),
+        (
+            method::ADMIN_CONVERSATIONS_DELETE,
+            &[("channel_id", "C1")],
+            api.admin_conversations_delete(&ch).boxed_local(),
+        ),
+        (
+            method::BOOKMARKS_ADD,
+            &[
+                ("channel_id", "C1"),
+                ("link", "https://docs.test"),
+                ("parent_id", "Bk0"),
+            ],
+            api.bookmarks_add_link_in_folder(&ch, "Docs", "https://docs.test", Some("Bk0"))
+                .boxed_local(),
+        ),
+        (
+            method::BOOKMARKS_REMOVE,
+            &[("channel_id", "C1"), ("bookmark_id", "Bk1")],
+            api.bookmarks_remove(&ch, "Bk1").boxed_local(),
+        ),
+        (
+            method::ACTIVITY_MARK_READ,
+            &[("entries", ENTRIES)],
+            api.activity_mark_read(&entries).boxed_local(),
+        ),
+        (
+            method::ACTIVITY_MARK_UNREAD,
+            &[("entries", ENTRIES)],
+            api.activity_mark_unread(&entries).boxed_local(),
+        ),
+        (
+            method::SAVED_ADD,
+            &[
+                ("item_type", "message"),
+                ("item_id", "C1"),
+                ("ts", TS),
+                ("date_due", "1700003600"),
+            ],
+            api.saved_add(&ch, &ts, Some(1_700_003_600)).boxed_local(),
+        ),
+        (
+            method::SAVED_ADD,
+            &[("item_type", "file"), ("item_id", "F1")],
+            api.saved_add_file("F1", None).boxed_local(),
+        ),
+        (
+            method::SAVED_UPDATE,
+            &[
+                ("item_id", "C1"),
+                ("ts", TS),
+                ("mark", "completed"),
+                ("date_due", "0"),
+            ],
+            api.saved_update(&ch, &ts, Some(SavedMark::Completed), Some(None))
+                .boxed_local(),
+        ),
+        (
+            method::SAVED_DELETE,
+            &[("item_id", "C1"), ("ts", TS)],
+            api.saved_delete(&ch, &ts).boxed_local(),
+        ),
+        (
+            method::SAVED_CLEAR_COMPLETED,
+            &[],
+            api.saved_clear_completed().boxed_local(),
+        ),
+        (
+            method::PRESENCE_SET,
+            &[("presence", "away")],
+            api.presence_set(true).boxed_local(),
+        ),
+        (
+            method::USERS_PREFS_SET,
+            &[("name", "time24"), ("value", "true")],
+            api.users_prefs_set("time24", "true").boxed_local(),
+        ),
+        (
+            method::USERS_PREFS_SET_NOTIFICATIONS,
+            &[
+                ("global", "true"),
+                ("name", "global_desktop"),
+                ("value", "mentions"),
+            ],
+            api.users_prefs_set_global_notification("global_desktop", "mentions", true)
+                .boxed_local(),
+        ),
+        (
+            method::USERS_PREFS_SET_NOTIFICATIONS,
+            &[
+                ("global", "false"),
+                ("channel_id", "C1"),
+                ("name", "desktop"),
+                ("value", "nothing"),
+            ],
+            api.users_prefs_set_notifications(&ch, "desktop", "nothing")
+                .boxed_local(),
+        ),
+        (
+            method::FILES_FAVORITES_ADD,
+            &[("file_id", "F1"), ("collection_id", "Col1")],
+            api.files_favorites_set("F1", Some("Col1"), true)
+                .boxed_local(),
+        ),
+        (
+            method::FILES_COLLECTIONS_DELETE,
+            &[("collection", "Col1")],
+            api.files_collections_delete("Col1").boxed_local(),
+        ),
+        (
+            method::FILES_UNDELETE,
+            &[("file_id", "F1")],
+            api.files_undelete("F1").boxed_local(),
+        ),
+        (
+            method::CANVASES_EDIT,
+            &[("canvas_id", "F1")],
+            api.canvases_edit("F1", &edit).boxed_local(),
+        ),
+        (
+            method::FILES_REQUEST_PERMISSION,
+            &[("file_id", "F1"), ("request_type", "upgrade")],
+            api.files_request_permission("F1", "upgrade").boxed_local(),
+        ),
+        (
+            method::ROOMS_NOTIFY_MEMBER,
+            &[("channel_id", "C1"), ("user_id", "U2")],
+            api.rooms_notify_member(&ch, &user).boxed_local(),
+        ),
+        (
+            method::SCREENHERO_ROOMS_RENAME,
+            &[("room", "R1"), ("room_name", "Standup")],
+            api.rooms_rename("R1", "Standup").boxed_local(),
+        ),
+        (
+            method::ROOMS_START_TRANSCRIPTION,
+            &[("call_id", "R1")],
+            api.rooms_start_transcription("R1").boxed_local(),
+        ),
+        (
+            method::ROOMS_STOP_TRANSCRIPTION,
+            &[("call_id", "R1")],
+            api.rooms_stop_transcription("R1").boxed_local(),
+        ),
+        (
+            method::ROOMS_INVITE_RESPONSE,
+            &[
+                ("channel_id", "D1"),
+                ("room_id", "R1"),
+                ("response", "decline"),
+            ],
+            api.rooms_invite_response(&dm, "R1", "decline")
+                .boxed_local(),
+        ),
+        (
+            method::HUDDLES_UPDATE,
+            &[("huddle_id", "R1"), ("background_id", "bg2")],
+            api.huddles_update_background("R1", "bg2").boxed_local(),
+        ),
+        (
+            method::CHAT_COMMAND,
+            &[("command", "/deploy"), ("channel", "C1"), ("team_id", "T1")],
+            api.chat_command(&ch, "/deploy", "prod", None, &team)
+                .boxed_local(),
+        ),
+        (
+            method::BLOCKS_ACTIONS,
+            &[
+                ("service_id", "B1"),
+                ("app_id", "A1"),
+                ("service_team_id", "T1"),
+            ],
+            api.blocks_actions(&bot, "A1", &team, &action, &container)
+                .boxed_local(),
+        ),
+        (
+            method::CHAT_DELETE,
+            &[("channel", "C1"), ("ts", TS)],
+            api.chat_delete(&ch, &ts).boxed_local(),
+        ),
+    ];
+    let count = writes.len();
+    for (endpoint, fields, write) in writes {
+        write.await.unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+        let form = last_form(&server, endpoint).await;
+        for (key, value) in fields {
+            assert_eq!(
+                form.get(*key).map(String::as_str),
+                Some(*value),
+                "{endpoint} {key}"
+            );
+        }
+    }
+    let sent = server.received_requests().await.expect("requests").len();
+    assert_eq!(sent, count, "one request per write");
+}
+
+/// Every read hands back Slack's answer, parsed (a wrapper that skips the call or drops the
+/// answer returns an empty default, which fails here), and sends the optional fields it is given.
+#[tokio::test]
+async fn reads_return_slacks_answer_parsed() {
+    let (server, api) = mock_api().await;
+    let (ch, dm, ts, team, user) = (
+        ChannelId::from("C1"),
+        ChannelId::from("D1"),
+        Ts::from("1700000001.000100"),
+        TeamId::from("T1"),
+        UserId::from("U1"),
+    );
+
+    // Channel changes answer with the channel they changed.
+    let invitees = [UserId::from("U2")];
+    let changes: Vec<(&str, LocalBoxFuture<'_, Result<Conversation>>)> = vec![
+        (
+            method::CONVERSATIONS_JOIN,
+            api.conversations_join(&ch).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_SET_TOPIC,
+            api.conversations_set_topic(&ch, "Ship it").boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_SET_PURPOSE,
+            api.conversations_set_purpose(&ch, "Releases").boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_CREATE,
+            api.conversations_create("eng", true).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_RENAME,
+            api.conversations_rename(&ch, "eng").boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_CONVERT_TO_PRIVATE,
+            api.conversations_convert_to_private(&ch).boxed_local(),
+        ),
+        (
+            method::CONVERSATIONS_INVITE,
+            api.conversations_invite(&ch, &invitees).boxed_local(),
+        ),
+    ];
+    for (endpoint, change) in changes {
+        let answer = json!({ "ok": true, "channel": { "id": "C1", "name": "eng" } });
+        mount_post(&server, endpoint, answer).await;
+        let changed = change.await.unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+        assert_eq!(
+            (changed.id.as_str(), changed.name.as_deref()),
+            ("C1", Some("eng")),
+            "{endpoint}"
+        );
+    }
+
+    mount_post(
+        &server,
+        method::CLIENT_USER_BOOT,
+        json!({
+            "ok": true,
+            "self": { "id": "U1", "name": "grace" },
+            "team": { "id": "T1", "name": "Acme" },
+            "channels": [{ "id": "C1", "name": "eng" }]
+        }),
+    )
+    .await;
+    let boot = api.client_user_boot().await.expect("client.userBoot");
+    assert_eq!(boot.self_user.map(|me| me.id), Some(user.clone()));
+    assert_eq!(boot.channels.len(), 1);
+
+    mount_post(
+        &server,
+        method::TEAM_INFO,
+        json!({ "ok": true, "team": { "id": "T2", "name": "PartnerCo" } }),
+    )
+    .await;
+    let partner = api.team_info(&TeamId::from("T2")).await.expect("team.info");
+    assert_eq!(partner.name, "PartnerCo");
+
+    mount_post(
+        &server,
+        method::CONVERSATIONS_INFO,
+        json!({ "ok": true, "app_home": { "home_tab_enabled": true }, "home_view": { "type": "home" } }),
+    )
+    .await;
+    let home = api.conversations_app_home(&dm).await.expect("app home");
+    assert!(home.home_tab_enabled);
+    assert_eq!(home.home_view, Some(json!({ "type": "home" })));
+    mount_post(
+        &server,
+        method::APPS_HOME_OPEN,
+        json!({ "ok": true, "app_home": { "conversation_id": "D1" } }),
+    )
+    .await;
+    let opened = api
+        .apps_home_open("A1", "T1")
+        .await
+        .expect("apps.home.open");
+    assert_eq!(opened, Some(dm.clone()));
+
+    mount_post(
+        &server,
+        method::USERS_CONVERSATIONS,
+        json!({ "ok": true, "channels": [{ "id": "C1" }, { "id": "C2" }] }),
+    )
+    .await;
+    let joined = api
+        .users_conversations_all(&ListOpts::default())
+        .await
+        .expect("users.conversations");
+    let joined: Vec<&str> = joined.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(joined, ["C1", "C2"]);
+    mount_post(
+        &server,
+        method::CONVERSATIONS_MEMBERS,
+        json!({ "ok": true, "members": ["U1", "U2"] }),
+    )
+    .await;
+    let members = api.conversations_members_all(&ch).await.expect("members");
+    assert_eq!(members, [user.clone(), UserId::from("U2")]);
+
+    mount_post(
+        &server,
+        method::ACTIVITY_FEED,
+        json!({
+            "ok": true,
+            "items": [{
+                "is_unread": true,
+                "feed_ts": "1700000002.000200",
+                "key": "at_user-C1-1700000001.000100",
+                "item": {
+                    "type": "at_user",
+                    "message": { "channel": "C1", "ts": "1700000001.000100", "author_user_id": "U2" }
+                }
+            }],
+            "response_metadata": { "next_cursor": "older" }
+        }),
+    )
+    .await;
+    let feed = api.activity_feed(20).await.expect("activity.feed");
+    assert_eq!(feed.next_cursor.as_deref(), Some("older"));
+    let rows: Vec<(ActivityKind, &str)> =
+        feed.items.iter().map(|i| (i.kind, i.ts.as_str())).collect();
+    assert_eq!(rows, [(ActivityKind::Mention, "1700000001.000100")]);
+
+    let gifs = json!({
+        "ok": true,
+        "gifs": [{
+            "id": "g1",
+            "url": "https://giphy.com/gifs/g1",
+            "media_formats": { "tinygif": { "url": "https://media.giphy.test/g1.gif" } }
+        }]
+    });
+    mount_post(&server, method::GIF_FEATURED, gifs.clone()).await;
+    mount_post(&server, method::GIF_SEARCH, gifs).await;
+    for found in [
+        api.gif_featured(24).await,
+        api.gif_search("party", 24).await,
+    ] {
+        let ids: Vec<String> = found.expect("gifs").into_iter().map(|gif| gif.id).collect();
+        assert_eq!(ids, ["g1"]);
+    }
+
+    mount_post(
+        &server,
+        method::CLIENT_APP_COMMANDS,
+        json!({ "ok": true, "commands": [{ "name": "/deploy", "app": "A1", "app_name": "Deployer" }] }),
+    )
+    .await;
+    let commands = api.client_app_commands().await.expect("client.appCommands");
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["deploy"]);
+    mount_post(
+        &server,
+        method::SEARCH_MODULES_MESSAGES,
+        json!({
+            "ok": true,
+            "items": [{
+                "channel": { "id": "C1", "name": "eng" },
+                "messages": [{ "ts": "1700000001.000100", "text": "ship it" }]
+            }],
+            "pagination": { "total_count": 1, "page": 1, "page_count": 1 }
+        }),
+    )
+    .await;
+    let found = api
+        .search_modules_messages("ship", SearchSort::Score, 1, false)
+        .await
+        .expect("search.modules.messages");
+    let texts: Vec<&str> = found.hits.iter().map(|h| h.message.text.as_str()).collect();
+    assert_eq!(texts, ["ship it"]);
+
+    mount_post(
+        &server,
+        method::USERS_PROFILE_SET,
+        json!({ "ok": true, "profile": { "status_text": "Lunch" } }),
+    )
+    .await;
+    let update = ProfileUpdate {
+        status_text: Some("Lunch".into()),
+        ..Default::default()
+    };
+    let saved = api
+        .users_profile_set(&update)
+        .await
+        .expect("users.profile.set");
+    assert_eq!(saved.status_text.as_deref(), Some("Lunch"));
+    mount_post(
+        &server,
+        method::USERS_PROFILE_GET,
+        json!({ "ok": true, "profile": { "pronouns": "she/her" } }),
+    )
+    .await;
+    let profile = api
+        .users_profile_get(&user)
+        .await
+        .expect("users.profile.get");
+    assert_eq!(profile.pronouns.as_deref(), Some("she/her"));
+    mount_post(
+        &server,
+        method::USERS_INFO,
+        json!({ "ok": true, "user": { "id": "U1", "name": "grace" } }),
+    )
+    .await;
+    assert_eq!(
+        api.users_info(&user).await.expect("users.info").name,
+        "grace"
+    );
+    mount_post(
+        &server,
+        method::BOTS_INFO,
+        json!({ "ok": true, "bot": { "id": "B1", "name": "deploybot" } }),
+    )
+    .await;
+    let bot = api.bots_info(&BotId::from("B1")).await.expect("bots.info");
+    assert_eq!(bot.name, "deploybot");
+    mount_post(
+        &server,
+        method::CHAT_UPDATE,
+        json!({ "ok": true, "channel": "C1", "ts": "1700000001.000100" }),
+    )
+    .await;
+    let edited = api
+        .chat_update(&ch, &ts, &MessageContent::plain("edited"))
+        .await
+        .expect("chat.update");
+    assert_eq!(edited.ts, ts);
+
+    let collections = json!({
+        "ok": true,
+        "collections": [{ "id": "Col1", "name": "Specs", "emoji": "memo", "files": [{ "id": "F1" }] }]
+    });
+    let specs = FileCollection {
+        id: "Col1".into(),
+        name: "Specs".into(),
+        emoji: "memo".into(),
+        file_ids: vec!["F1".into()],
+    };
+    mount_post(&server, method::FILES_COLLECTIONS_LIST, collections.clone()).await;
+    let listed = api
+        .files_collections_list()
+        .await
+        .expect("collections.list");
+    assert_eq!(listed, std::slice::from_ref(&specs));
+    mount_post(&server, method::FILES_COLLECTIONS_CREATE, collections).await;
+    let created = api
+        .files_collections_create("Specs", Some("memo"))
+        .await
+        .expect("collections.create");
+    assert_eq!(created, [specs]);
+    let form = last_form(&server, method::FILES_COLLECTIONS_CREATE).await;
+    assert_eq!(form.get("emoji").map(String::as_str), Some("memo"));
+    mount_post(
+        &server,
+        method::LISTS_CREATE,
+        json!({ "ok": true, "list_id": "F_L9" }),
+    )
+    .await;
+    let list = api
+        .lists_create("Sprint", Some("Q4 work"), Some(&ch))
+        .await
+        .expect("lists.create");
+    assert_eq!(list, "F_L9");
+    let form = last_form(&server, method::LISTS_CREATE).await;
+    assert_eq!(form.get("description").map(String::as_str), Some("Q4 work"));
+
+    // A slash command sends its arguments as blocks and any app id; a bare one sends neither.
+    mount_post(
+        &server,
+        method::CHAT_COMMAND,
+        json!({ "ok": true, "response_type": "ephemeral", "text": "Deploying prod" }),
+    )
+    .await;
+    let reply = api
+        .chat_command_for_app(&ch, "/deploy", "prod", None, &team, Some("A1"))
+        .await
+        .expect("chat.command");
+    assert_eq!(reply.response_type.as_deref(), Some("ephemeral"));
+    let form = last_form(&server, method::CHAT_COMMAND).await;
+    assert_eq!(form.get("app_id").map(String::as_str), Some("A1"));
+    assert!(form["blocks"].contains(r#""text":"prod""#), "{form:?}");
+    api.chat_command_with_token((&ch, None, &team), ("/remind", "", None), "web-1")
+        .await
+        .expect("bare command");
+    let form = last_form(&server, method::CHAT_COMMAND).await;
+    assert_eq!(form.get("client_token").map(String::as_str), Some("web-1"));
+    assert!(
+        !form.contains_key("blocks") && !form.contains_key("app_id"),
+        "{form:?}"
+    );
+}
+
+/// A fallback endpoint is tried only for the error codes it exists for: any other error comes back
+/// as Slack sent it, after the one request (every endpoint here answers `internal_error`).
+#[tokio::test]
+async fn fallbacks_are_tried_only_for_their_trigger_codes() {
+    let (server, api) = mock_api().await;
+    Mock::given(http_method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "ok": false, "error": "internal_error" })),
+        )
+        .mount(&server)
+        .await;
+    let ch = ChannelId::from("C1");
+    let later = MessageContent::plain("later");
+    let calls: Vec<(&str, LocalBoxFuture<'_, Result<()>>)> = vec![
+        (
+            method::CHAT_SCHEDULE_MESSAGE,
+            api.chat_schedule_message(&ch, 1_800_000_000, &later, None)
+                .map_ok(|_| ())
+                .boxed_local(),
+        ),
+        (
+            method::CHAT_SCHEDULED_MESSAGES_LIST,
+            api.chat_scheduled_messages_list(None)
+                .map_ok(|_| ())
+                .boxed_local(),
+        ),
+        (
+            method::CHAT_DELETE_SCHEDULED_MESSAGE,
+            api.chat_delete_scheduled_message(&ch, "Q1").boxed_local(),
+        ),
+        (
+            method::CANVASES_CREATE,
+            api.canvases_create(Some("Plan"), Some("# Plan"), None)
+                .map_ok(|_| ())
+                .boxed_local(),
+        ),
+        (
+            method::CANVASES_DELETE,
+            api.canvases_delete("F1").boxed_local(),
+        ),
+        (
+            method::LISTS_RECORDS_CREATE,
+            api.lists_records_create("F_L1", &[], None)
+                .map_ok(|_| ())
+                .boxed_local(),
+        ),
+        (
+            method::LISTS_RECORDS_DELETE,
+            api.lists_records_delete("F_L1", "Rec1").boxed_local(),
+        ),
+        (
+            method::LISTS_GET_THREADS_FOR_RECORD,
+            api.lists_get_threads_for_record("F_L1", "Rec1")
+                .map_ok(|_| ())
+                .boxed_local(),
+        ),
+        // Only a comment channel that was never created reads as "no comments".
+        (
+            method::CONVERSATIONS_HISTORY,
+            api.canvas_comments_list("F1").map_ok(|_| ()).boxed_local(),
+        ),
+    ];
+    for (sent, (endpoint, call)) in (1..).zip(calls) {
+        let err = call.await.expect_err(endpoint);
+        assert!(
+            matches!(err, ApiError::Slack(ref code) if code == "internal_error"),
+            "{endpoint}: {err:?}"
+        );
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), sent, "{endpoint} tried a fallback");
+        assert_eq!(requests[sent - 1].url.path(), format!("/api/{endpoint}"));
+    }
+    assert!(!api.uses_drafts_schedule());
+}
+
+/// On `not_allowed_token_type`, scheduled messages move to the web client's drafts API for good,
+/// and a `Dr`-prefixed id is a draft already. A scheduled draft keeps the time Slack settled on (the asked
+/// time when Slack reports none) and carries the text as blocks.
+#[tokio::test]
+async fn scheduled_messages_move_to_drafts_on_not_allowed_token_type() {
+    let ch = ChannelId::from("C1");
+    let rejected = json!({ "ok": false, "error": "not_allowed_token_type" });
+    let drafts = json!({
+        "ok": true,
+        "drafts": [{
+            "id": "DrQ1",
+            "date_scheduled": 1_800_000_060,
+            "date_last_updated": 100,
+            "destinations": [{ "channel_id": "C1" }]
+        }]
+    });
+
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::CHAT_SCHEDULED_MESSAGES_LIST,
+        rejected.clone(),
+    )
+    .await;
+    mount_post(&server, method::DRAFTS_LIST, drafts.clone()).await;
+    let pending = api
+        .chat_scheduled_messages_list(None)
+        .await
+        .expect("listed from drafts");
+    let ids: Vec<&str> = pending.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["DrQ1"]);
+    assert!(api.uses_drafts_schedule());
+
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::CHAT_DELETE_SCHEDULED_MESSAGE,
+        rejected.clone(),
+    )
+    .await;
+    mount_post(&server, method::DRAFTS_LIST, drafts.clone()).await;
+    mount_post(&server, method::DRAFTS_DELETE, json!({ "ok": true })).await;
+    api.chat_delete_scheduled_message(&ch, "Q1")
+        .await
+        .expect("deleted as a draft");
+    let form = last_form(&server, method::DRAFTS_DELETE).await;
+    assert_eq!(form.get("draft_id").map(String::as_str), Some("Q1"));
+    assert!(api.uses_drafts_schedule());
+
+    let (server, api) = mock_api().await;
+    mount_post(&server, method::DRAFTS_LIST, drafts).await;
+    mount_post(&server, method::DRAFTS_DELETE, json!({ "ok": true })).await;
+    api.chat_delete_scheduled_message(&ch, "DrQ1")
+        .await
+        .expect("draft id");
+    let requests = server.received_requests().await.expect("requests");
+    let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+    assert_eq!(paths, ["/api/drafts.list", "/api/drafts.delete"]);
+
+    let (server, api) = mock_api().await;
+    mount_post(&server, method::CHAT_SCHEDULE_MESSAGE, rejected).await;
+    for (asked, settled) in [(1_800_000_000_u64, 1_800_000_060_u64), (1_900_000_000, 0)] {
+        Mock::given(http_method("POST"))
+            .and(path("/api/drafts.create"))
+            .and(body_string_contains(format!("date_scheduled={asked}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({ "ok": true, "draft": { "id": "DrNew", "date_scheduled": settled } }),
+            ))
+            .mount(&server)
+            .await;
+    }
+    let later = MessageContent::plain("later");
+    let scheduled = api
+        .chat_schedule_message(&ch, 1_800_000_000, &later, None)
+        .await
+        .expect("scheduled as a draft");
+    assert_eq!(
+        (scheduled.scheduled_message_id.as_str(), scheduled.post_at),
+        ("DrNew", 1_800_000_060)
+    );
+    let form = last_form(&server, method::DRAFTS_CREATE).await;
+    assert!(form["blocks"].contains(r#""text":"later""#), "{form:?}");
+    let unreported = api
+        .chat_schedule_message(&ch, 1_900_000_000, &later, None)
+        .await
+        .expect("scheduled again");
+    assert_eq!(unreported.post_at, 1_900_000_000);
+}
+
+/// An expired session always surfaces, while other failures of a best-effort lookup degrade: a
+/// draft's token lookup, a canvas body without an export URL, a List record's fallback thread.
+#[tokio::test]
+async fn best_effort_lookups_degrade_on_errors_but_surface_an_expired_session() {
+    let draft = DraftHandle {
+        id: "Dr1".into(),
+        last_updated_ts: None,
+    };
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::DRAFTS_LIST,
+        json!({ "ok": false, "error": "internal_error" }),
+    )
+    .await;
+    mount_post(&server, method::DRAFTS_DELETE, json!({ "ok": true })).await;
+    api.drafts_delete(&draft)
+        .await
+        .expect("deleted without a token");
+    let form = last_form(&server, method::DRAFTS_DELETE).await;
+    assert!(!form.contains_key("client_last_updated_ts"), "{form:?}");
+
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::DRAFTS_LIST,
+        json!({ "ok": false, "error": "invalid_auth" }),
+    )
+    .await;
+    let expired = api
+        .drafts_delete(&draft)
+        .await
+        .expect_err("expired session");
+    assert!(expired.is_auth_expired(), "{expired:?}");
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::FILES_INFO,
+        json!({ "ok": true, "file": { "id": "F1", "title": "Plan" } }),
+    )
+    .await;
+    mount_post(
+        &server,
+        method::CANVASES_GET_CONTENT,
+        json!({ "ok": false, "error": "invalid_auth" }),
+    )
+    .await;
+    let expired = api
+        .fetch_canvas_with_meta("F1")
+        .await
+        .expect_err("expired session");
+    assert!(expired.is_auth_expired(), "{expired:?}");
+
+    // A record's thread falls back to its comment channel, where a missing thread is no comments.
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::LISTS_GET_THREADS_FOR_RECORD,
+        json!({ "ok": false, "error": "unknown_method" }),
+    )
+    .await;
+    for (record, error) in [("Rec1", "thread_not_found"), ("Rec2", "internal_error")] {
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.replies"))
+            .and(body_string_contains(format!("ts=F_L1-{record}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": false, "error": error })),
+            )
+            .mount(&server)
+            .await;
+    }
+    let none = api
+        .lists_get_threads_for_record("F_L1", "Rec1")
+        .await
+        .expect("no thread yet");
+    assert!(none.is_empty());
+    let failed = api.lists_get_threads_for_record("F_L1", "Rec2").await;
+    assert!(
+        matches!(failed, Err(ApiError::Slack(ref code)) if code == "internal_error"),
+        "{failed:?}"
+    );
+}
+
+/// A List's own `files.info` title and flags stand; the records call's `list` object only fills
+/// what `files.info` left out, such as a missing title.
+#[tokio::test]
+async fn list_meta_keeps_its_files_info_title_and_flags() {
+    let (server, api) = mock_api().await;
+    for (id, file) in [
+        ("F_L2", json!({ "id": "F_L2", "title": "Roadmap" })),
+        ("F_L3", json!({ "id": "F_L3" })),
+    ] {
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.info"))
+            .and(body_string_contains(format!("file={id}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "file": file })),
+            )
+            .mount(&server)
+            .await;
+    }
+    mount_post(
+        &server,
+        method::LISTS_RECORDS_LIST,
+        json!({ "ok": true, "list": { "title": "Roadmap (live)" }, "records": [] }),
+    )
+    .await;
+
+    let (data, meta) = api.fetch_list_with_meta("F_L2").await.expect("titled list");
+    assert_eq!(
+        (data.title.as_str(), meta.title.as_str()),
+        ("Roadmap (live)", "Roadmap")
+    );
+    assert!(!meta.editable && !meta.over_row_maximum, "{meta:?}");
+    let (_, untitled) = api
+        .fetch_list_with_meta("F_L3")
+        .await
+        .expect("untitled list");
+    assert_eq!(untitled.title, "Roadmap (live)");
+}
+
+/// `conversations.listConnectInvites` follows each new cursor and stops once Slack hands back the
+/// cursor it was just asked with.
+#[tokio::test]
+async fn connect_invites_follow_new_cursors_until_one_repeats() {
+    let (server, api) = mock_api().await;
+    let page = |id: &str| {
+        json!({
+            "ok": true,
+            "invites": [{ "invite": { "id": id } }],
+            "response_metadata": { "next_cursor": "c2" }
+        })
+    };
+    Mock::given(http_method("POST"))
+        .and(path("/api/conversations.listConnectInvites"))
+        .and(body_string_contains("cursor=c2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page("I2")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_post(
+        &server,
+        method::CONVERSATIONS_LIST_CONNECT_INVITES,
+        page("I1"),
+    )
+    .await;
+    let invites = api
+        .conversations_list_connect_invites(50)
+        .await
+        .expect("invites");
+    let ids: Vec<&str> = invites.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["I1", "I2"]);
 }

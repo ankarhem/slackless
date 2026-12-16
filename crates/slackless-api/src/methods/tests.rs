@@ -504,6 +504,39 @@ fn parses_saved_list_wire_payload() {
     assert_eq!(parsed[2].state, SavedItemState::Archived);
 }
 
+/// Any one archive signal makes a saved item archived and any one completion signal makes it
+/// completed: Slack sets different fields depending on the client that changed the item.
+#[test]
+fn saved_item_state_follows_any_one_archive_or_completion_signal() {
+    for (fields, filter, expected) in [
+        (
+            serde_json::json!({ "state": "archived" }),
+            "saved",
+            SavedItemState::Archived,
+        ),
+        (serde_json::json!({}), "archived", SavedItemState::Archived),
+        (
+            serde_json::json!({ "date_completed": 1_700_001_000 }),
+            "saved",
+            SavedItemState::Completed,
+        ),
+        (
+            serde_json::json!({ "todo_state": "completed" }),
+            "saved",
+            SavedItemState::Completed,
+        ),
+        (serde_json::json!({}), "saved", SavedItemState::InProgress),
+    ] {
+        let label = format!("{fields} under {filter}");
+        let mut item = fields;
+        item["item_id"] = "C01".into();
+        item["ts"] = "1700000001.000100".into();
+        let wire: SavedListWire =
+            serde_json::from_value(serde_json::json!({ "saved_items": [item] })).unwrap();
+        assert_eq!(parse_saved_list(wire, filter)[0].state, expected, "{label}");
+    }
+}
+
 #[test]
 fn parses_client_app_commands_wire_payload() {
     let wire: AppCommandsWire = serde_json::from_value(serde_json::json!({
@@ -563,16 +596,21 @@ fn parse_app_commands_preserves_duplicates_across_distinct_apps() {
                 "app": "A0RELEASE",
                 "app_name": "ReleaseBot",
                 "desc": "Exact duplicate ignored"
-            }
+            },
+            { "name": "/status", "app": "A0JIRA" },
+            { "name": "/status", "app": "A0LINEAR" }
         ]
     }))
     .expect("valid app commands json");
     let parsed = parse_app_commands(wire);
-    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed.len(), 4);
     assert_eq!(parsed[0].app_name.as_deref(), Some("ReleaseBot"));
     assert_eq!(parsed[0].app_id.as_deref(), Some("A0RELEASE"));
     assert_eq!(parsed[1].app_name.as_deref(), Some("DeployHQ"));
     assert_eq!(parsed[1].app_id.as_deref(), Some("A0DEPLOYHQ"));
+    // Apps known only by id are told apart too.
+    let status_apps: Vec<_> = parsed[2..].iter().map(|c| c.app_id.as_deref()).collect();
+    assert_eq!(status_apps, [Some("A0JIRA"), Some("A0LINEAR")]);
 }
 
 #[test]
@@ -626,6 +664,7 @@ fn parses_team_profile_fields_with_scim_and_admin_lock_flags() {
     assert!(!fields[2].is_locked);
     assert_eq!(fields[2].lock_reason, None);
     assert!(fields[3].is_locked);
+    assert_eq!(fields[3].field_name.as_deref(), Some("phone"));
 }
 
 #[test]
@@ -652,7 +691,8 @@ fn parses_search_modules_messages_and_files_and_sparse_profile_update() {
             {
                 "channel": { "id": "C01", "name": "general" },
                 "messages": [
-                    { "ts": "1700000001.000100", "user": "U01", "text": "hello \u{e000}deploy\u{e001} ok" }
+                    { "ts": "1700000001.000100", "user": "U01", "text": "hello \u{e000}deploy\u{e001} ok" },
+                    { "ts": "1700000002.000200", "user": "U01", "text": "rolled back the \u{e000}deploy" }
                 ]
             }
         ]
@@ -661,10 +701,12 @@ fn parses_search_modules_messages_and_files_and_sparse_profile_update() {
     let page = parse_search_modules_messages(msg_wire);
     assert_eq!(page.total, 42);
     assert_eq!(page.page_count, 3);
-    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits.len(), 2);
     assert_eq!(page.hits[0].channel.as_str(), "C01");
     assert_eq!(page.hits[0].channel_name.as_deref(), Some("general"));
     assert_eq!(page.hits[0].message.text, "hello deploy ok");
+    // An extract cut off inside a highlight still loses its marker.
+    assert_eq!(page.hits[1].message.text, "rolled back the deploy");
 
     let file_wire: SearchModulesFilesWire = serde_json::from_value(serde_json::json!({
         "pagination": { "total_count": 1, "page": 1, "page_count": 1 },
@@ -989,6 +1031,15 @@ fn parse_list_cell_covers_all_cell_shapes_and_rating_cap() {
         parse_list_cell(&serde_json::json!({ "number": ["99"] })),
         SlackListCellValue::Number("99".into())
     );
+    // Whole numbers past i64's range print as the float they are, never clamped to an i64.
+    assert_eq!(
+        parse_list_cell(&serde_json::json!({ "number": [-1e19] })),
+        SlackListCellValue::Number("-10000000000000000000".into())
+    );
+    assert_eq!(
+        parse_list_cell(&serde_json::json!({ "number": [9_223_372_036_854_775_808.0] })),
+        SlackListCellValue::Number("9223372036854776000".into())
+    );
     assert_eq!(
         parse_list_cell(&serde_json::json!({ "rating": [3] })),
         SlackListCellValue::Text("\u{2605}\u{2605}\u{2605}".into())
@@ -1227,13 +1278,18 @@ fn wire_parsers_handle_empty_string_fallbacks_nulls_and_activity_thread_ts() {
             "id": "g1",
             "content_description": null,
             "url": null,
-            "media_formats": { "tinygif": { "url": "https://cdn.example/1.gif" } }
+            "media_formats": {
+                "tinygif": { "url": "https://cdn.example/1.gif" },
+                "gif": { "url": "https://cdn.example/1-full.gif" }
+            }
         }]
     }))
     .expect("gif list with nulls");
     let gifs = parse_gif_list(gif_data);
     assert_eq!(gifs.len(), 1);
     assert_eq!(gifs[0].preview_url, "https://cdn.example/1.gif");
+    // Without a page URL, the full GIF stands in.
+    assert_eq!(gifs[0].url, "https://cdn.example/1-full.gif");
 
     // 5. `message_row` preserves `thread_ts` from DM/channel activity messages.
     let dm_msg = Message {
@@ -1438,6 +1494,20 @@ async fn everyday_gaps_endpoints_wire_contracts() {
             ("SRE".to_owned(), "t_sre".to_owned()),
         ]
     );
+    let requests = server.received_requests().await.expect("requests");
+    let suggestion_req = requests
+        .iter()
+        .find(|r| r.url.path() == "/api/chat.attachmentSuggestion")
+        .expect("attachmentSuggestion request");
+    let suggestion_form: HashMap<String, String> =
+        url::form_urlencoded::parse(&suggestion_req.body)
+            .into_owned()
+            .collect();
+    let suggestion_payload: serde_json::Value =
+        serde_json::from_str(&suggestion_form["payload"]).expect("json payload");
+    assert_eq!(suggestion_payload["name"], "assignee");
+    assert_eq!(suggestion_payload["value"], "ali");
+    assert_eq!(suggestion_payload["callback_id"], "alert_1");
 
     // 3. dialog.get, dialog.submit (validation error + accepted), dialog.selectSuggestion, dialog.notifyCancel
     Mock::given(http_method("POST"))
@@ -1495,6 +1565,27 @@ async fn everyday_gaps_endpoints_wire_contracts() {
             .await
             .expect("dialog.submit ok"),
         crate::DialogSubmitResponse::Accepted
+    );
+
+    // A dialog-level message alone is a validation outcome too, carrying Slack's message.
+    Mock::given(http_method("POST"))
+        .and(path("/api/dialog.submit"))
+        .and(body_string_contains("dialog_id=D_MSG"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false,
+            "error_message": "Pick a later date"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        api.dialog_submit("D_MSG", &serde_json::json!({}))
+            .await
+            .expect("dialog.submit message"),
+        crate::DialogSubmitResponse::ValidationErrors {
+            error_message: Some("Pick a later date".to_owned()),
+            errors: Vec::new(),
+        }
     );
 
     Mock::given(http_method("POST"))
@@ -1596,6 +1687,8 @@ async fn everyday_gaps_endpoints_wire_contracts() {
     assert_eq!(invites[0].id, "I_IN");
     assert_eq!(invites[0].inviting_team_name.as_deref(), Some("PartnerCo"));
     assert_eq!(invites[0].channel_name.as_deref(), Some("joint-ops"));
+    assert_eq!(invites[0].channel_id, Some(ChannelId::from("C_P")));
+    assert_eq!(invites[0].recipient_email.as_deref(), Some("me@corp.test"));
 
     Mock::given(http_method("POST"))
         .and(path("/api/conversations.revokeSharedInvite"))
@@ -1612,6 +1705,7 @@ async fn everyday_gaps_endpoints_wire_contracts() {
     Mock::given(http_method("POST"))
         .and(path("/api/usergroups.create"))
         .and(body_string_contains("channels=C1%2CC2"))
+        .and(body_string_contains("description=Pager+rotation"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true,
             "usergroup": { "id": "S_CH", "name": "OnCall", "handle": "oncall" }

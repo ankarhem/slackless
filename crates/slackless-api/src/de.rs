@@ -68,11 +68,15 @@ mod tests {
         assert_eq!(value_as_u64(&json!("12.abc")), None);
         assert_eq!(value_as_u64(&json!("12.")), None);
         assert_eq!(value_as_u64(&json!(null)), None);
+        // 2^64 itself is past u64 (casting would saturate it to u64::MAX).
+        assert_eq!(value_as_u64(&json!(18_446_744_073_709_551_616.0)), None);
 
         assert_eq!(value_as_lenient_bool(&json!(true)), Some(true));
         assert_eq!(value_as_lenient_bool(&json!("TRUE")), Some(true));
         assert_eq!(value_as_lenient_bool(&json!("0")), Some(false));
         assert_eq!(value_as_lenient_bool(&json!("yes")), None);
         assert_eq!(value_as_lenient_bool(&json!(null)), None);
+        assert_eq!(value_as_lenient_bool(&json!(2)), Some(true));
+        assert_eq!(value_as_lenient_bool(&json!(0)), Some(false));
     }
 }

@@ -754,6 +754,113 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Line 0 "ab cd" (y 10..22) and line 1 "e-f, g" (y 40..52), with a gap at x 135..138.
+    fn two_line_page() -> PdfPageText {
+        let glyph = |text: &str, x0: f32, x1: f32, line: u32| {
+            let y0 = if line == 0 { 10.0 } else { 40.0 };
+            PdfTextChar {
+                text: text.to_owned(),
+                x0,
+                y0,
+                x1,
+                y1: y0 + 12.0,
+                line,
+                is_space: text == " ",
+            }
+        };
+        PdfPageText {
+            page_width: 200.0,
+            page_height: 100.0,
+            chars: vec![
+                glyph("a", 10.0, 20.0, 0),
+                glyph("b", 20.0, 30.0, 0),
+                glyph(" ", 30.0, 35.0, 0),
+                glyph("c", 35.0, 45.0, 0),
+                glyph("d", 45.0, 55.0, 0),
+                glyph("e", 110.0, 120.0, 1),
+                glyph("-", 120.0, 125.0, 1),
+                glyph("f", 125.0, 133.0, 1),
+                glyph(",", 133.0, 135.0, 1),
+                glyph(" ", 138.0, 140.0, 1),
+                glyph("g", 140.0, 150.0, 1),
+            ],
+        }
+    }
+
+    #[test]
+    fn page_text_hit_tests_selects_words_and_lines_and_extracts() {
+        let page = two_line_page();
+        for ((x, y), want) in [
+            ((15.0, 15.0), 0),
+            ((130.0, 45.0), 7),
+            // Off a glyph but inside a line's padded band: nearest glyph on that line.
+            ((145.0, 16.0), 4),
+            ((145.0, 24.5), 4),
+            ((60.0, 38.0), 5),
+            ((-5.0, 24.0), 0),
+            ((136.0, 53.0), 8),
+            ((136.8, 53.0), 9),
+            ((136.5, 53.0), 8),
+            // Between the bands: nearest glyph centre, vertical distance weighted 2.5x.
+            ((145.0, 26.0), 10),
+            ((85.0, 28.0), 4),
+        ] {
+            assert_eq!(page.hit_test(x, y), Some(want), "hit_test({x}, {y})");
+        }
+        assert_eq!(page.hit_test(f32::NAN, 0.0), None);
+        assert_eq!(PdfPageText::default().hit_test(0.0, 0.0), None);
+
+        for ((x, y), over) in [
+            ((15.0, 15.0), true),
+            ((7.7, 15.0), true),
+            ((57.3, 15.0), true),
+            ((15.0, 7.7), true),
+            ((15.0, 24.3), true),
+            ((7.5, 15.0), false),
+            ((5.0, 15.0), false),
+            ((57.5, 15.0), false),
+            ((60.0, 15.0), false),
+            ((15.0, 5.0), false),
+            ((15.0, 24.5), false),
+            ((15.0, 30.0), false),
+        ] {
+            assert_eq!(page.is_over_text(x, y), over, "is_over_text({x}, {y})");
+        }
+
+        for (ix, want) in [
+            (0, (0, 1)),
+            (1, (0, 1)),
+            (2, (2, 2)),
+            (3, (3, 4)),
+            (4, (3, 4)),
+            (5, (5, 7)),
+            (6, (5, 7)),
+            (7, (5, 7)),
+            (8, (8, 8)),
+            (9, (9, 9)),
+            (10, (10, 10)),
+        ] {
+            assert_eq!(page.word_range_at(ix), Some(want), "word_range_at({ix})");
+        }
+        assert_eq!(page.word_range_at(11), None);
+        for (ix, want) in [(0, (0, 4)), (4, (0, 4)), (5, (5, 10)), (10, (5, 10))] {
+            assert_eq!(page.line_range_at(ix), Some(want), "line_range_at({ix})");
+        }
+        assert_eq!(page.line_range_at(11), None);
+
+        assert_eq!(page.extract_range(4, 5), "d\ne");
+        assert_eq!(page.extract_range(100, 3), "cd\ne-f, g");
+        assert_eq!(page.extract_range(100, 100), "g");
+        assert_eq!(
+            page.selection_rects(1, 6),
+            vec![(20.0, 10.0, 55.0, 22.0), (110.0, 40.0, 125.0, 52.0)]
+        );
+        assert_eq!(
+            page.selection_rects(100, 100),
+            vec![(140.0, 40.0, 150.0, 52.0)]
+        );
+    }
+
     fn build_painted_test_pdf() -> Vec<u8> {
         // 5 pages:
         //  0: 300x500 rot=0, full green + red square at PDF top-left (0,400,100,100)

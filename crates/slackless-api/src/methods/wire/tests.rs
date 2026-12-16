@@ -89,6 +89,22 @@ fn client_counts_lenient_numbers_booleans_and_corrupt_entries() {
     assert!(counts.mpims[0].is_unread());
     assert!(counts.threads.has_unreads);
     assert_eq!(counts.threads.mention_count, 5);
+
+    // Any one unread signal marks a conversation unread.
+    for (has_unreads, mention_count, dm_count, unread) in [
+        (true, 0, 0, true),
+        (false, 2, 0, true),
+        (false, 0, 1, true),
+        (false, 0, 0, false),
+    ] {
+        let conversation = ConversationCounts {
+            has_unreads,
+            mention_count,
+            dm_count,
+            ..Default::default()
+        };
+        assert_eq!(conversation.is_unread(), unread, "{conversation:?}");
+    }
 }
 
 #[test]
@@ -710,6 +726,18 @@ fn canvas_access_level_meta_errors_and_comments_parsers() {
     );
     assert_eq!(min_meta.comment_channel_id, ChannelId::from("C0MIN"));
 
+    // A File without a title or name takes the raw `files.info` title, then its name.
+    for (raw, title) in [
+        (json!({ "file": { "title": "Roadmap" } }), "Roadmap"),
+        (
+            json!({ "file": { "name": "roadmap.canvas" } }),
+            "roadmap.canvas",
+        ),
+    ] {
+        let raw_meta = parse_canvas_meta_from_file(&crate::types::File::default(), Some(&raw));
+        assert_eq!(raw_meta.title, title);
+    }
+
     // Empty file defaults title to "Canvas" and editable to false.
     let blank_meta = parse_canvas_meta_from_file(&crate::types::File::default(), None);
     assert_eq!(blank_meta.title, "Canvas");
@@ -777,6 +805,12 @@ fn canvas_access_level_meta_errors_and_comments_parsers() {
             "user": "U5",
             "text": "Resolved via subtype",
             "subtype": "document_comment_archived"
+        },
+        {
+            "ts": "1700.6",
+            "user": "U6",
+            "text": "Resolved by archiving",
+            "subtype": "channel_archive"
         }
     ]))
     .expect("comment history parses");
@@ -784,6 +818,7 @@ fn canvas_access_level_meta_errors_and_comments_parsers() {
     let thread_replies: Vec<crate::types::Message> = serde_json::from_value(json!([
         { "ts": "1700.1", "user": "U1", "text": "Open thread" },
         { "ts": "1700.15", "thread_ts": "1700.1", "user": "U2", "text": "First reply" },
+        { "ts": "1700.16", "thread_ts": "1700.1", "user": "U3", "text": "Second reply" },
         { "ts": "1700.16", "thread_ts": "1700.1", "user": "U3", "text": "Second reply" }
     ]))
     .expect("replies parse");
@@ -792,7 +827,7 @@ fn canvas_access_level_meta_errors_and_comments_parsers() {
     replies_map.insert(Ts::from("1700.1"), thread_replies);
 
     let threads = parse_canvas_comment_threads(&history, &replies_map);
-    assert_eq!(threads.len(), 5);
+    assert_eq!(threads.len(), 6);
 
     assert_eq!(threads[0].root_ts, Ts::from("1700.1"));
     assert_eq!(threads[0].author, Some(crate::types::UserId::from("U1")));
@@ -801,12 +836,21 @@ fn canvas_access_level_meta_errors_and_comments_parsers() {
     assert_eq!(threads[0].replies.len(), 2);
     assert_eq!(threads[0].replies[0].text, "First reply");
     assert_eq!(threads[0].replies[1].text, "Second reply");
+    // A reply repeated across reply pages counts once; replies keep their authors.
+    assert_eq!(
+        threads[0].replies[0].author,
+        Some(crate::types::UserId::from("U2"))
+    );
 
     assert!(threads[1].resolved);
     assert!(threads[2].resolved);
     assert_eq!(threads[2].author, Some(crate::types::UserId::from("U3")));
     assert!(threads[3].resolved);
     assert!(threads[4].resolved);
+    assert!(
+        threads[5].resolved,
+        "an archive message resolves its thread"
+    );
 }
 
 #[test]
@@ -829,6 +873,7 @@ fn lists_schema_records_cells_and_inputs_handle_missing_null_and_drifted_shapes(
                     "options": {
                         "choices": [
                             { "value": "opt_a" },
+                            { "value": "opt_b", "label": "" },
                             { "value": "", "label": "" }
                         ]
                     }
@@ -843,8 +888,12 @@ fn lists_schema_records_cells_and_inputs_handle_missing_null_and_drifted_shapes(
     assert_eq!(c2[1].id, "ColSel");
     assert_eq!(c2[1].name, "ColSel");
     assert_eq!(c2[1].kind, "text");
-    assert_eq!(c2[1].choices.len(), 1);
+    assert_eq!(c2[1].choices.len(), 2);
     assert_eq!(c2[1].choices[0].label, "opt_a");
+    assert_eq!(
+        c2[1].choices[1].value, "opt_b",
+        "a value alone keeps a choice"
+    );
 
     // Drifted / null / empty-array cells never panic and return Empty when appropriate.
     for empty_field in [
@@ -1289,6 +1338,17 @@ fn list_cell_input_only_emits_link_for_pure_url() {
         pure_url["rich_text"][0]["elements"][0]["elements"][0]["type"],
         "link"
     );
+
+    // Text that only parses as a URL of another scheme stays text.
+    let note = ListCellInput {
+        column_id: "Col1".into(),
+        value: ListCellInputValue::Text("ETA:friday".into()),
+    }
+    .to_json(None);
+    assert_eq!(
+        note["rich_text"][0]["elements"][0]["elements"][0]["type"],
+        "text"
+    );
 }
 
 #[test]
@@ -1314,4 +1374,62 @@ fn extract_workflow_trigger_id_requires_trusted_https_slack_host() {
             "should reject untrusted workflow URL: {bad}"
         );
     }
+    // A trigger id is `Ft` and at least one more letter or digit, nothing else.
+    for id in ["Ft", "Wf0123ABC", "Ft01-23"] {
+        let url = format!("https://slack.com/shortcuts/{id}");
+        assert_eq!(extract_workflow_trigger_id(&url), None, "{id}");
+    }
+}
+
+#[test]
+fn list_errors_translate_every_documented_code_and_pass_others_through() {
+    for code in [
+        "restricted_action",
+        "permission_denied",
+        "access_denied",
+        "list_not_found",
+        "over_row_maximum",
+        "paid_only",
+        "plan_upgrade_required",
+        "invalid_parameters",
+        "not_allowed_token_type",
+        "missing_scope",
+    ] {
+        assert_ne!(
+            format_list_error(code),
+            code,
+            "expected friendly message for {code}"
+        );
+    }
+    assert_eq!(format_list_error("some_new_error"), "some_new_error");
+}
+
+#[test]
+fn list_record_threads_read_nested_and_flat_thread_entries() {
+    let messages = parse_list_record_threads(&json!({
+        "threads": [
+            {
+                "channel": "C9",
+                "root": { "ts": "1700.1", "text": "Root" },
+                "latest_replies": [{ "ts": "1700.2", "text": "Reply" }]
+            },
+            { "ts": "1700.3", "text": "Flat thread" }
+        ]
+    }));
+    let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["Root", "Reply", "Flat thread"]);
+    // A nested entry's channel stands in for messages that name none.
+    assert_eq!(messages[0].channel, Some(ChannelId::from("C9")));
+}
+
+#[test]
+fn view_submit_errors_skip_blank_messages_and_unnamed_blocks() {
+    let outcome = parse_view_submit_response(&json!({
+        "ok": false,
+        "response_action": "errors",
+        "errors": { "title": "Required", "notes": "  ", "": "Orphan" }
+    }))
+    .expect("an errors outcome");
+    let expected = std::collections::HashMap::from([("title".to_owned(), "Required".to_owned())]);
+    assert_eq!(outcome, ViewSubmitResponse::Errors(expected));
 }

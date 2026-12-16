@@ -3439,6 +3439,51 @@ mod tests {
         "slackless://unknown/path",
     ];
 
+    #[test]
+    fn resource_uri_segments_decode_and_unsafe_ones_are_refused() {
+        let channel = |segment: &str| match parse_resource_uri(&format!(
+            "slackless://workspace/T1/channel/{segment}"
+        )) {
+            Ok(ResourceUri::Channel { workspace, channel }) => {
+                assert_eq!(workspace.as_str(), "T1");
+                Some(channel)
+            }
+            Ok(_) => panic!("{segment}: parsed as another resource"),
+            Err(_) => None,
+        };
+        for (segment, decoded) in [
+            ("C_ENG", "C_ENG"),
+            ("%23eng", "#eng"),
+            ("a%41b", "aAb"),
+            ("a%20b", "a b"),
+            ("%E6%97%A5", "日"),
+        ] {
+            assert_eq!(channel(segment).as_deref(), Some(decoded), "{segment}");
+        }
+        for segment in [
+            "%2e", "%2e%2e", "a%2Fb", "%5C", "%01", "%7F", "%4", "a%4", "%ZZ", "%FF", "C1?x=1",
+            "C1#frag",
+        ] {
+            assert_eq!(channel(segment), None, "{segment} must be refused");
+        }
+        assert!(matches!(
+            parse_resource_uri("slackless://workspaces"),
+            Ok(ResourceUri::Workspaces)
+        ));
+        assert!(matches!(
+            parse_resource_uri("slackless://workspace/T1/thread/C_ENG/1700000200.000100"),
+            Ok(ResourceUri::Thread { channel, thread_ts, .. })
+                if channel == "C_ENG" && thread_ts.as_str() == "1700000200.000100"
+        ));
+        assert!(matches!(
+            parse_resource_uri("slackless://workspace/T1/transcript/F_CLIP1"),
+            Ok(ResourceUri::Transcript { file_id, .. }) if file_id.as_str() == "F_CLIP1"
+        ));
+        for uri in BAD_URIS {
+            assert!(parse_resource_uri(uri).is_err(), "{uri} must be refused");
+        }
+    }
+
     /// `tools/list` under `--read-only`, in the SDK's alphabetical order.
     const READ_ONLY_TOOLS: [&str; 9] = [
         "export_conversation",

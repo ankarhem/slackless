@@ -184,16 +184,12 @@ impl SessionStore {
         )?;
         let secrets_changed = match sessions.iter_mut().find(|s| s.team_id == session.team_id) {
             Some(existing) => {
-                let changed = if self.use_keychain {
-                    self.keychain
+                *existing = session.clone();
+                self.use_keychain
+                    && self
+                        .keychain
                         .get(session.team_id.as_str())?
                         .is_none_or(|blob| blob != encode_secret(&session))
-                } else {
-                    existing.xoxc_token != session.xoxc_token
-                        || existing.d_cookie != session.d_cookie
-                };
-                *existing = session.clone();
-                changed
             }
             None => {
                 sessions.push(session.clone());

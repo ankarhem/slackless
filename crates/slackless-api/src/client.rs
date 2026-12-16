@@ -703,6 +703,7 @@ mod tests {
         let api = SlackApi::for_workspace("acme", "xoxc-secret", "xoxd-secret").unwrap();
         let dbg = format!("{api:?}");
         assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(dbg.contains("https://acme.slack.com/api/"), "{dbg}");
         assert_eq!(api.base_url().as_str(), "https://acme.slack.com/api/");
     }
 
@@ -783,10 +784,26 @@ mod tests {
             snap.iter()
                 .any(|e| e.url == "https://acme.slack.com/api/auth.test" && e.status == Some(200))
         );
-        assert!(!net_log_export_json().contains("xoxc-secret"));
+        let exported: serde_json::Value =
+            serde_json::from_str(&net_log_export_json()).expect("the export is JSON");
+        assert!(
+            exported
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|e| {
+                    e["url"] == "https://acme.slack.com/api/auth.test" && e["status"] == 200
+                })),
+            "{exported}"
+        );
+        assert!(!exported.to_string().contains("xoxc-secret"));
         set_net_log_enabled(false);
         assert!(!net_log_enabled());
         clear_net_log();
+        assert!(
+            !net_log_snapshot()
+                .iter()
+                .any(|e| e.url == "https://acme.slack.com/api/auth.test"),
+            "clearing drops the captured entries"
+        );
     }
 
     #[test]
@@ -856,5 +873,19 @@ mod tests {
             api.file_cookie_header("http://files.slack.com/files-pri/T1-F1/clip.m3u8")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn any_one_sign_in_marker_flags_the_page_but_a_page_about_signing_in_does_not() {
+        for page in [
+            r#"<form id="signin_form" method="post">"#,
+            r#"<input data-qa="signin_domain_input">"#,
+            r#"<form action="/signin/confirm">"#,
+            "<title>Sign in | Slack</title>",
+            "Sign in to Acme at https://acme.slack.com/signin",
+        ] {
+            assert!(is_slack_signin_html(page), "{page}");
+        }
+        assert!(!is_slack_signin_html("<h1>How to sign in to the VPN</h1>"));
     }
 }

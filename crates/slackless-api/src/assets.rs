@@ -298,6 +298,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PNG!".to_vec()))
             .mount(&server)
             .await;
+        Mock::given(path("/photo.jpg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xFF; 3 * 1024 * 1024]))
+            .mount(&server)
+            .await;
         // No proxy lookup: other unit tests toggle the process-wide proxy override.
         let client = AssetClient::with_proxy(None).expect("asset client");
         let too_large = |result: &Result<Vec<u8>>| {
@@ -319,6 +323,35 @@ mod tests {
 
         let small = client.get(&format!("{}/small.png", server.uri())).await;
         assert_eq!(small.expect("small body"), b"PNG!");
+
+        // A multi-megabyte message image is well within the cap.
+        let photo = client.get(&format!("{}/photo.jpg", server.uri())).await;
+        assert_eq!(photo.expect("photo").len(), 3 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn with_http_client_fetches_through_the_given_client() {
+        crate::install_default_crypto_provider();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-workspace",
+            reqwest::header::HeaderValue::from_static("acme"),
+        );
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let server = MockServer::start().await;
+        Mock::given(path("/icon.png"))
+            .and(wiremock::matchers::header("x-workspace", "acme"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PNG!".to_vec()))
+            .mount(&server)
+            .await;
+        let icon = AssetClient::with_http_client(http)
+            .get(&format!("{}/icon.png", server.uri()))
+            .await;
+        assert_eq!(icon.expect("icon through the given client"), b"PNG!");
     }
 
     #[tokio::test]
@@ -345,13 +378,13 @@ mod tests {
             .expect("download");
         assert_eq!(written, len);
         assert_eq!(std::fs::read(&dest).expect("downloaded file"), body);
-        // Progress opens at zero with the announced size, then advances a step at a time.
+        // Progress opens at zero with the announced size, then advances 256 KiB at a time.
         assert_eq!(reports[0], (0, Some(len)));
         assert!(
             reports.len() > 1
                 && reports
                     .windows(2)
-                    .all(|w| w[1].0 >= w[0].0 + PROGRESS_STEP && w[1].1 == Some(len)),
+                    .all(|w| w[1].0 >= w[0].0 + 256 * 1024 && w[1].1 == Some(len)),
             "{reports:?}"
         );
 
