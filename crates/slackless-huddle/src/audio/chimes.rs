@@ -175,6 +175,41 @@ pub fn play_huddle_chime(chime: HuddleChime, output_device: Option<&str>) -> Res
     Ok(())
 }
 
+fn chime_duration_secs(chime: HuddleChime) -> f32 {
+    match chime {
+        HuddleChime::Join | HuddleChime::PeerJoin => 0.34,
+        HuddleChime::Leave | HuddleChime::PeerLeave => 0.28,
+        HuddleChime::InviteRing => 0.44,
+    }
+}
+
+/// The synthesized chime `t` seconds in: a short note sequence under a linear fade-out.
+fn chime_sample(chime: HuddleChime, t: f32) -> f32 {
+    let (freq, gain) = match chime {
+        HuddleChime::Join | HuddleChime::PeerJoin => {
+            let f = if t < 0.11 {
+                523.25 // C5
+            } else if t < 0.22 {
+                659.25 // E5
+            } else {
+                783.99 // G5
+            };
+            (f, 0.18)
+        }
+        HuddleChime::Leave | HuddleChime::PeerLeave => {
+            let f = if t < 0.13 { 587.33 } else { 440.0 }; // D5 -> A4
+            (f, 0.16)
+        }
+        HuddleChime::InviteRing => {
+            let pulse = (t < 0.18) || (t > 0.24 && t < 0.42);
+            let f = if t < 0.18 { 783.99 } else { 987.77 }; // G5 -> B5
+            (f, if pulse { 0.20 } else { 0.0 })
+        }
+    };
+    let env = (1.0 - (t / chime_duration_secs(chime))).clamp(0.0, 1.0) * gain;
+    (2.0 * std::f32::consts::PI * freq * t).sin() * env
+}
+
 fn play_synthesized_huddle_chime(chime: HuddleChime, output_device: Option<&str>) {
     let Ok(device) = select_output_device(output_device) else {
         return;
@@ -184,11 +219,7 @@ fn play_synthesized_huddle_chime(chime: HuddleChime, output_device: Option<&str>
     };
     let rate = supported.sample_rate() as f32;
     let channels = (supported.channels() as usize).max(1);
-    let duration_secs: f32 = match chime {
-        HuddleChime::Join | HuddleChime::PeerJoin => 0.34,
-        HuddleChime::Leave | HuddleChime::PeerLeave => 0.28,
-        HuddleChime::InviteRing => 0.44,
-    };
+    let duration_secs = chime_duration_secs(chime);
     let total_frames = (rate * duration_secs) as usize;
     let frame_ix = Arc::new(AtomicU32::new(0));
     let ix_cb = Arc::clone(&frame_ix);
@@ -198,30 +229,7 @@ fn play_synthesized_huddle_chime(chime: HuddleChime, output_device: Option<&str>
             let mut ix = ix_cb.load(Ordering::Relaxed) as usize;
             for frame in data.chunks_mut(channels) {
                 let sample = if ix < total_frames {
-                    let t = ix as f32 / rate;
-                    let (freq, gain) = match chime {
-                        HuddleChime::Join | HuddleChime::PeerJoin => {
-                            let f = if t < 0.11 {
-                                523.25 // C5
-                            } else if t < 0.22 {
-                                659.25 // E5
-                            } else {
-                                783.99 // G5
-                            };
-                            (f, 0.18)
-                        }
-                        HuddleChime::Leave | HuddleChime::PeerLeave => {
-                            let f = if t < 0.13 { 587.33 } else { 440.0 }; // D5 -> A4
-                            (f, 0.16)
-                        }
-                        HuddleChime::InviteRing => {
-                            let pulse = (t < 0.18) || (t > 0.24 && t < 0.42);
-                            let f = if t < 0.18 { 783.99 } else { 987.77 }; // G5 -> B5
-                            (f, if pulse { 0.20 } else { 0.0 })
-                        }
-                    };
-                    let env = (1.0 - (t / duration_secs)).clamp(0.0, 1.0) * gain;
-                    (2.0 * std::f32::consts::PI * freq * t).sin() * env
+                    chime_sample(chime, ix as f32 / rate)
                 } else {
                     0.0
                 };
@@ -354,5 +362,79 @@ impl AmbientMusicPlayer {
 impl Drop for AmbientMusicPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: f32 = 48_000.0;
+
+    fn samples(chime: HuddleChime, from: f32, to: f32) -> Vec<f32> {
+        ((from * RATE) as usize..(to * RATE) as usize)
+            .map(|i| chime_sample(chime, i as f32 / RATE))
+            .collect()
+    }
+
+    /// Pitch over `[from, to)` seconds, from the zero crossings of the samples.
+    fn pitch(chime: HuddleChime, from: f32, to: f32) -> f32 {
+        let crossings = samples(chime, from, to)
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        crossings as f32 / (2.0 * (to - from))
+    }
+
+    fn peak(chime: HuddleChime, from: f32, to: f32) -> f32 {
+        samples(chime, from, to)
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn synthesized_chimes_play_their_notes_and_fade_out() {
+        use HuddleChime::*;
+        for (chime, from, to, hz) in [
+            (Join, 0.005, 0.105, 523.25),
+            (Join, 0.115, 0.215, 659.25),
+            (Join, 0.225, 0.335, 783.99),
+            (PeerJoin, 0.005, 0.105, 523.25),
+            (Leave, 0.005, 0.125, 587.33),
+            (Leave, 0.135, 0.275, 440.0),
+            (PeerLeave, 0.135, 0.275, 440.0),
+            (InviteRing, 0.005, 0.175, 783.99),
+            (InviteRing, 0.245, 0.415, 987.77),
+        ] {
+            let got = pitch(chime, from, to);
+            assert!(
+                (got - hz).abs() < hz * 0.03,
+                "{chime:?} {from}..{to}s: {got} Hz, want {hz}"
+            );
+        }
+        for (chime, gain, end) in [
+            (Join, 0.18, 0.34),
+            (Leave, 0.16, 0.28),
+            (InviteRing, 0.20, 0.44),
+        ] {
+            assert_eq!(chime_duration_secs(chime), end);
+            let start = peak(chime, 0.0, 0.01);
+            assert!(
+                start > gain * 0.9 && start <= gain,
+                "{chime:?} starts at {start}"
+            );
+            assert!(
+                peak(chime, end - 0.02, end) < gain * 0.1,
+                "{chime:?} still loud at its end"
+            );
+            assert_eq!(peak(chime, end, end + 0.05), 0.0, "{chime:?} after its end");
+        }
+        assert_eq!(
+            peak(InviteRing, 0.185, 0.235),
+            0.0,
+            "gap between the ring's pulses"
+        );
+        assert_eq!(peak(InviteRing, 0.425, 0.44), 0.0);
     }
 }

@@ -1087,6 +1087,165 @@ mod tests {
         assert!(corner > 40 && corner < 220, "corner was {corner}");
     }
 
+    fn downscaled(
+        src: &[u8],
+        (sw, sh): (usize, usize),
+        (dw, dh): (usize, usize),
+        max_samples: usize,
+    ) -> Vec<(usize, usize, u8, u8, u8)> {
+        let mut out = Vec::new();
+        box_downscale_rgb::<3, _>(src, sw, sh, dw, dh, max_samples, |x, y, r, g, b| {
+            out.push((x, y, r, g, b));
+        });
+        out
+    }
+
+    #[test]
+    fn box_downscale_averages_the_source_area_of_each_destination_pixel() {
+        let pixels =
+            |reds: &[u8]| -> Vec<u8> { reds.iter().flat_map(|&r| [r, r / 2, 7]).collect() };
+        let ramp8 = pixels(&[0, 10, 20, 30, 40, 50, 60, 70]);
+        assert_eq!(
+            downscaled(&ramp8, (4, 2), (2, 1), 0),
+            vec![(0, 0, 25, 12, 7), (1, 0, 45, 22, 7)]
+        );
+        assert_eq!(
+            downscaled(&pixels(&[0, 10, 20, 30, 40]), (5, 1), (2, 1), 0),
+            vec![(0, 0, 5, 2, 7), (1, 0, 30, 15, 7)]
+        );
+        assert_eq!(
+            downscaled(&pixels(&[0, 10]), (2, 1), (3, 1), 0),
+            vec![(0, 0, 0, 0, 7), (1, 0, 0, 0, 7), (2, 0, 10, 5, 7)]
+        );
+        assert_eq!(
+            downscaled(&pixels(&[0, 30, 60]), (1, 3), (1, 2), 0),
+            vec![(0, 0, 0, 0, 7), (0, 1, 45, 22, 7)]
+        );
+        // A sample cap reads every n-th source pixel along each axis.
+        assert_eq!(
+            downscaled(&ramp8, (8, 1), (1, 1), 2),
+            vec![(0, 0, 20, 10, 7)]
+        );
+        assert_eq!(
+            downscaled(&ramp8, (8, 1), (1, 1), 3),
+            vec![(0, 0, 30, 15, 7)]
+        );
+        assert_eq!(
+            downscaled(&ramp8, (1, 8), (1, 1), 2),
+            vec![(0, 0, 20, 10, 7)]
+        );
+        assert_eq!(downscaled(&ramp8[..5], (2, 1), (1, 1), 0), vec![]);
+        assert_eq!(downscaled(&ramp8, (8, 1), (0, 1), 0), vec![]);
+        assert_eq!(downscaled(&ramp8, (0, 1), (1, 1), 0), vec![]);
+        assert_eq!(downscaled(&ramp8, (1, 0), (1, 1), 0), vec![]);
+        assert_eq!(downscaled(&ramp8[..9], (2, 2), (1, 1), 0), vec![]);
+        assert_eq!(
+            downscaled(&pixels(&[0, 10]), (1, 2), (1, 3), 0),
+            vec![(0, 0, 0, 0, 7), (0, 1, 0, 0, 7), (0, 2, 10, 5, 7)]
+        );
+        assert_eq!(
+            downscaled(&ramp8, (8, 1), (2, 1), 2),
+            vec![(0, 0, 10, 5, 7), (1, 0, 50, 25, 7)]
+        );
+        assert_eq!(
+            downscaled(&ramp8, (1, 8), (1, 2), 2),
+            vec![(0, 0, 10, 5, 7), (0, 1, 50, 25, 7)]
+        );
+
+        let mut rgba = Vec::new();
+        box_downscale_rgb::<4, _>(
+            &[1, 2, 3, 255, 3, 4, 5, 255],
+            2,
+            1,
+            1,
+            1,
+            0,
+            |x, y, r, g, b| {
+                rgba.push((x, y, r, g, b));
+            },
+        );
+        assert_eq!(rgba, vec![(0, 0, 2, 3, 4)]);
+    }
+
+    fn varied_rgb(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [
+                    ((x * 37 + y * 11) % 256) as u8,
+                    ((x * 5 + y * 23) % 256) as u8,
+                    (((x ^ y) * 9) % 256) as u8,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn portrait_blur_keeps_the_subject_oval_and_blends_the_rest() {
+        for (w, h, blurred) in [(15, 32, false), (32, 15, false), (16, 16, true)] {
+            let mut rgb = varied_rgb(w, h);
+            apply_portrait_blur(&mut rgb, w, h);
+            assert_eq!(rgb != varied_rgb(w, h), blurred, "{w}x{h}");
+        }
+
+        let (w, h) = (48usize, 40usize);
+        let original = varied_rgb(w, h);
+        let mut rgb = original.clone();
+        apply_portrait_blur(&mut rgb, w, h);
+        for y in h * 2 / 5..h * 3 / 5 {
+            for x in w * 2 / 5..w * 3 / 5 {
+                let off = (y * w + x) * 3;
+                assert_eq!(rgb[off..off + 3], original[off..off + 3], "({x}, {y})");
+            }
+        }
+        // Golden digest of the whole blended frame; update it only for an intended change.
+        let digest = rgb.iter().fold(0xcbf2_9ce4_8422_2325_u64, |acc, &byte| {
+            (acc ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(digest, 2_282_919_662_534_367_590, "blurred frame digest");
+    }
+
+    #[test]
+    fn annex_b_scanners_find_start_codes_and_keyframe_nals() {
+        assert!(annex_b_contains_idr(&[0, 0, 1, 0x65]));
+        assert!(annex_b_contains_idr(&[0, 0, 0, 1, 0x67]));
+        assert!(annex_b_contains_idr(&[0, 0, 0, 1, 0x27]));
+        assert!(annex_b_contains_idr(&[0xff, 0, 0, 1, 0x45]));
+        assert!(annex_b_contains_idr(&[0, 0, 1, 0x41, 0xaa, 0, 0, 1, 0x65]));
+        assert!(annex_b_contains_idr(&[0x99, 0x99, 0, 0, 0, 0, 1, 0x65]));
+        assert!(!annex_b_contains_idr(&[0, 0, 1, 0x41, 0xaa]));
+        assert!(!annex_b_contains_idr(&[0, 0, 1, 0x68, 0, 0, 1, 0x06]));
+        assert!(!annex_b_contains_idr(&[0xaa, 0, 0, 1]));
+        assert!(!annex_b_contains_idr(&[0, 0, 0, 1]));
+        assert!(!annex_b_contains_idr(&[0, 0, 1]));
+        assert!(!annex_b_contains_idr(&[]));
+        assert!(!annex_b_contains_idr(&[0, 5, 1, 0x65]));
+        for near_miss in [
+            [0x11, 0x22, 0x33, 0x44, 0x65],
+            [0, 0x22, 0x33, 0x44, 0x65],
+            [0, 9, 0, 1, 0x65],
+            [0, 0, 2, 1, 0x65],
+            [0, 0, 2, 3, 0x65],
+            [0, 0, 0, 0, 0x65],
+            [5, 6, 7, 1, 0x65],
+        ] {
+            assert!(!annex_b_contains_idr(&near_miss), "{near_miss:02x?}");
+        }
+
+        let stream: &[u8] = &[0, 0, 1, 0xa1, 0, 0, 0, 1, 0xb1, 0xb2, 0, 0, 1];
+        assert_eq!(
+            split_annex_b_nals(stream),
+            vec![&[0xa1][..], &[0xb1, 0xb2][..]]
+        );
+        assert_eq!(
+            split_annex_b_nals(&[0x09, 0, 0, 1, 0xa1]),
+            vec![&[0xa1][..]]
+        );
+        assert!(split_annex_b_nals(&[0, 0, 1]).is_empty());
+        assert!(split_annex_b_nals(&[0, 0, 0]).is_empty());
+        assert!(split_annex_b_nals(&[0, 7, 1, 0xa1]).is_empty());
+    }
+
     fn encode_test_keyframe(w: usize, h: usize, r: u8, g: u8, b: u8) -> Vec<u8> {
         let mut enc = H264VideoEncoder::new_camera().unwrap();
         let mut rgb = vec![0u8; w * h * 3];
