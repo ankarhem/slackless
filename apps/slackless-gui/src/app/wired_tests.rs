@@ -4187,6 +4187,7 @@ fn wired_usergroup_dialogs_and_actions_emit_expected_commands(cx: &mut gpui::Tes
         .debug_bounds("ug-form-submit")
         .expect("Create group submit button must render")
         .center();
+    let notices = cx.update(|window, cx| window.notifications(cx).len());
     cx.simulate_click(submit_pt, no_mod);
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -10930,6 +10931,20 @@ fn wired_navigation_links_huddle_invite_and_storage_dialogs_work(cx: &mut gpui::
             assert!(!a.handle_deep_link("not-a-valid-slack-link", window, cx));
             assert!(a.handle_deep_link("slack://channel?team=T0NAV1&id=C0ONE", window, cx));
             assert_eq!(a.channel, ch1);
+            // A channel named instead of identified resolves by name; an unknown one is
+            // reported in the app instead of handing the slack:// link to the OS.
+            a.select(ch2.clone(), cx);
+            assert!(a.handle_deep_link("slack://channel?team=T0NAV1&id=one", window, cx));
+            assert_eq!(a.channel, ch1);
+            let notices = window.notifications(cx).len();
+            assert!(a.handle_deep_link("slack://channel?team=T0NAV1&id=nowhere", window, cx));
+            assert_eq!(a.channel, ch1);
+            assert_eq!(window.notifications(cx).len(), notices + 1);
+            assert!(a.handle_deep_link("slack://open?team=T0NAV1&id=two", window, cx));
+            assert_eq!(a.channel, ch2);
+            assert!(a.handle_deep_link("slack://open?team=T0NAV1&id=nowhere", window, cx));
+            assert_eq!(a.channel, ch2);
+            assert_eq!(window.notifications(cx).len(), notices + 2);
             assert!(a.handle_deep_link(
                 "https://navone.slack.com/archives/C0TWO/p1700001000000100",
                 window,

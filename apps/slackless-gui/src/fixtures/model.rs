@@ -450,6 +450,16 @@ impl Fixtures {
             .cloned()
     }
 
+    /// The channel named `name` (with or without its `#`), for links that name a channel
+    /// instead of carrying its id.
+    pub fn channel_named(&self, name: &str) -> Option<&Conversation> {
+        let name = name.trim_start_matches('#');
+        (self.channels.iter())
+            .chain(&self.directory)
+            .chain(&self.archived)
+            .find(|c| c.name.as_deref() == Some(name))
+    }
+
     pub fn conversation(&self, id: &ChannelId) -> Option<&Conversation> {
         let map = self.conv_map();
         if let Some(&(bucket, ix)) = map.get(id) {

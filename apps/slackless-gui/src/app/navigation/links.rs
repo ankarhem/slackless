@@ -154,10 +154,11 @@ impl App {
                     ) {
                         return true;
                     }
-                    self.navigate_channel_target(
-                        ch,
+                    self.open_slack_channel_link(
+                        &channel_id,
                         thread_ts.map(Ts::new),
                         message_ts.map(Ts::new),
+                        window,
                         cx,
                     )
                 }
@@ -209,7 +210,6 @@ impl App {
                             self.navigate_file_target(&target, window, cx);
                             return true;
                         }
-                        let ch = ChannelId::from(target.as_str());
                         let extra_thread = slack
                             .extra
                             .iter()
@@ -220,7 +220,13 @@ impl App {
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("message"))
                             .map(|(_, v)| Ts::new(v.clone()));
-                        return self.navigate_channel_target(ch, extra_thread, extra_msg, cx);
+                        return self.open_slack_channel_link(
+                            &target,
+                            extra_thread,
+                            extra_msg,
+                            window,
+                            cx,
+                        );
                     }
                     team_id.is_some()
                 }
@@ -361,6 +367,34 @@ impl App {
     }
 
     /// Select `channel` and jump to an exact thread reply, thread root, or message timestamp.
+    /// Open the conversation a `slack://` link points at: by id, or by name ("general") as some
+    /// links carry. One this workspace does not know gets a notice; the link counts as handled
+    /// either way, since a `slack://` link handed to the OS opens the official Slack app.
+    fn open_slack_channel_link(
+        &mut self,
+        target: &str,
+        thread_ts: Option<Ts>,
+        message_ts: Option<Ts>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut channel = ChannelId::from(target);
+        if self.fixtures.conversation(&channel).is_none()
+            && let Some(named) = self.fixtures.channel_named(target)
+        {
+            channel = named.id.clone();
+        }
+        if !self.navigate_channel_target(channel, thread_ts, message_ts, cx) {
+            notify(
+                "Conversation not found",
+                format!("{target} isn't a conversation in this workspace."),
+                window,
+                cx,
+            );
+        }
+        true
+    }
+
     fn navigate_channel_target(
         &mut self,
         channel: ChannelId,

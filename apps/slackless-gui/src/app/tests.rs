@@ -2298,11 +2298,16 @@ fn deep_links_permalinks_workspace_switch_focus_leave_and_hover_card_lifecycle(
             assert_eq!(app.channel, ChannelId::from("C0GENERAL"));
 
             assert!(!app.handle_deep_link("https://example.com/not-slack", window, cx));
-            assert!(!app.handle_deep_link(
+            // An unknown channel stays in the app with a notice: handing the slack:// link to the
+            // OS would open the official Slack app.
+            let notices = window.notifications(cx).len();
+            assert!(app.handle_deep_link(
                 &format!("slack://channel?team={team_id}&id=C_NONEXISTENT"),
                 window,
                 cx
             ));
+            assert_eq!(app.channel, ChannelId::from("C0GENERAL"));
+            assert_eq!(window.notifications(cx).len(), notices + 1);
 
             // 2. open_link routes Slack permalinks in-app (both channel and thread links).
             app.open_link(
