@@ -602,6 +602,43 @@ mod tests {
         }
     }
 
+    /// Plaintext secrets still on disk were written after a Keychain item that differs from them,
+    /// so moving them into the Keychain replaces that item.
+    #[test]
+    fn migrating_plaintext_secrets_replaces_a_stale_keychain_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        SessionStore::with_path(&path)
+            .upsert(Session::new(
+                "https://a.slack.com/",
+                "TA",
+                "xoxc-new",
+                "xoxd-new",
+                "UA",
+            ))
+            .unwrap();
+        let kc = Arc::new(MockKeychain::default());
+        let stale = Session::new("https://a.slack.com/", "TA", "xoxc-old", "xoxd-old", "UA");
+        kc.set("TA", &encode_secret(&stale)).unwrap();
+
+        let store = SessionStore::with_keychain(&path, kc);
+        store
+            .upsert(Session::new(
+                "https://b.slack.com/",
+                "TB",
+                "xoxc-b",
+                "xoxd-b",
+                "UB",
+            ))
+            .unwrap();
+
+        let a = store.get(&TeamId::from("TA")).unwrap().unwrap();
+        assert_eq!(
+            (a.xoxc_token.as_str(), a.d_cookie.as_str()),
+            ("xoxc-new", "xoxd-new")
+        );
+    }
+
     #[test]
     fn remove_migrates_unrelated_plaintext_secrets_to_keychain() {
         let dir = tempfile::tempdir().expect("tempdir");

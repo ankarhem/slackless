@@ -210,6 +210,14 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_secrets_file_is_an_error_not_an_empty_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory where the file belongs fails to read for a reason other than "not found".
+        let store = SecretStore::with_path(dir.path());
+        assert!(store.get(AI_SUMMARY_API_KEY_ACCOUNT).is_err());
+    }
+
+    #[test]
     fn keychain_mode_keeps_secrets_off_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("secrets.json");

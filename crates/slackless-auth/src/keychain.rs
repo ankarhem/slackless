@@ -93,14 +93,18 @@ fn keychain_set(account: &str, blob: &str) -> Result<()> {
         stdin.write_all(command.as_bytes())?;
     }
     let output = child.wait_with_output()?;
-    let detail = String::from_utf8_lossy(&output.stderr);
+    classify_set_status(output.status.code(), &output.stderr)
+}
+
+/// `add-generic-password` stored the item only when it exited 0 and printed nothing on stderr;
+/// anything else surfaces as [`AuthError::Keychain`].
+#[cfg(any(test, target_os = "macos"))]
+fn classify_set_status(code: Option<i32>, stderr: &[u8]) -> Result<()> {
+    let detail = String::from_utf8_lossy(stderr);
     let detail = detail.trim();
-    if !output.status.success() || !detail.is_empty() {
+    if code != Some(0) || !detail.is_empty() {
         let msg = if detail.is_empty() {
-            format!(
-                "add-generic-password failed (exit {:?})",
-                output.status.code()
-            )
+            format!("add-generic-password failed (exit {code:?})")
         } else {
             detail.to_owned()
         };
@@ -117,9 +121,16 @@ fn keychain_get(account: &str) -> Result<Option<String>> {
         .arg(account)
         .arg("-w")
         .output()?;
-    match output.status.code() {
+    classify_get_output(output.status.code(), &output.stdout, &output.stderr)
+}
+
+/// The item `find-generic-password -w` printed, `None` when it is missing (exit
+/// [`ITEM_NOT_FOUND`]), or the tool's error.
+#[cfg(any(test, target_os = "macos"))]
+fn classify_get_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<Option<String>> {
+    match code {
         Some(0) => {
-            let raw = std::str::from_utf8(&output.stdout)
+            let raw = std::str::from_utf8(stdout)
                 .map_err(|_| AuthError::Keychain("keychain item is not UTF-8".to_owned()))?
                 .trim_ascii_end();
             Ok(Some(decode_keychain_stdout(raw)))
@@ -127,7 +138,7 @@ fn keychain_get(account: &str) -> Result<Option<String>> {
         // Not found is not an error: the caller falls back to whatever is on disk.
         Some(ITEM_NOT_FOUND) => Ok(None),
         _ => Err(AuthError::Keychain(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            String::from_utf8_lossy(stderr).trim().to_owned(),
         )),
     }
 }
@@ -370,5 +381,49 @@ mod tests {
 
         // Plain non-JSON hex-looking secret is left untouched.
         assert_eq!(decode_keychain_stdout("deadbeef"), "deadbeef");
+        // An odd length is not hex output, even when its even prefix would decode to JSON.
+        assert_eq!(decode_keychain_stdout("7b7d0"), "7b7d0");
+    }
+
+    #[test]
+    fn set_fails_on_a_nonzero_exit_or_any_stderr() {
+        assert!(classify_set_status(Some(0), b"").is_ok());
+        assert!(matches!(
+            classify_set_status(Some(0), b"User interaction is not allowed.\n"),
+            Err(AuthError::Keychain(msg)) if msg == "User interaction is not allowed."
+        ));
+        assert!(matches!(
+            classify_set_status(Some(1), b""),
+            Err(AuthError::Keychain(msg)) if msg.contains("exit Some(1)")
+        ));
+        assert!(matches!(
+            classify_set_status(None, b"killed"),
+            Err(AuthError::Keychain(msg)) if msg == "killed"
+        ));
+    }
+
+    #[test]
+    fn get_reads_the_item_treats_not_found_as_absent_and_surfaces_errors() {
+        assert_eq!(
+            classify_get_output(Some(0), b"secret\n", b"").unwrap(),
+            Some("secret".to_owned())
+        );
+        let hex: String = r#"{"value":"é"}"#.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            classify_get_output(Some(0), hex.as_bytes(), b"").unwrap(),
+            Some(r#"{"value":"é"}"#.to_owned())
+        );
+        assert_eq!(
+            classify_get_output(Some(ITEM_NOT_FOUND), b"", b"could not be found").unwrap(),
+            None
+        );
+        assert!(matches!(
+            classify_get_output(Some(51), b"", b"denied\n"),
+            Err(AuthError::Keychain(msg)) if msg == "denied"
+        ));
+        assert!(matches!(
+            classify_get_output(Some(0), &[0xff, 0xfe], b""),
+            Err(AuthError::Keychain(_))
+        ));
     }
 }

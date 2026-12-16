@@ -1073,6 +1073,71 @@ async fn untrusted_reconnect_url_is_rejected_and_never_receives_d_cookie() {
     );
 }
 
+/// The dial checks a stored reconnect URL itself: one that got past the check on arrival is still
+/// never dialed, and the driver connects to `base_url` instead.
+#[tokio::test]
+async fn a_stored_untrusted_reconnect_url_is_never_dialed() {
+    let base_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_addr = base_listener.local_addr().unwrap();
+    let evil_listener = TcpListener::bind("localhost:0").await.unwrap();
+    let evil_port = evil_listener.local_addr().unwrap().port();
+    let evil_contacted = Arc::new(AtomicBool::new(false));
+    let evil_flag = evil_contacted.clone();
+    let evil_task = tokio::spawn(async move {
+        if evil_listener.accept().await.is_ok() {
+            evil_flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let server = tokio::spawn(async move {
+        let (s, _) = base_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        ws.send(Message::text(r#"{"type":"hello"}"#)).await.unwrap();
+        let _ = ws.next().await;
+    });
+
+    let mut config = RtmConfig::new(ConnectParams::new("xoxc-sec"));
+    config.base_url = format!("ws://{base_addr}/link/");
+    config.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (_cmd_tx, commands) = mpsc::channel(4);
+    let (close_tx, close) = watch::channel(false);
+    let (events, mut rx) = mpsc::channel(16);
+    let driver = Driver {
+        tls: tls_connector().unwrap(),
+        config,
+        commands,
+        close,
+        events,
+        pending: Default::default(),
+        next_id: 1,
+        reconnect_url: Some(format!("ws://localhost:{evil_port}/steal")),
+        presence_sub: None,
+    };
+    let drv = tokio::spawn(driver.run());
+    let mut connected = false;
+    for _ in 0..15 {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            connected = true;
+            break;
+        }
+    }
+    assert!(connected, "driver never connected to base_url");
+
+    close_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.abort();
+    evil_task.abort();
+    assert!(
+        !evil_contacted.load(Ordering::SeqCst),
+        "a stored untrusted reconnect_url must never be dialed"
+    );
+}
+
 #[tokio::test]
 async fn bounded_command_channel_returns_queue_full_and_close_still_succeeds() {
     let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-bounded"));
