@@ -20800,3 +20800,214 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_activity_density_toggle_dense_split_panel_and_restore(cx: &mut gpui::TestAppContext) {
+    use crate::activity::ActivityDensity;
+    use slackless_core::api::{ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+
+    let c_design = ChannelId::from("C0AD1");
+    let c_home = ChannelId::from("C0AD2");
+    let ts_design = Ts::from("1700002020.000100");
+    let ts_home = Ts::from("1700002010.000100");
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0AD1",
+            "DenseCo",
+            &[("C0AD1", "design"), ("C0AD2", "home")],
+            &people,
+            cx,
+        )
+    });
+    {
+        let mut s = core.store().lock().expect("store lock");
+        for (ch, ts, text) in [
+            (
+                &c_design,
+                &ts_design,
+                "First line of design mention\nSecond line for detailed height",
+            ),
+            (&c_home, &ts_home, "Home mention target\nSecond line"),
+        ] {
+            s.upsert_message(
+                &TeamId::from("T0AD1"),
+                ch,
+                &Message {
+                    ts: ts.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: text.into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert msg");
+        }
+    }
+    let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+            a.activity.update(cx, |feed, cx| {
+                feed.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: ts_design.clone(),
+                                key: "wired-dense-k1".into(),
+                                channel: c_design.clone(),
+                                ts: ts_design.clone(),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: ts_design.clone(),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "First line of design mention\nSecond line for detailed height"
+                                        .into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: ts_home.clone(),
+                                key: "wired-dense-k2".into(),
+                                channel: c_home.clone(),
+                                ts: ts_home.clone(),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: ts_home.clone(),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "Home mention target\nSecond line".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    // 1. Default Detailed mode: multi-line rows and no dense row selectors.
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).activity.read(cx).density_for_test(),
+            ActivityDensity::Detailed
+        );
+    });
+    assert!(vcx.debug_bounds("activity-row-dense-0").is_none());
+    let detailed_h = vcx
+        .debug_bounds("activity-row-0")
+        .expect("detailed activity-row-0 bounds")
+        .size
+        .height;
+    assert!(
+        detailed_h > px(50.),
+        "detailed row height ({detailed_h:?}) should exceed 50px"
+    );
+
+    // 2. Click activity-density-dense -> re-renders single-line rows.
+    let dense_btn = vcx
+        .debug_bounds("activity-density-dense")
+        .expect("activity-density-dense bounds");
+    vcx.simulate_click(dense_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).activity.read(cx).density_for_test(),
+            ActivityDensity::Dense
+        );
+    });
+    assert!(vcx.debug_bounds("activity-row-dense-0").is_some());
+    assert!(vcx.debug_bounds("activity-row-dense-1").is_some());
+    let dense_h = vcx
+        .debug_bounds("activity-row-0")
+        .expect("dense activity-row-0 bounds")
+        .size
+        .height;
+    assert!(
+        dense_h <= px(36.) && dense_h < detailed_h,
+        "dense row height ({dense_h:?}) should be single-line (<=36px) and tighter than detailed ({detailed_h:?})"
+    );
+
+    // 3. Open a dense row -> split panel opens beside the dense feed with persistent highlight.
+    let row0 = vcx
+        .debug_bounds("activity-row-0")
+        .expect("dense row 0 bounds");
+    vcx.simulate_click(row0.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert!(a.activity_split);
+        assert_eq!(a.channel, c_design);
+        assert_eq!(
+            a.messages.read(cx).highlighted_for_test(cx),
+            Some(ts_design.clone())
+        );
+        assert_eq!(
+            a.activity.read(cx).density_for_test(),
+            ActivityDensity::Dense
+        );
+    });
+    assert!(vcx.debug_bounds("activity-split-feed").is_some());
+    assert!(vcx.debug_bounds("activity-split-conversation").is_some());
+    assert!(vcx.debug_bounds("activity-row-dense-0").is_some());
+
+    // Opening the second dense row swaps the split panel target.
+    let row1 = vcx
+        .debug_bounds("activity-row-1")
+        .expect("dense row 1 bounds");
+    vcx.simulate_click(row1.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split);
+        assert_eq!(a.channel, c_home);
+        assert_eq!(
+            a.messages.read(cx).highlighted_for_test(cx),
+            Some(ts_home.clone())
+        );
+    });
+
+    // 4. Toggle back to Detailed while split is open -> rows restore multi-line height, split stays open.
+    let detailed_btn = vcx
+        .debug_bounds("activity-density-detailed")
+        .expect("activity-density-detailed bounds");
+    vcx.simulate_click(detailed_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split);
+        assert_eq!(
+            a.activity.read(cx).density_for_test(),
+            ActivityDensity::Detailed
+        );
+    });
+    assert!(vcx.debug_bounds("activity-row-dense-0").is_none());
+    let restored_h = vcx
+        .debug_bounds("activity-row-0")
+        .expect("restored detailed activity-row-0 bounds")
+        .size
+        .height;
+    assert!(
+        restored_h > px(50.),
+        "toggling back to detailed must restore multi-line row height ({restored_h:?})"
+    );
+
+    drop(root);
+}

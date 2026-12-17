@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable as _;
+use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -63,6 +63,9 @@ use crate::sidebar::mentions_user;
 
 /// Cap on retained rows across paged fetches (bounded memory; ~20 Slack pages of 50 items).
 const MAX_ITEMS: usize = 1_000;
+
+/// Fixed single-line row height (in px) in [`ActivityDensity::Dense`] mode.
+const DENSE_ROW_HEIGHT: f32 = 34.;
 
 /// Remaining scroll distance (in px, ~3-4 rows) at which the next older page is requested.
 const NEAR_END_PX: f32 = 280.;
@@ -117,6 +120,15 @@ enum MoreLoad {
     Idle,
     Loading,
     Failed(String),
+}
+
+/// Row layout density on the Activity page, matching Slack's `ActivityFilterLayoutToggle`
+/// (`Detailed` = multi-line card rows; `Dense` = single-line inbox rows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActivityDensity {
+    #[default]
+    Detailed,
+    Dense,
 }
 
 /// Fixed tabs always present on the Activity bar, matching Slack (`F-SHELL-046`).
@@ -772,6 +784,8 @@ struct Item {
     /// Precomputed 1–2 line snippet for non-reaction rows (ending with `"…"` when lines beyond 2
     /// were dropped), so `render` never splits or scans bodies per frame.
     snippet_lines: Vec<SharedString>,
+    /// Precomputed single-line snippet for [`ActivityDensity::Dense`] non-reaction rows.
+    dense_snippet: SharedString,
     context: RowContext,
     /// The body, as mrkdwn.
     text: String,
@@ -985,6 +999,7 @@ impl Item {
     fn init_message_derived(&mut self, fixtures: &Fixtures) {
         if self.kind == ActivityKind::Reaction {
             self.snippet_lines.clear();
+            self.dense_snippet = SharedString::default();
             self.extra_actors = reaction_other_actors(
                 self.message.as_ref(),
                 self.actor.as_ref(),
@@ -994,6 +1009,7 @@ impl Item {
             let source = message_snippet_source(self.message.as_ref(), &self.text);
             self.reaction_body = None;
             self.snippet_lines = snippet_preview_lines(&source);
+            self.dense_snippet = dense_snippet_text(&self.snippet_lines);
         }
         self.refresh_snapshot_derived(fixtures);
     }
@@ -1133,6 +1149,7 @@ pub struct ActivityFeed {
     cached_now_day: i64,
     active_tab: ActivityTab,
     added_views: Vec<AddedView>,
+    density: ActivityDensity,
     unreads_only: bool,
     filters: FilterBy,
     /// Saved filter state from before entering an [`AddedView::Custom`] tab, restored when
@@ -1268,6 +1285,7 @@ impl ActivityFeed {
                 cached_now_day: LocalCivil::now().day_index,
                 active_tab: ActivityTab::Fixed(FixedTab::All),
                 added_views: Vec::new(),
+                density: ActivityDensity::Detailed,
                 unreads_only: false,
                 filters: FilterBy::default(),
                 pre_custom_filters: None,
@@ -2791,6 +2809,27 @@ impl ActivityFeed {
         self.search_open
     }
 
+    #[cfg(test)]
+    pub(crate) fn density_for_test(&self) -> ActivityDensity {
+        self.density
+    }
+
+    /// Switch between Detailed (multi-line) and Dense (single-line) rows, invalidating cached
+    /// `ListState` heights so the virtualized list remeasures every entry at the new density.
+    fn set_density(&mut self, density: ActivityDensity, cx: &mut Context<Self>) {
+        if self.density == density {
+            return;
+        }
+        self.density = density;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        let count = self.list.item_count();
+        if count > 0 {
+            self.list.remeasure_items(0..count);
+        }
+        cx.notify();
+    }
+
     fn retry_next_page(&mut self, cx: &mut Context<Self>) -> bool {
         self.more_load = MoreLoad::Idle;
         let started = self.request_next_page(cx);
@@ -2849,9 +2888,14 @@ impl ActivityFeed {
                 VisibleEntry::DayHeader(label) => {
                     day_header_row(entry_ix, label.clone(), fg, border).into_any_element()
                 }
-                VisibleEntry::Row(ix) => self
-                    .row(*ix, selected == Some(*ix), clock_24h, feed, cx)
-                    .into_any_element(),
+                VisibleEntry::Row(ix) => match self.density {
+                    ActivityDensity::Detailed => self
+                        .row(*ix, selected == Some(*ix), clock_24h, feed, cx)
+                        .into_any_element(),
+                    ActivityDensity::Dense => self
+                        .dense_row(*ix, selected == Some(*ix), clock_24h, feed, cx)
+                        .into_any_element(),
+                },
             };
         }
         self.more_load_footer(dim, border, feed)
@@ -2919,7 +2963,99 @@ impl ActivityFeed {
         }
     }
 
-    /// Row `ix` of the feed; `is_selected` draws the keyboard selection.
+    fn row_avatar(&self, item: &Item, size: f32) -> Div {
+        let base_name = item.base_author.as_ref();
+        let avatar_key = item
+            .actor
+            .as_ref()
+            .map_or(item.channel.as_str(), UserId::as_str);
+        let fallback = Message::default();
+        if item.kind == ActivityKind::Reaction {
+            if let Some(actor) = item.actor.as_ref() {
+                user_chip(&self.fixtures, actor, size)
+            } else {
+                author_avatar(&self.fixtures, &fallback, avatar_key, base_name, size)
+            }
+        } else {
+            author_avatar(
+                &self.fixtures,
+                item.message.as_ref().unwrap_or(&fallback),
+                avatar_key,
+                base_name,
+                size,
+            )
+        }
+    }
+
+    fn bulk_select_checkbox(
+        &self,
+        ix: usize,
+        row_id: ItemId,
+        bulk_checked: bool,
+        select_label: SharedString,
+        feed: WeakEntity<Self>,
+        align_top: bool,
+    ) -> impl IntoElement + use<> {
+        h_flex()
+            .id(("activity-row-select-wrap", ix))
+            .flex_none()
+            .items_center()
+            .when(align_top, |wrap| wrap.pt_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                Checkbox::new(("activity-row-select", ix))
+                    .debug_selector(move || format!("activity-row-select-{ix}"))
+                    .accessibility_label(select_label)
+                    .checked(bulk_checked)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(entity) = feed.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.toggle_bulk_select_by_id(&row_id, cx);
+                            });
+                        }
+                    }),
+            )
+    }
+
+    fn read_toggle_button(
+        &self,
+        ix: usize,
+        unread: bool,
+        row_id: ItemId,
+        feed: WeakEntity<Self>,
+    ) -> impl IntoElement + use<> {
+        let label = if unread {
+            "Mark as read"
+        } else {
+            "Mark as unread"
+        };
+        Button::new(("activity-read", ix))
+            .debug_selector(move || format!("activity-read-{ix}"))
+            .ghost()
+            .with_size(Size::XSmall)
+            .icon(if unread {
+                IconName::Check
+            } else {
+                IconName::Dot
+            })
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(entity) = feed.upgrade() {
+                    entity.update(cx, |this, cx| this.toggle_read_by_id(&row_id, cx));
+                }
+            })
+    }
+
+    /// Row `ix` of the feed in [`ActivityDensity::Detailed`] mode; `is_selected` draws the
+    /// keyboard selection.
     fn row(
         &self,
         ix: usize,
@@ -2937,28 +3073,8 @@ impl ActivityFeed {
             theme.border,
         );
         let unread = item.unread;
-        let base_name = item.base_author.as_ref();
         let author_line = item.author_line.clone();
-        let avatar_key = item
-            .actor
-            .as_ref()
-            .map_or(item.channel.as_str(), UserId::as_str);
-        let fallback = Message::default();
-        let avatar = if item.kind == ActivityKind::Reaction {
-            if let Some(actor) = item.actor.as_ref() {
-                user_chip(&self.fixtures, actor, 36.)
-            } else {
-                author_avatar(&self.fixtures, &fallback, avatar_key, base_name, 36.)
-            }
-        } else {
-            author_avatar(
-                &self.fixtures,
-                item.message.as_ref().unwrap_or(&fallback),
-                avatar_key,
-                base_name,
-                36.,
-            )
-        };
+        let avatar = self.row_avatar(item, 36.);
         let body = item.body();
         let reaction_pills = (item.kind == ActivityKind::Reaction)
             .then_some(item.message.as_ref())
@@ -3046,35 +3162,14 @@ impl ActivityFeed {
             .cursor_pointer()
             .hover(|row| row.bg(hover))
             .when(bulk_mode, |row| {
-                let cb_id = row_id.clone();
-                let cb_feed = feed.clone();
-                row.child(
-                    h_flex()
-                        .id(("activity-row-select-wrap", ix))
-                        .flex_none()
-                        .items_center()
-                        .pt_2()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            Checkbox::new(("activity-row-select", ix))
-                                .debug_selector(move || format!("activity-row-select-{ix}"))
-                                .accessibility_label(select_label)
-                                .checked(bulk_checked)
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(entity) = cb_feed.upgrade() {
-                                        entity.update(cx, |this, cx| {
-                                            this.toggle_bulk_select_by_id(&cb_id, cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                )
+                row.child(self.bulk_select_checkbox(
+                    ix,
+                    row_id.clone(),
+                    bulk_checked,
+                    select_label,
+                    feed.clone(),
+                    true,
+                ))
             })
             .child(avatar)
             .child(
@@ -3119,6 +3214,188 @@ impl ActivityFeed {
             })
     }
 
+    /// Row `ix` of the feed in [`ActivityDensity::Dense`] (single-line inbox) mode: fixed tight
+    /// height with unread dot, compact avatar + kind glyph, author name, single-line ellipsized
+    /// snippet, relative timestamp, and hover read-toggle action.
+    fn dense_row(
+        &self,
+        ix: usize,
+        is_selected: bool,
+        clock_24h: bool,
+        feed: WeakEntity<Self>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let item = &self.items[ix];
+        let theme = cx.theme();
+        let (dim, hover, fg, border, ring) = (
+            theme.muted_foreground,
+            theme.accent,
+            theme.foreground,
+            theme.border,
+            theme.ring,
+        );
+        let (badge_bg, _) = crate::theme::mention_badge(cx);
+        let unread = item.unread;
+        let has_unread = unread_badge_count(unread, item.count) > 0;
+        let author_line = item.author_line.clone();
+        let avatar = self.row_avatar(item, 20.);
+        let kind_icon = dense_kind_icon(item.kind);
+        let row_id = item.id.clone();
+        let group = SharedString::from(format!("activity-group-{ix}"));
+        let is_agent = item.is_agent;
+        let bulk_mode = self.bulk_mode;
+        let bulk_checked = bulk_mode && self.bulk_selected.contains(&item.id);
+        let select_label = item.select_label.clone();
+
+        let snippet_el: AnyElement = if item.kind == ActivityKind::Reaction {
+            let body = item.body();
+            let text = item.reaction_body.clone().unwrap_or_else(|| {
+                item_reaction_body(item.reaction.as_deref(), body, &self.fixtures)
+            });
+            match reaction_image(item.reaction.as_deref(), &text, &self.fixtures) {
+                Some((art, rest)) => h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child("Reacted")
+                    .child(art.element(px(14.)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(rest.trim_start().to_owned())),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(text)
+                    .into_any_element(),
+            }
+        } else if item.dense_snippet.is_empty() {
+            div().into_any_element()
+        } else {
+            render_preview(
+                &memoized_preview(item.dense_snippet.as_ref(), &self.fixtures, cx),
+                fg,
+                format!("activity-dense-{ix}"),
+                cx,
+            )
+            .line_clamp(1)
+            .text_ellipsis()
+            .overflow_hidden()
+            .into_any_element()
+        };
+
+        h_flex()
+            .id(("activity-row", ix))
+            .debug_selector(move || format!("activity-row-{ix}"))
+            .w_full()
+            .h(px(DENSE_ROW_HEIGHT))
+            .overflow_hidden()
+            .group(group.clone())
+            .items_center()
+            .gap_2()
+            .px_4()
+            .border_b_1()
+            .border_color(border)
+            .when(is_selected, |row| {
+                row.bg(hover).border_l_2().border_color(ring)
+            })
+            .when(bulk_checked && !is_selected, |row| {
+                row.bg(hover.opacity(0.45))
+            })
+            .cursor_pointer()
+            .hover(|row| row.bg(hover))
+            .when(bulk_mode, |row| {
+                row.child(self.bulk_select_checkbox(
+                    ix,
+                    row_id.clone(),
+                    bulk_checked,
+                    select_label,
+                    feed.clone(),
+                    false,
+                ))
+            })
+            .child(
+                h_flex()
+                    .flex_none()
+                    .w(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .when(has_unread, |slot| {
+                        slot.child(
+                            div()
+                                .debug_selector(move || format!("activity-row-unread-{ix}"))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(badge_bg),
+                        )
+                    }),
+            )
+            .child(avatar)
+            .children(
+                kind_icon.map(|icon| Icon::new(icon).flex_none().size(px(12.)).text_color(dim)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(120.))
+                    .truncate()
+                    .font_weight(if unread {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(author_line),
+            )
+            .when(is_agent, |row| row.child(agent_badge(cx)))
+            .child(
+                div()
+                    .debug_selector(move || format!("activity-row-dense-{ix}"))
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(20.))
+                    .overflow_hidden()
+                    .child(snippet_el),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(dim)
+                            .child(item.stamp(clock_24h)),
+                    )
+                    .child(
+                        div()
+                            .opacity(0.)
+                            .group_hover(group, |el| el.opacity(1.))
+                            .child(self.read_toggle_button(
+                                ix,
+                                unread,
+                                row_id.clone(),
+                                feed.clone(),
+                            )),
+                    ),
+            )
+            .on_click(move |_, _, cx| {
+                if let Some(entity) = feed.upgrade() {
+                    entity.update(cx, |this, cx| this.open_by_id(&row_id, cx));
+                }
+            })
+    }
+
     /// The row's right edge: the unread pill (or dot) and the hover action bar.
     fn row_edge(
         &self,
@@ -3156,28 +3433,52 @@ impl ActivityFeed {
                     .group_hover(SharedString::from(format!("activity-group-{ix}")), |el| {
                         el.opacity(1.)
                     })
-                    .child(
-                        Button::new(("activity-read", ix))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(if unread {
-                                IconName::Check
-                            } else {
-                                IconName::Dot
-                            })
-                            .tooltip(if unread {
-                                "Mark as read"
-                            } else {
-                                "Mark as unread"
-                            })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(entity) = feed.upgrade() {
-                                    entity
-                                        .update(cx, |this, cx| this.toggle_read_by_id(&row_id, cx));
-                                }
-                            }),
-                    ),
+                    .child(self.read_toggle_button(ix, unread, row_id, feed)),
+            )
+    }
+
+    /// Two-option layout toggle in the Activity title bar (Slack's `ActivityFilterLayoutToggle`):
+    /// Dense (single-line, `menu` icon) vs Detailed (multi-line, `table` icon).
+    fn density_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let is_dense = self.density == ActivityDensity::Dense;
+        let is_detailed = self.density == ActivityDensity::Detailed;
+        h_flex()
+            .id("activity-density-toggle")
+            .debug_selector(|| "activity-density-toggle".to_owned())
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .child(
+                Button::new("activity-density-dense")
+                    .debug_selector(|| "activity-density-dense".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::Menu)
+                    .selected(is_dense)
+                    .toggled(is_dense)
+                    .accessibility_label("View as dense")
+                    .tooltip("View as dense")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_density(ActivityDensity::Dense, cx);
+                    })),
+            )
+            .child(
+                Button::new("activity-density-detailed")
+                    .debug_selector(|| "activity-density-detailed".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::Table)
+                    .selected(is_detailed)
+                    .toggled(is_detailed)
+                    .accessibility_label("View as detailed")
+                    .tooltip("View as detailed")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_density(ActivityDensity::Detailed, cx);
+                    })),
             )
     }
 
@@ -5107,12 +5408,21 @@ impl Render for ActivityFeed {
                             .child("Activity"),
                     )
                     .child(
-                        Button::new("activity-popout")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(IconName::ExternalLink)
-                            .tooltip("Open Activity in new window")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ActivityEvent::PopOut))),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.density_toggle(cx))
+                            .child(
+                                Button::new("activity-popout")
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::ExternalLink)
+                                    .accessibility_label("Open Activity in new window")
+                                    .tooltip("Open Activity in new window")
+                                    .on_click(
+                                        cx.listener(|_, _, _, cx| cx.emit(ActivityEvent::PopOut)),
+                                    ),
+                            ),
                     ),
             )
             .child(self.tabs(cx))
@@ -5456,6 +5766,31 @@ fn with_ellipsis(line: &str) -> String {
         line.to_owned()
     } else {
         format!("{line}\u{2026}")
+    }
+}
+
+/// Compact kind glyph shown beside the avatar in [`ActivityDensity::Dense`] rows (since dense
+/// rows omit the detailed multi-line context line).
+fn dense_kind_icon(kind: ActivityKind) -> Option<IconName> {
+    match kind {
+        ActivityKind::Mention => Some(IconName::AtSign),
+        ActivityKind::Thread => Some(IconName::MessageSquareText),
+        ActivityKind::Dm => Some(IconName::MessageCircle),
+        ActivityKind::Reaction => Some(IconName::FaceSlightlySmiling),
+        ActivityKind::App => Some(IconName::Bot),
+        ActivityKind::Channel => Some(IconName::Hash),
+        ActivityKind::Unknown => None,
+    }
+}
+
+/// Single-line snippet derived from [`snippet_preview_lines`] for [`ActivityDensity::Dense`] rows:
+/// joins up to two preview lines with a space so multi-line messages stay scannable on one line
+/// before `line_clamp(1).text_ellipsis()` truncates at the row edge.
+fn dense_snippet_text(snippet_lines: &[SharedString]) -> SharedString {
+    match snippet_lines {
+        [] => SharedString::default(),
+        [only] => only.clone(),
+        [first, second, ..] => SharedString::from(format!("{first} {second}")),
     }
 }
 
@@ -6135,6 +6470,7 @@ fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> 
         reaction,
         reaction_body: None,
         snippet_lines: Vec::new(),
+        dense_snippet: SharedString::default(),
         context,
         text: String::new(),
         unread: item.unread,
@@ -6202,6 +6538,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     reaction: None,
                     reaction_body: None,
                     snippet_lines: Vec::new(),
+                    dense_snippet: SharedString::default(),
                     context: RowContext::Mention {
                         label: label.clone(),
                         thread: false,
@@ -6264,6 +6601,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     reaction: Some(newest.to_owned()),
                     reaction_body: None,
                     snippet_lines: Vec::new(),
+                    dense_snippet: SharedString::default(),
                     context: RowContext::Channel {
                         label: label.clone(),
                     },
@@ -6327,6 +6665,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             reaction: None,
             reaction_body: None,
             snippet_lines: Vec::new(),
+            dense_snippet: SharedString::default(),
             context: RowContext::Thread { label },
             text: fixtures.preview(latest),
             unread: true,
@@ -6376,6 +6715,7 @@ mod tests {
             reaction: None,
             reaction_body: None,
             snippet_lines: Vec::new(),
+            dense_snippet: SharedString::default(),
             context: RowContext::Dm,
             text: String::new(),
             unread,
@@ -12512,5 +12852,335 @@ mod tests {
             );
             assert_eq!(f.unread_count(), 1);
         });
+    }
+
+    #[test]
+    fn dense_snippet_and_kind_icon_helpers() {
+        assert_eq!(dense_snippet_text(&[]), "");
+        assert_eq!(
+            dense_snippet_text(&[SharedString::from("single line")]),
+            "single line"
+        );
+        let multi = snippet_preview_lines("First line\nSecond line\nThird line");
+        assert_eq!(dense_snippet_text(&multi), "First line Second line\u{2026}");
+
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Mention),
+            Some(IconName::AtSign)
+        );
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Thread),
+            Some(IconName::MessageSquareText)
+        );
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Dm),
+            Some(IconName::MessageCircle)
+        );
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Reaction),
+            Some(IconName::FaceSlightlySmiling)
+        );
+        assert_eq!(dense_kind_icon(ActivityKind::App), Some(IconName::Bot));
+        assert_eq!(dense_kind_icon(ActivityKind::Channel), Some(IconName::Hash));
+        assert_eq!(dense_kind_icon(ActivityKind::Unknown), None);
+    }
+
+    #[gpui::test]
+    fn density_toggle_renders_dense_rows_preserves_interactions_and_toggles_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U99_ALICE");
+        let bob = UserId::from("U99_BOB");
+        let c_eng = ChannelId::from("C99_ENG");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: bob.clone(),
+            name: "bob".into(),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let marks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let opened_sub = opened.clone();
+        let marks_sub = marks.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| match event {
+                    ActivityEvent::Open {
+                        channel,
+                        thread_ts,
+                        ts,
+                    } => {
+                        opened_sub.borrow_mut().push((
+                            channel.clone(),
+                            thread_ts.clone(),
+                            ts.clone(),
+                        ));
+                    }
+                    ActivityEvent::Mark { entries, read } => {
+                        marks_sub.borrow_mut().push((entries.len(), *read));
+                    }
+                    _ => {}
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let ts_mention = Ts::from(DAY_TWO);
+        let ts_reaction = Ts::from(DAY_ONE_LATER);
+        let ts_thread_root = Ts::from(DAY_ONE);
+        let ts_thread_reply = Ts::from("1795090000.000100");
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: ts_mention.clone(),
+                                key: "at_user-dense-k0".into(),
+                                channel: c_eng.clone(),
+                                ts: ts_mention.clone(),
+                                actor: Some(alice.clone()),
+                                message: Some(Message {
+                                    ts: ts_mention.clone(),
+                                    user: Some(alice.clone()),
+                                    text: "Line one of mention\nLine two with details\nLine three"
+                                        .into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Reaction,
+                                unread: false,
+                                feed_ts: ts_reaction.clone(),
+                                key: "message_reaction-dense-k1".into(),
+                                channel: c_eng.clone(),
+                                ts: ts_reaction.clone(),
+                                actor: Some(bob.clone()),
+                                reaction: Some(slackless_core::api::ActivityReaction {
+                                    name: "thumbsup".into(),
+                                    user: Some(bob.clone()),
+                                }),
+                                message: Some(Message {
+                                    ts: ts_reaction.clone(),
+                                    user: Some(alice.clone()),
+                                    text: "shipped the release".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Thread,
+                                unread: true,
+                                feed_ts: ts_thread_reply.clone(),
+                                key: "dense-k2".into(),
+                                channel: c_eng.clone(),
+                                thread_ts: Some(ts_thread_root.clone()),
+                                ts: ts_thread_reply.clone(),
+                                actor: Some(bob.clone()),
+                                message: Some(Message {
+                                    ts: ts_thread_reply.clone(),
+                                    thread_ts: Some(ts_thread_root.clone()),
+                                    user: Some(bob.clone()),
+                                    text: "Thread reply body".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let click_id = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+            let pt = vcx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected debug_bounds for {id}"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Default density is Detailed: multi-line rows, toggle buttons rendered, no dense markers.
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.density_for_test(), ActivityDensity::Detailed);
+            assert_eq!(f.unread_count(), 2);
+            assert_eq!(
+                f.visible_entries
+                    .iter()
+                    .filter(|e| matches!(e, VisibleEntry::DayHeader(_)))
+                    .count(),
+                1,
+                "a calendar-day boundary between rows should produce one day header"
+            );
+        });
+        assert!(vcx.debug_bounds("activity-density-toggle").is_some());
+        assert!(vcx.debug_bounds("activity-density-dense").is_some());
+        assert!(vcx.debug_bounds("activity-density-detailed").is_some());
+        assert!(vcx.debug_bounds("activity-row-dense-0").is_none());
+        let detailed_row0_h = vcx
+            .debug_bounds("activity-row-0")
+            .expect("detailed activity-row-0 bounds")
+            .size
+            .height;
+        assert!(
+            detailed_row0_h > px(DENSE_ROW_HEIGHT + 20.),
+            "detailed multi-line row height ({detailed_row0_h:?}) should be noticeably taller than dense ({DENSE_ROW_HEIGHT}px)"
+        );
+
+        // 2. Click Dense toggle -> switches state, remeasures list to tight single-line rows,
+        //    preserves unread counts and day headers.
+        click_id(&mut vcx, "activity-density-dense");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.density_for_test(), ActivityDensity::Dense);
+            assert_eq!(f.unread_count(), 2);
+            assert_eq!(
+                f.visible_entries
+                    .iter()
+                    .filter(|e| matches!(e, VisibleEntry::DayHeader(_)))
+                    .count(),
+                1,
+                "day header must stay intact in dense mode"
+            );
+        });
+        assert!(vcx.debug_bounds("activity-row-dense-0").is_some());
+        assert!(vcx.debug_bounds("activity-row-dense-1").is_some());
+        assert!(vcx.debug_bounds("activity-row-dense-2").is_some());
+        let dense_row0_h = vcx
+            .debug_bounds("activity-row-0")
+            .expect("dense activity-row-0 bounds")
+            .size
+            .height;
+        let dense_row1_h = vcx
+            .debug_bounds("activity-row-1")
+            .expect("dense activity-row-1 bounds")
+            .size
+            .height;
+        assert!(
+            (dense_row0_h - px(DENSE_ROW_HEIGHT)).abs() <= px(1.),
+            "dense row 0 height ({dense_row0_h:?}) should match DENSE_ROW_HEIGHT ({DENSE_ROW_HEIGHT}px)"
+        );
+        assert!(
+            (dense_row1_h - px(DENSE_ROW_HEIGHT)).abs() <= px(1.),
+            "dense row 1 height ({dense_row1_h:?}) should match DENSE_ROW_HEIGHT ({DENSE_ROW_HEIGHT}px)"
+        );
+        assert!(dense_row0_h < detailed_row0_h);
+        // Unread dot reflects exact unread semantics (row 0 & 2 unread, row 1 read).
+        assert!(vcx.debug_bounds("activity-row-unread-0").is_some());
+        assert!(vcx.debug_bounds("activity-row-unread-1").is_none());
+        assert!(vcx.debug_bounds("activity-row-unread-2").is_some());
+
+        // 3. Bulk-select checkbox works in dense mode without emitting Open.
+        click_id(&mut vcx, "activity-select-all");
+        assert!(vcx.debug_bounds("activity-row-select-0").is_some());
+        click_id(&mut vcx, "activity-row-select-0");
+        assert!(
+            opened.borrow().is_empty(),
+            "clicking per-row checkbox in dense mode must not emit ActivityEvent::Open"
+        );
+        // Exit bulk mode cleanly.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.clear_bulk_selection();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 4. Hover Mark read / unread button works in dense mode without emitting Open.
+        click_id(&mut vcx, "activity-read-0");
+        assert!(
+            opened.borrow().is_empty(),
+            "clicking read toggle in dense mode must not emit ActivityEvent::Open"
+        );
+        assert_eq!(*marks.borrow(), vec![(1, true)]);
+        assert!(vcx.debug_bounds("activity-row-unread-0").is_none());
+        vcx.update(|_, cx| assert_eq!(feed.read(cx).unread_count(), 1));
+        click_id(&mut vcx, "activity-read-0");
+        assert_eq!(*marks.borrow(), vec![(1, true), (1, false)]);
+        assert!(vcx.debug_bounds("activity-row-unread-0").is_some());
+        vcx.update(|_, cx| assert_eq!(feed.read(cx).unread_count(), 2));
+
+        // 5. Keyboard selection (step + open_selected) works in dense mode.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.step(true, cx);
+                f.step(true, cx);
+                f.open_selected(cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            *opened.borrow(),
+            vec![(c_eng.clone(), None, ts_reaction.clone())],
+            "Enter/open_selected in dense mode must open the keyboard-selected row"
+        );
+
+        // 6. Clicking a dense row emits ActivityEvent::Open and marks it read.
+        click_id(&mut vcx, "activity-row-0");
+        assert_eq!(
+            *opened.borrow(),
+            vec![
+                (c_eng.clone(), None, ts_reaction.clone()),
+                (c_eng.clone(), None, ts_mention.clone()),
+            ],
+            "clicking dense row 0 must emit ActivityEvent::Open"
+        );
+        vcx.update(|_, cx| assert_eq!(feed.read(cx).unread_count(), 1));
+        assert!(vcx.debug_bounds("activity-row-unread-0").is_none());
+
+        // 7. Toggle back to Detailed -> restores multi-line rows and removes dense markers.
+        click_id(&mut vcx, "activity-density-detailed");
+        vcx.update(|_, cx| {
+            assert_eq!(feed.read(cx).density_for_test(), ActivityDensity::Detailed);
+        });
+        assert!(vcx.debug_bounds("activity-row-dense-0").is_none());
+        let restored_row0_h = vcx
+            .debug_bounds("activity-row-0")
+            .expect("restored detailed activity-row-0 bounds")
+            .size
+            .height;
+        assert!(
+            restored_row0_h > px(DENSE_ROW_HEIGHT + 20.),
+            "toggling back to detailed must restore multi-line row height ({restored_row0_h:?})"
+        );
     }
 }
