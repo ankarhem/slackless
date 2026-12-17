@@ -337,6 +337,12 @@ impl App {
             MainPage::Activity => Some("Activity"),
             MainPage::Files => Some("Files"),
             MainPage::Threads => Some("Threads"),
+            MainPage::Unreads => Some("Unreads"),
+            MainPage::Huddles => Some("Huddles"),
+            MainPage::Drafts => Some("Drafts & sent"),
+            MainPage::Later => Some("Later"),
+            MainPage::Compose => Some("New message"),
+            MainPage::Search => Some("Search Results"),
             _ => None,
         };
         if let Some(page) = page {

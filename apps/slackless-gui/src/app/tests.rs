@@ -2079,6 +2079,30 @@ fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
         app.read(cx).window_title.clone()
     });
     assert!(threads.starts_with("Threads - "), "{threads}");
+    for (open, expected) in [
+        (0usize, "Unreads - "),
+        (1, "Huddles - "),
+        (2, "Drafts & sent - "),
+        (3, "Later - "),
+        (4, "New message - "),
+        (5, "Search Results - "),
+    ] {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| match open {
+                0 => app.open_unreads(window, cx),
+                1 => app.open_huddles(cx),
+                2 => app.open_drafts(cx),
+                3 => app.open_later(cx),
+                4 => app.open_compose("", window, cx),
+                _ => app.run_message_search("deploy".to_owned(), cx),
+            });
+        });
+        let title = cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            app.read(cx).window_title.clone()
+        });
+        assert!(title.starts_with(expected), "{expected}: {title}");
+    }
     cx.update(|_, cx| app.update(cx, |app, cx| app.select(channel, cx)));
     let conversation = cx.update(|window, cx| {
         let _ = window.draw(cx);
