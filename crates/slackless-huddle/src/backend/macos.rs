@@ -96,35 +96,13 @@ const HW_H264_FAILURE_FALLBACK_THRESHOLD: u32 = 8;
 /// Returns `true` if `annex_b` contains both an H.264 SPS (`nal_type == 7`) and an IDR slice
 /// (`nal_type == 5`), meaning a decoder can decode it cleanly without prior reference frames.
 fn h264_annex_b_has_sps_and_idr(annex_b: &[u8]) -> bool {
-    let mut has_sps = false;
-    let mut has_idr = false;
-    let mut i = 0usize;
-    while i + 3 < annex_b.len() {
-        let start_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
-            3
-        } else if i + 4 < annex_b.len()
-            && annex_b[i] == 0
-            && annex_b[i + 1] == 0
-            && annex_b[i + 2] == 0
-            && annex_b[i + 3] == 1
-        {
-            4
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal_idx = i + start_len;
-        if nal_idx < annex_b.len() {
-            match annex_b[nal_idx] & 0x1f {
-                7 => has_sps = true,
-                5 => has_idr = true,
-                _ => {}
-            }
-            if has_sps && has_idr {
-                return true;
-            }
+    let (mut has_sps, mut has_idr) = (false, false);
+    for nal_type in crate::video::annex_b_nal_types(annex_b) {
+        has_sps |= nal_type == 7;
+        has_idr |= nal_type == 5;
+        if has_sps && has_idr {
+            return true;
         }
-        i = nal_idx + 1;
     }
     false
 }
@@ -934,6 +912,14 @@ mod tests {
             0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88
         ]));
         assert!(!h264_annex_b_has_sps_and_idr(&[0, 0, 0, 1, 0x41, 0x9a]));
+        assert!(h264_annex_b_has_sps_and_idr(&[
+            0, 0, 1, 0x67, 0, 0, 1, 0, 0, 1, 0x65
+        ]));
+        assert!(!h264_annex_b_has_sps_and_idr(&[0, 0, 1, 0x67, 0x42]));
+        assert!(
+            !h264_annex_b_has_sps_and_idr(&[0, 0, 1, 0x65]),
+            "an IDR without its SPS is no clean start"
+        );
     }
 
     struct StubCameraHandle {

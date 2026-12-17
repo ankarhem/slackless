@@ -32,34 +32,16 @@ pub const CAMERA_BITRATE_BPS: u32 = 1_200_000;
 /// Maximum queued outbound H.264 frames before trimming stale backlog during egress stalls.
 pub(crate) const MAX_H264_EGRESS_BACKLOG: usize = 30;
 
+/// The `nal_unit_type` (low five bits of the NAL header) of each NAL unit in an Annex-B access
+/// unit.
+pub(crate) fn annex_b_nal_types(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    annex_b_nals(data).map(|nal| nal[0] & 0x1F)
+}
+
 /// Returns `true` when an Annex-B H.264 access unit contains an IDR slice (NAL type 5) or SPS
 /// (NAL type 7).
 pub(crate) fn annex_b_contains_idr(data: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < data.len() {
-        let start_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            3
-        } else if i + 4 < data.len()
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
-            4
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal_idx = i + start_len;
-        if nal_idx < data.len() {
-            let nal_type = data[nal_idx] & 0x1F;
-            if nal_type == 5 || nal_type == 7 {
-                return true;
-            }
-        }
-        i = nal_idx + 1;
-    }
-    false
+    annex_b_nal_types(data).any(|nal_type| nal_type == 5 || nal_type == 7)
 }
 
 /// If `rx` has accumulated more than `max_backlog` encoded H.264 frames behind a slow network
@@ -386,33 +368,42 @@ impl RtpSeqTracker {
 /// Split an Annex-B H.264 byte stream (3-byte `00 00 01` or 4-byte `00 00 00 01` start codes)
 /// into individual non-empty NAL unit slices.
 pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
+    annex_b_nals(data).collect()
+}
+
+/// The non-empty NAL units of an Annex-B stream in order, found lazily so a per-frame keyframe
+/// check allocates nothing and stops at its first match.
+fn annex_b_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+    let mut start = next_start_code(data, 0);
+    std::iter::from_fn(move || {
+        loop {
+            let (pos, len) = start?;
+            start = next_start_code(data, pos + len);
+            let end = start.map_or(data.len(), |(next, _)| next);
+            let nal = &data[pos + len..end];
+            if !nal.is_empty() {
+                return Some(nal);
+            }
+        }
+    })
+}
+
+/// The first Annex-B start code at or after `from`: its offset and its length (4 for
+/// `00 00 00 01`, 3 for `00 00 01`).
+fn next_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
             if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, 4));
-                i += 4;
-                continue;
+                return Some((i, 4));
             }
             if data[i + 2] == 1 {
-                starts.push((i, 3));
-                i += 3;
-                continue;
+                return Some((i, 3));
             }
         }
         i += 1;
     }
-    let mut nals = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let (pos, sc_len) = starts[idx];
-        let end = starts.get(idx + 1).map_or(data.len(), |&(next, _)| next);
-        let nal = &data[pos + sc_len..end];
-        if !nal.is_empty() {
-            nals.push(nal);
-        }
-    }
-    nals
+    None
 }
 
 /// Depacketize RTP H.264 payloads (Single NAL, STAP-A, FU-A) and decode via the active platform
@@ -1212,6 +1203,8 @@ mod tests {
         assert!(annex_b_contains_idr(&[0, 0, 0, 1, 0x27]));
         assert!(annex_b_contains_idr(&[0xff, 0, 0, 1, 0x45]));
         assert!(annex_b_contains_idr(&[0, 0, 1, 0x41, 0xaa, 0, 0, 1, 0x65]));
+        // Back-to-back start codes (an empty NAL unit) still reach the IDR behind them.
+        assert!(annex_b_contains_idr(&[0, 0, 1, 0, 0, 1, 0x65]));
         assert!(annex_b_contains_idr(&[0x99, 0x99, 0, 0, 0, 0, 1, 0x65]));
         assert!(!annex_b_contains_idr(&[0, 0, 1, 0x41, 0xaa]));
         assert!(!annex_b_contains_idr(&[0, 0, 1, 0x68, 0, 0, 1, 0x06]));
