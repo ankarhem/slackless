@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, ResizableState, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Bounds, Context, DisplayId, Entity, EventEmitter, Global,
@@ -280,6 +280,8 @@ pub struct PopoutWindow {
     huddle_focused_screen: Option<usize>,
     huddle_topic_editing: Option<Entity<TextareaState>>,
     huddle_drawer: Option<HuddleDrawer>,
+    /// Live widths of the huddle drawer's resizable panel group, read when sizing tiles.
+    huddle_drawer_resizable: Entity<ResizableState>,
     huddle_trace_status: Option<&'static str>,
     huddle_thread_fetched: Option<Ts>,
     huddle_thread_root_cache: Option<Ts>,
@@ -526,6 +528,10 @@ impl PopoutWindow {
                 },
             ));
         }
+        let huddle_drawer_resizable = cx.new(|_| ResizableState::default());
+        subscriptions.push(cx.observe(&huddle_drawer_resizable, |_this, _state, cx| {
+            cx.notify();
+        }));
         let scroll = ScrollHandle::new();
         if !initial.is_empty() {
             scroll.scroll_to_bottom();
@@ -564,6 +570,7 @@ impl PopoutWindow {
             huddle_focused_screen: None,
             huddle_topic_editing: None,
             huddle_drawer: None,
+            huddle_drawer_resizable,
             huddle_trace_status: None,
             huddle_thread_fetched: None,
             huddle_thread_root_cache: None,
@@ -626,8 +633,10 @@ impl Render for PopoutWindow {
                     cx.drop_image(img, if multi_popout { None } else { Some(window) });
                 }
             }
+            let viewport = window.viewport_size();
+            let viewport: (f32, f32) = (viewport.width.into(), viewport.height.into());
             let root = self
-                .render_huddle_window(on_jump.clone(), on_open_canvas.clone(), cx)
+                .render_huddle_window(on_jump.clone(), on_open_canvas.clone(), viewport, cx)
                 .on_action(|_: &crate::menu_bar::CloseWindow, window, _| {
                     window.remove_window();
                 })

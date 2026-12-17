@@ -730,25 +730,40 @@ impl PopoutWindow {
         ))
     }
 
+    /// Lays out the participant grid for `people` inside the `avail` area in px. Keeps the
+    /// bucket sizes while they fit; when the grid would be taller than `avail`, picks a wider
+    /// grid with smaller whole-pixel tiles so the whole stage fits instead of overflowing over
+    /// the header and controls.
     pub(super) fn render_huddle_tiles(
         &self,
         state: &crate::huddle_state::HuddleState,
         people: &[slackless_core::types::UserId],
         pal: &HuddlePalette,
+        avail: (f32, f32),
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let solo = people.len() <= 1;
         // Official Slack renders a single participant as a crisp centered rounded-square portrait
         // card, and scales smoothly into balanced square/4:3 cards as more teammates join.
-        let (tile_w, tile_h, avatar_px, grid_max_w) = match people.len() {
-            0..=1 => (px(276.), px(276.), 272.0, px(360.)),
-            2 => (px(272.), px(252.), 112.0, px(640.)),
-            3 => (px(236.), px(216.), 88.0, px(780.)),
-            4 => (px(252.), px(208.), 84.0, px(560.)),
-            _ => (px(212.), px(164.), 66.0, px(760.)),
+        let (base_w, base_h, base_avatar, base_grid_max_w) = match people.len() {
+            0..=1 => (276.0, 276.0, 272.0, 360.0),
+            2 => (272.0, 252.0, 112.0, 640.0),
+            3 => (236.0, 216.0, 88.0, 780.0),
+            4 => (252.0, 208.0, 84.0, 560.0),
+            _ => (212.0, 164.0, 66.0, 760.0),
         };
+        let g = tile_grid_geometry(
+            people.len().max(1),
+            base_w,
+            base_h,
+            base_avatar,
+            base_grid_max_w,
+            avail,
+        );
+        let tile_w = px(g.tile_w);
+        let tile_h = px(g.tile_h);
         h_flex()
-            .max_w(grid_max_w)
+            .max_w(px(g.grid_max_w))
             .flex_wrap()
             .items_center()
             .justify_center()
@@ -761,7 +776,7 @@ impl PopoutWindow {
                     ParticipantTileLayout {
                         tile_w,
                         tile_h,
-                        avatar_px,
+                        avatar_px: g.avatar_px,
                         full_bleed_avatar: solo,
                     },
                     cx,
@@ -1027,5 +1042,132 @@ impl PopoutWindow {
                         .child(div().text_color(pal.popover_muted).child(names.join(", ")))
                 })),
         )
+    }
+}
+
+const TILE_GAP: f32 = 16.0;
+const MIN_TILE_SCALE: f32 = 0.55;
+
+struct TileGridGeometry {
+    tile_w: f32,
+    tile_h: f32,
+    avatar_px: f32,
+    grid_max_w: f32,
+}
+
+/// Picks whole-pixel tile sizes and a grid width for `n` tiles inside `avail` (width, height in
+/// px). While the bucket layout fits it is kept exactly; when its natural height would exceed
+/// `avail.1` a wider grid with proportionally smaller tiles is chosen instead (never below
+/// [`MIN_TILE_SCALE`], past which the stage scrolls).
+fn tile_grid_geometry(
+    n: usize,
+    base_w: f32,
+    base_h: f32,
+    base_avatar: f32,
+    base_grid_max_w: f32,
+    avail: (f32, f32),
+) -> TileGridGeometry {
+    let (avail_w, avail_h) = (avail.0.max(40.0), avail.1.max(40.0));
+    let natural_w = avail_w.min(base_grid_max_w);
+    let natural_cols =
+        (((natural_w + TILE_GAP) / (base_w + TILE_GAP)).floor() as usize).clamp(1, n);
+    let natural_rows = n.div_ceil(natural_cols);
+    let natural_h = natural_rows as f32 * base_h + natural_rows.saturating_sub(1) as f32 * TILE_GAP;
+    if natural_h <= avail_h {
+        return TileGridGeometry {
+            tile_w: base_w,
+            tile_h: base_h,
+            avatar_px: base_avatar,
+            grid_max_w: base_grid_max_w,
+        };
+    }
+    let mut best_cols = natural_cols;
+    let mut best_scale = 0.0_f32;
+    for cols in natural_cols..=n {
+        let rows = n.div_ceil(cols);
+        let max_w = (avail_w - (cols - 1) as f32 * TILE_GAP) / cols as f32;
+        let max_h = (avail_h - (rows - 1) as f32 * TILE_GAP) / rows as f32;
+        let scale = (max_w / base_w).min(max_h / base_h).min(1.0);
+        if scale > best_scale + 1e-4 {
+            best_scale = scale;
+            best_cols = cols;
+        }
+    }
+    let scale = best_scale.clamp(MIN_TILE_SCALE, 1.0);
+    // GPUI rounds lengths to whole device pixels before Taffy wraps them, so floor the tiles and
+    // keep a pixel of slack: otherwise the rounded-up last column wraps onto an extra row.
+    let tile_w = (base_w * scale).floor();
+    let tile_h = (base_h * scale).floor();
+    let grid_max_w = best_cols as f32 * tile_w + (best_cols - 1) as f32 * TILE_GAP + 1.0;
+    TileGridGeometry {
+        tile_w,
+        tile_h,
+        avatar_px: (base_avatar * scale).floor(),
+        grid_max_w,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUCKET: (f32, f32, f32, f32) = (212.0, 164.0, 66.0, 760.0);
+
+    /// Columns Taffy will really place: it wraps against min(available width, max width).
+    fn placed_cols(g: &TileGridGeometry, n: usize, avail_w: f32) -> usize {
+        let container = avail_w.min(g.grid_max_w);
+        (((container + TILE_GAP) / (g.tile_w + TILE_GAP)).floor() as usize).clamp(1, n)
+    }
+
+    #[test]
+    fn tile_grid_keeps_the_bucket_while_it_fits_and_shrinks_whole_pixels_to_fit() {
+        let (bw, bh, ba, bmax) = BUCKET;
+        // 2 x 5 rows at full bucket size (884 px) is taller than a 682 px stage.
+        let overflow = tile_grid_geometry(10, bw, bh, ba, bmax, (520.0, 682.0));
+        assert!(overflow.tile_w < bw, "tiles shrink: {}", overflow.tile_w);
+        assert_eq!(overflow.tile_w.fract(), 0.0);
+        assert_eq!(overflow.tile_h.fract(), 0.0);
+        let cols = placed_cols(&overflow, 10, 520.0);
+        assert_eq!(cols, 3);
+        let rows = 10usize.div_ceil(cols);
+        assert!(cols as f32 * overflow.tile_w + (cols - 1) as f32 * TILE_GAP <= 520.0);
+        assert!(rows as f32 * overflow.tile_h + (rows - 1) as f32 * TILE_GAP <= 682.0);
+
+        // Oracle's rounding case (900x850 window, drawer open, 11 people): the real wrap must
+        // place the planned columns, not drop one to a new row.
+        let eleven = tile_grid_geometry(11, bw, bh, ba, bmax, (520.0, 640.0));
+        let cols = placed_cols(&eleven, 11, 520.0);
+        assert_eq!(cols, 3);
+        assert!(cols as f32 * eleven.tile_w + (cols - 1) as f32 * TILE_GAP < eleven.grid_max_w);
+
+        // Any planned layout either fits the area or sits at the minimum scale and scrolls.
+        for n in 5..=15usize {
+            for (w, h) in [
+                (420.0, 500.0),
+                (508.0, 696.0),
+                (520.0, 682.0),
+                (760.0, 430.0),
+            ] {
+                let g = tile_grid_geometry(n, bw, bh, ba, bmax, (w, h));
+                assert_eq!(g.tile_w.fract(), 0.0, "n={n} {w}x{h}");
+                assert_eq!(g.tile_h.fract(), 0.0, "n={n} {w}x{h}");
+                let cols = placed_cols(&g, n, w);
+                let rows = n.div_ceil(cols);
+                let fits = cols as f32 * g.tile_w + (cols - 1) as f32 * TILE_GAP <= w
+                    && rows as f32 * g.tile_h + (rows - 1) as f32 * TILE_GAP <= h;
+                let at_floor = g.tile_w <= (bw * MIN_TILE_SCALE).floor() + 0.01
+                    && g.tile_h <= (bh * MIN_TILE_SCALE).floor() + 0.01;
+                assert!(
+                    fits || at_floor,
+                    "n={n} {w}x{h}: {cols}x{rows} tiles {}",
+                    g.tile_w
+                );
+            }
+        }
+
+        // Room inside a big window keeps the bucket untouched.
+        let roomy = tile_grid_geometry(10, bw, bh, ba, bmax, (1400.0, 1000.0));
+        assert_eq!((roomy.tile_w, roomy.tile_h), (bw, bh));
+        assert_eq!(roomy.grid_max_w, bmax);
     }
 }

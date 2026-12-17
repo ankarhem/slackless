@@ -550,7 +550,7 @@ impl PopoutWindow {
 
         h_flex()
             .flex_none()
-            .h(px(56.))
+            .h(px(HUDDLE_CONTROLS_H))
             .px_3p5()
             .items_center()
             .justify_between()

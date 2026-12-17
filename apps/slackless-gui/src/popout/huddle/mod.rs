@@ -28,6 +28,20 @@ mod popovers;
 mod stage;
 
 use draw::*;
+/// Fixed chrome heights of the huddle pop-out window, used to size the participant tiles.
+const HUDDLE_HEADER_H: f32 = 38.0;
+const HUDDLE_CONTROLS_H: f32 = 56.0;
+/// The stage's own padding, per side (`px_5` horizontal, `py_4` vertical).
+const HUDDLE_STAGE_PAD_X: f32 = 20.0;
+const HUDDLE_STAGE_PAD_Y: f32 = 16.0;
+/// Top margin of the tiles area under the floating status and music chips.
+const HUDDLE_CHIP_BAND: f32 = 36.0;
+/// Always kept free below the tiles so floating reactions never resize them.
+const HUDDLE_REACTIONS_BAND: f32 = 48.0;
+/// One audio-only or error banner: 36 px top margin, its height, and the stage gap.
+const HUDDLE_BANNER_H: f32 = 88.0;
+const HUDDLE_DRAWER_DEFAULT_W: f32 = 340.0;
+
 #[derive(Clone, Copy)]
 struct HuddlePalette {
     /// Top titlebar and bottom control bar chrome.
@@ -338,6 +352,7 @@ impl PopoutWindow {
         &self,
         on_jump: JumpHandler,
         on_open_canvas: CanvasOpenHandler,
+        viewport: (f32, f32),
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
         use gpui_kit::component::Icon;
@@ -353,7 +368,7 @@ impl PopoutWindow {
                 .text_color(pal.drawer_fg)
                 .child(
                     TitleBar::new()
-                        .h(px(38.))
+                        .h(px(HUDDLE_HEADER_H))
                         .bg(pal.chrome_bg)
                         .border_b_1()
                         .border_color(pal.chrome_border)
@@ -469,8 +484,8 @@ impl PopoutWindow {
                 ),
                 None => stage.bg(pal.stage_bg),
             })
-            .px_5()
-            .py_4()
+            .px(px(HUDDLE_STAGE_PAD_X))
+            .py(px(HUDDLE_STAGE_PAD_Y))
             .gap_3()
             .when(self.huddle_popover == Some(HuddlePopover::Music), |el| {
                 el.on_mouse_down(
@@ -481,38 +496,6 @@ impl PopoutWindow {
                     }),
                 )
             });
-
-        // Top-left compact floating status + topic pill (matches official Slack's top-left chip).
-        stage = stage.child(
-            h_flex()
-                .absolute()
-                .left(px(14.))
-                .top(px(12.))
-                .px_2p5()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .rounded_lg()
-                .bg(pal.tile_pill_bg)
-                .border_1()
-                .border_color(pal.drawer_border)
-                .shadow_sm()
-                .child(div().size(px(7.)).rounded_full().bg(status_color))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.tile_pill_fg)
-                        .child(status_text),
-                )
-                .child(self.render_huddle_topic_bar(session.topic.as_deref(), &pal, cx)),
-        );
-
-        // Top-right floating Lounge Music player pill + song-selector dropdown (matches Official
-        // Slack's solo/lounge music banner that lets you switch between all 10 Slack tracks or stop).
-        if let Some(active_song_key) = session.jukebox_song.clone() {
-            stage = stage.child(self.render_huddle_music_pill(&active_song_key, &pal, cx));
-        }
 
         if session.audio_only {
             let send_resume = self.send.clone();
@@ -595,17 +578,85 @@ impl PopoutWindow {
             }
             stage = stage.child(self.render_huddle_filmstrip(state, &people, &pal, cx));
         } else {
-            let has_bottom_overlay = !state.reactions().is_empty();
+            // The area left for tiles: the window minus the title bar, the controls bar, the
+            // stage padding, the band under the floating chips (a banner takes that space
+            // instead), always-reserved room for reactions, and the open drawer's real width.
+            let banners = u8::from(session.audio_only) + u8::from(session.error.is_some());
+            let top_band = if banners > 0 { 0.0 } else { HUDDLE_CHIP_BAND };
+            let drawer_w = if self.huddle_drawer.is_some() {
+                let measured: f32 = self
+                    .huddle_drawer_resizable
+                    .read(cx)
+                    .sizes()
+                    .last()
+                    .map(|w| (*w).into())
+                    .unwrap_or(HUDDLE_DRAWER_DEFAULT_W);
+                if measured > 0.0 {
+                    measured
+                } else {
+                    HUDDLE_DRAWER_DEFAULT_W
+                }
+            } else {
+                0.0
+            };
+            let avail_w =
+                ((viewport.0 - 2.0 * HUDDLE_STAGE_PAD_X - drawer_w).floor() - 1.0).max(120.0);
+            let avail_h = (viewport.1
+                - HUDDLE_HEADER_H
+                - HUDDLE_CONTROLS_H
+                - 2.0 * HUDDLE_STAGE_PAD_Y
+                - HUDDLE_REACTIONS_BAND
+                - top_band
+                - banners as f32 * HUDDLE_BANNER_H)
+                .max(120.0);
             stage = stage.child(
                 v_flex()
+                    .id("popout-huddle-tiles")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(has_bottom_overlay, |el| el.pb(px(48.)))
+                    .mt(px(top_band))
+                    .pb(px(HUDDLE_REACTIONS_BAND))
+                    .overflow_y_scroll()
                     .items_center()
-                    .justify_center()
-                    .child(self.render_huddle_tiles(state, &people, &pal, cx)),
+                    .child(
+                        self.render_huddle_tiles(state, &people, &pal, (avail_w, avail_h), cx)
+                            .my_auto(),
+                    ),
             );
+        }
+
+        // Top-left compact floating status + topic pill (matches official Slack's top-left chip).
+        // Painted after the stage content so it stays readable above the tiles.
+        stage = stage.child(
+            h_flex()
+                .absolute()
+                .left(px(14.))
+                .top(px(12.))
+                .px_2p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded_lg()
+                .bg(pal.tile_pill_bg)
+                .border_1()
+                .border_color(pal.drawer_border)
+                .shadow_sm()
+                .child(div().size(px(7.)).rounded_full().bg(status_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.tile_pill_fg)
+                        .child(status_text),
+                )
+                .child(self.render_huddle_topic_bar(session.topic.as_deref(), &pal, cx)),
+        );
+
+        // Top-right floating Lounge Music player pill + song-selector dropdown (matches Official
+        // Slack's solo/lounge music banner that lets you switch between all 10 Slack tracks or stop).
+        if let Some(active_song_key) = session.jukebox_song.clone() {
+            stage = stage.child(self.render_huddle_music_pill(&active_song_key, &pal, cx));
         }
 
         // Floating effect burst banner (top-center, never shifts stage layout)
@@ -668,6 +719,7 @@ impl PopoutWindow {
                 .w_full()
                 .child(
                     h_resizable("huddle-popout-drawer")
+                        .with_state(&self.huddle_drawer_resizable)
                         .with_handle_appearance(Rc::new(
                             |_: &gpui_kit::base::ResizeHandleContext,
                              _: &mut Window,

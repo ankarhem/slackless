@@ -32,7 +32,7 @@ impl PopoutWindow {
         let ctrl_fg = pal.chrome_fg;
 
         TitleBar::new()
-            .h(px(38.))
+            .h(px(HUDDLE_HEADER_H))
             .bg(pal.chrome_bg)
             .border_b_1()
             .border_color(pal.chrome_border)
