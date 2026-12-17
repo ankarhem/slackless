@@ -373,16 +373,16 @@ impl App {
             return;
         }
         let channel = self.channel.clone();
+        let Some(shown_newest) = self.messages.read(cx).newest_ts() else {
+            return;
+        };
         let newest = self
-            .messages
-            .read(cx)
-            .newest_ts()
-            .into_iter()
-            .chain(self.ws.counts.get(&channel).and_then(|c| c.latest.clone()))
-            .max();
-        if let Some(newest) = newest {
-            self.mark_read(&channel, newest, cx);
-        }
+            .ws
+            .counts
+            .get(&channel)
+            .and_then(|c| c.latest.clone())
+            .map_or(shown_newest.clone(), |latest| shown_newest.max(latest));
+        self.mark_read(&channel, newest, cx);
     }
 
     /// Mirror a user-initiated "Mark as Unread" (`conversations.mark` backward to `ts`) into local
@@ -540,7 +540,8 @@ impl App {
     }
 
     /// Esc: mark the open conversation read up to its newest message - or, while All Unreads or
-    /// Threads is open, mark its unreads read.
+    /// Threads is open, mark its unreads read. A page that shows no conversation (Activity,
+    /// Files, ...) marks nothing: the conversation behind it is not what the reader is looking at.
     pub(super) fn mark_open_read(&mut self, cx: &mut Context<Self>) {
         if self.page == MainPage::Unreads {
             self.unreads.update(cx, |view, cx| {
@@ -550,6 +551,9 @@ impl App {
         }
         if self.page == MainPage::Threads {
             self.mark_all_threads_read(cx);
+            return;
+        }
+        if !self.showing_transcript() {
             return;
         }
         let channel = self.channel.clone();

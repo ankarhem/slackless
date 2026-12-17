@@ -76,7 +76,7 @@ pub(super) fn subscribe_workspace(
                 SidebarEvent::OpenThreads => this.open_threads(cx),
                 SidebarEvent::OpenUnreads => this.open_unreads(window, cx),
                 SidebarEvent::OpenCatchUp => this.open_catchup(window, cx),
-                SidebarEvent::OpenActivity => this.open_activity(cx),
+                SidebarEvent::OpenActivity => this.open_activity(window, cx),
                 SidebarEvent::LeftActivity => {
                     if this.page == MainPage::Activity {
                         this.page = MainPage::Channel;
@@ -341,10 +341,33 @@ pub(super) fn subscribe_workspace(
                     since,
                     jump,
                 } => {
-                    this.load_since(channel, *since, *jump, cx);
+                    this.load_since(channel, *since, *jump, true, None, window, cx);
                 }
-                MessageListEvent::NeedOlder { channel, before } => {
-                    this.load_older(channel, before.clone(), cx);
+                MessageListEvent::NeedOlder {
+                    channel,
+                    before,
+                    detached_gen,
+                } => {
+                    this.load_older(channel, before.clone(), *detached_gen, cx);
+                }
+                MessageListEvent::NeedNewer {
+                    channel,
+                    after,
+                    source,
+                    generation,
+                } => {
+                    this.load_newer(channel, after.clone(), *source, *generation, cx);
+                }
+                MessageListEvent::CancelJump { channel } => {
+                    if this
+                        .pending_remote_jump
+                        .as_ref()
+                        .is_some_and(|pending| pending.channel == *channel)
+                    {
+                        this.pending_remote_jump = None;
+                    }
+                    this.bridge
+                        .send(ChannelCommand::CancelHistoryJump(channel.clone()));
                 }
                 MessageListEvent::PickReaction {
                     channel,

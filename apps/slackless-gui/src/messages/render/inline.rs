@@ -65,9 +65,13 @@ pub(in crate::messages) struct RunTheme {
     pub(in crate::messages) muted: Hsla,
     pub(in crate::messages) border: Hsla,
     pub(in crate::messages) link: Hsla,
-    pub(in crate::messages) mention_bg: Hsla,
+    /// Another person's `@mention` or a usergroup mention: Slack's blue text and pill wash
+    /// ([`crate::theme::mention`]).
+    pub(in crate::messages) mention: (Hsla, Hsla),
     /// A mention addressed to you: Slack's yellow text and wash ([`crate::theme::self_mention`]).
     pub(in crate::messages) self_mention: (Hsla, Hsla),
+    /// Neutral grey wash for an inline unresolved-mention placeholder pill.
+    pub(in crate::messages) unresolved_mention_wash: Hsla,
     /// Slack's tint behind chip links: address-labelled links and app chips.
     pub(in crate::messages) link_wash: Hsla,
     pub(in crate::messages) code_bg: Hsla,
@@ -117,8 +121,9 @@ impl RunTheme {
             muted: theme.muted_foreground,
             border: theme.border,
             link: theme.link,
-            mention_bg: theme.accent.opacity(0.25),
+            mention: crate::theme::mention(cx),
             self_mention: crate::theme::self_mention(cx),
+            unresolved_mention_wash: theme.foreground.opacity(0.14),
             link_wash: theme.link.opacity(0.1),
             code_bg: theme.secondary,
             code_fg: crate::theme::code_foreground(cx),
@@ -204,8 +209,9 @@ impl RunTheme {
                 (Some(self.link), None)
             }
             Tone::Reference => (Some(self.link), None),
-            Tone::Mention => (Some(self.link), Some(self.mention_bg)),
+            Tone::Mention => (Some(self.mention.0), Some(self.mention.1)),
             Tone::SelfMention => (Some(self.self_mention.0), Some(self.self_mention.1)),
+            Tone::UnresolvedMention => (Some(self.muted), Some(self.unresolved_mention_wash)),
             Tone::App => (Some(self.link), Some(self.link_wash)),
             Tone::Muted => (Some(self.muted), None),
         };

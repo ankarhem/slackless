@@ -1568,7 +1568,7 @@ fn qa_personal_todo_and_major_views_render_cleanly(cx: &mut gpui::TestAppContext
         let _ = window.draw(cx);
 
         app.update(cx, |app, cx| {
-            app.open_activity(cx);
+            app.open_activity(window, cx);
         });
         let _ = window.draw(cx);
 
@@ -2027,6 +2027,58 @@ fn jump_to_unread_never_leaves_the_open_conversation(cx: &mut gpui::TestAppConte
         });
         assert_eq!(after, opened, "Cmd+J in {id} opened another conversation");
     }
+}
+
+/// Activity takes the keyboard focus while shown; leaving it hands the focus back to the app,
+/// or every app shortcut would be dispatched from a view that is no longer drawn.
+#[gpui::test]
+fn leaving_activity_hands_the_focus_back_to_the_app(cx: &mut gpui::TestAppContext) {
+    let fx = fixtures::load();
+    let channel = fx.channels[0].id.clone();
+    let (_root, app, cx) = mount_test_app(fx, cx);
+    let on_activity = cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_activity(window, cx));
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx).focus_handle(cx);
+        feed.contains_focused(window, cx)
+    });
+    assert!(on_activity, "Activity should hold the focus while shown");
+    let back = cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.select(channel, cx));
+        let _ = window.draw(cx);
+        app.read(cx).focus.is_focused(window)
+    });
+    assert!(
+        back,
+        "the app should hold the focus again after leaving Activity"
+    );
+}
+
+/// Like Slack, the window is titled after a full-page view (Activity, Files) while it is
+/// shown, and after the conversation again once one is opened.
+#[gpui::test]
+fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
+    let fx = fixtures::load();
+    let channel = fx.channels[0].id.clone();
+    let (_root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|window, cx| app.update(cx, |app, cx| app.open_activity(window, cx)));
+    let activity = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        app.read(cx).window_title.clone()
+    });
+    assert!(activity.starts_with("Activity - "), "{activity}");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_files(cx)));
+    let files = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        app.read(cx).window_title.clone()
+    });
+    assert!(files.starts_with("Files - "), "{files}");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.select(channel, cx)));
+    let conversation = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        app.read(cx).window_title.clone()
+    });
+    assert!(conversation.contains(" (Channel) - "), "{conversation}");
 }
 
 /// Sending a message brings the conversation back to its newest message, as in Slack, even
@@ -4676,6 +4728,7 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                     ActivityEvent::Open { .. } => "open",
                     ActivityEvent::Mark { .. } => "mark",
                     ActivityEvent::Retry => "retry",
+                    ActivityEvent::LoadMore { .. } => "load_more",
                     ActivityEvent::PopOut => "popout",
                     ActivityEvent::ViewsChanged => "views",
                 };

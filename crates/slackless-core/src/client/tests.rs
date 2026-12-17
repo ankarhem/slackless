@@ -54,6 +54,7 @@ pub(crate) struct FakeBackend {
 enum FakeHistoryError {
     Slack(String),
     AuthExpired(String),
+    Status(u16, String),
 }
 
 #[derive(Default)]
@@ -112,6 +113,9 @@ struct FakeState {
     post_message_error: Option<FakeSendError>,
     /// Optional gate blocking `post_message` to test concurrent `FlushOutbox` idempotency.
     post_message_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Optional gate blocking `counts` so reconnect tests can deliver live RTM messages before
+    /// reconnect prefetch runs.
+    counts_gate: Option<Arc<tokio::sync::Notify>>,
     /// `client_msg_id` of every `chat.postMessage` attempt, failed ones included, in order.
     post_message_client_msg_ids: Vec<Option<String>>,
     /// `reactions.add` asks, in order.
@@ -194,6 +198,9 @@ struct FakeState {
     counts_calls: usize,
     /// Per-channel `recent_history` override; falls back to `history`.
     recent_by_channel: HashMap<ChannelId, Vec<Message>>,
+    /// Optional gate awaited inside `recent_history`, and a signal fired when it is entered.
+    recent_history_gate: Option<Arc<tokio::sync::Notify>>,
+    recent_history_entered_notify: Option<Arc<tokio::sync::Notify>>,
     /// When true, `history_page` and `replies_page` always return the same cursor `"stuck"`.
     stuck_cursor: bool,
     /// Transient `conversations.info` failures (`ApiError::AuthExpired`) per channel.
@@ -248,6 +255,14 @@ struct FakeState {
     save_file_error: Option<String>,
     /// Hydrate overrides & partial failure flags.
     user_boot_override: Option<UserBoot>,
+    /// Optional pause gate awaited inside `history_page` (for cancellation tests).
+    history_page_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Optional signal fired when `history_page` is entered (for cancellation tests).
+    history_page_entered_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Optional oneshot fired when an entered `history_page` future is dropped (e.g. aborted).
+    history_page_dropped: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Number of `history_page` calls entered so far.
+    history_page_entered: usize,
     fail_dms: bool,
     fail_usergroup_create: bool,
     fail_emoji: bool,
@@ -259,6 +274,9 @@ struct FakeState {
     usergroup_users_update_calls: Vec<(crate::types::UsergroupId, Vec<UserId>)>,
     app_commands: Vec<api::AppCommand>,
     fail_activity_feed: bool,
+    activity_pages: HashMap<Option<String>, api::ActivityFeed>,
+    activity_feed_cursors: Vec<Option<String>>,
+    messages_list_calls: Vec<Vec<(ChannelId, Vec<Ts>)>>,
     fail_messages_list: bool,
     fail_block_suggestions: bool,
     /// Additional command group hooks & call logs.
@@ -406,6 +424,14 @@ impl FakeBackend {
             .unwrap()
             .history_errors
             .insert(channel, FakeHistoryError::AuthExpired(code.to_owned()));
+    }
+
+    pub fn set_history_status_error(&self, channel: ChannelId, status: u16, body: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .history_errors
+            .insert(channel, FakeHistoryError::Status(status, body.to_owned()));
     }
 
     pub fn clear_history_error(&self, channel: &ChannelId) {
@@ -711,6 +737,10 @@ impl crate::backend::WorkspaceBackend for FakeBackend {
     }
 
     async fn counts(&self) -> api::Result<ClientCounts> {
+        let gate = self.state.lock().unwrap().counts_gate.clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.counts_calls += 1;
         Ok(state.counts.clone())
@@ -790,6 +820,29 @@ impl crate::backend::MessagingBackend for FakeBackend {
         latest: Option<Ts>,
         cursor: Option<String>,
     ) -> api::Result<Page<Message>> {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (gate, entered_notify, _drop_signal) = {
+            let mut state = self.state.lock().unwrap();
+            state.history_page_entered += 1;
+            (
+                state.history_page_gate.clone(),
+                state.history_page_entered_notify.clone(),
+                DropSignal(state.history_page_dropped.take()),
+            )
+        };
+        if let Some(notify) = entered_notify {
+            notify.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.calls.push((latest.clone(), cursor.clone()));
         state.history_channel_calls.push(channel.clone());
@@ -797,6 +850,7 @@ impl crate::backend::MessagingBackend for FakeBackend {
             return match err {
                 FakeHistoryError::Slack(code) => Err(ApiError::Slack(code)),
                 FakeHistoryError::AuthExpired(code) => Err(ApiError::AuthExpired(code)),
+                FakeHistoryError::Status(status, body) => Err(ApiError::Status { status, body }),
             };
         }
         if state.rate_limited > 0 {
@@ -826,6 +880,39 @@ impl crate::backend::MessagingBackend for FakeBackend {
         let end = (start + PAGE).min(messages.len());
         Ok(Page {
             items: messages[start..end].to_vec(),
+            next_cursor: (end < messages.len()).then(|| end.to_string()),
+        })
+    }
+
+    async fn history_page_after(
+        &self,
+        channel: ChannelId,
+        oldest: Ts,
+        cursor: Option<String>,
+    ) -> api::Result<Page<Message>> {
+        let mut state = self.state.lock().unwrap();
+        state.calls.push((Some(oldest.clone()), cursor.clone()));
+        state.history_channel_calls.push(channel.clone());
+        if let Some(err) = state.history_errors.get(&channel).cloned() {
+            return match err {
+                FakeHistoryError::Slack(code) => Err(ApiError::Slack(code)),
+                FakeHistoryError::AuthExpired(code) => Err(ApiError::AuthExpired(code)),
+                FakeHistoryError::Status(status, body) => Err(ApiError::Status { status, body }),
+            };
+        }
+        let source = state
+            .history_by_channel
+            .get(&channel)
+            .unwrap_or(&state.history);
+        let mut messages: Vec<Message> = source.iter().filter(|m| m.ts > oldest).cloned().collect();
+        messages.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let start: usize = cursor.map_or(0, |c| c.parse().unwrap());
+        let end = (start + PAGE).min(messages.len());
+        let mut items = messages[start..end].to_vec();
+        // Match Slack's newest-first wire order inside the returned slice.
+        items.reverse();
+        Ok(Page {
+            items,
             next_cursor: (end < messages.len()).then(|| end.to_string()),
         })
     }
@@ -866,6 +953,19 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn recent_history(&self, channel: ChannelId, limit: u32) -> api::Result<Vec<Message>> {
+        let (gate, entered) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.recent_history_gate.clone(),
+                state.recent_history_entered_notify.clone(),
+            )
+        };
+        if let Some(notify) = entered {
+            notify.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.recent_calls.push((channel.clone(), limit));
         let mut items = state
@@ -1013,10 +1113,14 @@ impl crate::backend::MessagingBackend for FakeBackend {
         Ok(self.state.lock().unwrap().threads_view.clone())
     }
 
-    async fn activity_feed(&self) -> api::Result<api::ActivityFeed> {
-        let state = self.state.lock().unwrap();
+    async fn activity_feed(&self, cursor: Option<String>) -> api::Result<api::ActivityFeed> {
+        let mut state = self.state.lock().unwrap();
+        state.activity_feed_cursors.push(cursor.clone());
         if state.fail_activity_feed {
             return Err(ApiError::Slack("activity_unavailable".into()));
+        }
+        if let Some(page) = state.activity_pages.get(&cursor) {
+            return Ok(page.clone());
         }
         Ok(state.activity.clone())
     }
@@ -1025,17 +1129,23 @@ impl crate::backend::MessagingBackend for FakeBackend {
         &self,
         ids: Vec<(ChannelId, Vec<Ts>)>,
     ) -> api::Result<HashMap<ChannelId, Vec<Message>>> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.messages_list_calls.push(ids.clone());
         if state.fail_messages_list {
             return Err(ApiError::Slack("messages_list_failed".into()));
         }
         Ok(ids
             .into_iter()
-            .map(|(channel, _)| {
+            .map(|(channel, stamps)| {
                 let messages = state
                     .activity_bodies
                     .get(&channel)
-                    .cloned()
+                    .map(|all| {
+                        all.iter()
+                            .filter(|msg| stamps.contains(&msg.ts))
+                            .cloned()
+                            .collect()
+                    })
                     .unwrap_or_default();
                 (channel, messages)
             })
@@ -4080,22 +4190,125 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
                 }),
                 ..Default::default()
             },
+            api::ActivityItem {
+                kind: api::ActivityKind::Thread,
+                feed_ts: Ts::from("7.2"),
+                key: "thread_v2-C1-7.0".into(),
+                channel: ChannelId::from("C1"),
+                thread_ts: Some(Ts::from("7.0")),
+                ts: Ts::from("7.2"),
+                ..Default::default()
+            },
+            // Duplicate mention targeting the same (C1, 9.1) to prove hydrate_messages_batch
+            // deduplicates requested timestamps per channel.
+            api::ActivityItem {
+                kind: api::ActivityKind::Reaction,
+                feed_ts: Ts::from("9.5"),
+                key: "message_reaction-C1-9.1".into(),
+                channel: ChannelId::from("C1"),
+                ts: Ts::from("9.1"),
+                actor: Some(UserId::from("U3")),
+                ..Default::default()
+            },
+            // Bundled DM whose inline fallback latest_message (ts 6.9) differs from feed_ts (6.1)
+            // and carried a stale thread_ts: hydrate_activity must request (D3, 6.1) and
+            // overwrite actor and thread_ts from the hit.
+            api::ActivityItem {
+                kind: api::ActivityKind::Dm,
+                feed_ts: Ts::from("6.1"),
+                key: "dm-D3".into(),
+                channel: ChannelId::from("D3"),
+                thread_ts: Some(Ts::from("6.0")),
+                ts: Ts::from("6.1"),
+                actor: Some(UserId::from("UME")),
+                message: Some(Message {
+                    ts: Ts::from("6.9"),
+                    thread_ts: Some(Ts::from("6.0")),
+                    user: Some(UserId::from("UME")),
+                    text: "my own later reply".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Bundled channel row whose fallback latest_message was yours (UME, no thread_ts),
+            // while the real message at feed_ts (5.1) is a bot/integration message with user: None
+            // and a thread_ts: hydrate_activity must clear actor to None and overwrite thread_ts.
+            api::ActivityItem {
+                kind: api::ActivityKind::Channel,
+                feed_ts: Ts::from("5.1"),
+                key: "channel-C4".into(),
+                channel: ChannelId::from("C4"),
+                thread_ts: None,
+                ts: Ts::from("5.1"),
+                actor: Some(UserId::from("UME")),
+                message: Some(Message {
+                    ts: Ts::from("5.9"),
+                    user: Some(UserId::from("UME")),
+                    text: "my later message".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         ],
         next_cursor: None,
     };
     let mut bodies = HashMap::new();
     bodies.insert(
         ChannelId::from("C1"),
+        vec![
+            Message {
+                ts: Ts::from("9.1"),
+                text: "hydrated <@U1>".into(),
+                ..Default::default()
+            },
+            Message {
+                ts: Ts::from("7.0"),
+                user: Some(UserId::from("U1")),
+                text: "thread root".into(),
+                reply_users: vec![
+                    UserId::from("U1"),
+                    UserId::from("U2"),
+                    UserId::from("U3"),
+                    UserId::from("U4"),
+                ],
+                reply_users_count: Some(9),
+                ..Default::default()
+            },
+            Message {
+                ts: Ts::from("7.2"),
+                thread_ts: Some(Ts::from("7.0")),
+                user: Some(UserId::from("U2")),
+                text: "latest reply".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    bodies.insert(
+        ChannelId::from("D3"),
         vec![Message {
-            ts: Ts::from("9.1"),
-            text: "hydrated <@U1>".into(),
+            ts: Ts::from("6.1"),
+            // A thread parent names itself as its thread: it is not a reply.
+            thread_ts: Some(Ts::from("6.1")),
+            user: Some(UserId::from("UOTHER")),
+            text: "hydrated dm at feed_ts".into(),
+            ..Default::default()
+        }],
+    );
+    bodies.insert(
+        ChannelId::from("C4"),
+        vec![Message {
+            ts: Ts::from("5.1"),
+            thread_ts: Some(Ts::from("5.0")),
+            user: None,
+            username: Some("Deploy Bot".into()),
+            text: "bot deployed".into(),
             ..Default::default()
         }],
     );
     fake.set_activity(feed, bodies);
     let (store, events, mut rx) = fake_core_parts();
     let mut core = Core::new(
-        fake,
+        fake.clone(),
         Arc::clone(&store),
         TeamId::from("T1"),
         events,
@@ -4107,27 +4320,84 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     // body, and the badge state still lands.
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: false,
+        cursor: None,
     }))
     .await;
-    let Event::ActivityView { feed } = next(&mut rx).await else {
+    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
         panic!("expected the activity view");
     };
     let feed = feed.expect("the fake feed answers");
     assert!(feed.items[0].message.is_none());
     assert_eq!(feed.items[1].message.as_ref().unwrap().text, "inline");
+    assert!(feed.items[2].message.is_none());
+    assert!(feed.items[2].reply_users.is_empty());
 
-    // With bodies (the view opened): the ref row is hydrated by (channel, ts).
+    // With bodies (the view opened): the ref row is hydrated by (channel, ts), and a thread row
+    // also hydrates its root message so `reply_users` is populated for the "+N" badge.
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: true,
+        cursor: None,
     }))
     .await;
-    let Event::ActivityView { feed } = next(&mut rx).await else {
+    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
         panic!("expected the hydrated activity view");
     };
     let feed = feed.expect("the fake feed answers");
     assert_eq!(
         feed.items[0].message.as_ref().unwrap().text,
         "hydrated <@U1>"
+    );
+    // A mention row keeps the author the feed named when the fetched message names no user.
+    assert_eq!(feed.items[0].actor, Some(UserId::from("U2")));
+    assert_eq!(feed.items[2].message.as_ref().unwrap().text, "latest reply");
+    assert_eq!(
+        feed.items[2].reply_users,
+        vec![
+            UserId::from("U1"),
+            UserId::from("U2"),
+            UserId::from("U3"),
+            UserId::from("U4"),
+        ]
+    );
+    // Reaction row preserves its reactor even when the hydrated target message has user: None.
+    assert_eq!(feed.items[3].actor, Some(UserId::from("U3")));
+    // Bundled DM with stale inline fallback (ts 6.9, thread_ts 6.0) was hydrated to feed_ts (6.1),
+    // overwriting author and clearing stale thread_ts to None.
+    assert_eq!(feed.items[4].message.as_ref().unwrap().ts, Ts::from("6.1"));
+    assert_eq!(
+        feed.items[4].message.as_ref().unwrap().text,
+        "hydrated dm at feed_ts"
+    );
+    assert_eq!(feed.items[4].actor, Some(UserId::from("UOTHER")));
+    assert_eq!(feed.items[4].thread_ts, None);
+    // Bundled channel row hydrated to a bot/integration message (user: None, thread_ts: Some(5.0))
+    // clears the fallback UME actor to None and overwrites thread_ts from the hit.
+    assert_eq!(feed.items[5].message.as_ref().unwrap().ts, Ts::from("5.1"));
+    assert_eq!(feed.items[5].actor, None);
+    assert_eq!(feed.items[5].thread_ts, Some(Ts::from("5.0")));
+    // Verify the exact deduplicated timestamps requested from messages.list (including root 7.0
+    // and deduplicating C1/9.1 across the mention and reaction rows, while omitting inline D2/8.1).
+    let calls = fake.state.lock().unwrap().messages_list_calls.clone();
+    assert_eq!(calls.len(), 1);
+    let mut asked: HashMap<ChannelId, Vec<Ts>> = calls[0].iter().cloned().collect();
+    assert_eq!(
+        asked.remove(&ChannelId::from("C1")),
+        Some(vec![Ts::from("9.1"), Ts::from("7.2"), Ts::from("7.0")]),
+        "messages.list must request deduplicated C1 timestamps including thread root 7.0"
+    );
+    assert_eq!(
+        asked.remove(&ChannelId::from("D3")),
+        Some(vec![Ts::from("6.1")]),
+        "messages.list must request feed_ts for bundled row whose fallback message.ts differs"
+    );
+    assert_eq!(
+        asked.remove(&ChannelId::from("C4")),
+        Some(vec![Ts::from("5.1")]),
+        "messages.list must request feed_ts for bundled channel row"
+    );
+    assert!(
+        asked.is_empty(),
+        "inline row whose message.ts == item.ts (D2/8.1) must not be requested: {asked:?}"
     );
 
     core.handle(Command::Messaging(MessagingCommand::MarkActivity {
@@ -4139,16 +4409,189 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     // FIFO polling) only lands after the earlier spawn completed.
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: false,
+        cursor: None,
     }))
     .await;
     assert!(matches!(
         next(&mut rx).await,
-        Event::ActivityView { feed: Ok(_) }
+        Event::ActivityView {
+            feed: Ok(_),
+            cursor: None,
+        }
     ));
     let marks = core.backend.activity_marks();
     assert_eq!(marks.len(), 1);
     assert!(marks[0].0);
     assert_eq!(marks[0].1[0].kind, "at_user");
+}
+
+#[tokio::test]
+async fn fetch_activity_cursor_marks_continuation_and_hydrates_bodies() {
+    let fake = FakeBackend::default();
+    let page1 = api::ActivityFeed {
+        items: vec![api::ActivityItem {
+            kind: api::ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from("200.0"),
+            key: "at_user-C1-200.0".into(),
+            channel: c1(),
+            ts: Ts::from("200.0"),
+            ..Default::default()
+        }],
+        next_cursor: Some("cursor_p2".into()),
+    };
+    let page2 = api::ActivityFeed {
+        items: vec![api::ActivityItem {
+            kind: api::ActivityKind::Mention,
+            unread: false,
+            feed_ts: Ts::from("100.0"),
+            key: "at_user-C1-100.0".into(),
+            channel: c1(),
+            ts: Ts::from("100.0"),
+            ..Default::default()
+        }],
+        next_cursor: None,
+    };
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.activity_pages.insert(None, page1);
+        state.activity_pages.insert(Some("cursor_p2".into()), page2);
+        state.activity_bodies.insert(
+            c1(),
+            vec![
+                Message {
+                    ts: Ts::from("200.0"),
+                    text: "body page one".into(),
+                    ..Default::default()
+                },
+                Message {
+                    ts: Ts::from("100.0"),
+                    text: "body page two".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+    }
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    struct Case {
+        name: &'static str,
+        cursor: Option<&'static str>,
+        with_bodies: bool,
+        fail: bool,
+        expected_backend_cursor: Option<&'static str>,
+        expected_event_cursor: Option<&'static str>,
+        expected_key: Option<&'static str>,
+        expected_body: Option<&'static str>,
+        expected_next_cursor: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "page one (None cursor) echoes None cursor and hydrates",
+            cursor: None,
+            with_bodies: true,
+            fail: false,
+            expected_backend_cursor: None,
+            expected_event_cursor: None,
+            expected_key: Some("at_user-C1-200.0"),
+            expected_body: Some("body page one"),
+            expected_next_cursor: Some("cursor_p2"),
+        },
+        Case {
+            name: "empty cursor is treated as page one (None)",
+            cursor: Some(""),
+            with_bodies: false,
+            fail: false,
+            expected_backend_cursor: None,
+            expected_event_cursor: None,
+            expected_key: Some("at_user-C1-200.0"),
+            expected_body: None,
+            expected_next_cursor: Some("cursor_p2"),
+        },
+        Case {
+            name: "continuation cursor passes to backend, echoes cursor, and hydrates bodies",
+            cursor: Some("cursor_p2"),
+            with_bodies: true,
+            fail: false,
+            expected_backend_cursor: Some("cursor_p2"),
+            expected_event_cursor: Some("cursor_p2"),
+            expected_key: Some("at_user-C1-100.0"),
+            expected_body: Some("body page two"),
+            expected_next_cursor: None,
+        },
+        Case {
+            name: "continuation error still echoes requested cursor",
+            cursor: Some("cursor_p2"),
+            with_bodies: true,
+            fail: true,
+            expected_backend_cursor: Some("cursor_p2"),
+            expected_event_cursor: Some("cursor_p2"),
+            expected_key: None,
+            expected_body: None,
+            expected_next_cursor: None,
+        },
+    ];
+
+    for case in &cases {
+        fake.state.lock().unwrap().fail_activity_feed = case.fail;
+        fake.state.lock().unwrap().activity_feed_cursors.clear();
+        core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+            with_bodies: case.with_bodies,
+            cursor: case.cursor.map(str::to_owned),
+        }))
+        .await;
+        let (feed, event_cursor) = loop {
+            if let Event::ActivityView { feed, cursor } = next(&mut rx).await {
+                break (feed, cursor);
+            }
+        };
+        assert_eq!(
+            fake.state.lock().unwrap().activity_feed_cursors,
+            vec![case.expected_backend_cursor.map(str::to_owned)],
+            "backend cursor: {}",
+            case.name
+        );
+        assert_eq!(
+            event_cursor.as_deref(),
+            case.expected_event_cursor,
+            "event cursor: {}",
+            case.name
+        );
+        if case.fail {
+            assert!(feed.is_err(), "expected Err: {}", case.name);
+        } else {
+            let feed = feed.expect("expected Ok feed");
+            assert_eq!(
+                feed.items.first().map(|i| i.key.as_str()),
+                case.expected_key,
+                "item key: {}",
+                case.name
+            );
+            assert_eq!(
+                feed.items
+                    .first()
+                    .and_then(|i| i.message.as_ref())
+                    .map(|m| m.text.as_str()),
+                case.expected_body,
+                "hydrated body: {}",
+                case.name
+            );
+            assert_eq!(
+                feed.next_cursor.as_deref(),
+                case.expected_next_cursor,
+                "next_cursor: {}",
+                case.name
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -4591,6 +5034,710 @@ async fn fetch_latest_history_stores_one_page_without_marking_read() {
         .channel_history(&TeamId::from("T1"), &c1(), None, 100)
         .unwrap();
     assert_eq!(stored.len(), 50);
+}
+
+#[tokio::test]
+async fn fetch_history_until_outcomes_detached_window_and_newer_paging_have_no_hole() {
+    // 20 messages spaced 100s apart (PAGE = 2 -> 10 pages total); channel created at msg-0.
+    let all: Vec<Message> = (0..20_i64)
+        .map(|i| Message {
+            ts: Ts::from(format!("{}.000100", 1_700_000_000 + i * 100)),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let created = 1_700_000_000_i64;
+
+    #[derive(Clone, Copy)]
+    enum Expect {
+        ContiguousReached,
+        DetachedReached { target_ix: usize },
+        DetachedStart { first_ix: usize },
+        Failed,
+    }
+
+    // (case, since, inject_error, expect)
+    let cases = [
+        (
+            "contiguous walk within 5 pages reaches target in SQLite",
+            1_700_001_400, // msg-14 (2 pages back)
+            None,
+            Expect::ContiguousReached,
+        ),
+        (
+            "far-back target beyond 5 pages returns detached window with no SQLite hole",
+            1_700_000_200, // msg-2 (8 pages back)
+            None,
+            Expect::DetachedReached { target_ix: 2 },
+        ),
+        (
+            "Jump::Beginning (since=0) beyond 5 pages anchors at channel creation with Start",
+            0,
+            None,
+            Expect::DetachedStart { first_ix: 0 },
+        ),
+        (
+            "since before channel creation anchors at channel creation with Start",
+            created - 50_000,
+            None,
+            Expect::DetachedStart { first_ix: 0 },
+        ),
+        (
+            "backend error emits Failed outcome",
+            1_700_000_200,
+            Some("channel_not_found"),
+            Expect::Failed,
+        ),
+    ];
+
+    for (case, since, inject_error, expect) in cases {
+        let fake = FakeBackend::default();
+        fake.set_channel_history(c1(), all.clone());
+        if let Some(code) = inject_error {
+            fake.state
+                .lock()
+                .unwrap()
+                .history_errors
+                .insert(c1(), FakeHistoryError::Slack(code.to_owned()));
+        }
+        let (store, events, mut rx) = fake_core_parts();
+        {
+            let mut s = store.lock().unwrap();
+            s.upsert_conversation(
+                &TeamId::from("T1"),
+                &Conversation {
+                    id: c1(),
+                    created: Some(created),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s.upsert_history_page(&TeamId::from("T1"), &c1(), &all[18..20], 1_700_005_000)
+                .unwrap();
+        }
+        let mut core = Core::new(
+            fake,
+            Arc::clone(&store),
+            TeamId::from("T1"),
+            events,
+            test_media_tx(),
+        )
+        .await;
+
+        core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+            channel: c1(),
+            since,
+        }))
+        .await;
+
+        let ev = loop {
+            let ev = next(&mut rx).await;
+            if matches!(ev, Event::HistoryRangeLoaded { .. }) {
+                break ev;
+            }
+        };
+        let Event::HistoryRangeLoaded {
+            channel,
+            since: ev_since,
+            outcome,
+            detached,
+        } = ev
+        else {
+            unreachable!();
+        };
+        assert_eq!(channel, c1(), "{case}");
+        assert_eq!(ev_since, since, "{case}");
+        // Completed jump task must remove its `history_jumps` entry.
+        tokio::task::yield_now().await;
+        assert!(
+            core.history_jumps.lock().unwrap().is_empty(),
+            "{case}: completed jump must be removed from history_jumps"
+        );
+
+        let stored: Vec<Ts> = store
+            .lock()
+            .unwrap()
+            .channel_history(&TeamId::from("T1"), &c1(), None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+
+        match expect {
+            Expect::ContiguousReached => {
+                assert_eq!(outcome, HistoryRangeOutcome::Reached, "{case}");
+                assert!(
+                    detached.is_none(),
+                    "{case}: contiguous walk is not detached"
+                );
+                assert_eq!(
+                    stored,
+                    all[14..20].iter().map(|m| m.ts.clone()).collect::<Vec<_>>(),
+                    "{case}: SQLite holds contiguous pages"
+                );
+            }
+            Expect::DetachedReached { target_ix } => {
+                assert_eq!(outcome, HistoryRangeOutcome::Reached, "{case}");
+                // SQLite holds ONLY the tail + 5 contiguous pages (msg-8..msg-19) — never a hole!
+                assert_eq!(
+                    stored,
+                    all[8..20].iter().map(|m| m.ts.clone()).collect::<Vec<_>>(),
+                    "{case}: SQLite must NOT contain a disconnected far-back island"
+                );
+                let mut window = detached.expect("{case}: must return detached window");
+                assert!(
+                    window.iter().any(|m| m.ts == all[target_ix].ts),
+                    "{case}: detached window must contain target"
+                );
+                // Page NEWER via `FetchHistoryAfter` until meeting SQLite's contiguous tail (`msg-8`),
+                // proving EVERY message between target and tail is reachable in order with zero holes,
+                // and that the connecting page persists contiguously and reports `connected_to_store`.
+                let mut saw_connected = None;
+                while window.last().unwrap().ts < stored[0] {
+                    let after = window.last().unwrap().ts.clone();
+                    core.handle(Command::Channel(ChannelCommand::FetchHistoryAfter {
+                        channel: c1(),
+                        after: after.clone(),
+                        generation: 7,
+                    }))
+                    .await;
+                    let Event::HistoryNewerLoaded {
+                        generation,
+                        messages,
+                        connected_to_store,
+                        error,
+                        ..
+                    } = next(&mut rx).await
+                    else {
+                        panic!("{case}: expected HistoryNewerLoaded");
+                    };
+                    assert_eq!(generation, 7, "{case}: generation must echo");
+                    assert!(error.is_none(), "{case}: unexpected error {error:?}");
+                    assert!(!messages.is_empty(), "{case}: newer page must advance");
+                    if connected_to_store.is_some() {
+                        saw_connected = connected_to_store;
+                    }
+                    window.extend(messages);
+                }
+                assert!(
+                    saw_connected.is_some(),
+                    "{case}: reaching SQLite floor must report connected_to_store"
+                );
+                // Verify SQLite remained one contiguous run after connecting page persisted.
+                let stored_after_connect: Vec<Ts> = store
+                    .lock()
+                    .unwrap()
+                    .channel_history(&TeamId::from("T1"), &c1(), None, 100)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.message.ts)
+                    .collect();
+                let start_idx = all
+                    .iter()
+                    .position(|m| m.ts == stored_after_connect[0])
+                    .expect("first stored row in all");
+                assert_eq!(
+                    stored_after_connect,
+                    all[start_idx..20]
+                        .iter()
+                        .map(|m| m.ts.clone())
+                        .collect::<Vec<_>>(),
+                    "{case}: SQLite must remain one contiguous run after connecting page"
+                );
+                // Page OLDER from window's top (`msg-1`) via `FetchHistoryBefore` to reach `msg-0`.
+                let before = window[0].ts.clone();
+                core.handle(Command::Channel(ChannelCommand::FetchHistoryBefore {
+                    channel: c1(),
+                    before,
+                    generation: 7,
+                }))
+                .await;
+                let Event::HistoryOlderLoaded {
+                    generation,
+                    messages: older,
+                    error,
+                    ..
+                } = next(&mut rx).await
+                else {
+                    panic!("{case}: expected HistoryOlderLoaded");
+                };
+                assert_eq!(generation, 7);
+                assert!(error.is_none());
+                let mut full: Vec<Ts> = older.into_iter().map(|m| m.ts).collect();
+                full.extend(window.into_iter().map(|m| m.ts));
+                let cut = full.last().unwrap().clone();
+                full.extend(stored.into_iter().filter(|ts| *ts > cut));
+                assert_eq!(
+                    full,
+                    all[0..20].iter().map(|m| m.ts.clone()).collect::<Vec<_>>(),
+                    "{case}: scrolling older and newer from detached window reaches every message in order with no hole"
+                );
+
+                // Second jump from a Remote window (e.g. Beginning, since=0) must seed from
+                // SQLite's own oldest contiguous row and keep SQLite one contiguous run.
+                core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+                    channel: c1(),
+                    since: 0,
+                }))
+                .await;
+                let _ = loop {
+                    let ev = next(&mut rx).await;
+                    if matches!(ev, Event::HistoryRangeLoaded { .. }) {
+                        break ev;
+                    }
+                };
+                let stored_after_second: Vec<Ts> = store
+                    .lock()
+                    .unwrap()
+                    .channel_history(&TeamId::from("T1"), &c1(), None, 100)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.message.ts)
+                    .collect();
+                let start2 = all
+                    .iter()
+                    .position(|m| m.ts == stored_after_second[0])
+                    .expect("first stored row in all");
+                assert_eq!(
+                    stored_after_second,
+                    all[start2..20]
+                        .iter()
+                        .map(|m| m.ts.clone())
+                        .collect::<Vec<_>>(),
+                    "{case}: second jump must keep SQLite strictly contiguous with zero islands"
+                );
+            }
+            Expect::DetachedStart { first_ix } => {
+                assert_eq!(outcome, HistoryRangeOutcome::Start, "{case}");
+                let window = detached.expect("{case}: anchored window at channel creation");
+                assert_eq!(
+                    window[0].ts, all[first_ix].ts,
+                    "{case}: must anchor at channel creation"
+                );
+            }
+            Expect::Failed => {
+                assert!(
+                    matches!(
+                        outcome,
+                        HistoryRangeOutcome::Failed {
+                            ref message,
+                            network: false,
+                        } if message.contains("channel_not_found")
+                    ),
+                    "{case}: expected non-network Failed outcome, got {outcome:?}"
+                );
+                assert!(detached.is_none(), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fetch_history_until_abort_stops_spending_requests() {
+    let all: Vec<Message> = (0..20_i64)
+        .map(|i| Message {
+            ts: Ts::from(format!("{}.000100", 1_700_000_000 + i * 100)),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        })
+        .collect();
+    for (case, cancel_via_close) in [
+        ("CancelHistoryJump aborts in-flight jump", false),
+        ("CloseConversation aborts in-flight jump", true),
+    ] {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let fake = FakeBackend::default();
+        fake.set_channel_history(c1(), all.clone());
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.history_page_gate = Some(Arc::clone(&gate));
+            st.history_page_entered_notify = Some(Arc::clone(&entered));
+            st.history_page_dropped = Some(dropped_tx);
+        }
+        let (store, events, _rx) = fake_core_parts();
+        store
+            .lock()
+            .unwrap()
+            .upsert_history_page(&TeamId::from("T1"), &c1(), &all[18..20], 1_700_005_000)
+            .unwrap();
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            TeamId::from("T1"),
+            events,
+            test_media_tx(),
+        )
+        .await;
+
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+            channel: c1(),
+            since: 1_700_000_200,
+        }))
+        .await;
+        // Wait deterministically for the spawned jump to enter page 1 and park on the gate.
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("jump must enter page 1");
+        assert_eq!(
+            fake.state.lock().unwrap().history_page_entered,
+            1,
+            "{case}: jump must have entered page 1"
+        );
+        // Cancel before releasing the gate and await the positive drop signal of the aborted task.
+        if cancel_via_close {
+            core.handle(Command::Channel(ChannelCommand::CloseConversation(c1())))
+                .await;
+        } else {
+            core.handle(Command::Channel(ChannelCommand::CancelHistoryJump(c1())))
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("aborted jump future must drop")
+            .expect("drop signal must fire");
+        fake.state.lock().unwrap().history_page_gate = None;
+        gate.notify_waiters();
+
+        let state = fake.state.lock().unwrap();
+        assert_eq!(
+            state.calls.len(),
+            0,
+            "{case}: aborted jump must not complete page 1 or request pages 2..5"
+        );
+        assert!(
+            core.history_jumps.lock().unwrap().is_empty(),
+            "{case}: cancelled jump entry must be removed"
+        );
+    }
+
+    // Closing `core.tasks` (`shutdown`) causes `tasks.spawn` to return `None` and drop the
+    // future synchronously; `fetch_history_until` must have released `history_jumps` before
+    // spawning so `HistoryJumpGuard::drop` does not deadlock on the same std::sync::Mutex.
+    let fake = FakeBackend::default();
+    let (store, events, _rx) = fake_core_parts();
+    let mut core = Core::new(fake, store, TeamId::from("T1"), events, test_media_tx()).await;
+    core.shutdown().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+            channel: c1(),
+            since: 0,
+        })),
+    )
+    .await
+    .expect("fetch_history_until after shutdown must not deadlock");
+    assert!(
+        core.history_jumps.lock().unwrap().is_empty(),
+        "failed spawn after shutdown must leave history_jumps empty"
+    );
+}
+
+#[tokio::test]
+async fn contiguous_floor_blocks_islands_tombstones_and_offline_gaps_across_core_paging() {
+    let base = 1_700_000_000_i64;
+    let mk = |i: i64| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        user: Some(UserId::from("U1")),
+        text: format!("msg-{i}"),
+        ..Default::default()
+    };
+    let all: Vec<Message> = (0..12_i64).map(mk).collect();
+
+    enum Setup {
+        ThreadRootIsland,
+        StrayTombstone,
+        OfflineGap,
+    }
+    let cases = [
+        ("old thread root island", Setup::ThreadRootIsland),
+        ("stray tombstone below tail", Setup::StrayTombstone),
+        ("offline gap between tail pages", Setup::OfflineGap),
+    ];
+
+    for (label, setup) in cases {
+        let fake = FakeBackend::default();
+        fake.set_channel_history(c1(), all.clone());
+        let (store, events, mut rx) = fake_core_parts();
+        {
+            let mut s = store.lock().unwrap();
+            match setup {
+                Setup::ThreadRootIsland => {
+                    // Old thread root at index 0, then live tail at 9..12 -> F = all[9].ts.
+                    s.upsert_replies_page(&TeamId::from("T1"), &c1(), &all[0..1], base + 100)
+                        .unwrap();
+                    s.upsert_history_page(&TeamId::from("T1"), &c1(), &all[9..12], base + 500)
+                        .unwrap();
+                }
+                Setup::StrayTombstone => {
+                    s.record_deletion(
+                        &TeamId::from("T1"),
+                        &c1(),
+                        &all[0].ts,
+                        Some(&Ts::from(format!("{}.000200", base + 5))),
+                        None,
+                    )
+                    .unwrap();
+                    s.upsert_history_page(&TeamId::from("T1"), &c1(), &all[9..12], base + 500)
+                        .unwrap();
+                }
+                Setup::OfflineGap => {
+                    s.upsert_history_page(&TeamId::from("T1"), &c1(), &all[0..2], base + 100)
+                        .unwrap();
+                    s.upsert_history_page(&TeamId::from("T1"), &c1(), &all[9..12], base + 500)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                s.history_floor(&TeamId::from("T1"), &c1()).unwrap(),
+                Some(all[9].ts.clone()),
+                "{label}: floor must be all[9].ts"
+            );
+        }
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            TeamId::from("T1"),
+            events,
+            test_media_tx(),
+        )
+        .await;
+
+        // 1. FetchHistoryAfter from a remote window reaching index 0..3 MUST NOT report
+        //    `connected_to_store` on the island/tombstone/old-gap below F=9.
+        core.handle(Command::Channel(ChannelCommand::FetchHistoryAfter {
+            channel: c1(),
+            after: Ts::from(format!("{}.000000", base - 10)),
+            generation: 1,
+        }))
+        .await;
+        let ev = next(&mut rx).await;
+        match ev {
+            Event::HistoryNewerLoaded {
+                connected_to_store, ..
+            } => {
+                assert_eq!(
+                    connected_to_store, None,
+                    "{label}: FetchHistoryAfter reaching island below F must NOT connect to store"
+                );
+            }
+            other => panic!("{label}: expected HistoryNewerLoaded, got {other:?}"),
+        }
+
+        // 2. FetchHistoryUntil targeting index 5 (between F=9 and island=0) MUST NOT hit the
+        //    `Reached` shortcut — must fetch from Slack starting at F=9 and persist 3..9.
+        let calls_before = fake.state.lock().unwrap().calls.len();
+        core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+            channel: c1(),
+            since: base + 5 * 10,
+        }))
+        .await;
+        let ev = next(&mut rx).await;
+        match ev {
+            Event::HistoryRangeLoaded {
+                outcome, detached, ..
+            } => {
+                assert_eq!(outcome, HistoryRangeOutcome::Reached, "{label}");
+                assert!(detached.is_none(), "{label}");
+            }
+            other => panic!("{label}: expected HistoryRangeLoaded, got {other:?}"),
+        }
+        assert!(
+            fake.state.lock().unwrap().calls.len() > calls_before,
+            "{label}: jump target between F and island must fetch from Slack, not shortcut"
+        );
+        {
+            let s = store.lock().unwrap();
+            let floor = s.history_floor(&TeamId::from("T1"), &c1()).unwrap();
+            assert!(
+                floor.as_ref().is_some_and(|f| f <= &all[5].ts),
+                "{label}: contiguous walk must lower F to cover target 5, got {floor:?}"
+            );
+            let contiguous = s
+                .contiguous_channel_history(&TeamId::from("T1"), &c1(), None, 100)
+                .unwrap();
+            let got: Vec<Ts> = contiguous.iter().map(|r| r.message.ts.clone()).collect();
+            let expected: Vec<Ts> = all[5..12].iter().map(|m| m.ts.clone()).collect();
+            assert_eq!(
+                got, expected,
+                "{label}: every message from new floor 5..12 must be present and in order"
+            );
+        }
+
+        // 3. Attached `FetchHistoryBefore` (`generation = 0`) steps down from current floor 5
+        //    page-by-page (`PAGE = 2`: [3,4], [1,2], [0]) until `hit_start`, lowering F to 0.
+        let mut cursor_floor = all[5].ts.clone();
+        loop {
+            core.handle(Command::Channel(ChannelCommand::FetchHistoryBefore {
+                channel: c1(),
+                before: cursor_floor.clone(),
+                generation: 0,
+            }))
+            .await;
+            let ev = next(&mut rx).await;
+            match ev {
+                Event::HistoryOlderLoaded {
+                    generation,
+                    messages,
+                    hit_start,
+                    ..
+                } => {
+                    assert_eq!(generation, 0, "{label}");
+                    if let Some(first) = messages.first() {
+                        assert!(first.ts < cursor_floor, "{label}");
+                        cursor_floor = first.ts.clone();
+                    }
+                    if hit_start {
+                        break;
+                    }
+                }
+                other => panic!("{label}: expected HistoryOlderLoaded, got {other:?}"),
+            }
+        }
+        let final_hist: Vec<Ts> = store
+            .lock()
+            .unwrap()
+            .contiguous_channel_history(&TeamId::from("T1"), &c1(), None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+        let all_tss: Vec<Ts> = all.iter().map(|m| m.ts.clone()).collect();
+        assert_eq!(
+            final_hist, all_tss,
+            "{label}: full transcript 0..12 must be contiguous and in order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hydrate_and_rtm_maintain_self_usergroups_through_real_events() {
+    let fake = FakeBackend::default();
+    fake.state.lock().unwrap().user_boot_override = Some(UserBoot {
+        self_user: Some(User {
+            id: UserId::from("U0ME"),
+            name: "me".into(),
+            ..Default::default()
+        }),
+        subteams: Some(crate::api::UserBootSubteams {
+            self_ids: vec![crate::types::UsergroupId::from("S0BOOT")],
+        }),
+        ..Default::default()
+    });
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.hydrate().await;
+    let mut boot_self_groups = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SelfUsergroups(ids) = ev {
+            boot_self_groups = Some(ids);
+        }
+    }
+    assert_eq!(
+        boot_self_groups,
+        Some(vec![crate::types::UsergroupId::from("S0BOOT")]),
+        "hydrate must emit Event::SelfUsergroups from client.userBoot subteams.self"
+    );
+
+    // Rehydrating with `subteams: Some(empty)` (user removed from all usergroups) must emit
+    // `Event::SelfUsergroups(vec![])` so stale groups are cleared.
+    fake.state.lock().unwrap().user_boot_override = Some(UserBoot {
+        self_user: Some(User {
+            id: UserId::from("U0ME"),
+            name: "me".into(),
+            ..Default::default()
+        }),
+        subteams: Some(crate::api::UserBootSubteams {
+            self_ids: Vec::new(),
+        }),
+        ..Default::default()
+    });
+    core.hydrate().await;
+    let mut empty_boot_groups = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SelfUsergroups(ids) = ev {
+            empty_boot_groups = Some(ids);
+        }
+    }
+    assert_eq!(
+        empty_boot_groups,
+        Some(Vec::new()),
+        "rehydrate with present-but-empty subteams must emit Event::SelfUsergroups([])"
+    );
+
+    // Rehydrating when `subteams` is absent (`None`) must not emit `Event::SelfUsergroups`.
+    fake.state.lock().unwrap().user_boot_override = Some(UserBoot {
+        self_user: Some(User {
+            id: UserId::from("U0ME"),
+            name: "me".into(),
+            ..Default::default()
+        }),
+        subteams: None,
+        ..Default::default()
+    });
+    core.hydrate().await;
+    let mut absent_boot_groups = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::SelfUsergroups(ids) = ev {
+            absent_boot_groups = Some(ids);
+        }
+    }
+    assert_eq!(
+        absent_boot_groups, None,
+        "rehydrate without subteams field must not overwrite self usergroups"
+    );
+
+    core.on_rtm(RtmEvent::Event(SlackEvent::SubteamSelfAdded(
+        crate::types::event::SubteamSelfEvent {
+            subteam_id: crate::types::UsergroupId::from("S0ADDED"),
+        },
+    )))
+    .await;
+    let added_ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::SelfUsergroupChanged { .. }) {
+            break ev;
+        }
+    };
+    assert_eq!(
+        added_ev,
+        Event::SelfUsergroupChanged {
+            usergroup: crate::types::UsergroupId::from("S0ADDED"),
+            added: true,
+        }
+    );
+
+    core.on_rtm(RtmEvent::Event(SlackEvent::SubteamSelfRemoved(
+        crate::types::event::SubteamSelfEvent {
+            subteam_id: crate::types::UsergroupId::from("S0BOOT"),
+        },
+    )))
+    .await;
+    let removed_ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::SelfUsergroupChanged { .. }) {
+            break ev;
+        }
+    };
+    assert_eq!(
+        removed_ev,
+        Event::SelfUsergroupChanged {
+            usergroup: crate::types::UsergroupId::from("S0BOOT"),
+            added: false,
+        }
+    );
 }
 
 #[tokio::test]
@@ -5503,6 +6650,37 @@ async fn huddle_commands_and_lifecycle_races() {
             state.transcription_calls,
             vec![("RACTIVE".into(), true), ("RACTIVE".into(), false)]
         );
+    }
+}
+
+/// A user pref this client wrote is kept locally with its JSON type and the snapshot is
+/// reloaded, so what the pref decides follows at once.
+#[tokio::test]
+async fn a_written_user_pref_is_kept_locally_and_reloads_the_snapshot() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    for (value, stored) in [
+        ("-1", serde_json::json!(-1)),
+        ("true", serde_json::json!(true)),
+        ("aubergine", serde_json::json!("aubergine")),
+    ] {
+        core.handle(Command::Workspace(WorkspaceCommand::SetUserPref {
+            name: "some_pref".into(),
+            value: value.into(),
+        }))
+        .await;
+        while next(&mut rx).await != Event::SidebarChanged {}
+        let prefs = store.lock().unwrap().prefs(&ws).unwrap().unwrap();
+        assert_eq!(prefs["some_pref"], stored, "{value}");
     }
 }
 
@@ -7228,7 +8406,7 @@ async fn hydrate_partial_failures_self_user_and_activity_errors() {
             Event::UsersChanged(ids) if ids.contains(&UserId::from("UME")) => {
                 saw_self_user = true;
             }
-            Event::ActivityView { feed: Err(_) } => saw_activity_err = true,
+            Event::ActivityView { feed: Err(_), .. } => saw_activity_err = true,
             Event::SidebarChanged => saw_sidebar = true,
             _ => {}
         }
@@ -7242,26 +8420,46 @@ async fn hydrate_partial_failures_self_user_and_activity_errors() {
         Some(UserId::from("UME"))
     );
 
-    // hydrate_activity when activity_feed succeeds but messages_list fails: reports error and still emits feed.
+    // hydrate_activity when activity_feed succeeds but messages_list fails: reports error, still
+    // emits feed, and bundled rows keep their inline fallback author and body instead of going blank.
     {
         let mut state = fake.state.lock().unwrap();
         state.fail_activity_feed = false;
         state.fail_messages_list = true;
         state.activity = api::ActivityFeed {
-            items: vec![api::ActivityItem {
-                kind: api::ActivityKind::Mention,
-                unread: true,
-                feed_ts: Ts::from("5.0"),
-                key: "at_user-C1-5.0".into(),
-                channel: c1(),
-                ts: Ts::from("5.0"),
-                ..Default::default()
-            }],
+            items: vec![
+                api::ActivityItem {
+                    kind: api::ActivityKind::Mention,
+                    unread: true,
+                    feed_ts: Ts::from("5.0"),
+                    key: "at_user-C1-5.0".into(),
+                    channel: c1(),
+                    ts: Ts::from("5.0"),
+                    ..Default::default()
+                },
+                api::ActivityItem {
+                    kind: api::ActivityKind::Dm,
+                    unread: true,
+                    feed_ts: Ts::from("6.1"),
+                    key: "dm-D1".into(),
+                    channel: ChannelId::from("D1"),
+                    ts: Ts::from("6.1"),
+                    actor: Some(UserId::from("UFALLBACK")),
+                    message: Some(Message {
+                        ts: Ts::from("6.9"),
+                        user: Some(UserId::from("UFALLBACK")),
+                        text: "inline fallback body".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
     }
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: true,
+        cursor: None,
     }))
     .await;
     // Hydrate's own last events may still be on their way.
@@ -7273,11 +8471,21 @@ async fn hydrate_partial_failures_self_user_and_activity_errors() {
         }
     }
     let feed = loop {
-        if let Event::ActivityView { feed: Ok(feed) } = next(&mut rx).await {
+        if let Event::ActivityView { feed: Ok(feed), .. } = next(&mut rx).await {
             break feed;
         }
     };
     assert!(feed.items[0].message.is_none());
+    assert_eq!(
+        feed.items[1].actor,
+        Some(UserId::from("UFALLBACK")),
+        "bundled row must keep fallback author when messages.list fails"
+    );
+    assert_eq!(
+        feed.items[1].message.as_ref().map(|m| m.text.as_str()),
+        Some("inline fallback body"),
+        "bundled row must keep inline fallback body when messages.list fails"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -10914,6 +12122,7 @@ async fn reconnect_prefetch_fetches_missed_messages_even_when_live_rtm_arrived_f
         core.ctx(),
         vec![(c1(), Some(Ts::from("1700000002.000000")))],
         false,
+        core.conn_epoch.load(Ordering::SeqCst),
     )
     .await
     .unwrap();
@@ -10932,6 +12141,7 @@ async fn reconnect_prefetch_fetches_missed_messages_even_when_live_rtm_arrived_f
         core.ctx(),
         vec![(c1(), Some(Ts::from("1700000002.000000")))],
         true,
+        core.conn_epoch.load(Ordering::SeqCst),
     )
     .await
     .unwrap();
@@ -12528,6 +13738,627 @@ async fn transcribe_file_uses_cached_transcript_and_reports_missing_file_errors(
                 if file_id == &miss_fid && !error.is_empty()
         ),
         "expected FileTranscriptFailed, got {ev_fail:?}"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnect_unverified_tail_prevents_hole_inside_floor_interval_through_core_events() {
+    use crate::api::ConversationCounts;
+
+    let base = 1_700_000_000_i64;
+    let mk = |ch: &ChannelId, i: i64| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        channel: Some(ch.clone()),
+        user: Some(UserId::from("U1")),
+        text: format!("m-{i}"),
+        ..Default::default()
+    };
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+
+    let ch_gap = ChannelId::from("C_RECON_GAP");
+    let ch_join = ChannelId::from("C_RECON_JOIN");
+    let ws = TeamId::from("T1");
+
+    let fake = FakeBackend::default();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.counts_gate = Some(Arc::clone(&gate));
+        // After reconnect:
+        // - C_RECON_GAP missed 16..=25 while offline; live RTM 26 arrives first; Slack's newest
+        //   prefetch page holds 23..=26 (strictly above old tail 15 -> gap).
+        // - C_RECON_JOIN missed 16..=17 while offline; live RTM 18 arrives first; Slack's newest
+        //   prefetch page holds 14..=18 (overlaps old tail 15 -> rejoin).
+        state.recent_by_channel.insert(
+            ch_gap.clone(),
+            (23..=26_i64).map(|i| mk(&ch_gap, i)).collect(),
+        );
+        state.recent_by_channel.insert(
+            ch_join.clone(),
+            (14..=18_i64).map(|i| mk(&ch_join, i)).collect(),
+        );
+    }
+    fake.set_counts(ClientCounts {
+        channels: vec![
+            ConversationCounts {
+                id: ch_gap.clone(),
+                latest: Some(t(26)),
+                has_unreads: true,
+                ..Default::default()
+            },
+            ConversationCounts {
+                id: ch_join.clone(),
+                latest: Some(t(18)),
+                has_unreads: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let (store, events, mut rx) = fake_core_parts();
+    {
+        let mut s = store.lock().unwrap();
+        let pre_gap: Vec<Message> = (10..=15_i64).map(|i| mk(&ch_gap, i)).collect();
+        let pre_join: Vec<Message> = (10..=15_i64).map(|i| mk(&ch_join, i)).collect();
+        s.upsert_history_page(&ws, &ch_gap, &pre_gap, base + 500)
+            .unwrap();
+        s.upsert_history_page(&ws, &ch_join, &pre_join, base + 500)
+            .unwrap();
+    }
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Initial connect, then disconnect.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::Connection(_)));
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+        reason: "sleep".into(),
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::Connection(_)));
+
+    // 2. Reconnect: marks tails unverified synchronously and spawns reconnect counts/prefetch
+    //    (held at `counts_gate` so live RTM messages arrive first).
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: true,
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::Connection(_)));
+
+    // 3. Live RTM messages arrive BEFORE prefetch finishes.
+    let live_gap = mk(&ch_gap, 26);
+    let live_join = mk(&ch_join, 18);
+    core.on_rtm(RtmEvent::Event(SlackEvent::Message(MessageEvent::Message(
+        Box::new(live_gap),
+    ))))
+    .await;
+    assert_eq!(
+        next(&mut rx).await,
+        Event::StoreChanged {
+            channel: ch_gap.clone()
+        }
+    );
+    assert!(matches!(next(&mut rx).await, Event::MessagePosted { .. }));
+
+    core.on_rtm(RtmEvent::Event(SlackEvent::Message(MessageEvent::Message(
+        Box::new(live_join),
+    ))))
+    .await;
+    assert_eq!(
+        next(&mut rx).await,
+        Event::StoreChanged {
+            channel: ch_join.clone()
+        }
+    );
+    assert!(matches!(next(&mut rx).await, Event::MessagePosted { .. }));
+
+    // While unverified, live messages MUST NOT advance tail_ts past the pre-disconnect tail 15.
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.history_tail(&ws, &ch_gap).unwrap(),
+            Some(t(15)),
+            "live RTM after reconnect must not advance unverified tail on C_RECON_GAP"
+        );
+        assert_eq!(
+            s.history_tail(&ws, &ch_join).unwrap(),
+            Some(t(15)),
+            "live RTM after reconnect must not advance unverified tail on C_RECON_JOIN"
+        );
+    }
+
+    // 4. Release reconnect counts + prefetch and wait for both channels' StoreChanged events.
+    gate.notify_waiters();
+    let mut saw_counts = false;
+    let mut prefetched = HashSet::new();
+    while !saw_counts || prefetched.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(3), next(&mut rx))
+            .await
+            .expect("reconnect prefetch event")
+        {
+            Event::Counts(_) => saw_counts = true,
+            Event::StoreChanged { channel } => {
+                prefetched.insert(channel);
+            }
+            _ => {}
+        }
+    }
+
+    // 5. Verify no hole exists inside [F, tail] for either channel.
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.history_floor(&ws, &ch_gap).unwrap(),
+            Some(t(23)),
+            "gapped prefetch page must raise F to page_min (23) rather than counting as overlap"
+        );
+        assert_eq!(s.history_tail(&ws, &ch_gap).unwrap(), Some(t(26)));
+        let gap_tss: Vec<Ts> = s
+            .contiguous_channel_history(&ws, &ch_gap, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+        let expected_gap: Vec<Ts> = (23..=26_i64).map(&t).collect();
+        assert_eq!(
+            gap_tss, expected_gap,
+            "no hole inside [F, tail] for C_RECON_GAP"
+        );
+
+        assert_eq!(
+            s.history_floor(&ws, &ch_join).unwrap(),
+            Some(t(10)),
+            "overlapping prefetch page must rejoin seamlessly to old F (10)"
+        );
+        assert_eq!(s.history_tail(&ws, &ch_join).unwrap(), Some(t(18)));
+        let join_tss: Vec<Ts> = s
+            .contiguous_channel_history(&ws, &ch_join, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+        let expected_join: Vec<Ts> = (10..=18_i64).map(&t).collect();
+        assert_eq!(
+            join_tss, expected_join,
+            "overlapping prefetch must include every missed message 10..=18 with no hole"
+        );
+    }
+
+    // 6. Now that the tail is verified, a new live RTM message advances tail_ts normally.
+    core.on_rtm(RtmEvent::Event(SlackEvent::Message(MessageEvent::Message(
+        Box::new(mk(&ch_gap, 27)),
+    ))))
+    .await;
+    assert_eq!(
+        next(&mut rx).await,
+        Event::StoreChanged {
+            channel: ch_gap.clone()
+        }
+    );
+    assert!(matches!(next(&mut rx).await, Event::MessagePosted { .. }));
+    assert_eq!(
+        store.lock().unwrap().history_tail(&ws, &ch_gap).unwrap(),
+        Some(t(27))
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_launch_first_connect_marks_tails_unverified_and_prevents_hole() {
+    let base: i64 = 1_700_000_000;
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+    let mk = |ch: &ChannelId, i: i64| Message {
+        ts: t(i),
+        channel: Some(ch.clone()),
+        user: Some(UserId::from("U1")),
+        text: format!("msg-{i}"),
+        ..Default::default()
+    };
+
+    let ws = TeamId::from("T1");
+    let ch_gap = ChannelId::from("C_COLD_GAP");
+    let ch_join = ChannelId::from("C_COLD_JOIN");
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.recent_by_channel.insert(
+            ch_gap.clone(),
+            (23..=26_i64).map(|i| mk(&ch_gap, i)).collect(),
+        );
+        state.recent_by_channel.insert(
+            ch_join.clone(),
+            (14..=18_i64).map(|i| mk(&ch_join, i)).collect(),
+        );
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    {
+        let mut s = store.lock().unwrap();
+        // Stored from previous run with tail_verified = 1 (older than Slack's current history).
+        let pre_gap: Vec<Message> = (10..=15_i64).map(|i| mk(&ch_gap, i)).collect();
+        let pre_join: Vec<Message> = (10..=15_i64).map(|i| mk(&ch_join, i)).collect();
+        s.upsert_history_page(&ws, &ch_gap, &pre_gap, base + 500)
+            .unwrap();
+        s.upsert_history_page(&ws, &ch_join, &pre_join, base + 500)
+            .unwrap();
+        assert!(
+            s.history_floor_state(&ws, &ch_gap)
+                .unwrap()
+                .unwrap()
+                .tail_verified
+        );
+        assert!(
+            s.history_floor_state(&ws, &ch_join)
+                .unwrap()
+                .unwrap()
+                .tail_verified
+        );
+    }
+
+    // Fresh process: has_connected_once == false, is_offline == false.
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Process's VERY FIRST Connected must synchronously mark every tail unverified.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::Connection(_)));
+    {
+        let s = store.lock().unwrap();
+        assert!(
+            !s.history_floor_state(&ws, &ch_gap)
+                .unwrap()
+                .unwrap()
+                .tail_verified,
+            "cold launch first Connected must mark tail_verified = false"
+        );
+        assert!(
+            !s.history_floor_state(&ws, &ch_join)
+                .unwrap()
+                .unwrap()
+                .tail_verified,
+            "cold launch first Connected must mark tail_verified = false"
+        );
+    }
+
+    // 2. Live RTM messages arrive BEFORE cold-launch hydrate prefetch runs.
+    core.on_rtm(RtmEvent::Event(SlackEvent::Message(MessageEvent::Message(
+        Box::new(mk(&ch_gap, 26)),
+    ))))
+    .await;
+    loop {
+        if matches!(next(&mut rx).await, Event::MessagePosted { .. }) {
+            break;
+        }
+    }
+
+    core.on_rtm(RtmEvent::Event(SlackEvent::Message(MessageEvent::Message(
+        Box::new(mk(&ch_join, 18)),
+    ))))
+    .await;
+    loop {
+        if matches!(next(&mut rx).await, Event::MessagePosted { .. }) {
+            break;
+        }
+    }
+
+    // Live messages must NOT have advanced the unverified tail across the overnight gap.
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(s.history_tail(&ws, &ch_gap).unwrap(), Some(t(15)));
+        assert_eq!(s.history_tail(&ws, &ch_join).unwrap(), Some(t(15)));
+    }
+
+    // 3. Initial cold-launch hydrate prefetch (`force_recent = false`) runs with counts.latest =
+    //    the live message's ts: must NOT skip despite live message being in message_current, and
+    //    must leave zero holes inside [F, tail].
+    prefetch_targets(
+        core.ctx(),
+        vec![
+            (ch_gap.clone(), Some(t(26))),
+            (ch_join.clone(), Some(t(18))),
+        ],
+        false,
+        core.conn_epoch.load(Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
+    let mut prefetched = HashSet::new();
+    while prefetched.len() < 2 {
+        if let Event::StoreChanged { channel } =
+            tokio::time::timeout(Duration::from_secs(3), next(&mut rx))
+                .await
+                .expect("cold-launch prefetch StoreChanged")
+        {
+            prefetched.insert(channel);
+        }
+    }
+    assert!(prefetched.contains(&ch_gap));
+    assert!(prefetched.contains(&ch_join));
+
+    {
+        let s = store.lock().unwrap();
+        let gap_state = s.history_floor_state(&ws, &ch_gap).unwrap().unwrap();
+        assert_eq!(gap_state.floor, t(23));
+        assert_eq!(gap_state.tail, t(26));
+        assert!(gap_state.tail_verified);
+        let gap_tss: Vec<Ts> = s
+            .contiguous_channel_history(&ws, &ch_gap, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+        assert_eq!(gap_tss, (23..=26_i64).map(&t).collect::<Vec<_>>());
+
+        let join_state = s.history_floor_state(&ws, &ch_join).unwrap().unwrap();
+        assert_eq!(join_state.floor, t(10));
+        assert_eq!(join_state.tail, t(18));
+        assert!(join_state.tail_verified);
+        let join_tss: Vec<Ts> = s
+            .contiguous_channel_history(&ws, &ch_join, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message.ts)
+            .collect();
+        assert_eq!(join_tss, (10..=18_i64).map(&t).collect::<Vec<_>>());
+    }
+
+    core.shutdown().await;
+}
+
+/// A history request that began before the websocket's `Connected` (hello) must not prove the
+/// tail: a message posted between its snapshot and the hello would otherwise stay missing inside
+/// `[floor, tail]` once a later page verified the tail and live writes advanced it.
+#[tokio::test]
+async fn latest_history_started_before_hello_does_not_verify_the_tail() {
+    let base: i64 = 1_700_000_000;
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+    let mk = |ch: &ChannelId, i: i64| Message {
+        ts: t(i),
+        channel: Some(ch.clone()),
+        user: Some(UserId::from("U1")),
+        text: format!("msg-{i}"),
+        ..Default::default()
+    };
+    let ws = TeamId::from("T1");
+    let ch = ChannelId::from("C_PREHELLO");
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().unwrap();
+        // The page the in-flight request still returns: 8..=10, overlapping the stored tail at 10
+        // while message 13 (posted after its snapshot, before the hello) is absent.
+        state
+            .recent_by_channel
+            .insert(ch.clone(), (8..=10_i64).map(|i| mk(&ch, i)).collect());
+    }
+    let (store, events, mut rx) = fake_core_parts();
+    {
+        let mut s = store.lock().unwrap();
+        let early: Vec<Message> = (8..=10_i64).map(|i| mk(&ch, i)).collect();
+        s.upsert_history_page(&ws, &ch, &early, base + 500).unwrap();
+        assert!(
+            s.history_floor_state(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .tail_verified
+        );
+    }
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.recent_history_gate = Some(Arc::clone(&gate));
+        st.recent_history_entered_notify = Some(Arc::clone(&entered));
+    }
+    let entered_fut = entered.notified();
+    tokio::pin!(entered_fut);
+    entered_fut.as_mut().enable();
+
+    // 1. The preconnect request (as the cold-launch preload sends) is now in flight...
+    core.handle(Command::Channel(ChannelCommand::FetchLatestHistory(
+        ch.clone(),
+    )))
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), entered_fut)
+        .await
+        .expect("FetchLatestHistory must reach the backend");
+
+    // 2. ...when the process's very first Connected marks the tail unverified.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    loop {
+        if matches!(next(&mut rx).await, Event::Connection(_)) {
+            break;
+        }
+    }
+
+    // 3. The pre-connect page lands: it must not mark the tail verified.
+    fake.state.lock().unwrap().recent_history_gate = None;
+    gate.notify_waiters();
+    loop {
+        if matches!(
+            next(&mut rx).await,
+            Event::StoreChanged { channel } if channel == ch
+        ) {
+            break;
+        }
+    }
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .unwrap()
+            .tail_verified,
+        "a page requested before Connected must not verify the tail"
+    );
+
+    // 4. A request started after the connect does verify it.
+    core.handle(Command::Channel(ChannelCommand::FetchLatestHistory(
+        ch.clone(),
+    )))
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                next(&mut rx).await,
+                Event::StoreChanged { channel } if channel == ch
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("post-connect FetchLatestHistory must complete");
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .unwrap()
+            .tail_verified,
+        "a page requested after Connected may verify the tail"
+    );
+}
+
+#[tokio::test]
+async fn history_error_events_carry_typed_network_flag_not_body_substring() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = ChannelId::from("C_ERR_TYPED");
+    let mut core = Core::new(fake.clone(), store, ws, events, test_media_tx()).await;
+
+    // 4xx body containing "connection timeout network" MUST report network = false.
+    fake.set_history_status_error(ch.clone(), 400, "bad connection timeout network");
+    core.handle(Command::Channel(ChannelCommand::FetchHistoryBefore {
+        channel: ch.clone(),
+        before: Ts::from("1700000100.000100"),
+        generation: 0,
+    }))
+    .await;
+    let ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::HistoryOlderLoaded { .. }) {
+            break ev;
+        }
+    };
+    assert!(
+        matches!(
+            ev,
+            Event::HistoryOlderLoaded {
+                error: Some(_),
+                network_error: false,
+                ..
+            }
+        ),
+        "400 error body with 'connection'/'timeout'/'network' must have network_error=false; got {ev:?}"
+    );
+
+    core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+        channel: ch.clone(),
+        since: 1_699_000_000,
+    }))
+    .await;
+    let ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::HistoryRangeLoaded { .. }) {
+            break ev;
+        }
+    };
+    assert!(
+        matches!(
+            ev,
+            Event::HistoryRangeLoaded {
+                outcome: HistoryRangeOutcome::Failed { network: false, .. },
+                ..
+            }
+        ),
+        "400 HistoryRangeLoaded must have network=false; got {ev:?}"
+    );
+
+    // 503 outage MUST report network = true.
+    fake.set_history_status_error(ch.clone(), 503, "edge unavailable");
+    core.handle(Command::Channel(ChannelCommand::FetchHistoryBefore {
+        channel: ch.clone(),
+        before: Ts::from("1700000100.000100"),
+        generation: 0,
+    }))
+    .await;
+    let ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::HistoryOlderLoaded { .. }) {
+            break ev;
+        }
+    };
+    assert!(
+        matches!(
+            ev,
+            Event::HistoryOlderLoaded {
+                error: Some(_),
+                network_error: true,
+                ..
+            }
+        ),
+        "503 HistoryOlderLoaded must have network_error=true; got {ev:?}"
+    );
+
+    core.handle(Command::Channel(ChannelCommand::FetchHistoryUntil {
+        channel: ch.clone(),
+        since: 1_699_000_000,
+    }))
+    .await;
+    let ev = loop {
+        let ev = next(&mut rx).await;
+        if matches!(ev, Event::HistoryRangeLoaded { .. }) {
+            break ev;
+        }
+    };
+    assert!(
+        matches!(
+            ev,
+            Event::HistoryRangeLoaded {
+                outcome: HistoryRangeOutcome::Failed { network: true, .. },
+                ..
+            }
+        ),
+        "503 HistoryRangeLoaded must have network=true; got {ev:?}"
     );
 
     core.shutdown().await;

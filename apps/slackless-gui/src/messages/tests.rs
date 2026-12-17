@@ -437,7 +437,7 @@ fn a_newer_jump_replaces_one_still_waiting_for_history(cx: &mut TestAppContext) 
                         cx,
                     );
                     let landing = steps(list, cx);
-                    list.finish_jump(landing, cx);
+                    list.finish_jump(landing, JumpFinish::Reached, cx);
                     assert_eq!(
                         list.data.read(cx).highlighted,
                         highlighted.map(Ts::new),
@@ -1202,7 +1202,9 @@ fn history_refreshes_and_older_pages_keep_the_visible_order_and_share_messages(
                 );
                 assert_eq!(visible(list, cx), ["two", "four", "five"]);
 
-                // An out-of-order older page: loaded and repeated messages are skipped.
+                // An out-of-order older page: duplicate timestamps within the page are deduped,
+                // while an existing row whose verified copy differs (`two` -> `two again`) is
+                // replaced in place.
                 list.prepend_history(
                     channel.clone(),
                     vec![
@@ -1214,7 +1216,10 @@ fn history_refreshes_and_older_pages_keep_the_visible_order_and_share_messages(
                     ],
                     cx,
                 );
-                assert_eq!(visible(list, cx), ["zero", "one", "two", "four", "five"]);
+                assert_eq!(
+                    visible(list, cx),
+                    ["zero", "one", "two again", "four", "five"]
+                );
 
                 // A page overlapping the loaded window interleaves without reordering it.
                 list.prepend_history(
@@ -1227,7 +1232,7 @@ fn history_refreshes_and_older_pages_keep_the_visible_order_and_share_messages(
                     [
                         "zero",
                         "one",
-                        "two",
+                        "two again",
                         "three and a half",
                         "four",
                         "five",
@@ -1251,7 +1256,7 @@ fn history_refreshes_and_older_pages_keep_the_visible_order_and_share_messages(
                     [
                         "zero",
                         "one",
-                        "two",
+                        "two again",
                         "three and a half",
                         "four (edited)",
                         "five",
@@ -1473,8 +1478,9 @@ fn test_run_theme() -> RunTheme {
         muted: fg,
         border: fg,
         link: fg,
-        mention_bg: fg,
+        mention: (fg, fg),
         self_mention: (fg, fg),
+        unresolved_mention_wash: fg,
         link_wash: fg,
         code_bg: fg,
         code_fg: fg,
@@ -1958,7 +1964,7 @@ fn strip_quote_prefix_hex_color_huddle_duration_and_ts_just_before() {
 
 #[test]
 fn classify_author_badge_distinguishes_human_bot_and_via_app() {
-    use slackless_core::types::{BotId, BotProfile, File, FileId, Team, TeamId};
+    use slackless_core::types::{BotId, BotProfile};
 
     let mut fixtures = crate::fixtures::load();
     let human_id = UserId::from("U0ALICE");
@@ -2013,50 +2019,6 @@ fn classify_author_badge_distinguishes_human_bot_and_via_app() {
         classify_author_badge(&via_msg, &fixtures),
         AuthorBadge::ViaApp("Giphy".to_owned())
     );
-
-    // 5. External file sharing label (F-COLLAB-879): external uploader & ext-shared channel
-    let ext_team_id = TeamId::from("T9EXTFILE");
-    fixtures.teams.push(Team {
-        id: ext_team_id.clone(),
-        name: "Acme Partner".to_owned(),
-        domain: "acmepartner".to_owned(),
-        ..Default::default()
-    });
-    let ext_user_id = UserId::from("U9EXTFILE");
-    let ext_user = slackless_core::types::User {
-        id: ext_user_id.clone(),
-        team_id: Some(ext_team_id),
-        ..Default::default()
-    };
-    fixtures.users_mut().push(ext_user);
-
-    let mut file_msg = Message {
-        user: Some(ext_user_id),
-        files: vec![File {
-            id: FileId::from("F9EXT"),
-            name: Some("contract.pdf".to_owned()),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let ch = fixtures.channels[0].id.clone();
-    assert_eq!(
-        external_file_sharing_label(&fixtures, &ch, &file_msg).as_deref(),
-        Some("External file · Acme Partner")
-    );
-
-    // Internal uploader in an externally shared channel -> "Shared with external organizations"
-    let mut shared_ch = fixtures.channels[0].clone();
-    shared_ch.id = ChannelId::from("C9EXTSHARED");
-    shared_ch.is_ext_shared = true;
-    fixtures.channels.push(shared_ch.clone());
-    file_msg.user = Some(fixtures.self_user.clone());
-    assert_eq!(
-        external_file_sharing_label(&fixtures, &shared_ch.id, &file_msg).as_deref(),
-        Some("Shared with external organizations")
-    );
-    // Internal uploader in an internal channel -> None
-    assert_eq!(external_file_sharing_label(&fixtures, &ch, &file_msg), None);
 }
 
 #[test]
@@ -2337,10 +2299,125 @@ fn message_list_pin_refresh_edit_last_own_skips_ghost_and_jump_reveal_guards(
             assert_eq!(*need_history_count.borrow(), 0);
             assert_eq!(l.data.read(cx).highlighted, Some(newest_ts.clone()));
 
-            // 4. finish_jump() when the target ts was deleted highlights the landed message ts.
+            // 4. finish_jump() when the target ts was deleted highlights the landed message ts on Reached,
+            //    and does NOT highlight on Start or Failed.
             l.pending_highlight = Some(Ts::from("1700000150.000100"));
-            l.finish_jump(l.jump_id, cx);
+            l.finish_jump(l.jump_id, JumpFinish::Reached, cx);
             assert_eq!(l.data.read(cx).highlighted, Some(ghost_ts.clone()));
+
+            l.data.update(cx, |d, _| d.highlighted = None);
+            l.pending_highlight = Some(Ts::from("1600000000.000100"));
+            l.finish_jump(l.jump_id, JumpFinish::Start, cx);
+            assert_eq!(
+                l.data.read(cx).highlighted,
+                None,
+                "Start outcome must not highlight row 0 when target was unreachable"
+            );
+
+            l.pending_highlight = Some(Ts::from("1600000000.000100"));
+            l.finish_jump(l.jump_id, JumpFinish::Failed, cx);
+            assert_eq!(
+                l.data.read(cx).highlighted,
+                None,
+                "Failed outcome must not highlight any row"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn highlight_overlay_preserves_row_layout_and_pending_jump_shows_loading_row(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::gpui::{AppContext as _, IntoElement, Render, Window};
+    use slackless_core::types::{ChannelId, Message, Ts, UserId};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fixtures = std::sync::Arc::new(crate::fixtures::load());
+    let ch = ChannelId::from("C_OVERLAY_TEST");
+    let target_ts = Ts::from("1700000200.000100");
+    let msg_a = Message {
+        ts: Ts::from("1700000100.000100"),
+        user: Some(UserId::from("U0ME")),
+        text: "row-before-highlight".into(),
+        ..Default::default()
+    };
+    let msg_b = Message {
+        ts: target_ts.clone(),
+        user: Some(UserId::from("U0ME")),
+        text: "row-highlight-target".into(),
+        ..Default::default()
+    };
+
+    struct Host {
+        list: gpui_kit::gpui::Entity<MessageList>,
+    }
+    impl Render for Host {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui_kit::gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.list.clone()
+        }
+    }
+
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let ch_c = ch.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let list = MessageList::new(fixtures, ch_c, window, cx);
+            *slot_c.borrow_mut() = Some(list.clone());
+            Host { list }
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let list = slot.borrow_mut().take().unwrap();
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        list.update(cx, |l, cx| {
+            l.set_history(ch.clone(), vec![msg_a.clone(), msg_b.clone()], cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let before_pos =
+        vcx.update(|window, cx| painted_position("row-highlight-target", 0, window, cx));
+
+    // Highlight via `reveal` and verify the painted text stays at the exact same pixel origin.
+    vcx.update(|window, cx| {
+        list.update(cx, |l, cx| l.reveal(&target_ts, cx));
+        let _ = window.draw(cx);
+    });
+    let after_pos =
+        vcx.update(|window, cx| painted_position("row-highlight-target", 0, window, cx));
+    assert_eq!(
+        before_pos, after_pos,
+        "highlighting a message row with the absolute inset overlay must shift layout by 0px"
+    );
+
+    // Reveal an unloaded older target -> loading row turns on at the top; finish_jump clears it.
+    vcx.update(|window, cx| {
+        list.update(cx, |l, cx| {
+            l.reveal(&Ts::from("1600000000.000100"), cx);
+            assert!(
+                l.is_loading_jump(cx),
+                "pending far-back reveal must enable the top loading row"
+            );
+        });
+        let _ = window.draw(cx);
+        list.update(cx, |l, cx| {
+            l.finish_jump(l.jump_id, JumpFinish::Failed, cx);
+            assert!(
+                !l.is_loading_jump(cx),
+                "finish_jump must clear the top loading row"
+            );
         });
     });
 }
@@ -3434,5 +3511,311 @@ fn selectable_wrapped_spans_link_hover_right_click_and_code_multiclick_work(
             sel_fenced.contains("first_line") && sel_fenced.contains("second_line"),
             "triple-click inside fenced code block must select all lines; got {sel_fenced:?}"
         );
+    });
+}
+
+#[gpui::test]
+fn unread_scroll_survives_one_row_first_paint_and_lands_on_first_unread(cx: &mut TestAppContext) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        cx.update(|_, cx| {
+            let list = harness.read(cx).list.clone();
+            let channel = ChannelId::from("D0ALICE");
+            let self_user = list.read(cx).fixtures.self_user.clone();
+            let other_user = UserId::from("U0ALICE");
+
+            // Seed unread counts on D0ALICE (`last_read = 1700000100.000100`, `latest = 1700000160.000100`).
+            let mut counts = list.read(cx).fixtures.counts.clone();
+            counts.insert(
+                channel.clone(),
+                slackless_core::api::ConversationCounts {
+                    id: channel.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Ts::from("1700000160.000100")),
+                    has_unreads: true,
+                    mention_count: 1,
+                    ..Default::default()
+                },
+            );
+            let fx = list.read(cx).fixtures.with_counts(counts);
+            list.update(cx, |list, cx| {
+                list.set_fixtures(Arc::new(fx), cx);
+                list.set_conversation(channel.clone(), cx);
+                list.set_last_read(Some(Ts::from("1700000100.000100")), cx);
+
+                // 1. One-row first paint (a single read row, or own message) has `first_unread_ix == None`.
+                //    `scroll_to_unread_once` MUST NOT disarm while the channel still has unreads.
+                list.set_history(
+                    channel.clone(),
+                    vec![Message {
+                        ts: Ts::from("1700000100.000100"),
+                        user: Some(other_user.clone()),
+                        text: "last read row".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+                assert_eq!(list.data.read(cx).first_unread_ix, None);
+                assert!(
+                    !list.scroll_to_unread_once(cx),
+                    "one-row read paint has no unread row yet"
+                );
+                assert!(
+                    list.pending_initial_unread_jump,
+                    "one-row first paint on an unread channel must NOT disarm pending_initial_unread_jump"
+                );
+
+                // 2. Full page arrives with unread messages from another user starting at index 2
+                //    (index 1 is own message so first unread is index 2).
+                let full_page = vec![
+                    Message {
+                        ts: Ts::from("1700000100.000100"),
+                        user: Some(other_user.clone()),
+                        text: "last read row".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from("1700000110.000100"),
+                        user: Some(self_user.clone()),
+                        text: "own message".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from("1700000120.000100"),
+                        user: Some(other_user.clone()),
+                        text: "first unread".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from("1700000160.000100"),
+                        user: Some(other_user.clone()),
+                        text: "latest unread".into(),
+                        ..Default::default()
+                    },
+                ];
+                list.set_history(channel.clone(), full_page, cx);
+                assert_eq!(list.data.read(cx).first_unread_ix, Some(2));
+                assert!(
+                    list.scroll_to_unread_once(cx),
+                    "once the unread page arrives, scroll_to_unread_once must land on first_unread_ix"
+                );
+                assert_eq!(
+                    list.scroller.read(cx).logical_scroll_top().item_ix,
+                    2,
+                    "view must land on the first unread row"
+                );
+                assert!(
+                    !list.pending_initial_unread_jump,
+                    "landing on first_unread_ix must disarm pending_initial_unread_jump"
+                );
+
+                // 3. If the reader scrolled away after a one-row paint before the page arrives,
+                //    disarm without yanking them.
+                list.set_conversation(channel.clone(), cx);
+                list.set_last_read(Some(Ts::from("1700000100.000100")), cx);
+                list.set_history(
+                    channel.clone(),
+                    vec![Message {
+                        ts: Ts::from("1700000100.000100"),
+                        user: Some(other_user.clone()),
+                        text: "last read row".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+                list.scroller
+                    .update(cx, |scroller, cx| scroller.scroll_to_item(0, cx));
+                assert!(!list.scroller.read(cx).is_following_tail());
+                list.set_history(
+                    channel.clone(),
+                    vec![
+                        Message {
+                            ts: Ts::from("1700000100.000100"),
+                            user: Some(other_user.clone()),
+                            text: "last read row".into(),
+                            ..Default::default()
+                        },
+                        Message {
+                            ts: Ts::from("1700000120.000100"),
+                            user: Some(other_user),
+                            text: "first unread".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    cx,
+                );
+                assert!(
+                    !list.scroll_to_unread_once(cx),
+                    "must not yank a reader who already scrolled away"
+                );
+                assert!(!list.pending_initial_unread_jump);
+
+                // 4. A live message arriving while the unread page never landed disarms the
+                //    pending jump: the reader stays at the live tail instead of jumping later.
+                list.set_conversation(channel.clone(), cx);
+                list.set_last_read(Some(Ts::from("1700000100.000100")), cx);
+                list.set_history(
+                    channel.clone(),
+                    vec![Message {
+                        ts: Ts::from("1700000100.000100"),
+                        user: Some(UserId::from("U0CAROL")),
+                        text: "last read row".into(),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+                assert!(list.pending_initial_unread_jump);
+                list.append(
+                    channel.clone(),
+                    Message {
+                        ts: Ts::from("1700000170.000100"),
+                        user: Some(UserId::from("U0BOB")),
+                        text: "live message".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert!(
+                    !list.pending_initial_unread_jump,
+                    "a live append while the unread page is pending must disarm the jump"
+                );
+                assert!(
+                    !list.scroll_to_unread_once(cx),
+                    "the late row must not pull the reader away from the live tail"
+                );
+            });
+        });
+    });
+}
+
+#[gpui::test]
+fn middle_insertion_preserves_top_row_and_offset_and_replaces_changed_rows(
+    cx: &mut TestAppContext,
+) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        let list = cx.update(|_, cx| harness.read(cx).list.clone());
+        let channel = ChannelId::from("D0ALICE");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |i: i64, text: &str| Message {
+            ts: t(i),
+            user: Some(UserId::from("U0ALICE")),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        // Initial transcript has enough rows to overflow the viewport so the scroller can genuinely
+        // hold a scrolled top item + pixel offset: raw rows [10, 20, 30, 50, 60, ..., 440] with gaps
+        // between 10..20, 20..30, and 30..50 before our anchor row at t(50).
+        let mut initial = vec![
+            mk(10, "m10"),
+            mk(20, "m20 stale raw"),
+            mk(30, "m30"),
+            mk(50, "m50 anchor"),
+        ];
+        initial.extend((6..=45_i64).map(|k| mk(k * 10, &format!("m{}", k * 10))));
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_conversation(channel.clone(), cx);
+                list.set_history(channel.clone(), initial, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Scroll so the top visible row is BELOW (newer than) all insertion points:
+        // item_ix = 3 ("m50 anchor") with pixel offset 14px inside that row.
+        let target_offset = gpui_kit::gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: gpui_kit::gpui::px(14.),
+        };
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                assert!(list.scroller.update(cx, |scroller, cx| {
+                    scroller.scroll_to_offset(target_offset, cx)
+                }));
+            });
+            let _ = window.draw(cx);
+        });
+
+        let top_before = cx.update(|_, cx| {
+            let list = list.read(cx);
+            let off = list.scroller.read(cx).logical_scroll_top();
+            let ts = list.data.read(cx).messages[off.item_ix].ts.clone();
+            (ts, off.offset_in_item)
+        });
+        assert_eq!(top_before, (t(50), gpui_kit::gpui::px(14.)));
+
+        // Interleave multiple runs BEFORE index 3 (t(5) at front, t(15) between 10..20,
+        // t(25), t(26) between 20..30, t(40) between 30..50) AND deliver an edited copy of t(20).
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.prepend_history(
+                    channel.clone(),
+                    vec![
+                        mk(5, "m5"),
+                        mk(15, "m15"),
+                        mk(20, "m20 verified edit"),
+                        mk(25, "m25"),
+                        mk(26, "m26"),
+                        mk(40, "m40"),
+                    ],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            let data = list.data.read(cx);
+            let off = list.scroller.read(cx).logical_scroll_top();
+            let top_ts = data.messages[off.item_ix].ts.clone();
+            assert_eq!(
+                top_ts,
+                t(50),
+                "top row below interleaved middle insertions must stay on the same message (t(50))"
+            );
+            assert_eq!(
+                off.offset_in_item,
+                gpui_kit::gpui::px(14.),
+                "pixel offset inside the top row must stay identical after middle insertions"
+            );
+            assert_eq!(
+                off.item_ix, 8,
+                "5 rows inserted above index 3 must shift top item_ix cleanly from 3 to 8"
+            );
+            // NIT #2: verified copy replaced stale raw row t(20).
+            let row20 = data
+                .messages
+                .iter()
+                .find(|m| m.ts == t(20))
+                .expect("t(20) present");
+            assert_eq!(
+                row20.text, "m20 verified edit",
+                "merge_older must replace shown row when verified copy differs"
+            );
+        });
+
+        // Also verify in-place replacement alone (0 new rows added) still updates data.messages.
+        cx.update(|_, cx| {
+            list.update(cx, |list, cx| {
+                let mut deleted_copy = mk(20, "m20 deleted ghost");
+                deleted_copy.extra.insert(
+                    crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                list.prepend_history(channel.clone(), vec![deleted_copy], cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            let row20 = list
+                .data
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == t(20))
+                .expect("t(20) present");
+            assert_eq!(row20.text, "m20 deleted ghost");
+            assert!(is_deleted_ghost(row20));
+        });
     });
 }

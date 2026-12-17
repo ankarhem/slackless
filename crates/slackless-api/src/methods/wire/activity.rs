@@ -15,7 +15,7 @@ pub struct ActivityFeed {
 }
 
 /// The feed categories slackless models; each maps onto a tab of the Activity view.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ActivityKind {
     #[default]
     Unknown,
@@ -77,6 +77,9 @@ pub struct ActivityItem {
     /// The row's body when the feed or [`crate::SlackApi::messages_list`] carried it; the text to
     /// render, and the avatar/name source once present.
     pub message: Option<Message>,
+    /// Thread root's `reply_users`, hydrated alongside `message` for `thread_v2` rows so the
+    /// Activity view can render Slack's `" +N"` other-participant count without extra API calls.
+    pub reply_users: Vec<UserId>,
 }
 
 /// A reaction on a `message_reaction` row.
@@ -298,6 +301,7 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
             reaction: None,
             count: 0,
             message: None,
+            reply_users: Vec::new(),
         },
         ActivityPayloadWire::Thread { bundle_info } => {
             let entry = bundle_info.payload.thread_entry?;
@@ -320,6 +324,7 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
                 reaction: None,
                 count: bundle_info.unread_count.max(entry.unread_msg_count),
                 message: None,
+                reply_users: Vec::new(),
             }
         }
         ActivityPayloadWire::Reaction { message, reaction } => ActivityItem {
@@ -337,6 +342,7 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
             }),
             count: 0,
             message: None,
+            reply_users: Vec::new(),
         },
         ActivityPayloadWire::Dm { bundle_info } => {
             let latest = bundle_info
@@ -344,22 +350,7 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
                 .dm_entry
                 .and_then(|entry| entry.latest_message);
             let count = bundle_info.unread_count;
-            let mut item = message_row(
-                ActivityKind::Dm,
-                unread,
-                feed_ts.clone(),
-                key,
-                latest,
-                count,
-            )?;
-            // Like a thread row, a DM row shows the message at `feed_ts`, the newest the other
-            // side sent; `latest_message` can be your own reply after it.
-            if !feed_ts.as_str().is_empty() && feed_ts != item.ts {
-                item.ts = feed_ts;
-                item.actor = None;
-                item.message = None;
-            }
-            item
+            message_row(ActivityKind::Dm, unread, feed_ts, key, latest, count)?
         }
         ActivityPayloadWire::App { bundle_info } => {
             let count = bundle_info.unread_count;
@@ -401,7 +392,7 @@ pub(in crate::methods) fn message_row(
     let mut item = ActivityItem {
         kind,
         unread,
-        feed_ts,
+        feed_ts: feed_ts.clone(),
         key,
         channel: message.channel.clone().unwrap_or_default(),
         thread_ts: message.thread_ts.clone(),
@@ -410,10 +401,20 @@ pub(in crate::methods) fn message_row(
         reaction: None,
         count,
         message: None,
+        reply_users: Vec::new(),
     };
     let has_body = !message.text.is_empty() || !message.blocks.is_empty();
     if has_body {
         item.message = Some(message);
+    }
+    // Like Slack's `getMessageFromActivityItem` (`CWeN uU`), bundled rows (`dm`, `bot_dm_bundle`,
+    // `channel`) display the message at `feed_ts`, the newest entry from someone else; the bundle's
+    // `latest_message` can be your own reply after it. Keep the inline `latest_message` and its
+    // `actor` as a fallback so rows never go blank if `messages.list` fails or misses;
+    // `hydrate_activity` still requests `feed_ts` whenever `message.ts != item.ts` and overwrites
+    // only on a hit.
+    if !feed_ts.as_str().is_empty() && feed_ts != item.ts {
+        item.ts = feed_ts;
     }
     Some(item)
 }

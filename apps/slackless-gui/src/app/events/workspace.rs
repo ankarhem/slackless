@@ -106,8 +106,10 @@ impl App {
             Event::SelfDndUpdated(_) | Event::SelfDndAnswered(_) | Event::SelfDndRead(_) => {
                 self.dnd_event(ws_index, event, cx);
             }
-            Event::ActivityView { feed } => {
-                if let Ok(feed) = feed.as_deref() {
+            Event::ActivityView { feed, cursor } => {
+                if cursor.is_none()
+                    && let Ok(feed) = feed.as_deref()
+                {
                     let unread = feed.items.iter().filter(|item| item.unread).count();
                     slot.activity_unread = u32::try_from(unread).unwrap_or(u32::MAX);
                     self.sync_badge(cx);
@@ -206,6 +208,16 @@ impl App {
                 }
             }
             Event::Usergroups(groups) => slot.state.usergroups = groups.clone(),
+            Event::SelfUsergroups(ids) => {
+                slot.state.self_usergroups = ids.iter().cloned().collect();
+            }
+            Event::SelfUsergroupChanged { usergroup, added } => {
+                if *added {
+                    slot.state.self_usergroups.insert(usergroup.clone());
+                } else {
+                    slot.state.self_usergroups.remove(usergroup);
+                }
+            }
             Event::AppCommands(commands) => slot.state.app_commands = commands.clone(),
             Event::Connection(state) => {
                 let became_connected = matches!(

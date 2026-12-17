@@ -17,6 +17,7 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         self.spawn("conversations.history", async move {
             let fetched_at = now_epoch_secs();
+            let epoch = ctx.conn_epoch.load(Ordering::SeqCst);
             let items = wait_out_rate_limits(|| {
                 ctx.backend
                     .recent_history(channel.clone(), crate::backend::UNREADS_HISTORY_LIMIT)
@@ -25,8 +26,16 @@ impl<B: Backend> Core<B> {
             ctx.unfurls.resolve(items.iter());
             let target = channel.clone();
             let ws = ctx.workspace.clone();
+            let conn_epoch = Arc::clone(&ctx.conn_epoch);
             with_store(&ctx.store, move |s| {
-                s.upsert_history_page(&ws, &target, &items, fetched_at)
+                let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
+                s.upsert_history_page_with_verification(
+                    &ws,
+                    &target,
+                    &items,
+                    fetched_at,
+                    may_verify_tail,
+                )
             })
             .await?;
             ctx.events.emit(Event::StoreChanged { channel });
@@ -34,8 +43,453 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    /// Fetch older `conversations.history` pages for a far-back message/date jump until `since`
+    /// is covered (or history ends). Always seeds its contiguous walk from SQLite's own oldest
+    /// stored channel message (never from a front-end's detached window), persisting up to 5
+    /// contiguous pages into SQLite. If `since` is still older, fetches a detached window around
+    /// the target (or anchored at channel creation when `since == 0` / `since < created`) WITHOUT
+    /// inserting a disconnected island into SQLite, returning it on [`Event::HistoryRangeLoaded`]
+    /// so the front-end displays a detached transcript and pages newer (`FetchHistoryAfter`) until
+    /// it meets SQLite / the tail. Tracked by `history_jumps` per channel so a new jump or cancel
+    /// aborts the previous one cleanly and removes its entry on completion.
+    pub(super) fn fetch_history_until(&mut self, channel: ChannelId, since: i64) {
+        const MAX_CONTIGUOUS_PAGES: usize = 5;
+        struct HistoryJumpGuard {
+            jumps: HistoryJumpMap,
+            channel: ChannelId,
+            id: u64,
+        }
+        impl Drop for HistoryJumpGuard {
+            fn drop(&mut self) {
+                let mut map = self.jumps.lock().unwrap_or_else(PoisonError::into_inner);
+                if map
+                    .get(&self.channel)
+                    .is_some_and(|(cur, _)| *cur == self.id)
+                {
+                    map.remove(&self.channel);
+                }
+            }
+        }
+
+        self.next_history_jump_id = self.next_history_jump_id.wrapping_add(1);
+        let jump_id = self.next_history_jump_id;
+        let ctx = self.ctx();
+        let jumps = Arc::clone(&self.history_jumps);
+        let ch_key = channel.clone();
+        {
+            let mut map = self
+                .history_jumps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, Some(prev))) = map.remove(&channel) {
+                prev.abort();
+            }
+            map.insert(ch_key.clone(), (jump_id, None));
+        }
+        let guard = HistoryJumpGuard {
+            jumps,
+            channel: channel.clone(),
+            id: jump_id,
+        };
+        let Some(abort) = self.tasks.spawn(async move {
+            let _guard = guard;
+            let epoch = ctx.conn_epoch.load(Ordering::SeqCst);
+            let outcome_res: Result<(HistoryRangeOutcome, Option<Vec<Message>>), CoreError> =
+                async {
+                    let ws = ctx.workspace.clone();
+                    let ch_lookup = channel.clone();
+                    let (channel_created, oldest_stored) = with_store(&ctx.store, move |s| {
+                        let created = s.conversation(&ws, &ch_lookup)?.and_then(|c| c.created);
+                        let oldest = s.history_floor(&ws, &ch_lookup)?;
+                        Ok((created, oldest))
+                    })
+                    .await
+                    .unwrap_or((None, None));
+                    if since > 0
+                        && oldest_stored
+                            .as_ref()
+                            .and_then(Ts::secs)
+                            .is_some_and(|secs| secs <= since)
+                    {
+                        return Ok((HistoryRangeOutcome::Reached, None));
+                    }
+                    let latest = oldest_stored;
+                    let mut cursor = None;
+                    let mut reached = false;
+                    let mut hit_start = false;
+                    let mut oldest_contiguous: Option<Ts> = latest.clone();
+                    for _ in 0..MAX_CONTIGUOUS_PAGES {
+                        let fetched_at = now_epoch_secs();
+                        let page = wait_out_rate_limits(|| {
+                            ctx.backend.history_page(
+                                channel.clone(),
+                                latest.clone(),
+                                cursor.clone(),
+                            )
+                        })
+                        .await?;
+                        if page.items.is_empty() {
+                            hit_start = true;
+                            break;
+                        }
+                        let page_anchor = oldest_contiguous.clone();
+                        if let Some(min_ts) = page.items.iter().map(|m| &m.ts).min()
+                            && oldest_contiguous.as_ref().is_none_or(|cur| min_ts < cur)
+                        {
+                            oldest_contiguous = Some(min_ts.clone());
+                        }
+                        let oldest_secs = page.items.iter().filter_map(|m| m.ts.secs()).min();
+                        ctx.unfurls.resolve(page.items.iter());
+                        let target = channel.clone();
+                        let ws = ctx.workspace.clone();
+                        let items = page.items;
+                        with_store(&ctx.store, move |s| {
+                            s.upsert_contiguous_history_page(
+                                &ws,
+                                &target,
+                                &items,
+                                fetched_at,
+                                page_anchor.as_ref(),
+                            )
+                        })
+                        .await?;
+                        if since > 0 && oldest_secs.is_some_and(|secs| secs <= since) {
+                            reached = true;
+                            break;
+                        }
+                        match page.next_cursor {
+                            Some(next) if !next.is_empty() => cursor = Some(next),
+                            _ => {
+                                hit_start = true;
+                                break;
+                            }
+                        }
+                    }
+                    if reached {
+                        return Ok((HistoryRangeOutcome::Reached, None));
+                    }
+                    if hit_start {
+                        return Ok((HistoryRangeOutcome::Start, None));
+                    }
+                    let before_creation =
+                        since <= 0 || channel_created.is_some_and(|created| since < created);
+                    let mut window_items: Vec<Message>;
+                    let mut window_reached = false;
+                    if before_creation {
+                        let anchor =
+                            channel_created.map_or(0, |created| created.saturating_sub(1).max(0));
+                        let oldest = Ts::new(format!("{anchor}.000000"));
+                        let page = wait_out_rate_limits(|| {
+                            ctx.backend
+                                .history_page_after(channel.clone(), oldest.clone(), None)
+                        })
+                        .await?;
+                        window_items = page.items;
+                    } else {
+                        let window_latest = Ts::new(format!("{}.999999", since.saturating_add(60)));
+                        let page = wait_out_rate_limits(|| {
+                            ctx.backend.history_page(
+                                channel.clone(),
+                                Some(window_latest.clone()),
+                                None,
+                            )
+                        })
+                        .await?;
+                        window_items = page.items;
+                        if window_items.is_empty() {
+                            // History before `since + 60` is absent (e.g. plan retention limit):
+                            // anchor at the earliest available page.
+                            let anchor = channel_created
+                                .map_or(0, |created| created.saturating_sub(1).max(0));
+                            let oldest = Ts::new(format!("{anchor}.000000"));
+                            let fallback = wait_out_rate_limits(|| {
+                                ctx.backend.history_page_after(
+                                    channel.clone(),
+                                    oldest.clone(),
+                                    None,
+                                )
+                            })
+                            .await?;
+                            window_items = fallback.items;
+                        } else {
+                            let oldest_secs = window_items.iter().filter_map(|m| m.ts.secs()).min();
+                            window_reached = oldest_secs.is_some_and(|secs| secs <= since);
+                            if !window_reached {
+                                let exact_latest = Ts::new(format!("{since}.999999"));
+                                let exact = wait_out_rate_limits(|| {
+                                    ctx.backend.history_page(
+                                        channel.clone(),
+                                        Some(exact_latest.clone()),
+                                        None,
+                                    )
+                                })
+                                .await?;
+                                if !exact.items.is_empty() {
+                                    window_items = exact.items;
+                                    window_reached = window_items
+                                        .iter()
+                                        .filter_map(|m| m.ts.secs())
+                                        .min()
+                                        .is_some_and(|secs| secs <= since);
+                                }
+                            }
+                        }
+                    }
+                    window_items.sort_by(|a, b| a.ts.cmp(&b.ts));
+                    window_items.dedup_by(|later, earlier| later.ts == earlier.ts);
+                    ctx.unfurls.resolve(window_items.iter());
+                    let outcome = if window_reached && !before_creation {
+                        HistoryRangeOutcome::Reached
+                    } else {
+                        HistoryRangeOutcome::Start
+                    };
+                    let overlaps_contiguous = oldest_contiguous
+                        .as_ref()
+                        .zip(window_items.last())
+                        .is_some_and(|(oldest, newest)| newest.ts >= *oldest);
+                    if overlaps_contiguous {
+                        let fetched_at = now_epoch_secs();
+                        let target = channel.clone();
+                        let ws = ctx.workspace.clone();
+                        let conn_epoch = Arc::clone(&ctx.conn_epoch);
+                        with_store(&ctx.store, move |s| {
+                            let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
+                            s.upsert_history_page_with_verification(
+                                &ws,
+                                &target,
+                                &window_items,
+                                fetched_at,
+                                may_verify_tail,
+                            )
+                        })
+                        .await?;
+                        Ok((outcome, None))
+                    } else if window_items.is_empty() {
+                        Ok((HistoryRangeOutcome::Start, None))
+                    } else {
+                        Ok((outcome, Some(window_items)))
+                    }
+                }
+                .await;
+            match outcome_res {
+                Ok((outcome, detached)) => {
+                    ctx.events.emit(Event::HistoryRangeLoaded {
+                        channel,
+                        since,
+                        outcome,
+                        detached,
+                    });
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let network = matches!(
+                        &err,
+                        CoreError::Api(api) if crate::outbox::is_transient_send_error(api)
+                    );
+                    ctx.events.report("conversations.history", err);
+                    ctx.events.emit(Event::HistoryRangeLoaded {
+                        channel,
+                        since,
+                        outcome: HistoryRangeOutcome::Failed { message, network },
+                        detached: None,
+                    });
+                }
+            }
+        }) else {
+            return;
+        };
+        let mut map = self
+            .history_jumps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((cur_id, slot)) = map.get_mut(&ch_key)
+            && *cur_id == jump_id
+        {
+            *slot = Some(abort);
+        } else {
+            abort.abort();
+        }
+    }
+
+    /// Fetch one page of channel history strictly newer than `after` (`conversations.history`
+    /// with `oldest=after`, no `latest`), sorted oldest-first, for scrolling forward out of a
+    /// detached far-back window. Once the fetched page reaches or overlaps SQLite's oldest
+    /// contiguous row, persists it contiguously and reports `connected_to_store` so the front-end
+    /// switches subsequent newer paging to SQLite.
+    pub(super) fn fetch_history_after(&self, channel: ChannelId, after: Ts, generation: u64) {
+        let ctx = self.ctx();
+        self.tasks.spawn(async move {
+            let fetched_at = now_epoch_secs();
+            let epoch = ctx.conn_epoch.load(Ordering::SeqCst);
+            let page_res = wait_out_rate_limits(|| {
+                ctx.backend
+                    .history_page_after(channel.clone(), after.clone(), None)
+            })
+            .await;
+            match page_res {
+                Ok(page) => {
+                    let mut messages: Vec<Message> =
+                        page.items.into_iter().filter(|m| m.ts > after).collect();
+                    messages.sort_by(|a, b| a.ts.cmp(&b.ts));
+                    messages.dedup_by(|later, earlier| later.ts == earlier.ts);
+                    ctx.unfurls.resolve(messages.iter());
+                    let reached_tail = page.next_cursor.as_deref().is_none_or(str::is_empty);
+                    let connected_to_store = if !messages.is_empty() {
+                        let ws = ctx.workspace.clone();
+                        let ch_store = channel.clone();
+                        let to_check = messages.clone();
+                        let conn_epoch = Arc::clone(&ctx.conn_epoch);
+                        with_store(&ctx.store, move |s| {
+                            let Some(floor) = s.history_floor(&ws, &ch_store)? else {
+                                return Ok(None);
+                            };
+                            if to_check.last().is_some_and(|newest| newest.ts >= floor) {
+                                let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
+                                s.upsert_history_page_with_verification(
+                                    &ws,
+                                    &ch_store,
+                                    &to_check,
+                                    fetched_at,
+                                    may_verify_tail,
+                                )?;
+                                let new_floor = to_check
+                                    .first()
+                                    .map(|m| m.ts.clone())
+                                    .map_or(floor.clone(), |first| first.min(floor));
+                                Ok(Some(new_floor))
+                            } else {
+                                Ok(None)
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    ctx.events.emit(Event::HistoryNewerLoaded {
+                        channel,
+                        after,
+                        generation,
+                        messages,
+                        reached_tail,
+                        connected_to_store,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    ctx.events.report("conversations.history", err.into());
+                    ctx.events.emit(Event::HistoryNewerLoaded {
+                        channel,
+                        after,
+                        generation,
+                        messages: Vec::new(),
+                        reached_tail: false,
+                        connected_to_store: None,
+                        error: Some(message),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Fetch one page of channel history strictly older than `before` (`conversations.history`
+    /// with `latest=before`), sorted oldest-first. When `generation == 0` (attached scroll-up at
+    /// the contiguous floor) or `before >= store.history_floor`, persists the page contiguously
+    /// into SQLite and lowers the floor; for remote detached windows strictly below the floor,
+    /// returns the page without writing disconnected islands into SQLite.
+    pub(super) fn fetch_history_before(&self, channel: ChannelId, before: Ts, generation: u64) {
+        let ctx = self.ctx();
+        self.tasks.spawn(async move {
+            let fetched_at = now_epoch_secs();
+            let page_res = wait_out_rate_limits(|| {
+                ctx.backend
+                    .history_page(channel.clone(), Some(before.clone()), None)
+            })
+            .await;
+            match page_res {
+                Ok(page) => {
+                    let mut messages: Vec<Message> =
+                        page.items.into_iter().filter(|m| m.ts < before).collect();
+                    messages.sort_by(|a, b| a.ts.cmp(&b.ts));
+                    messages.dedup_by(|later, earlier| later.ts == earlier.ts);
+                    ctx.unfurls.resolve(messages.iter());
+                    let hit_start = page.next_cursor.as_deref().is_none_or(str::is_empty);
+                    if !messages.is_empty() {
+                        let ws = ctx.workspace.clone();
+                        let ch_store = channel.clone();
+                        let anchor = before.clone();
+                        let to_store = messages.clone();
+                        if let Err(err) = with_store(&ctx.store, move |s| {
+                            let contiguous = generation == 0
+                                || s.history_floor(&ws, &ch_store)?
+                                    .is_some_and(|floor| anchor >= floor);
+                            if contiguous {
+                                s.upsert_contiguous_history_page(
+                                    &ws,
+                                    &ch_store,
+                                    &to_store,
+                                    fetched_at,
+                                    Some(&anchor),
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        {
+                            tracing::warn!(%channel, %err, "failed to persist contiguous older history page");
+                        }
+                    }
+                    ctx.events.emit(Event::HistoryOlderLoaded {
+                        channel,
+                        before,
+                        generation,
+                        messages,
+                        hit_start,
+                        error: None,
+                        network_error: false,
+                    });
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let network_error = crate::outbox::is_transient_send_error(&err);
+                    ctx.events.report("conversations.history", err.into());
+                    ctx.events.emit(Event::HistoryOlderLoaded {
+                        channel,
+                        before,
+                        generation,
+                        messages: Vec::new(),
+                        hit_start: false,
+                        error: Some(message),
+                        network_error,
+                    });
+                }
+            }
+        });
+    }
+
+    pub(super) fn cancel_history_jump(&mut self, channel: &ChannelId) {
+        if let Some((_, Some(task))) = self
+            .history_jumps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(channel)
+        {
+            task.abort();
+        }
+    }
+
     pub(super) fn close_conversation(&mut self, channel: &ChannelId) {
         if let Some(task) = self.backfills.remove(channel) {
+            task.abort();
+        }
+        if let Some((_, Some(task))) = self
+            .history_jumps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(channel)
+        {
             task.abort();
         }
     }
@@ -681,7 +1135,26 @@ impl<B: Backend> Core<B> {
     pub(super) fn set_user_pref(&self, name: String, value: String) {
         let ctx = self.ctx();
         self.spawn("users.prefs.set", async move {
-            ctx.backend.set_user_pref(name, value).await?;
+            ctx.backend
+                .set_user_pref(name.clone(), value.clone())
+                .await?;
+            // Slack sends no echo for a pref this client wrote: keep it, so what the pref
+            // decides (names, ...) follows at once, as in Slack.
+            let ws = ctx.workspace.clone();
+            with_store(&ctx.store, move |s| {
+                let mut prefs = s.prefs(&ws)?.unwrap_or_default();
+                if !prefs.is_object() {
+                    prefs = serde_json::Value::Object(serde_json::Map::new());
+                }
+                let typed = serde_json::from_str::<serde_json::Value>(&value)
+                    .ok()
+                    .filter(|parsed| parsed.is_boolean() || parsed.is_number())
+                    .unwrap_or(serde_json::Value::String(value));
+                prefs[name.as_str()] = typed;
+                s.replace_prefs(&ws, &prefs)
+            })
+            .await?;
+            ctx.events.emit(Event::SidebarChanged);
             Ok(())
         });
     }

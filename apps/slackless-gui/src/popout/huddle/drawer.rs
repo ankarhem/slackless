@@ -348,7 +348,7 @@ impl PopoutWindow {
                 pinned: msg.pinned_to.contains(&channel),
                 in_thread: thread_ts.is_some(),
             };
-            let row_body = message_row_linked(
+            let row_body = message_row_in_thread(
                 &self.fixtures,
                 msg,
                 Some(&handler),

@@ -345,11 +345,11 @@ pub(super) fn apply_demo(
                         .update(cx, |composer, cx| composer.load_draft("/", cx)),
                     "later" => app.open_later(cx),
                     "pins" => app.toggle_pins(cx),
-                    "activity" => app.show_nav(NavItem::Activity, cx),
+                    "activity" => app.show_nav(NavItem::Activity, window, cx),
                     "unreads" => app.open_unreads(window, cx),
-                    "files" => app.show_nav(NavItem::Files, cx),
+                    "files" => app.show_nav(NavItem::Files, window, cx),
                     "files:canvases" | "files:lists" => {
-                        app.show_nav(NavItem::Files, cx);
+                        app.show_nav(NavItem::Files, window, cx);
                         let section = if demo == "files:lists" {
                             FilesSection::Lists
                         } else {

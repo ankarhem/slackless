@@ -16,37 +16,61 @@
 //!   someone else; unread.
 //!
 //! `ActivityFeed::new(Arc<Fixtures>, &mut App) -> Entity<ActivityFeed>` emits
-//! `ActivityEvent::Open { channel, thread_ts }` (thread rows open their thread),
+//! `ActivityEvent::Open { channel, thread_ts, ts }` (opens the conversation/thread at `ts`),
 //! `ActivityEvent::Mark { entries, read }` (the read toggles), `ActivityEvent::Retry`,
+//! `ActivityEvent::LoadMore { cursor }` (scroll-driven older-page fetch),
 //! `ActivityEvent::PopOut`, and `ActivityEvent::ViewsChanged` (persisted per workspace).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Edges, Entity, EventEmitter, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div,
-    px, relative,
+    AnyElement, App, AppContext as _, Context, Div, Edges, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListOffset,
+    ListState, MouseButton, ParentElement as _, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, anchored, deferred, div,
+    list, px, relative,
 };
 use slackless_core::api::{ActivityEntry, ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
-use slackless_core::types::{ChannelId, ChannelSection, Message, SectionKind, Ts, UserId};
+use slackless_core::types::rich_text::{BroadcastRange, ListStyle};
+use slackless_core::types::{
+    Block, ChannelId, ChannelSection, Message, RichTextContainer, RichTextElement, SectionKind, Ts,
+    User, UserId,
+};
 
 use crate::avatars::{author_avatar, user_chip};
 use crate::emoji;
 use crate::fixtures::Fixtures;
-use crate::messages::{activity_stamp, memoized_preview, plain_text, render_preview};
+use crate::messages::{
+    activity_stamp, local_utc_offset, memoized_preview, now_secs, plain_text, render_preview,
+};
 use crate::sidebar::mentions_user;
 
-/// Rows kept beyond Slack's page are dropped (bounded memory; a page holds ~50 and the
-/// fixture workspace fewer still).
-const MAX_ITEMS: usize = 200;
+/// Cap on retained rows across paged fetches (bounded memory; ~20 Slack pages of 50 items).
+const MAX_ITEMS: usize = 1_000;
+
+/// Remaining scroll distance (in px, ~3-4 rows) at which the next older page is requested.
+const NEAR_END_PX: f32 = 280.;
+
+/// Overdraw past the virtualized list's viewport edges so the last item is measured before
+/// entering the `NEAR_END_PX` trigger zone.
+const LIST_OVERDRAW: f32 = NEAR_END_PX + 40.;
+
+/// Keyboard navigation (`step`) requests the next older page once selection enters the last N rows.
+const NEAR_END_ROWS: usize = 3;
+
+/// Maximum automatic continuation pages fetched per tab/filter session when the visible list does
+/// not overflow the viewport (sparse filtered views like Mentions or VIP).
+const MAX_AUTO_FILL_PAGES: u8 = 3;
 
 /// Reaction items marked unread in fixture mode (the newest ones).
 const UNREAD_REACTIONS: usize = 2;
@@ -55,6 +79,15 @@ const UNREAD_REACTIONS: usize = 2;
 /// matter before the first page lands.
 #[derive(Default)]
 enum Load {
+    #[default]
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+/// Where an older-page continuation fetch (`next_cursor`) stands.
+#[derive(Default)]
+enum MoreLoad {
     #[default]
     Idle,
     Loading,
@@ -244,6 +277,45 @@ impl FilterBy {
     }
 }
 
+/// Number of active filter criteria shown as `(N)` on Slack's "Filter by" button (`ActivityFilterByMenu`
+/// `eE` + `+QVm` `z` / `ActivityFilterBar` `ey` in Slack's web client):
+/// - `Mentions` expands to Slack's 4 mention sub-filters (`at_user`, `at_channel`, `at_user_group`,
+///   `keyword`), yielding `(4)` on the Mentions tab;
+/// - `Threads` is 1 filter (`(1)`); `DMs` covers DMs + Apps (`(2)`); `Reactions` is 1 (`(1)`);
+/// - `All`, `Unreads` (top-level toggle), `Starred`, and sidebar sections contribute 0 base
+///   filters;
+/// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, `mentions`, `threads`,
+///   `reactions`, `apps`, `vip`) union with the active tab's built-in filters.
+fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
+    let mut eff = filters;
+    match tab {
+        ActivityTab::Fixed(FixedTab::All)
+        | ActivityTab::Added(AddedView::Unreads | AddedView::Starred | AddedView::Section { .. }) =>
+            {}
+        ActivityTab::Fixed(FixedTab::Dms) => {
+            if !filters.has_kind_filter() {
+                eff.dms = true;
+                eff.apps = true;
+            }
+        }
+        ActivityTab::Fixed(FixedTab::Mentions) => {
+            eff.mentions = true;
+        }
+        ActivityTab::Fixed(FixedTab::Threads) => {
+            eff.threads = true;
+        }
+        ActivityTab::Added(AddedView::Reactions) => {
+            eff.reactions = true;
+        }
+    }
+    usize::from(eff.dms)
+        + if eff.mentions { 4 } else { 0 }
+        + usize::from(eff.threads)
+        + usize::from(eff.reactions)
+        + usize::from(eff.apps)
+        + usize::from(eff.vip)
+}
+
 /// Precomputed sidebar-section lookup derived when the workspace snapshot changes, so rendering
 /// and filtering never walk sections or conversations per frame.
 #[derive(Default)]
@@ -384,43 +456,152 @@ struct Item {
     /// Additional reactors (reaction rows) or other participants (thread rows), rendered as
     /// `" +N"` after the author name when non-zero.
     extra_actors: u32,
+    /// True when the named author is an AI-agent app (`User::is_agent`) and no `"+N"` rollup hides
+    /// the badge (Slack's `ToggledAppBadge` / `ThreadAppBadge` / `ReactionAppBadge`).
+    is_agent: bool,
+    /// Thread root's hydrated `reply_users` (kept on `Item` so snapshot refreshes can recompute
+    /// `extra_actors` without refetching).
+    reply_users: Vec<UserId>,
     /// The reaction shortcode, for reaction rows and popout snapshots.
     reaction: Option<String>,
     /// Precomputed semibold body for reaction rows (`"Reacted 👍 to: …"`).
     reaction_body: Option<SharedString>,
+    /// Precomputed 1–2 line snippet for non-reaction rows (ending with `"…"` when lines beyond 2
+    /// were dropped), so `render` never splits or scans bodies per frame.
+    snippet_lines: Vec<SharedString>,
     context: RowContext,
     /// The body, as mrkdwn.
     text: String,
     unread: bool,
+    /// True for rows loaded in page one (or fixture rows); only these contribute to the
+    /// rail/dock unread badge so scrolling deeper into older pages never inflates the badge.
+    from_page_one: bool,
     /// The unread pill's count (0 renders a dot).
     count: u32,
     /// The message the row points at: the avatar/name source, the live body, and reaction pills.
     message: Option<Message>,
 }
 
+/// One precomputed entry in the rendered Activity list: either a local-day header or a row index
+/// into `ActivityFeed::items`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VisibleEntry {
+    DayHeader(SharedString),
+    Row(usize),
+}
+
+/// Stable list-entry identity used to diff `ListState` across rebuilds so insertions above the
+/// viewport (e.g. a continuation row sorting above the anchor, or a page-one refresh prepending
+/// a new row) splice only the changed slots and keep the anchored row in place.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum VisibleKey {
+    DayHeader(SharedString),
+    KeyedRow(String),
+    UnkeyedRow(ItemId),
+    Footer,
+}
+
+impl VisibleKey {
+    fn for_item(item: &Item) -> Self {
+        match &item.id.0.entry_key {
+            Some(key) => Self::KeyedRow(key.clone()),
+            None => Self::UnkeyedRow(item.id.clone()),
+        }
+    }
+}
+
+/// Computes ascending `(old_range, replacement_count)` splices that transform `old_keys` into
+/// `new_keys` while keeping the longest common subsequence of keys outside every splice range.
+/// GPUI's `ListState::splice` shifts any scroll anchor past `old_range.end` without resetting its
+/// item or pixel offset, so preserved rows stay anchored across insertions above the viewport.
+fn compute_list_splices(
+    old_keys: &[VisibleKey],
+    new_keys: &[VisibleKey],
+) -> Vec<(Range<usize>, usize)> {
+    if old_keys == new_keys {
+        return Vec::new();
+    }
+    let mut old_index: HashMap<&VisibleKey, usize> = HashMap::with_capacity(old_keys.len());
+    for (ix, key) in old_keys.iter().enumerate() {
+        old_index.entry(key).or_insert(ix);
+    }
+    let matches: Vec<(usize, usize)> = new_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(new_ix, key)| old_index.get(key).map(|&old_ix| (new_ix, old_ix)))
+        .collect();
+
+    // Patience-sorting LIS over `old_ix` gives the largest set of preserved entries in O(N log N).
+    let mut tails_val: Vec<usize> = Vec::with_capacity(matches.len());
+    let mut tails_idx: Vec<usize> = Vec::with_capacity(matches.len());
+    let mut prev: Vec<Option<usize>> = vec![None; matches.len()];
+    for (m_ix, &(_, old_ix)) in matches.iter().enumerate() {
+        let pos = tails_val.partition_point(|&v| v < old_ix);
+        if pos > 0 {
+            prev[m_ix] = Some(tails_idx[pos - 1]);
+        }
+        if pos == tails_val.len() {
+            tails_val.push(old_ix);
+            tails_idx.push(m_ix);
+        } else {
+            tails_val[pos] = old_ix;
+            tails_idx[pos] = m_ix;
+        }
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(tails_idx.len());
+    if let Some(&last) = tails_idx.last() {
+        let mut cur = Some(last);
+        while let Some(idx) = cur {
+            anchors.push(matches[idx]);
+            cur = prev[idx];
+        }
+        anchors.reverse();
+    }
+
+    let mut splices = Vec::new();
+    let mut old_pos = 0;
+    let mut new_pos = 0;
+    for (anchor_new, anchor_old) in anchors
+        .into_iter()
+        .chain(std::iter::once((new_keys.len(), old_keys.len())))
+    {
+        let del = anchor_old - old_pos;
+        let ins = anchor_new - new_pos;
+        if del > 0 || ins > 0 {
+            splices.push((new_pos..new_pos + del, ins));
+        }
+        old_pos = anchor_old + 1;
+        new_pos = anchor_new + 1;
+    }
+    splices
+}
+
 /// Stable per-row identity so rows sharing `(channel, ts, thread_ts)` (e.g. multiple reactions
 /// on the same message, or a mention + thread reply) never collide on click or mark-read.
 /// Reference-counted so cloning into row click handlers during `render` allocates nothing.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ItemId(Arc<ItemIdData>);
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct ItemIdData {
     entry_key: Option<String>,
     kind: ActivityKind,
     channel: ChannelId,
     ts: Ts,
+    feed_ts: Ts,
     thread_ts: Option<Ts>,
     actor: Option<UserId>,
     reaction: Option<String>,
 }
 
 impl ItemId {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         entry_key: Option<String>,
         kind: ActivityKind,
         channel: ChannelId,
         ts: Ts,
+        feed_ts: Ts,
         thread_ts: Option<Ts>,
         actor: Option<UserId>,
         reaction: Option<String>,
@@ -430,6 +611,7 @@ impl ItemId {
             kind,
             channel,
             ts,
+            feed_ts,
             thread_ts,
             actor,
             reaction,
@@ -446,6 +628,16 @@ impl ItemId {
 }
 
 impl Item {
+    /// An app message without a user or username goes by its bot's name, as message rows do.
+    fn bot_name(&self, fixtures: &Fixtures) -> Option<String> {
+        let message = self.message.as_ref()?;
+        let inline = message.bot_profile.as_ref().map(|bot| bot.name.clone());
+        inline
+            .filter(|name| !name.is_empty())
+            .or_else(|| Some(fixtures.bot_profile(message.bot_id.as_ref()?)?.name))
+            .filter(|name| !name.is_empty())
+    }
+
     fn refresh_author_lines(&mut self, fixtures: &Fixtures) {
         let base = if self.kind == ActivityKind::Reaction {
             if !self.actor_label.is_empty() {
@@ -461,6 +653,8 @@ impl Item {
             SharedString::from(name.to_owned())
         } else if let Some(user) = self.actor_user() {
             SharedString::from(fixtures.user_name(user).to_owned())
+        } else if let Some(bot) = self.bot_name(fixtures) {
+            SharedString::from(bot)
         } else {
             SharedString::from(self.actor_label.clone())
         };
@@ -469,7 +663,64 @@ impl Item {
         } else {
             base.clone()
         };
+        // Slack's `ThreadAppBadge` / `ReactionAppBadge` hides the AGENT badge when "+N" is shown.
+        self.is_agent = self.extra_actors == 0
+            && self
+                .actor_user()
+                .and_then(|id| fixtures.user(id))
+                .is_some_and(User::is_agent);
         self.base_author = base;
+    }
+
+    /// Compute message-derived fields (snippet lines, reaction `"+N"`) once when a row is
+    /// constructed in `from_remote` / `fixture_items`, then apply snapshot-dependent fields
+    /// (channel label, author line, agent flag, thread `"+N"`, and reaction body).
+    fn init_message_derived(&mut self, fixtures: &Fixtures) {
+        if self.kind == ActivityKind::Reaction {
+            self.snippet_lines.clear();
+            self.extra_actors = reaction_other_actors(
+                self.message.as_ref(),
+                self.actor.as_ref(),
+                &fixtures.self_user,
+            );
+        } else {
+            let source = message_snippet_source(self.message.as_ref(), &self.text);
+            self.reaction_body = None;
+            self.snippet_lines = snippet_preview_lines(&source);
+        }
+        self.refresh_snapshot_derived(fixtures);
+    }
+
+    /// Recompute snapshot-dependent fields (channel label, author line, agent flag, thread `"+N"`,
+    /// and reaction body for reaction rows) without re-walking non-reaction rich text, snippet
+    /// allocations, or reaction `"+N"`.
+    fn refresh_snapshot_derived(&mut self, fixtures: &Fixtures) {
+        match &mut self.context {
+            RowContext::Mention { label, .. }
+            | RowContext::Thread { label }
+            | RowContext::Channel { label } => {
+                *label = channel_label(fixtures, &self.channel);
+            }
+            RowContext::Dm | RowContext::App => {}
+        }
+        if self.kind == ActivityKind::Thread {
+            self.extra_actors = thread_other_participants(
+                &self.reply_users,
+                &self.channel,
+                self.thread_ts.as_ref(),
+                self.actor_user(),
+                self.message.as_ref(),
+                fixtures,
+            );
+        } else if self.kind == ActivityKind::Reaction {
+            let source = message_snippet_source(self.message.as_ref(), &self.text);
+            self.reaction_body = Some(item_reaction_body(
+                self.reaction.as_deref(),
+                &source,
+                fixtures,
+            ));
+        }
+        self.refresh_author_lines(fixtures);
     }
 
     /// The body text rendered for the row (live rows store it on `message.text`, fixture rows
@@ -481,10 +732,11 @@ impl Item {
             .map_or(self.text.as_str(), |message| message.text.as_str())
     }
 
-    /// When the activity happened, as the row's stamp: the feed time, which for a reaction is
-    /// when it was added ("19 mins"), not when the reacted-to message was sent.
+    /// When the activity happened, as the row's stamp: Slack's `YMk5` `rK` full-month rule
+    /// (`"Just now"`, `"N mins"`, clock, `"Yesterday"`, weekday, `"December 9th"`,
+    /// `"December 9th, 2025"`).
     fn stamp(&self, clock_24h: bool) -> String {
-        activity_stamp(&self.feed_ts, clock_24h)
+        activity_row_stamp(&self.feed_ts, clock_24h)
     }
 
     /// The user responsible for this activity row. For reactions, `message.user` is the author of
@@ -502,25 +754,45 @@ impl Item {
 }
 
 pub enum ActivityEvent {
-    /// A row was clicked: open its conversation (its thread for thread rows).
+    /// A row was clicked: open its conversation (or thread for thread rows) at `ts`.
     Open {
         channel: ChannelId,
         thread_ts: Option<Ts>,
+        ts: Ts,
     },
     /// A row's read state was toggled; live mode forwards this to the core.
     Mark {
         entries: Vec<ActivityEntry>,
         read: bool,
     },
-    /// The error state's Retry: fetch the page again.
+    /// The error state's Retry: fetch page one again.
     Retry,
+    /// Scrolled near the end of the feed: fetch the next older page using `cursor`.
+    LoadMore { cursor: String },
     /// Open the Activity feed in a standalone pop-out window (`F-SHELL-149`).
     PopOut,
     /// User added or removed a view tab; root persists `added_views()` per workspace.
     ViewsChanged,
 }
 
+/// RAII guard tracking open Pop-out Activity windows so workspace snapshots keep the feed fresh
+/// while an Activity popout is open even when the main window is on another page.
+pub struct ActivityPopoutGuard {
+    active_popouts: Arc<AtomicUsize>,
+}
+
+impl Drop for ActivityPopoutGuard {
+    fn drop(&mut self) {
+        self.active_popouts.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct ActivityFeed {
+    /// Focus handle tracked on the Activity page root so Escape intercepts cover the feed and its
+    /// descendant popovers/buttons without swallowing Escape from unrelated inputs.
+    focus: FocusHandle,
+    /// Open Pop-out Activity windows observing this feed.
+    active_popouts: Arc<AtomicUsize>,
     /// Re-renders the page once a minute so "Just now" and "N mins" stamps move on, as
     /// Slack's do.
     _tick: gpui_kit::gpui::Task<()>,
@@ -533,35 +805,92 @@ pub struct ActivityFeed {
     /// Precomputed indices into `items` for the active tab, Unreads toggle, and Filter by state;
     /// refreshed on state/feed/snapshot changes so `render` allocates no list per frame.
     visible_cache: Vec<usize>,
+    /// Precomputed list entries (interleaved local-day headers and row indices), rebuilt in
+    /// `rebuild_visible` so `render` never allocates or groups days per frame.
+    visible_entries: Vec<VisibleEntry>,
+    /// Stable keys mirroring `list`'s slots (`visible_entries` + optional footer) for minimal
+    /// anchor-preserving splices across rebuilds.
+    visible_keys: Vec<VisibleKey>,
+    /// Maps each visible row position (`0..visible_cache.len()`) to its child index inside
+    /// `visible_entries`, so `step` scrolls directly to the selected row past day headers.
+    visible_row_child_indices: Vec<usize>,
+    /// Set when a workspace snapshot arrives while Activity is hidden; flushed lazily on
+    /// `set_fixtures` (when shown) or `render`, avoiding per-snapshot CPU work offscreen.
+    fixtures_dirty: bool,
+    /// Local calendar day index when `visible_entries` was last built; the 60s tick refreshes day
+    /// headers if midnight passes while the view is open.
+    cached_now_day: i64,
     active_tab: ActivityTab,
     added_views: Vec<AddedView>,
     unreads_only: bool,
     filters: FilterBy,
     filter_popover_open: bool,
+    add_menu_open: bool,
     vips: Vips,
     load: Load,
+    /// Virtualized list state for the feed (`activity-page`), keeping layout O(visible) up to
+    /// `MAX_ITEMS`, preserving scroll position across tail appends, and driving keyboard reveal
+    /// and near-end paging.
+    list: ListState,
+    /// Cursor for the next older `activity.feed` page (`None` when exhausted or in fixture mode).
+    next_cursor: Option<String>,
+    /// In-flight / error state for older-page fetches (stops duplicate or looping requests).
+    more_load: MoreLoad,
+    /// Cursor currently in flight; matched against incoming continuation responses and inserted
+    /// into `followed_cursors` once its page lands.
+    in_flight_cursor: Option<String>,
+    /// Cursors already followed in this paging session (loop guard if Slack repeats a cursor).
+    followed_cursors: HashSet<String>,
+    /// True once at least one continuation page has been appended since the last page-one load.
+    has_appended_pages: bool,
+    /// Logical scroll top at which the last continuation was requested or landed, preventing the
+    /// first post-append render (before prepaint refreshes item bounds) or minute-tick redraws
+    /// from firing another page before the user scrolls further.
+    last_load_scroll_top: Option<ListOffset>,
+    /// Automatic continuation pages already requested in the current tab/filter session for a
+    /// non-overflowing list (capped at `MAX_AUTO_FILL_PAGES`).
+    auto_fill_pages: u8,
     /// Keyboard-selected visible row index (`Up` / `Down` / `Enter` in Activity).
     selected: Option<usize>,
 }
 
 impl EventEmitter<ActivityEvent> for ActivityFeed {}
 
+impl Focusable for ActivityFeed {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl ActivityFeed {
     pub fn new(fixtures: Arc<Fixtures>, cx: &mut App) -> Entity<ActivityFeed> {
         cx.new(|cx| {
+            let focus = cx.focus_handle();
             let sections = SectionIndex::from_sections(&fixtures.sections);
             let items = if fixtures.sample {
                 fixture_items(&fixtures)
             } else {
                 Vec::new()
             };
+            let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
             let mut feed = ActivityFeed {
+                focus,
+                active_popouts: Arc::new(AtomicUsize::new(0)),
                 _tick: cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
                             .timer(std::time::Duration::from_secs(60))
                             .await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        if this
+                            .update(cx, |feed: &mut Self, cx| {
+                                let today = LocalCivil::now().day_index;
+                                if today != feed.cached_now_day {
+                                    feed.rebuild_visible(false);
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -571,23 +900,41 @@ impl ActivityFeed {
                 items,
                 unread_count: 0,
                 visible_cache: Vec::new(),
+                visible_entries: Vec::new(),
+                visible_keys: Vec::new(),
+                visible_row_child_indices: Vec::new(),
+                fixtures_dirty: false,
+                cached_now_day: LocalCivil::now().day_index,
                 active_tab: ActivityTab::Fixed(FixedTab::All),
                 added_views: Vec::new(),
                 unreads_only: false,
                 filters: FilterBy::default(),
                 filter_popover_open: false,
+                add_menu_open: false,
                 vips: Vips::default(),
                 load: Load::Idle,
+                list,
+                next_cursor: None,
+                more_load: MoreLoad::Idle,
+                in_flight_cursor: None,
+                followed_cursors: HashSet::new(),
+                has_appended_pages: false,
+                last_load_scroll_top: None,
+                auto_fill_pages: 0,
                 selected: None,
             };
             feed.recompute_unread_count();
-            feed.rebuild_visible();
+            feed.rebuild_visible(true);
             feed
         })
     }
 
     fn recompute_unread_count(&mut self) {
-        self.unread_count = self.items.iter().filter(|item| item.unread).count() as u32;
+        self.unread_count = self
+            .items
+            .iter()
+            .filter(|item| item.from_page_one && item.unread)
+            .count() as u32;
     }
 
     /// Drop `Section` views whose section no longer exists once the snapshot's sections are known,
@@ -644,7 +991,7 @@ impl ActivityFeed {
         }
         self.added_views = deduped;
         let views_changed = self.reconcile_section_views();
-        self.rebuild_visible();
+        self.rebuild_visible(false);
         self.clamp_selection();
         if views_changed {
             cx.emit(ActivityEvent::ViewsChanged);
@@ -653,28 +1000,47 @@ impl ActivityFeed {
     }
 
     /// Rebuild `visible_cache`, reset keyboard selection for the new view, and re-render.
-    fn refresh_visible(&mut self, cx: &mut Context<Self>) {
+    fn refresh_visible(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
         self.selected = None;
-        self.rebuild_visible();
+        self.rebuild_visible(reset_scroll);
         cx.notify();
+    }
+
+    /// Close any open toolbar/tab popover ("Filter by" or "+" add-view menu). Returns `true`
+    /// when a popover was open and dismissed (used by Escape handling).
+    pub fn dismiss_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.filter_popover_open && !self.add_menu_open {
+            return false;
+        }
+        self.filter_popover_open = false;
+        self.add_menu_open = false;
+        cx.notify();
+        true
     }
 
     /// Switch the active tab (fixed or user-added view) and refresh visible rows.
     pub(crate) fn select_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
-        self.refresh_visible(cx);
+        self.add_menu_open = false;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.refresh_visible(true, cx);
     }
 
     /// Toggle the toolbar's Unreads filter and refresh visible rows.
     pub(crate) fn toggle_unreads(&mut self, cx: &mut Context<Self>) {
         self.unreads_only = !self.unreads_only;
-        self.refresh_visible(cx);
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.refresh_visible(true, cx);
     }
 
     /// Replace the "Filter by" popover state and refresh visible rows.
     pub(crate) fn set_filters(&mut self, filters: FilterBy, cx: &mut Context<Self>) {
         self.filters = filters;
-        self.refresh_visible(cx);
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.refresh_visible(true, cx);
     }
 
     /// Add a view tab after Threads (no-op if already present) and select it.
@@ -687,7 +1053,10 @@ impl ActivityFeed {
             self.added_views.push(view.clone());
         }
         self.active_tab = ActivityTab::Added(view);
-        self.refresh_visible(cx);
+        self.add_menu_open = false;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.refresh_visible(true, cx);
         if changed {
             cx.emit(ActivityEvent::ViewsChanged);
         }
@@ -700,10 +1069,14 @@ impl ActivityFeed {
         if self.added_views.len() == before {
             return;
         }
-        if matches!(&self.active_tab, ActivityTab::Added(active) if active.same_view(view)) {
+        let reset_scroll =
+            matches!(&self.active_tab, ActivityTab::Added(active) if active.same_view(view));
+        if reset_scroll {
             self.active_tab = ActivityTab::Fixed(FixedTab::All);
+            self.last_load_scroll_top = None;
+            self.auto_fill_pages = 0;
         }
-        self.refresh_visible(cx);
+        self.refresh_visible(reset_scroll, cx);
         cx.emit(ActivityEvent::ViewsChanged);
     }
 
@@ -712,13 +1085,60 @@ impl ActivityFeed {
         let vips = Vips::parse(&vip_users);
         if self.vips != vips {
             self.vips = vips;
-            self.rebuild_visible();
+            self.auto_fill_pages = 0;
+            self.rebuild_visible(false);
             self.clamp_selection();
             cx.notify();
         }
     }
 
-    fn rebuild_visible(&mut self) {
+    fn list_has_footer(&self) -> bool {
+        !self.visible_entries.is_empty()
+            && matches!(self.more_load, MoreLoad::Loading | MoreLoad::Failed(_))
+    }
+
+    fn list_item_count(&self) -> usize {
+        self.visible_entries.len() + usize::from(self.list_has_footer())
+    }
+
+    /// Sync the virtualized `ListState` footer entry after `more_load` transitions without
+    /// changing `visible_entries`.
+    fn sync_list_footer(&mut self) {
+        let old_count = self.list.item_count();
+        let new_count = self.list_item_count();
+        if old_count != new_count {
+            let base = self.visible_entries.len().min(old_count);
+            self.list.splice(base..old_count, new_count - base);
+        } else if self.list_has_footer() {
+            let footer_ix = self.visible_entries.len();
+            self.list.remeasure_items(footer_ix..footer_ix + 1);
+        }
+        self.visible_keys.truncate(self.visible_entries.len());
+        if self.list_has_footer() {
+            self.visible_keys.push(VisibleKey::Footer);
+        }
+    }
+
+    fn build_visible_keys(&self) -> Vec<VisibleKey> {
+        let mut keys = Vec::with_capacity(self.list_item_count());
+        for entry in &self.visible_entries {
+            match entry {
+                VisibleEntry::DayHeader(label) => keys.push(VisibleKey::DayHeader(label.clone())),
+                VisibleEntry::Row(ix) => keys.push(VisibleKey::for_item(&self.items[*ix])),
+            }
+        }
+        if self.list_has_footer() {
+            keys.push(VisibleKey::Footer);
+        }
+        keys
+    }
+
+    fn rebuild_visible(&mut self, reset_scroll: bool) {
+        let old_keys = if reset_scroll {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.visible_keys)
+        };
         visible_into(
             &self.items,
             &self.active_tab,
@@ -729,6 +1149,25 @@ impl ActivityFeed {
             &self.fixtures,
             &mut self.visible_cache,
         );
+        let now = LocalCivil::now();
+        self.cached_now_day = now.day_index;
+        build_visible_entries_at(
+            &self.items,
+            &self.visible_cache,
+            &now,
+            &mut self.visible_entries,
+            &mut self.visible_row_child_indices,
+        );
+        let new_keys = self.build_visible_keys();
+        let new_list_count = new_keys.len();
+        if reset_scroll || old_keys.len() != self.list.item_count() {
+            self.list.reset(new_list_count);
+        } else {
+            for (range, count) in compute_list_splices(&old_keys, &new_keys) {
+                self.list.splice(range, count);
+            }
+        }
+        self.visible_keys = new_keys;
     }
 
     fn clamp_selection(&mut self) {
@@ -787,6 +1226,15 @@ impl ActivityFeed {
             None => 0,
         };
         self.selected = Some(next);
+        let scroll_ix = self
+            .visible_row_child_indices
+            .get(next)
+            .copied()
+            .unwrap_or(next);
+        self.list.scroll_to_reveal_item(scroll_ix);
+        if forward && next.saturating_add(NEAR_END_ROWS) >= self.visible_cache.len() {
+            self.request_next_page(cx);
+        }
         cx.notify();
     }
 
@@ -805,14 +1253,53 @@ impl ActivityFeed {
         }
     }
 
-    /// Snapshot refresh: the fixture workspace rebuilds its rows; a live snapshot keeps
-    /// Slack's feed and refreshes section membership, channel labels, and reaction bodies.
+    /// Register an open Pop-out Activity window; dropping the guard decrements the count.
+    /// Flushes any deferred snapshot immediately so the popout's first snapshot is fresh.
+    pub fn register_popout(&mut self, cx: &mut Context<Self>) -> ActivityPopoutGuard {
+        self.active_popouts.fetch_add(1, Ordering::AcqRel);
+        if self.fixtures_dirty {
+            self.apply_fixtures_refresh(cx);
+        }
+        ActivityPopoutGuard {
+            active_popouts: Arc::clone(&self.active_popouts),
+        }
+    }
+
+    /// True while at least one Pop-out Activity window is observing this feed.
+    pub fn has_open_popout(&self) -> bool {
+        self.active_popouts.load(Ordering::Acquire) > 0
+    }
+
+    /// Record a workspace snapshot while Activity is hidden: avoids walking up to `MAX_ITEMS`
+    /// rows and rebuilding the visible list offscreen; the refresh runs lazily when Activity is
+    /// next shown (`set_fixtures` / `render`). Sample mode still refreshes immediately so fixture
+    /// unread counts stay current.
+    pub fn defer_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        let same_data = self.fixtures.shares_data(&fixtures);
+        self.fixtures = fixtures;
+        if self.fixtures.sample {
+            self.apply_fixtures_refresh(cx);
+            return;
+        }
+        if !same_data {
+            self.fixtures_dirty = true;
+        }
+    }
+
+    /// Snapshot refresh while Activity is visible (or on opening Activity): flushes any deferred
+    /// snapshot changes, refreshing section membership, channel labels, author/agent lines,
+    /// thread participant fallbacks, and reaction bodies without re-walking non-reaction rich text.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         let same_data = self.fixtures.shares_data(&fixtures);
         self.fixtures = fixtures;
-        if same_data && !self.fixtures.sample {
+        if same_data && !self.fixtures_dirty && !self.fixtures.sample {
             return;
         }
+        self.apply_fixtures_refresh(cx);
+    }
+
+    fn apply_fixtures_refresh(&mut self, cx: &mut Context<Self>) {
+        self.fixtures_dirty = false;
         self.sections = SectionIndex::from_sections(&self.fixtures.sections);
         let views_changed = self.reconcile_section_views();
         if self.fixtures.sample {
@@ -820,33 +1307,10 @@ impl ActivityFeed {
             self.recompute_unread_count();
         } else {
             for item in &mut self.items {
-                match &mut item.context {
-                    RowContext::Mention { label, .. }
-                    | RowContext::Thread { label }
-                    | RowContext::Channel { label } => {
-                        *label = channel_label(&self.fixtures, &item.channel);
-                    }
-                    RowContext::Dm | RowContext::App => {}
-                }
-                if item.kind == ActivityKind::Reaction {
-                    item.reaction_body = Some(item_reaction_body(
-                        item.reaction.as_deref(),
-                        item.body(),
-                        &self.fixtures,
-                    ));
-                } else if item.kind == ActivityKind::Thread {
-                    item.extra_actors = thread_other_participants(
-                        &item.channel,
-                        item.thread_ts.as_ref(),
-                        item.actor_user(),
-                        item.message.as_ref(),
-                        &self.fixtures,
-                    );
-                }
-                item.refresh_author_lines(&self.fixtures);
+                item.refresh_snapshot_derived(&self.fixtures);
             }
         }
-        self.rebuild_visible();
+        self.rebuild_visible(false);
         self.clamp_selection();
         if views_changed {
             cx.emit(ActivityEvent::ViewsChanged);
@@ -858,13 +1322,22 @@ impl ActivityFeed {
     /// workspace's feed, tabs, and unread badge never leak into the incoming workspace.
     pub fn clear_for_workspace(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
+        self.fixtures_dirty = false;
         self.sections = SectionIndex::from_sections(&self.fixtures.sections);
         self.active_tab = ActivityTab::Fixed(FixedTab::All);
         self.added_views.clear();
         self.unreads_only = false;
         self.filters = FilterBy::default();
         self.filter_popover_open = false;
+        self.add_menu_open = false;
         self.load = Load::Idle;
+        self.more_load = MoreLoad::Idle;
+        self.next_cursor = None;
+        self.in_flight_cursor = None;
+        self.followed_cursors.clear();
+        self.has_appended_pages = false;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
         self.selected = None;
         if self.fixtures.sample {
             self.items = fixture_items(&self.fixtures);
@@ -872,7 +1345,7 @@ impl ActivityFeed {
             self.items.clear();
         }
         self.recompute_unread_count();
-        self.rebuild_visible();
+        self.rebuild_visible(true);
         cx.notify();
     }
 
@@ -888,37 +1361,208 @@ impl ActivityFeed {
         }
     }
 
-    /// Slack's page landed ([`slackless_core::Event::ActivityView`]).
-    pub fn show_remote(&mut self, feed: SlackFeed, cx: &mut Context<Self>) {
-        let selected_id = self
-            .selected
+    fn selected_item_id(&self) -> Option<ItemId> {
+        self.selected
             .and_then(|pos| self.visible_cache.get(pos).copied())
             .and_then(|ix| self.items.get(ix))
-            .map(|item| item.id.clone());
-        self.items = feed
-            .items
-            .into_iter()
-            .map(|item| from_remote(item, &self.fixtures))
-            .collect();
-        // Sort newest-first by feed timestamp (so fresh reactions on older messages surface at the
-        // top instead of getting buried or truncated), breaking ties by message timestamp.
-        self.items
-            .sort_by(|a, b| b.feed_ts.cmp(&a.feed_ts).then_with(|| b.ts.cmp(&a.ts)));
-        self.items.truncate(MAX_ITEMS);
-        self.recompute_unread_count();
-        self.load = Load::Idle;
-        self.rebuild_visible();
+            .map(|item| item.id.clone())
+    }
+
+    fn restore_selected(&mut self, selected_id: Option<ItemId>) {
         self.selected = selected_id.and_then(|target| {
             self.visible_cache
                 .iter()
                 .position(|&ix| self.items[ix].id.matches(&target))
         });
+    }
+
+    /// Whether the virtualized list is scrolled close enough to its bottom edge to load the next
+    /// older page. Returns `false` before layout, while sitting at the top, when the last entry
+    /// has not yet been measured into the viewport/overdraw window, or while still parked at the
+    /// exact scroll top where the previous page was requested/landed.
+    fn is_near_end(&self) -> bool {
+        let Some(last_ix) = self.visible_entries.len().checked_sub(1) else {
+            return false;
+        };
+        let scroll_top = self.list.logical_scroll_top();
+        let scrolled_from_top = scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(0.);
+        if !scrolled_from_top || self.last_load_scroll_top == Some(scroll_top) {
+            return false;
+        }
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        self.list
+            .bounds_for_item(last_ix)
+            .is_some_and(|bounds| bounds.bottom() - viewport.bottom() <= px(NEAR_END_PX))
+    }
+
+    /// Whether an explicit downward wheel gesture should trigger the next older page: true on a
+    /// short or empty filtered list, or whenever the last entry is already measured within
+    /// `NEAR_END_PX` of the viewport bottom (even if parked at `last_load_scroll_top`).
+    fn is_at_or_near_bottom_for_wheel(&self) -> bool {
+        let Some(last_ix) = self.visible_entries.len().checked_sub(1) else {
+            return true;
+        };
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        self.list
+            .bounds_for_item(last_ix)
+            .is_some_and(|bounds| bounds.bottom() - viewport.bottom() <= px(NEAR_END_PX))
+    }
+
+    /// True when the active tab/filter has already loaded page one (`!items.is_empty()`), yet the
+    /// visible rows fit completely inside the viewport without overflowing (so scroll-driven
+    /// paging alone could never fire).
+    fn does_not_overflow(&self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let Some(last_ix) = self.visible_entries.len().checked_sub(1) else {
+            return true;
+        };
+        let viewport = self.list.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        self.list.max_offset_for_scrollbar().y <= px(0.)
+            && self
+                .list
+                .bounds_for_item(last_ix)
+                .is_some_and(|bounds| bounds.bottom() <= viewport.bottom())
+    }
+
+    /// Automatically request up to `MAX_AUTO_FILL_PAGES` continuation pages per tab/filter
+    /// session when the visible list does not overflow the viewport.
+    fn maybe_auto_fill(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.auto_fill_pages >= MAX_AUTO_FILL_PAGES
+            || !matches!(self.load, Load::Idle)
+            || !matches!(self.more_load, MoreLoad::Idle)
+            || self.next_cursor.is_none()
+            || !self.does_not_overflow()
+        {
+            return false;
+        }
+        if self.request_next_page(cx) {
+            self.auto_fill_pages = self.auto_fill_pages.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Request the next older page once if a cursor exists and no continuation is in flight or
+    /// waiting on a manual retry. Returns `true` when a `LoadMore` event was emitted.
+    fn request_next_page(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.more_load, MoreLoad::Idle) {
+            return false;
+        }
+        let Some(cursor) = self.next_cursor.clone() else {
+            return false;
+        };
+        if cursor.is_empty() {
+            self.next_cursor = None;
+            return false;
+        }
+        self.more_load = MoreLoad::Loading;
+        self.in_flight_cursor = Some(cursor.clone());
+        self.last_load_scroll_top = Some(self.list.logical_scroll_top());
+        self.sync_list_footer();
+        cx.emit(ActivityEvent::LoadMore { cursor });
+        true
+    }
+
+    /// Slack's page one landed ([`slackless_core::Event::ActivityView`] with `cursor: None`);
+    /// replaces rows (deduped consistently with continuations) and resets cursor paging.
+    pub fn show_remote(&mut self, feed: SlackFeed, cx: &mut Context<Self>) {
+        let selected_id = self.selected_item_id();
+        let was_paged = self.has_appended_pages;
+        self.more_load = MoreLoad::Idle;
+        self.in_flight_cursor = None;
+        self.followed_cursors.clear();
+        self.has_appended_pages = false;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.next_cursor = feed.next_cursor.filter(|c| !c.is_empty());
+        let incoming = feed
+            .items
+            .into_iter()
+            .map(|item| from_remote(item, true, &self.fixtures));
+        self.items = dedupe_items(&[], incoming);
+        // Sort newest-first by feed timestamp, matching Slack's `ReSP Y` (tie-breaking by key,
+        // then message ts).
+        self.items.sort_by(compare_activity_order);
+        if self.items.len() >= MAX_ITEMS {
+            self.items.truncate(MAX_ITEMS);
+            self.next_cursor = None;
+        }
+        self.recompute_unread_count();
+        self.load = Load::Idle;
+        self.rebuild_visible(was_paged);
+        self.restore_selected(selected_id);
         cx.notify();
     }
 
-    /// A live fetch failed; the rows stay and the error shows until Retry.
+    /// An older page of Slack's feed landed ([`slackless_core::Event::ActivityView`] with
+    /// `cursor: Some(cursor)`): ignores stale answers whose `cursor` no longer matches
+    /// `in_flight_cursor`, appends deduped rows in feed order while preserving selection and
+    /// scroll position, and leaves page-one unread counts untouched.
+    pub fn append_remote(&mut self, cursor: &str, feed: SlackFeed, cx: &mut Context<Self>) {
+        if self.in_flight_cursor.as_deref() != Some(cursor) {
+            return;
+        }
+        if let Some(in_flight) = self.in_flight_cursor.take() {
+            self.followed_cursors.insert(in_flight);
+        }
+        self.more_load = MoreLoad::Idle;
+        self.last_load_scroll_top = Some(self.list.logical_scroll_top());
+        self.next_cursor = feed
+            .next_cursor
+            .filter(|c| !c.is_empty() && !self.followed_cursors.contains(c));
+
+        let selected_id = self.selected_item_id();
+        let incoming = dedupe_items(
+            &self.items,
+            feed.items
+                .into_iter()
+                .map(|raw| from_remote(raw, false, &self.fixtures)),
+        );
+
+        if !incoming.is_empty() {
+            self.items.extend(incoming);
+            self.has_appended_pages = true;
+            self.items.sort_by(compare_activity_order);
+            if self.items.len() >= MAX_ITEMS {
+                self.items.truncate(MAX_ITEMS);
+                self.next_cursor = None;
+            }
+            self.recompute_unread_count();
+            self.rebuild_visible(false);
+            self.restore_selected(selected_id);
+        } else {
+            self.sync_list_footer();
+        }
+        cx.notify();
+    }
+
+    /// A live page-one fetch failed; the rows stay and the error shows until Retry.
     pub fn show_error(&mut self, text: &str, cx: &mut Context<Self>) {
         self.load = Load::Failed(text.to_owned());
+        cx.notify();
+    }
+
+    /// A continuation fetch failed; ignores stale errors whose `cursor` no longer matches
+    /// `in_flight_cursor`, otherwise keeps existing rows and `next_cursor` so the footer Retry
+    /// can try again without auto-looping on every render.
+    pub fn show_more_error(&mut self, cursor: &str, text: &str, cx: &mut Context<Self>) {
+        if self.in_flight_cursor.as_deref() != Some(cursor) {
+            return;
+        }
+        self.in_flight_cursor = None;
+        self.more_load = MoreLoad::Failed(text.to_owned());
+        self.sync_list_footer();
         cx.notify();
     }
 
@@ -949,12 +1593,15 @@ impl ActivityFeed {
         };
         item.unread = !item.unread;
         let now_unread = item.unread;
+        let from_page_one = item.from_page_one;
         let read = !now_unread;
         let entry = item.entry.clone();
-        if now_unread {
-            self.unread_count = self.unread_count.saturating_add(1);
-        } else {
-            self.unread_count = self.unread_count.saturating_sub(1);
+        if from_page_one {
+            if now_unread {
+                self.unread_count = self.unread_count.saturating_add(1);
+            } else {
+                self.unread_count = self.unread_count.saturating_sub(1);
+            }
         }
         if let Some(entry) = entry {
             cx.emit(ActivityEvent::Mark {
@@ -962,7 +1609,7 @@ impl ActivityFeed {
                 read,
             });
         }
-        self.rebuild_visible();
+        self.rebuild_visible(false);
         self.clamp_selection();
         cx.notify();
     }
@@ -972,16 +1619,54 @@ impl ActivityFeed {
         self.toggle_read(ix, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn paging_state_for_test(&self) -> (usize, Option<&str>, bool, bool) {
+        (
+            self.items.len(),
+            self.next_cursor.as_deref(),
+            matches!(self.load, Load::Failed(_)),
+            matches!(self.more_load, MoreLoad::Failed(_)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_next_page_for_test(&mut self, cx: &mut Context<Self>) -> bool {
+        self.request_next_page(cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_filter_popover_open_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.filter_popover_open = open;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_popover_open_for_test(&self) -> bool {
+        self.filter_popover_open || self.add_menu_open
+    }
+
+    fn retry_next_page(&mut self, cx: &mut Context<Self>) -> bool {
+        self.more_load = MoreLoad::Idle;
+        let started = self.request_next_page(cx);
+        if !started {
+            self.sync_list_footer();
+        }
+        cx.notify();
+        started
+    }
+
     fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(item) = self.items.get_mut(ix) else {
             return;
         };
         let was_unread = item.unread;
+        let from_page_one = item.from_page_one;
         item.unread = false;
         let channel = item.channel.clone();
         let thread_ts = item.thread_ts.clone();
+        let ts = item.ts.clone();
         let entry = if was_unread { item.entry.clone() } else { None };
-        if was_unread {
+        if was_unread && from_page_one {
             self.unread_count = self.unread_count.saturating_sub(1);
         }
         if let Some(entry) = entry {
@@ -990,10 +1675,96 @@ impl ActivityFeed {
                 read: true,
             });
         }
-        cx.emit(ActivityEvent::Open { channel, thread_ts });
-        self.rebuild_visible();
+        cx.emit(ActivityEvent::Open {
+            channel,
+            thread_ts,
+            ts,
+        });
+        self.rebuild_visible(false);
         self.clamp_selection();
         cx.notify();
+    }
+
+    /// Render one virtualized list entry (`visible_entries` day header/row or trailing paging
+    /// footer) read-only during `List::prepaint`.
+    fn render_list_entry(
+        &self,
+        entry_ix: usize,
+        selected: Option<usize>,
+        clock_24h: bool,
+        feed: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (fg, dim, border) = (theme.foreground, theme.muted_foreground, theme.border);
+        if let Some(entry) = self.visible_entries.get(entry_ix) {
+            return match entry {
+                VisibleEntry::DayHeader(label) => {
+                    day_header_row(entry_ix, label.clone(), fg, border).into_any_element()
+                }
+                VisibleEntry::Row(ix) => self
+                    .row(*ix, selected == Some(*ix), clock_24h, feed, cx)
+                    .into_any_element(),
+            };
+        }
+        self.more_load_footer(dim, border, feed)
+            .unwrap_or_else(|| div().into_any_element())
+    }
+
+    fn more_load_footer(
+        &self,
+        dim: Hsla,
+        border: Hsla,
+        feed: WeakEntity<Self>,
+    ) -> Option<AnyElement> {
+        match &self.more_load {
+            MoreLoad::Loading => Some(
+                v_flex()
+                    .id("activity-loading-more")
+                    .items_center()
+                    .py_3()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("Loading older…")
+                    .into_any_element(),
+            ),
+            MoreLoad::Failed(text) => Some(
+                h_flex()
+                    .id("activity-more-error")
+                    .mx_4()
+                    .my_2()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .text_color(dim)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("Could not load older activity: {text}")),
+                    )
+                    .child(
+                        Button::new("activity-more-retry")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(IconName::RotateCw)
+                            .tooltip("Try again")
+                            .on_click(move |_, _, cx| {
+                                if let Some(entity) = feed.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.retry_next_page(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .into_any_element(),
+            ),
+            MoreLoad::Idle => None,
+        }
     }
 
     /// Row `ix` of the feed; `is_selected` draws the keyboard selection.
@@ -1002,7 +1773,8 @@ impl ActivityFeed {
         ix: usize,
         is_selected: bool,
         clock_24h: bool,
-        cx: &mut Context<Self>,
+        feed: WeakEntity<Self>,
+        cx: &App,
     ) -> impl IntoElement + use<> {
         let item = &self.items[ix];
         let theme = cx.theme();
@@ -1074,28 +1846,33 @@ impl ActivityFeed {
                     .min_w_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
-                    .line_clamp(2)
+                    .line_clamp(1)
+                    .text_ellipsis()
                     .overflow_hidden()
                     .child(text)
                     .into_any_element(),
             }
         } else {
+            let line_count = item.snippet_lines.len();
+            let clamp = snippet_line_clamp(line_count);
             v_flex()
                 .min_w_0()
-                .line_clamp(2)
                 // Inline link chips split the paragraph, so cap the height as well.
                 .max_h(px(40.))
                 .overflow_hidden()
-                .children(snippet_lines(body).enumerate().map(|(n, line)| {
+                .children(item.snippet_lines.iter().enumerate().map(|(n, line)| {
                     render_preview(
-                        &memoized_preview(line, &self.fixtures, cx),
+                        &memoized_preview(line.as_ref(), &self.fixtures, cx),
                         fg,
                         format!("activity-{ix}-{n}"),
                         cx,
                     )
+                    .line_clamp(clamp)
+                    .text_ellipsis()
                 }))
                 .into_any_element()
         };
+        let is_agent = item.is_agent;
         h_flex()
             .id(("activity-row", ix))
             .group(group.clone())
@@ -1120,7 +1897,7 @@ impl ActivityFeed {
                     .child(
                         h_flex()
                             .gap_2()
-                            .items_baseline()
+                            .items_center()
                             .child(
                                 div()
                                     .truncate()
@@ -1131,6 +1908,7 @@ impl ActivityFeed {
                                     })
                                     .child(author_line),
                             )
+                            .when(is_agent, |hdr| hdr.child(agent_badge(cx)))
                             .child(
                                 div()
                                     .flex_none()
@@ -1142,13 +1920,15 @@ impl ActivityFeed {
                     // Slack shows a semibold reaction summary for reactions, or the message's
                     // first two lines with line breaks kept for other rows.
                     .child(body_el)
-                    .child(context_line(item, dim))
+                    .child(context_line(item, dim, fg))
                     .children(reaction_pills),
             )
-            .child(self.row_edge(ix, unread, row_id.clone(), cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_by_id(&row_id, cx);
-            }))
+            .child(self.row_edge(ix, unread, row_id.clone(), feed.clone(), cx))
+            .on_click(move |_, _, cx| {
+                if let Some(entity) = feed.upgrade() {
+                    entity.update(cx, |this, cx| this.open_by_id(&row_id, cx));
+                }
+            })
     }
 
     /// The row's right edge: the unread pill (or dot) and the hover action bar.
@@ -1157,7 +1937,8 @@ impl ActivityFeed {
         ix: usize,
         unread: bool,
         row_id: ItemId,
-        cx: &mut Context<Self>,
+        feed: WeakEntity<Self>,
+        cx: &App,
     ) -> impl IntoElement {
         let (badge_bg, badge_fg) = crate::theme::mention_badge(cx);
         // Slack counts an unread item as at least one; read items never show the unread pill.
@@ -1201,10 +1982,13 @@ impl ActivityFeed {
                             } else {
                                 "Mark as unread"
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_read_by_id(&row_id, cx);
-                            })),
+                                if let Some(entity) = feed.upgrade() {
+                                    entity
+                                        .update(cx, |this, cx| this.toggle_read_by_id(&row_id, cx));
+                                }
+                            }),
                     ),
             )
     }
@@ -1219,70 +2003,42 @@ impl ActivityFeed {
         );
         let (badge_bg, _) = crate::theme::mention_badge(cx);
         let has_unreads = self.unread_count > 0;
-        let this_for_add = cx.entity().downgrade();
-        let add_btn = Button::new("activity-add-view")
-            .ghost()
-            .with_size(Size::XSmall)
-            .icon(IconName::Plus)
-            .tooltip("Add new view")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
-                let Some(feed) = this_for_add.upgrade() else {
-                    return menu;
-                };
-                let (default_labels, sidebar_labels) = {
-                    let guard = feed.read(cx);
-                    let s = add_view_suggestions(&guard.sections, &guard.added_views);
-                    let label_of = |view: AddedView| {
-                        let label = view.label(&guard.sections).to_owned();
-                        (view, label)
-                    };
-                    (
-                        s.defaults.into_iter().map(&label_of).collect::<Vec<_>>(),
-                        s.sidebar.into_iter().map(&label_of).collect::<Vec<_>>(),
+        let add_open = self.add_menu_open;
+        let add_popover = add_open.then(|| self.add_view_popover(cx));
+        let add_btn = div()
+            .relative()
+            .pl_1()
+            .child(
+                h_flex()
+                    .id("activity-add-view")
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(if add_open { fg } else { dim })
+                    .when(add_open, |el| el.bg(accent))
+                    .hover(|el| el.bg(accent).text_color(fg))
+                    .child(Icon::new(add_view_button_icon(add_open)).size(px(14.)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.filter_popover_open = false;
+                        this.add_menu_open = !this.add_menu_open;
+                        if this.add_menu_open {
+                            this.focus.focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .children(add_popover.map(|panel| {
+                div().absolute().top(relative(1.)).left_0().mt_1().child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(Edges::all(px(8.)))
+                            .child(panel),
                     )
-                };
-                if default_labels.is_empty() && sidebar_labels.is_empty() {
-                    return menu.label("All suggested views added");
-                }
-                if !default_labels.is_empty() {
-                    menu = menu.label("Default suggestions");
-                    for (view, label) in &default_labels {
-                        let target = this_for_add.clone();
-                        let picked = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .icon(view.icon())
-                                .on_click(move |_, _, cx| {
-                                    if let Some(feed) = target.upgrade() {
-                                        feed.update(cx, |this, cx| {
-                                            this.add_view(picked.clone(), cx);
-                                        });
-                                    }
-                                }),
-                        );
-                    }
-                }
-                if !sidebar_labels.is_empty() {
-                    if !default_labels.is_empty() {
-                        menu = menu.separator();
-                    }
-                    menu = menu.label("Suggestions from your sidebar");
-                    for (view, label) in sidebar_labels {
-                        let target = this_for_add.clone();
-                        let icon = view.icon();
-                        menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
-                            move |_, _, cx| {
-                                if let Some(feed) = target.upgrade() {
-                                    feed.update(cx, |this, cx| {
-                                        this.add_view(view.clone(), cx);
-                                    });
-                                }
-                            },
-                        ));
-                    }
-                }
-                menu
-            });
+                    .with_priority(1),
+                )
+            }));
 
         let mut bar = h_flex()
             .flex_wrap()
@@ -1326,14 +2082,7 @@ impl ActivityFeed {
             let tab = ActivityTab::Added(view.clone());
             let active = self.active_tab.matches(&tab);
             let label = view.label(&self.sections).to_owned();
-            let leading: AnyElement = if let AddedView::Section { id, .. } = view
-                && let Some(shortcode) = self.sections.section_emoji(id)
-                && emoji::resolve(shortcode, &self.fixtures).is_known()
-            {
-                emoji::emoji_element(shortcode, &self.fixtures, px(14.))
-            } else {
-                Icon::new(view.icon()).size(px(14.)).into_any_element()
-            };
+            let leading = view_leading_element(view, &self.sections, &self.fixtures, px(14.));
             let select_view = view.clone();
             let remove_view = view.clone();
             let this_for_remove = cx.entity().downgrade();
@@ -1367,7 +2116,113 @@ impl ActivityFeed {
             );
         }
 
-        bar.child(div().pl_1().child(add_btn))
+        bar.child(add_btn)
+    }
+
+    /// Slack's "+" ("Add new view") popover: shows default suggestions (Unreads, Reactions) and
+    /// sidebar sections with each section's own emoji (or star / folder fallback).
+    fn add_view_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, dim, border, popover_bg, hover) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.popover,
+            theme.accent,
+        );
+        let suggestions = add_view_suggestions(&self.sections, &self.added_views);
+        let mut panel = v_flex()
+            .id("activity-add-view-popover")
+            .w(px(240.))
+            .py_1p5()
+            .px_1p5()
+            .gap_0p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(popover_bg)
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+
+        if suggestions.defaults.is_empty() && suggestions.sidebar.is_empty() {
+            return panel.child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("All suggested views added"),
+            );
+        }
+
+        let make_row = |id: SharedString,
+                        view: AddedView,
+                        label: String,
+                        leading: AnyElement,
+                        cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .text_sm()
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |row| row.bg(hover))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .size(px(18.))
+                        .items_center()
+                        .justify_center()
+                        .child(leading),
+                )
+                .child(div().truncate().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.add_view(view.clone(), cx);
+                }))
+        };
+
+        if !suggestions.defaults.is_empty() {
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("Default suggestions"),
+            );
+            for view in &suggestions.defaults {
+                let label = view.label(&self.sections).to_owned();
+                let leading = view_leading_element(view, &self.sections, &self.fixtures, px(15.));
+                let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
+                panel = panel.child(make_row(id, view.clone(), label, leading, cx));
+            }
+        }
+        if !suggestions.sidebar.is_empty() {
+            if !suggestions.defaults.is_empty() {
+                panel = panel.child(div().my_1().h(px(1.)).bg(border));
+            }
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("Suggestions from your sidebar"),
+            );
+            for view in &suggestions.sidebar {
+                let label = view.label(&self.sections).to_owned();
+                let leading = view_leading_element(view, &self.sections, &self.fixtures, px(15.));
+                let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
+                panel = panel.child(make_row(id, view.clone(), label, leading, cx));
+            }
+        }
+        panel
     }
 
     /// The toolbar row under the tabs: the Unreads toggle and Slack's filter button opening
@@ -1382,6 +2237,7 @@ impl ActivityFeed {
         );
         let unreads_on = self.unreads_only;
         let filter_on = self.filters.is_active();
+        let filter_count = active_filter_count(&self.active_tab, self.filters);
         let popover = self.filter_popover_open.then(|| self.filter_popover(cx));
         h_flex()
             .items_center()
@@ -1414,6 +2270,7 @@ impl ActivityFeed {
                     .child(
                         h_flex()
                             .id("activity-filter-btn")
+                            .debug_selector(|| "activity-filter-btn".to_owned())
                             .items_center()
                             .gap_1()
                             .px_2p5()
@@ -1427,9 +2284,22 @@ impl ActivityFeed {
                             .when(filter_on, |chip| chip.bg(accent.opacity(0.35)))
                             .hover(|chip| chip.text_color(fg))
                             .child(Icon::new(IconName::ListFilter).size(px(14.)))
+                            .when(filter_count > 0, |chip| {
+                                chip.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!("({filter_count})")),
+                                )
+                            })
                             .child(Icon::new(IconName::ChevronDown).size(px(12.)))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_menu_open = false;
                                 this.filter_popover_open = !this.filter_popover_open;
+                                if this.filter_popover_open {
+                                    this.focus.focus(window, cx);
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1492,17 +2362,21 @@ impl ActivityFeed {
                 .py_1()
                 .rounded_md()
                 .hover(move |row| row.bg(hover))
-                .child(Checkbox::new(id).label(label).checked(checked).on_click(
-                    move |next, _, cx| {
-                        if let Some(feed) = this.upgrade() {
-                            feed.update(cx, |this, cx| {
-                                let mut next_filters = this.filters;
-                                *field(&mut next_filters) = *next;
-                                this.set_filters(next_filters, cx);
-                            });
-                        }
-                    },
-                ))
+                .child(
+                    Checkbox::new(id)
+                        .debug_selector(move || id.to_owned())
+                        .label(label)
+                        .checked(checked)
+                        .on_click(move |next, _, cx| {
+                            if let Some(feed) = this.upgrade() {
+                                feed.update(cx, |this, cx| {
+                                    let mut next_filters = this.filters;
+                                    *field(&mut next_filters) = *next;
+                                    this.set_filters(next_filters, cx);
+                                });
+                            }
+                        }),
+                )
         };
 
         let mut panel = v_flex()
@@ -1572,6 +2446,20 @@ impl ActivityFeed {
 
 impl Render for ActivityFeed {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // show_activity always flushes first; the render branch is a fallback.
+        if self.fixtures_dirty {
+            self.apply_fixtures_refresh(cx);
+        }
+        // Mirror `MessageList::request_older_near_top`: every scroll triggers render, so an O(1)
+        // check loads the next page once as the list nears its end, or auto-fills a sparse
+        // non-overflowing filtered tab (up to `MAX_AUTO_FILL_PAGES` per tab session).
+        if self.next_cursor.is_some() && matches!(self.more_load, MoreLoad::Idle) {
+            if self.is_near_end() {
+                self.request_next_page(cx);
+            } else {
+                self.maybe_auto_fill(cx);
+            }
+        }
         let theme = cx.theme();
         let (fg, dim, border) = (theme.foreground, theme.muted_foreground, theme.border);
         let clock_24h = crate::preferences::display_prefs(cx).clock_24h;
@@ -1579,28 +2467,16 @@ impl Render for ActivityFeed {
             .selected
             .and_then(|pos| self.visible_cache.get(pos).copied());
         let empty = self.visible_cache.is_empty();
-        let page = v_flex()
-            .id("activity-page")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py_2()
-            // Like Slack's, the feed is one list: no day headers.
-            .children(
-                self.visible_cache
-                    .iter()
-                    .map(|&ix| self.row(ix, selected == Some(ix), clock_24h, cx)),
-            );
-        let page = match &self.load {
-            Load::Loading if empty => page.child(
-                v_flex()
-                    .items_center()
-                    .gap_2()
-                    .p_6()
-                    .text_color(dim)
-                    .child("Loading…"),
-            ),
-            Load::Failed(text) => page.child(
+        let weak = cx.weak_entity();
+        let can_auto_fill = !self.items.is_empty()
+            && self.next_cursor.is_some()
+            && matches!(self.load, Load::Idle)
+            && matches!(self.more_load, MoreLoad::Idle)
+            && self.auto_fill_pages < MAX_AUTO_FILL_PAGES;
+        let weak_prepaint = weak.clone();
+
+        let load_error_banner = match &self.load {
+            Load::Failed(text) => Some(
                 h_flex()
                     .id("activity-error")
                     .mx_4()
@@ -1631,10 +2507,96 @@ impl Render for ActivityFeed {
                             })),
                     ),
             ),
-            _ => page,
+            _ => None,
         };
 
+        let page_content: AnyElement = if empty {
+            let empty_more_footer = self.more_load_footer(dim, border, weak.clone());
+            v_flex()
+                .size_full()
+                .py_2()
+                .when(matches!(self.load, Load::Loading), |col| {
+                    col.child(
+                        v_flex()
+                            .items_center()
+                            .gap_2()
+                            .p_6()
+                            .text_color(dim)
+                            .child("Loading…"),
+                    )
+                })
+                .when(
+                    matches!(self.load, Load::Idle) && matches!(self.more_load, MoreLoad::Idle),
+                    |col| {
+                        col.child(
+                            v_flex()
+                                .items_center()
+                                .gap_2()
+                                .p_6()
+                                .text_color(dim)
+                                .child(
+                                    Icon::new(IconName::CircleCheck)
+                                        .text_color(dim)
+                                        .size(px(28.)),
+                                )
+                                .child("You're all caught up"),
+                        )
+                    },
+                )
+                .children(empty_more_footer)
+                .into_any_element()
+        } else {
+            let weak_row = weak.clone();
+            // Virtualized list: GPUI lays out only visible rows + `LIST_OVERDRAW`, keeping
+            // rendering O(visible) even with up to `MAX_ITEMS` rows loaded.
+            list(self.list.clone(), move |ix, _window, cx| {
+                let Some(entity) = weak_row.upgrade() else {
+                    return div().into_any_element();
+                };
+                entity
+                    .read(cx)
+                    .render_list_entry(ix, selected, clock_24h, weak_row.clone(), cx)
+            })
+            .size_full()
+            .py_2()
+            .into_any_element()
+        };
+
+        let page = v_flex()
+            .id("activity-page")
+            .flex_1()
+            .min_h_0()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                // On a short/empty filtered view, or when already parked at the bottom after a
+                // page that added no new scroll room, an explicit downward wheel gesture still
+                // requests the next page once.
+                if event.delta.pixel_delta(window.line_height()).y < px(0.)
+                    && !this.items.is_empty()
+                    && this.is_at_or_near_bottom_for_wheel()
+                    && this.request_next_page(cx)
+                {
+                    cx.notify();
+                }
+            }))
+            .children(load_error_banner)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when(can_auto_fill, |el| {
+                        el.on_children_prepainted(move |_, _, cx| {
+                            let _ = weak_prepaint.update(cx, |this: &mut Self, cx| {
+                                if this.maybe_auto_fill(cx) {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                    })
+                    .child(page_content),
+            );
+
         v_flex()
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .text_color(fg)
@@ -1663,22 +2625,8 @@ impl Render for ActivityFeed {
             )
             .child(self.tabs(cx))
             .child(self.toolbar(cx))
-            .child(page.when(empty && matches!(self.load, Load::Idle), |list| {
-                list.child(
-                    v_flex()
-                        .items_center()
-                        .gap_2()
-                        .p_6()
-                        .text_color(dim)
-                        .child(
-                            Icon::new(IconName::CircleCheck)
-                                .text_color(dim)
-                                .size(px(28.)),
-                        )
-                        .child("You're all caught up"),
-                )
-            }))
-            .when(self.filter_popover_open, |root| {
+            .child(page)
+            .when(self.filter_popover_open || self.add_menu_open, |root| {
                 root.child(
                     div()
                         .id("activity-filter-scrim")
@@ -1689,8 +2637,7 @@ impl Render for ActivityFeed {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.filter_popover_open = false;
-                                cx.notify();
+                                this.dismiss_popover(cx);
                             }),
                         ),
                 )
@@ -1698,19 +2645,292 @@ impl Render for ActivityFeed {
     }
 }
 
-/// The context line under a row's body, Slack's wording per kind.
-fn context_line(item: &Item, dim: Hsla) -> impl IntoElement {
-    let row = h_flex().items_center().gap_1().text_xs().text_color(dim);
-    match &item.context {
-        RowContext::Mention { label, thread } => row.child(format!(
-            "@ Mention in {label}{}",
-            thread.then_some(" thread").unwrap_or_default()
-        )),
-        RowContext::Thread { label } => row.child(format!("Thread in {label}")),
-        RowContext::Dm => row.child("Direct message"),
-        RowContext::App => row.child("App"),
-        RowContext::Channel { label } => row.child(label.clone()),
+/// Icon shown on the "+" ("Add new view") tab button: turns into `"×"` while the menu is open,
+/// matching Slack's `addTabIconOpen` state.
+fn add_view_button_icon(open: bool) -> IconName {
+    if open { IconName::X } else { IconName::Plus }
+}
+
+/// Which leading visual a view tab or "+" menu suggestion renders: a custom sidebar section's own
+/// emoji shortcode when set and resolvable, otherwise the view's fallback icon.
+#[derive(Debug, PartialEq, Eq)]
+enum ViewLeading<'a> {
+    Emoji(&'a str),
+    Icon(IconName),
+}
+
+fn view_leading<'a>(
+    view: &AddedView,
+    sections: &'a SectionIndex,
+    fixtures: &Fixtures,
+) -> ViewLeading<'a> {
+    if let AddedView::Section { id, .. } = view
+        && let Some(shortcode) = sections.section_emoji(id)
+        && emoji::resolve(shortcode, fixtures).is_known()
+    {
+        return ViewLeading::Emoji(shortcode);
     }
+    ViewLeading::Icon(view.icon())
+}
+
+fn view_leading_element(
+    view: &AddedView,
+    sections: &SectionIndex,
+    fixtures: &Fixtures,
+    size: gpui_kit::gpui::Pixels,
+) -> AnyElement {
+    match view_leading(view, sections, fixtures) {
+        ViewLeading::Emoji(shortcode) => emoji::emoji_element(shortcode, fixtures, size),
+        ViewLeading::Icon(icon) => Icon::new(icon).size(size).into_any_element(),
+    }
+}
+
+/// Slack's `.c-app_badge` pill for AI agents (`"AGENT"`, matching `eJoS` `BaseAppBadge` and
+/// `messages/rows.rs` `app_badge`).
+fn agent_badge(cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .flex_none()
+        .h(px(14.))
+        .px(px(3.))
+        .rounded(px(2.))
+        .bg(theme.secondary)
+        .text_color(theme.muted_foreground)
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .child("AGENT")
+}
+
+/// Full-width local-day header row inserted between Activity days (Slack's `date-divider` in
+/// `ActivityList`).
+fn day_header_row(ix: usize, label: SharedString, fg: Hsla, border: Hsla) -> impl IntoElement {
+    h_flex()
+        .id(("activity-day-header", ix))
+        .px_4()
+        .pt_3()
+        .pb_2()
+        .border_b_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .child(label)
+}
+
+/// Structured parts of a row's context line under the snippet (Slack's `82lr` + `A5YX`):
+/// optional leading icon (`@` for mentions, thread icon for threads), muted prefix, heavier
+/// semibold destination/channel name, and optional muted suffix (`"thread"`).
+#[derive(Debug, PartialEq, Eq)]
+struct ContextLineParts<'a> {
+    icon: Option<IconName>,
+    prefix: &'a str,
+    target: &'a str,
+    suffix: &'a str,
+}
+
+fn context_line_parts(context: &RowContext) -> ContextLineParts<'_> {
+    match context {
+        RowContext::Mention { label, thread } => ContextLineParts {
+            icon: Some(IconName::AtSign),
+            prefix: "Mention in",
+            target: label.as_str(),
+            suffix: if *thread { "thread" } else { "" },
+        },
+        RowContext::Thread { label } => ContextLineParts {
+            icon: Some(IconName::MessageSquareText),
+            prefix: "Thread in",
+            target: label.as_str(),
+            suffix: "",
+        },
+        RowContext::Dm => ContextLineParts {
+            icon: None,
+            prefix: "Direct message",
+            target: "",
+            suffix: "",
+        },
+        RowContext::App => ContextLineParts {
+            icon: None,
+            prefix: "App",
+            target: "",
+            suffix: "",
+        },
+        RowContext::Channel { label } => ContextLineParts {
+            icon: None,
+            prefix: "",
+            target: label.as_str(),
+            suffix: "",
+        },
+    }
+}
+
+/// The context line under a row's body, matching Slack's icon and heavier destination channel name.
+fn context_line(item: &Item, dim: Hsla, fg: Hsla) -> impl IntoElement {
+    let parts = context_line_parts(&item.context);
+    let target_color = fg.opacity(0.75);
+    h_flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(dim)
+        .children(parts.icon.map(|icon| Icon::new(icon).size(px(13.))))
+        .when(!parts.prefix.is_empty(), |row| {
+            row.child(parts.prefix.to_owned())
+        })
+        .when(!parts.target.is_empty(), |row| {
+            row.child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(target_color)
+                    .child(parts.target.to_owned()),
+            )
+        })
+        .when(!parts.suffix.is_empty(), |row| {
+            row.child(parts.suffix.to_owned())
+        })
+}
+
+/// Render `RichTextElement`s into mrkdwn-compatible text while preserving `\n` breaks from
+/// `rich_text` blocks (Slack's fallback `message.text` occasionally collapses newlines between
+/// styled runs or list items).
+fn push_rich_text_elements(elements: &[RichTextElement], out: &mut String) {
+    for el in elements {
+        match el {
+            RichTextElement::Text(t) => out.push_str(&t.text),
+            RichTextElement::Link(link) => match link.text.as_deref().filter(|s| !s.is_empty()) {
+                Some(label) => {
+                    let _ = write!(out, "<{}|{label}>", link.url);
+                }
+                None => {
+                    let _ = write!(out, "<{}>", link.url);
+                }
+            },
+            RichTextElement::User(u) => {
+                let _ = write!(out, "<@{}>", u.user_id.as_str());
+            }
+            RichTextElement::Channel(c) => {
+                let _ = write!(out, "<#{}>", c.channel_id.as_str());
+            }
+            RichTextElement::Usergroup(g) => {
+                let _ = write!(out, "<!subteam^{}>", g.usergroup_id.as_str());
+            }
+            RichTextElement::Team(t) => {
+                let _ = write!(out, "<!team^{}>", t.team_id.as_str());
+            }
+            RichTextElement::Broadcast(b) => {
+                let tag = match b.range {
+                    BroadcastRange::Here => "<!here>",
+                    BroadcastRange::Channel => "<!channel>",
+                    BroadcastRange::Everyone => "<!everyone>",
+                    BroadcastRange::Other(ref other) => {
+                        let _ = write!(out, "<!{other}>");
+                        continue;
+                    }
+                };
+                out.push_str(tag);
+            }
+            RichTextElement::Emoji(e) => {
+                if !e.name.is_empty() {
+                    let _ = write!(out, ":{}:", e.name);
+                    if let Some(tone) = e.skin_tone.filter(|t| (2..=6).contains(t)) {
+                        let _ = write!(out, ":skin-tone-{tone}:");
+                    }
+                }
+            }
+            RichTextElement::Date(d) => {
+                if let Some(fb) = d.fallback.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str(fb);
+                } else {
+                    out.push_str(&d.format);
+                }
+            }
+            RichTextElement::Color(c) => out.push_str(&c.value),
+            RichTextElement::AttachmentMention(a) => {
+                if let Some(label) = a.text.as_deref().filter(|s| !s.is_empty()) {
+                    if !a.url.is_empty() {
+                        let _ = write!(out, "<{}|{label}>", a.url);
+                    } else {
+                        out.push_str(label);
+                    }
+                } else if !a.url.is_empty() {
+                    let _ = write!(out, "<{}>", a.url);
+                }
+            }
+            RichTextElement::MessageMention(_)
+            | RichTextElement::Canvas(_)
+            | RichTextElement::Unknown { .. } => {}
+        }
+    }
+}
+
+fn push_rich_text_container(container: &RichTextContainer, out: &mut String) {
+    let sep = |buf: &mut String| {
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+    };
+    match container {
+        RichTextContainer::Section(s) => {
+            sep(out);
+            push_rich_text_elements(&s.elements, out);
+        }
+        RichTextContainer::Header(h) => {
+            sep(out);
+            push_rich_text_elements(&h.elements, out);
+        }
+        RichTextContainer::Quote(q) => {
+            sep(out);
+            push_rich_text_elements(&q.elements, out);
+        }
+        RichTextContainer::Preformatted(p) => {
+            sep(out);
+            push_rich_text_elements(&p.elements, out);
+        }
+        RichTextContainer::List(list) => {
+            let start = list.offset.unwrap_or(0) + 1;
+            for (idx, item) in list.elements.iter().enumerate() {
+                sep(out);
+                match list.style {
+                    ListStyle::Ordered => {
+                        let _ = write!(out, "{}. ", start + idx as u32);
+                    }
+                    ListStyle::Bullet | ListStyle::Other(_) => out.push_str("• "),
+                }
+                match item {
+                    RichTextContainer::Section(s) => push_rich_text_elements(&s.elements, out),
+                    other => push_rich_text_container(other, out),
+                }
+            }
+        }
+        RichTextContainer::Divider(_) | RichTextContainer::Unknown { .. } => {}
+    }
+}
+
+fn rich_text_snippet(blocks: &[Block]) -> Option<String> {
+    let mut out = String::new();
+    for block in blocks {
+        if let Block::RichText(rt) = block {
+            for container in &rt.elements {
+                push_rich_text_container(container, &mut out);
+            }
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+/// Source text used to build a row's snippet: prefers `message.blocks` (which keeps Slack's real
+/// newlines and rich-text links/bullets), falling back to `message.text`, then `fallback`.
+fn message_snippet_source(message: Option<&Message>, fallback: &str) -> String {
+    if let Some(msg) = message {
+        if let Some(from_blocks) = rich_text_snippet(&msg.blocks) {
+            return from_blocks;
+        }
+        if !msg.text.is_empty() {
+            return msg.text.clone();
+        }
+    }
+    fallback.to_owned()
 }
 
 /// Strip a leading or trailing triple-backtick code fence from one line; returns `None` when
@@ -1720,6 +2940,45 @@ fn clean_snippet_line(line: &str) -> Option<&str> {
     let stripped = trimmed.strip_prefix("```").unwrap_or(trimmed);
     let stripped = stripped.strip_suffix("```").unwrap_or(stripped).trim();
     (!stripped.is_empty()).then_some(stripped)
+}
+
+/// Append `"…"` unless `line` already ends with an ellipsis (`'…'` or `"..."`).
+fn with_ellipsis(line: &str) -> String {
+    if line.ends_with('\u{2026}') || line.ends_with("...") {
+        line.to_owned()
+    } else {
+        format!("{line}\u{2026}")
+    }
+}
+
+/// Line-clamp per snippet line: a single-line snippet may wrap across 2 lines, whereas a 2-line
+/// snippet clamps each line to 1 so a wrapping line 1 never hides line 2 and its trailing `"…"`
+/// under `max_h(px(40.))`.
+fn snippet_line_clamp(line_count: usize) -> usize {
+    if line_count <= 1 { 2 } else { 1 }
+}
+
+/// Precomputed 1–2 line snippet for non-reaction rows: keeps up to 2 non-empty lines, appending
+/// `"…"` to the 2nd line whenever additional non-empty lines were omitted (matching Slack's
+/// `ActivityMessage` two-line truncation).
+fn snippet_preview_lines(body: &str) -> Vec<SharedString> {
+    let mut lines = body.lines().filter_map(clean_snippet_line);
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    let Some(second) = lines.next() else {
+        return vec![SharedString::from(first.to_owned())];
+    };
+    let has_more = lines.next().is_some();
+    let second_text = if has_more {
+        with_ellipsis(second)
+    } else {
+        second.to_owned()
+    };
+    vec![
+        SharedString::from(first.to_owned()),
+        SharedString::from(second_text),
+    ]
 }
 
 /// Slack's reaction row body: `"Reacted {emoji} to: {first line}"` with `"…"` only when the
@@ -1736,10 +2995,10 @@ fn reaction_body_with(
     let first = lines.next().unwrap_or("");
     let has_more = lines.next().is_some();
     match (glyph, first.is_empty()) {
-        (Some(g), false) if has_more => format!("Reacted {g} to: {first}\u{2026}"),
+        (Some(g), false) if has_more => format!("Reacted {g} to: {}", with_ellipsis(first)),
         (Some(g), false) => format!("Reacted {g} to: {first}"),
         (Some(g), true) => format!("Reacted {g} to your message"),
-        (None, false) if has_more => format!("Reacted to: {first}\u{2026}"),
+        (None, false) if has_more => format!("Reacted to: {}", with_ellipsis(first)),
         (None, false) => format!("Reacted to: {first}"),
         (None, true) => "Reacted to your message".to_owned(),
     }
@@ -1778,16 +3037,39 @@ fn item_reaction_body(
     }))
 }
 
-/// Count of OTHER people in a thread besides `actor`, derived from any locally reachable thread
-/// root (`message.root`, `message` itself when it carries `reply_users`/`reply_users_count`, or
-/// the snapshot's `messages`/`threads`) without making any network call.
+/// Counts unique non-self, non-displayed-actor, non-Slackbot participants from `reply_users`.
+fn count_other_reply_users(reply_users: &[UserId], me: &UserId, actor: Option<&UserId>) -> u32 {
+    let is_other =
+        |user: &UserId| user != me && actor != Some(user) && user.as_str() != "USLACKBOT";
+    let mut seen: HashSet<&UserId> = HashSet::with_capacity(reply_users.len());
+    let mut others = 0_u32;
+    for user in reply_users {
+        if seen.insert(user) && is_other(user) {
+            others = others.saturating_add(1);
+        }
+    }
+    others
+}
+
+/// Thread "+N" other participants: unique users in the thread root's `reply_users` (hydrated
+/// alongside the row, or falling back to `message.root`, `message`, or local snapshot
+/// `messages`/`threads`) excluding `self_user`, the displayed `actor`, and `USLACKBOT`.
 fn thread_other_participants(
+    hydrated_reply_users: &[UserId],
     channel: &ChannelId,
     thread_ts: Option<&Ts>,
     actor: Option<&UserId>,
     message: Option<&Message>,
     fixtures: &Fixtures,
 ) -> u32 {
+    let me = &fixtures.self_user;
+    let is_other =
+        |user: &UserId| user != me && actor != Some(user) && user.as_str() != "USLACKBOT";
+
+    if !hydrated_reply_users.is_empty() {
+        return count_other_reply_users(hydrated_reply_users, me, actor);
+    }
+
     let snapshot_root = thread_ts.and_then(|root_ts| {
         fixtures
             .messages
@@ -1796,42 +3078,245 @@ fn thread_other_participants(
     });
     let root = message
         .and_then(|m| m.root.as_deref())
-        .or_else(|| message.filter(|m| !m.reply_users.is_empty() || m.reply_users_count.is_some()))
+        .or_else(|| message.filter(|m| !m.reply_users.is_empty()))
         .or(snapshot_root);
-    let replies = thread_ts.and_then(|root_ts| {
+
+    if let Some(root) = root
+        && !root.reply_users.is_empty()
+    {
+        return count_other_reply_users(&root.reply_users, me, actor);
+    }
+
+    let mut others: HashSet<&UserId> = HashSet::new();
+    if let Some(replies) = thread_ts.and_then(|root_ts| {
         fixtures
             .threads
             .get(&(channel.clone(), root_ts.clone()))
             .map(Vec::as_slice)
-    });
+    }) {
+        others.extend(
+            replies
+                .iter()
+                .filter_map(|reply| reply.user.as_ref())
+                .filter(|u| is_other(u)),
+        );
+    }
+    others.len() as u32
+}
 
-    let mut known: HashSet<&UserId> = HashSet::new();
-    if let Some(root) = root {
-        if let Some(user) = root.user.as_ref() {
-            known.insert(user);
+/// Slack's `gyGa` `ReactionSender` rule for reaction "+N": unique users across all reactions on
+/// the message excluding `self_user` and the primary reactor `actor`.
+fn reaction_other_actors(
+    message: Option<&Message>,
+    actor: Option<&UserId>,
+    self_user: &UserId,
+) -> u32 {
+    let Some(message) = message else {
+        return 0;
+    };
+    let mut others: HashSet<&UserId> = HashSet::new();
+    for user in message.reactions.iter().flat_map(|r| r.users.iter()) {
+        if user != self_user && actor != Some(user) {
+            others.insert(user);
         }
-        known.extend(root.reply_users.iter());
     }
-    if let Some(replies) = replies {
-        known.extend(replies.iter().filter_map(|reply| reply.user.as_ref()));
+    others.len() as u32
+}
+
+/// Local calendar date fields used for Activity day headers (`oYPq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalCivil {
+    year: i32,
+    month: u32,
+    day: u32,
+    day_index: i64,
+}
+
+impl LocalCivil {
+    fn from_unix_with_offset(secs: i64, offset_secs: i64) -> Self {
+        let shifted = secs + offset_secs;
+        let day_index = shifted.div_euclid(86_400);
+        let (year, month, day) = civil_from_days(day_index);
+        Self {
+            year,
+            month,
+            day,
+            day_index,
+        }
     }
-    let known_others = known.iter().filter(|user| actor != Some(**user)).count() as u32;
-    let count_others = root
-        .and_then(|r| {
-            let rc = r.reply_users_count?;
-            let root_author_extra = r
-                .user
-                .as_ref()
-                .is_some_and(|ru| !r.reply_users.contains(ru) && r.reply_users.len() as u32 == rc);
-            let total = rc.saturating_add(u32::from(root_author_extra));
-            Some(if actor.is_some() {
-                total.saturating_sub(1)
-            } else {
-                total
-            })
-        })
-        .unwrap_or(0);
-    known_others.max(count_others)
+
+    fn from_unix(secs: i64) -> Self {
+        Self::from_unix_with_offset(secs, local_utc_offset(secs))
+    }
+
+    fn now() -> Self {
+        Self::from_unix(now_secs())
+    }
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u32, d as u32)
+}
+
+const FULL_MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+fn weekday_name(day_index: i64) -> &'static str {
+    // 1970-01-01 (day 0) was Thursday (index 4).
+    WEEKDAYS[(day_index + 4).rem_euclid(7) as usize]
+}
+
+fn ordinal_suffix(day: u32) -> &'static str {
+    match day % 100 {
+        11..=13 => "th",
+        _ => match day % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        },
+    }
+}
+
+const SHORT_TO_FULL_MONTHS: [(&str, &str); 11] = [
+    ("Jan ", "January "),
+    ("Feb ", "February "),
+    ("Mar ", "March "),
+    ("Apr ", "April "),
+    ("Jun ", "June "),
+    ("Jul ", "July "),
+    ("Aug ", "August "),
+    ("Sep ", "September "),
+    ("Oct ", "October "),
+    ("Nov ", "November "),
+    ("Dec ", "December "),
+];
+
+/// Widen `messages::activity_stamp`'s abbreviated month (`"Dec 9th"`) to Slack's wide Activity
+/// row format (`"December 9th"`, `"December 9th, 2025"` — Slack `YMk5` `rK` with
+/// `useShortenCalendarDate: false`).
+fn expand_month_name(stamp: String) -> String {
+    for (short, full) in SHORT_TO_FULL_MONTHS {
+        if let Some(rest) = stamp.strip_prefix(short) {
+            return format!("{full}{rest}");
+        }
+    }
+    stamp
+}
+
+fn activity_row_stamp(ts: &Ts, clock_24h: bool) -> String {
+    expand_month_name(activity_stamp(ts, clock_24h))
+}
+
+/// Pure Activity day-divider header following Slack's `formatDateDayDivider` (`oYPq`/`YvgU`):
+/// in Slack's order:
+/// - different calendar year: `"December 9th, 2025"` (checked first, as Slack does, so on
+///   Jan 1 the day before reads `"December 31st, <prev>"`)
+/// - today / yesterday: `"Today"` / `"Yesterday"`
+/// - older in the same year: `"Thursday, December 10th"`, `"Tuesday, December 15th"`
+fn activity_day_header_at(time: &LocalCivil, now: &LocalCivil) -> String {
+    let month = FULL_MONTHS
+        .get(time.month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("");
+    let date = format!("{month} {}{}", time.day, ordinal_suffix(time.day));
+    if time.year != now.year {
+        return format!("{date}, {}", time.year);
+    }
+    match now.day_index - time.day_index {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => format!("{}, {date}", weekday_name(time.day_index)),
+    }
+}
+
+/// Interleaves local-day headers into `visible` following Slack's `ActivityList` (`e8`/`ta` in
+/// cached desktop JS, verified against `02g-slack-activity-threads.png` which shows `"Tuesday,
+/// December 15th"` 2 days back right under `"Yesterday"` rows, and `01a`/`03a` where all top rows
+/// share `"Yesterday"`): suppresses any header above `pos == 0` (`activity_entry_layout_revisions_2`
+/// suppresses both Today and non-Today headers at index 0), and inserts a day header on every
+/// subsequent local calendar-day change (`o !== r`).
+fn build_visible_entries_with(
+    items: &[Item],
+    visible: &[usize],
+    now: &LocalCivil,
+    to_civil: impl Fn(&Ts) -> Option<LocalCivil>,
+    out_entries: &mut Vec<VisibleEntry>,
+    out_row_indices: &mut Vec<usize>,
+) {
+    out_entries.clear();
+    out_row_indices.clear();
+    let mut prev_day: Option<i64> = None;
+    for (pos, &ix) in visible.iter().enumerate() {
+        if let Some(civil) = to_civil(&items[ix].feed_ts) {
+            if pos > 0 && prev_day.is_some_and(|prev| prev != civil.day_index) {
+                out_entries.push(VisibleEntry::DayHeader(SharedString::from(
+                    activity_day_header_at(&civil, now),
+                )));
+            }
+            prev_day = Some(civil.day_index);
+        }
+        out_row_indices.push(out_entries.len());
+        out_entries.push(VisibleEntry::Row(ix));
+    }
+}
+
+fn build_visible_entries_at(
+    items: &[Item],
+    visible: &[usize],
+    now: &LocalCivil,
+    out_entries: &mut Vec<VisibleEntry>,
+    out_row_indices: &mut Vec<usize>,
+) {
+    build_visible_entries_with(
+        items,
+        visible,
+        now,
+        |ts| ts.secs().map(LocalCivil::from_unix),
+        out_entries,
+        out_row_indices,
+    );
+}
+
+/// Slack's `ReSP Y` Activity feed order: newest `feed_ts` first, breaking ties by ascending entry
+/// `key`, then descending message `ts`.
+fn compare_activity_order(a: &Item, b: &Item) -> std::cmp::Ordering {
+    b.feed_ts
+        .cmp(&a.feed_ts)
+        .then_with(|| a.id.0.entry_key.cmp(&b.id.0.entry_key))
+        .then_with(|| b.ts.cmp(&a.ts))
 }
 
 /// Effective unread pill count for a row: at least 1 when unread, always 0 when read.
@@ -1904,12 +3389,6 @@ fn visible_into(
     }
 }
 
-/// The lines a row's snippet shows: the message's first two lines that carry text, its line
-/// breaks kept as Slack keeps them (blank lines and code-fence markers carry none).
-fn snippet_lines(body: &str) -> impl Iterator<Item = &str> {
-    body.lines().filter_map(clean_snippet_line).take(2)
-}
-
 /// A conversation's sidebar label, or its id when the snapshot does not know it yet.
 fn channel_label(fixtures: &Fixtures, channel: &ChannelId) -> String {
     fixtures
@@ -1918,8 +3397,42 @@ fn channel_label(fixtures: &Fixtures, channel: &ChannelId) -> String {
         .unwrap_or_else(|| channel.to_string())
 }
 
+/// Dedupe `incoming` against `existing` and against earlier items in `incoming`, preserving
+/// first-seen order. Keyed rows dedupe by `entry_key`; keyless rows dedupe by full `ItemIdData`
+/// (including `feed_ts`, `kind`, `channel`, `ts`, `thread_ts`, `actor`, `reaction`). Shared by
+/// both `show_remote` (page one) and `append_remote` (continuations) so both paths stay
+/// consistent.
+fn dedupe_items(existing: &[Item], incoming: impl IntoIterator<Item = Item>) -> Vec<Item> {
+    let existing_keys: HashSet<&str> = existing
+        .iter()
+        .filter_map(|item| item.id.0.entry_key.as_deref())
+        .collect();
+    let existing_fallback: HashSet<&ItemIdData> = existing
+        .iter()
+        .filter(|item| item.id.0.entry_key.is_none())
+        .map(|item| item.id.0.as_ref())
+        .collect();
+
+    let mut added_keys: HashSet<String> = HashSet::new();
+    let mut added_fallback: HashSet<ItemId> = HashSet::new();
+    let mut out = Vec::new();
+    for item in incoming {
+        if let Some(key) = item.id.0.entry_key.as_deref() {
+            if existing_keys.contains(key) || !added_keys.insert(key.to_owned()) {
+                continue;
+            }
+        } else if existing_fallback.contains(item.id.0.as_ref())
+            || !added_fallback.insert(item.id.clone())
+        {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// One of Slack's rows, ready to render.
-fn from_remote(item: ActivityItem, fixtures: &Fixtures) -> Item {
+fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> Item {
     let label = channel_label(fixtures, &item.channel);
     let context = match item.kind {
         ActivityKind::Mention => RowContext::Mention {
@@ -1946,6 +3459,7 @@ fn from_remote(item: ActivityItem, fixtures: &Fixtures) -> Item {
             item.kind,
             item.channel.clone(),
             item.ts.clone(),
+            feed_ts.clone(),
             item.thread_ts.clone(),
             item.actor.clone(),
             reaction.clone(),
@@ -1961,30 +3475,19 @@ fn from_remote(item: ActivityItem, fixtures: &Fixtures) -> Item {
         base_author: SharedString::default(),
         author_line: SharedString::default(),
         extra_actors: 0,
+        is_agent: false,
+        reply_users: item.reply_users,
         reaction,
         reaction_body: None,
+        snippet_lines: Vec::new(),
         context,
         text: String::new(),
         unread: item.unread,
+        from_page_one,
         count: item.count,
         message: item.message,
     };
-    if row.kind == ActivityKind::Reaction {
-        row.reaction_body = Some(item_reaction_body(
-            row.reaction.as_deref(),
-            row.body(),
-            fixtures,
-        ));
-    } else if row.kind == ActivityKind::Thread {
-        row.extra_actors = thread_other_participants(
-            &row.channel,
-            row.thread_ts.as_ref(),
-            row.actor_user(),
-            row.message.as_ref(),
-            fixtures,
-        );
-    }
-    row.refresh_author_lines(fixtures);
+    row.init_message_derived(fixtures);
     row
 }
 
@@ -2021,6 +3524,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                         ActivityKind::Mention,
                         conversation.id.clone(),
                         message.ts.clone(),
+                        message.ts.clone(),
                         None,
                         message.user.clone(),
                         None,
@@ -2036,18 +3540,22 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     base_author: SharedString::default(),
                     author_line: SharedString::default(),
                     extra_actors: 0,
+                    is_agent: false,
+                    reply_users: Vec::new(),
                     reaction: None,
                     reaction_body: None,
+                    snippet_lines: Vec::new(),
                     context: RowContext::Mention {
                         label: label.clone(),
                         thread: false,
                     },
                     text: fixtures.preview(message),
                     unread,
+                    from_page_one: true,
                     count: 0,
                     message: Some(message.clone()),
                 };
-                row.refresh_author_lines(fixtures);
+                row.init_message_derived(fixtures);
                 items.push(row);
             }
             let mut reactors: Vec<&UserId> = Vec::new();
@@ -2070,13 +3578,12 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     .map(|reaction| reaction.name.as_str())
                     .unwrap_or("");
                 let first_reactor = reactors[0];
-                let extra_actors = reactors.len().saturating_sub(1) as u32;
-                let reaction_body = Some(item_reaction_body(Some(newest), &message.text, fixtures));
                 let mut row = Item {
                     id: ItemId::new(
                         None,
                         ActivityKind::Reaction,
                         conversation.id.clone(),
+                        message.ts.clone(),
                         message.ts.clone(),
                         None,
                         Some(first_reactor.clone()),
@@ -2092,18 +3599,22 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     actor_label: fixtures.user_name(first_reactor).to_owned(),
                     base_author: SharedString::default(),
                     author_line: SharedString::default(),
-                    extra_actors,
+                    extra_actors: 0,
+                    is_agent: false,
+                    reply_users: Vec::new(),
                     reaction: Some(newest.to_owned()),
-                    reaction_body,
+                    reaction_body: None,
+                    snippet_lines: Vec::new(),
                     context: RowContext::Channel {
                         label: label.clone(),
                     },
                     text: fixtures.preview(message),
                     unread: false,
+                    from_page_one: true,
                     count: 0,
                     message: Some(message.clone()),
                 };
-                row.refresh_author_lines(fixtures);
+                row.init_message_derived(fixtures);
                 reactions.push(row);
             }
         }
@@ -2128,18 +3639,12 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             continue;
         }
         let label = channel_label(fixtures, channel);
-        let extra_actors = thread_other_participants(
-            channel,
-            Some(root_ts),
-            latest.user.as_ref(),
-            Some(latest),
-            fixtures,
-        );
         let mut row = Item {
             id: ItemId::new(
                 None,
                 ActivityKind::Thread,
                 channel.clone(),
+                latest.ts.clone(),
                 latest.ts.clone(),
                 Some(root_ts.clone()),
                 latest.user.clone(),
@@ -2155,19 +3660,23 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             actor_label: name(latest),
             base_author: SharedString::default(),
             author_line: SharedString::default(),
-            extra_actors,
+            extra_actors: 0,
+            is_agent: false,
+            reply_users: Vec::new(),
             reaction: None,
             reaction_body: None,
+            snippet_lines: Vec::new(),
             context: RowContext::Thread { label },
             text: fixtures.preview(latest),
             unread: true,
+            from_page_one: true,
             count: 0,
             message: Some(latest.clone()),
         };
-        row.refresh_author_lines(fixtures);
+        row.init_message_derived(fixtures);
         items.push(row);
     }
-    items.sort_by(|a, b| b.ts.cmp(&a.ts));
+    items.sort_by(compare_activity_order);
     items.truncate(MAX_ITEMS);
     items
 }
@@ -2182,6 +3691,7 @@ mod tests {
                 None,
                 kind,
                 ChannelId::from("C1"),
+                Ts::from(ts),
                 Ts::from(ts),
                 None,
                 None,
@@ -2198,11 +3708,15 @@ mod tests {
             base_author: SharedString::default(),
             author_line: SharedString::default(),
             extra_actors: 0,
+            is_agent: false,
+            reply_users: Vec::new(),
             reaction: None,
             reaction_body: None,
+            snippet_lines: Vec::new(),
             context: RowContext::Dm,
             text: String::new(),
             unread,
+            from_page_one: true,
             count: 0,
             message: None,
         }
@@ -2711,67 +4225,194 @@ mod tests {
             assert_eq!(reaction_body(*shortcode, body), *expected, "case: {case}");
         }
 
-        // Thread "+N" count from locally reachable thread root data.
+        // Thread "+N" and reaction "+N" author line counts (Slack's `GJ3U wy` & `gyGa ReactionSender`).
         let mut fixtures = crate::fixtures::load();
+        let me = fixtures.self_user.clone();
+        let u_ann = UserId::from("U_ANN");
+        let u_hurtig = UserId::from("U_HURTIG");
+        let u_adan = UserId::from("U_ADAN");
+        let u_sofie = UserId::from("U_SOFIE");
+        let u_other = UserId::from("U_OTHER");
+        let u_slackbot = UserId::from("USLACKBOT");
+        for (id, name) in [
+            (&u_ann, "Ann Hedberg"),
+            (&u_hurtig, "Hurtig"),
+            (&u_adan, "Adán"),
+            (&u_sofie, "Sofie"),
+            (&u_other, "Other"),
+        ] {
+            fixtures.users_mut().push(User {
+                id: id.clone(),
+                name: name.to_lowercase(),
+                real_name: Some(name.to_owned()),
+                profile: slackless_core::types::Profile {
+                    display_name: Some(name.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
         let ch = ChannelId::from("C_THREAD");
         let root_ts = Ts::from(DAY_ONE);
-        let u1 = UserId::from("U1");
-        let u2 = UserId::from("U2");
-        let u3 = UserId::from("U3");
-        fixtures.messages.insert(
-            ch.clone(),
-            vec![Message {
-                ts: root_ts.clone(),
-                user: Some(u1.clone()),
-                reply_users: vec![u2.clone(), u3.clone()],
-                reply_users_count: Some(2),
-                ..Default::default()
-            }],
-        );
-        // Root author u1 + repliers u2, u3 -> 2 other participants besides latest replier u3.
-        assert_eq!(
-            thread_other_participants(&ch, Some(&root_ts), Some(&u3), None, &fixtures),
-            2
-        );
-        // Large thread where Slack caps reply_users at 5 but reply_users_count is 8.
-        let broadcast_reply = Message {
+        struct PlusNCase<'a> {
+            name: &'a str,
+            item: ActivityItem,
+            expected_extra: u32,
+            expected_author_line: &'a str,
+        }
+        let mk_thread = |actor: &UserId, reply_users: Vec<UserId>| ActivityItem {
+            kind: ActivityKind::Thread,
+            feed_ts: Ts::from(DAY_TWO),
+            key: "thread_v2-C-1".into(),
+            channel: ch.clone(),
+            thread_ts: Some(root_ts.clone()),
             ts: Ts::from(DAY_TWO),
-            user: Some(u3.clone()),
-            root: Some(Box::new(Message {
-                ts: root_ts.clone(),
-                user: Some(u1.clone()),
-                reply_users: vec![u2.clone(), u3.clone()],
-                reply_users_count: Some(8),
+            actor: None,
+            message: Some(Message {
+                ts: Ts::from(DAY_TWO),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(actor.clone()),
+                text: "reply".into(),
                 ..Default::default()
-            })),
+            }),
+            reply_users,
             ..Default::default()
         };
-        assert_eq!(
-            thread_other_participants(
-                &ChannelId::from("C_UNKNOWN"),
-                Some(&root_ts),
-                Some(&u3),
-                Some(&broadcast_reply),
-                &fixtures
-            ),
-            7
-        );
-        // Plain live reply with no local root metadata yields 0 (no "+0").
-        let bare_reply = Message {
-            ts: Ts::from(DAY_TWO),
-            user: Some(u3.clone()),
-            ..Default::default()
-        };
-        assert_eq!(
-            thread_other_participants(
-                &ChannelId::from("C_UNKNOWN"),
-                Some(&root_ts),
-                Some(&u3),
-                Some(&bare_reply),
-                &fixtures
-            ),
-            0
-        );
+        let mk_reaction =
+            |reactor: &UserId, reactions: Vec<slackless_core::types::Reaction>| ActivityItem {
+                kind: ActivityKind::Reaction,
+                feed_ts: Ts::from(DAY_TWO),
+                key: "message_reaction-C-1".into(),
+                channel: ch.clone(),
+                ts: Ts::from(DAY_ONE),
+                actor: Some(reactor.clone()),
+                reaction: Some(slackless_core::api::ActivityReaction {
+                    name: "thumbsup".into(),
+                    user: Some(reactor.clone()),
+                }),
+                message: Some(Message {
+                    ts: Ts::from(DAY_ONE),
+                    user: Some(me.clone()),
+                    text: "shipped".into(),
+                    reactions,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        let plus_n_cases = [
+            PlusNCase {
+                name: "thread with 5 reply_users including self and actor yields +3 (Hurtig +3)",
+                item: mk_thread(
+                    &u_hurtig,
+                    vec![
+                        u_hurtig.clone(),
+                        u_adan.clone(),
+                        u_sofie.clone(),
+                        u_other.clone(),
+                        me.clone(),
+                    ],
+                ),
+                expected_extra: 3,
+                expected_author_line: "Hurtig +3",
+            },
+            PlusNCase {
+                name: "thread with only self + actor + USLACKBOT yields 0 (no +N)",
+                item: mk_thread(&u_hurtig, vec![u_hurtig.clone(), me.clone(), u_slackbot]),
+                expected_extra: 0,
+                expected_author_line: "Hurtig",
+            },
+            PlusNCase {
+                name: "thread with no reply_users yields 0",
+                item: mk_thread(&u_ann, vec![]),
+                expected_extra: 0,
+                expected_author_line: "Ann Hedberg",
+            },
+            PlusNCase {
+                name: "thread with 25-entry reply_users counts unique non-self/non-actor list entries only (ignores root reply_users_count)",
+                item: {
+                    let mut users: Vec<UserId> = (0..23)
+                        .map(|i| UserId::from(format!("U_EXTRA_{i}")))
+                        .collect();
+                    users.push(u_hurtig.clone());
+                    users.push(me.clone());
+                    let mut item = mk_thread(&u_hurtig, users);
+                    if let Some(msg) = item.message.as_mut() {
+                        msg.reply_users_count = Some(31);
+                    }
+                    item
+                },
+                expected_extra: 23,
+                expected_author_line: "Hurtig +23",
+            },
+            PlusNCase {
+                name: "thread with 25-entry reply_users deduplicates repeats and excludes self/USLACKBOT without tail math",
+                item: {
+                    let mut users: Vec<UserId> = (0..22)
+                        .map(|i| UserId::from(format!("U_EXTRA_{i}")))
+                        .collect();
+                    users.push(UserId::from("U_EXTRA_0")); // duplicate
+                    users.push(me.clone());
+                    users.push(UserId::from("USLACKBOT"));
+                    let mut item = mk_thread(&u_hurtig, users);
+                    if let Some(msg) = item.message.as_mut() {
+                        msg.reply_users_count = Some(31);
+                    }
+                    item
+                },
+                expected_extra: 22,
+                expected_author_line: "Hurtig +22",
+            },
+            PlusNCase {
+                name: "reaction with two distinct non-self reactors yields +1 (Adán +1)",
+                item: mk_reaction(
+                    &u_adan,
+                    vec![
+                        slackless_core::types::Reaction {
+                            name: "star2".into(),
+                            count: 1,
+                            users: vec![u_ann.clone()],
+                        },
+                        slackless_core::types::Reaction {
+                            name: "+1".into(),
+                            count: 1,
+                            users: vec![u_adan.clone()],
+                        },
+                    ],
+                ),
+                expected_extra: 1,
+                expected_author_line: "Adán +1",
+            },
+            PlusNCase {
+                name: "reaction where same reactor added two emojis (plus self) yields 0",
+                item: mk_reaction(
+                    &u_adan,
+                    vec![
+                        slackless_core::types::Reaction {
+                            name: "star2".into(),
+                            count: 2,
+                            users: vec![u_adan.clone(), me.clone()],
+                        },
+                        slackless_core::types::Reaction {
+                            name: "pray".into(),
+                            count: 1,
+                            users: vec![u_adan.clone()],
+                        },
+                    ],
+                ),
+                expected_extra: 0,
+                expected_author_line: "Adán",
+            },
+        ];
+        for case in plus_n_cases {
+            let row = from_remote(case.item, true, &fixtures);
+            assert_eq!(row.extra_actors, case.expected_extra, "case: {}", case.name);
+            assert_eq!(
+                row.author_line.as_ref(),
+                case.expected_author_line,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     /// The VIP filter's list names colleagues by id, handle or display name in any case, `@`
@@ -2806,13 +4447,28 @@ mod tests {
     }
 
     #[test]
-    fn a_snippet_keeps_its_first_two_lines_of_text() {
+    fn a_snippet_keeps_its_first_two_lines_and_appends_ellipsis_when_cut() {
         let cases: &[(&str, &str, &[&str])] = &[
-            ("single line", "one line", &["one line"]),
+            ("single line has no ellipsis", "one line", &["one line"]),
             (
-                "skips blank lines and keeps two",
+                "exact two lines have no ellipsis",
+                "Line 1\nLine 2",
+                &["Line 1", "Line 2"],
+            ),
+            (
+                "three lines appends ellipsis to line 2",
+                "Skalningsinställningar.\nHur såg cache ut?\nVad har ni i cloudflare?",
+                &["Skalningsinställningar.", "Hur såg cache ut?\u{2026}"],
+            ),
+            (
+                "skips blank lines and appends ellipsis when more lines follow",
                 "Intro\n\n• first\n• second",
-                &["Intro", "• first"],
+                &["Intro", "• first\u{2026}"],
+            ),
+            (
+                "does not double-append ellipsis when line 2 already ends with one",
+                "First\nSecond\u{2026}\nThird",
+                &["First", "Second\u{2026}"],
             ),
             (
                 "skips bare code fences",
@@ -2836,9 +4492,43 @@ mod tests {
             ),
         ];
         for (case, body, expected) in cases {
-            let got: Vec<&str> = snippet_lines(body).collect();
-            assert_eq!(got.as_slice(), *expected, "case: {case}");
+            let got = snippet_preview_lines(body);
+            let got_refs: Vec<&str> = got.iter().map(SharedString::as_ref).collect();
+            assert_eq!(got_refs.as_slice(), *expected, "case: {case}");
         }
+
+        // Rich-text blocks preserve real newlines that Slack's fallback `text` collapses (e.g.
+        // bold heading + `\n` body on a reaction row).
+        let msg = Message {
+            ts: Ts::from(DAY_ONE),
+            text: "*Vad hände (svensk tid)* Strax före 16".into(),
+            blocks: vec![Block::RichText(slackless_core::types::RichTextBlock {
+                block_id: None,
+                elements: vec![RichTextContainer::Section(
+                    slackless_core::types::rich_text::RichTextSection {
+                        elements: vec![
+                            RichTextElement::Text(slackless_core::types::rich_text::TextElement {
+                                text: "Vad hände (svensk tid)".into(),
+                                style: None,
+                            }),
+                            RichTextElement::Text(slackless_core::types::rich_text::TextElement {
+                                text: "\nStrax före 16".into(),
+                                style: None,
+                            }),
+                        ],
+                    },
+                )],
+            })],
+            ..Default::default()
+        };
+        let source = message_snippet_source(Some(&msg), "");
+        assert_eq!(
+            reaction_body(Some("thumbsup"), &source),
+            format!(
+                "Reacted {} to: Vad hände (svensk tid)\u{2026}",
+                emoji::display_glyph("thumbsup").unwrap()
+            )
+        );
     }
 
     #[test]
@@ -2935,6 +4625,7 @@ mod tests {
                         text: "my ship announcement".into(),
                         ..Default::default()
                     }),
+                    reply_users: Vec::new(),
                 },
                 // Second reaction on the EXACT same (channel, ts, thread_ts) by a different actor.
                 ActivityItem {
@@ -2957,6 +4648,7 @@ mod tests {
                         text: "my ship announcement".into(),
                         ..Default::default()
                     }),
+                    reply_users: Vec::new(),
                 },
                 // Mention with older feed_ts than the fresh reaction above.
                 ActivityItem {
@@ -2976,6 +4668,7 @@ mod tests {
                         text: "ping <@U0ME>".into(),
                         ..Default::default()
                     }),
+                    reply_users: Vec::new(),
                 },
             ],
             next_cursor: None,
@@ -3120,6 +4813,7 @@ mod tests {
                     text: "brand new".into(),
                     ..Default::default()
                 }),
+                reply_users: Vec::new(),
             };
             let bob_item = ActivityItem {
                 kind: ActivityKind::Reaction,
@@ -3141,6 +4835,7 @@ mod tests {
                     text: "my ship announcement".into(),
                     ..Default::default()
                 }),
+                reply_users: Vec::new(),
             };
             let alice_item = ActivityItem {
                 kind: ActivityKind::Reaction,
@@ -3162,6 +4857,7 @@ mod tests {
                     text: "my ship announcement".into(),
                     ..Default::default()
                 }),
+                reply_users: Vec::new(),
             };
             f.show_remote(
                 SlackFeed {
@@ -3329,6 +5025,1655 @@ mod tests {
             views_changed.get(),
             5,
             "ViewsChanged fires once per add, drop, or rename and never on no-op refreshes"
+        );
+    }
+
+    #[gpui::test]
+    fn activity_paging_appends_dedupes_preserves_order_and_selection_and_resets_on_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+
+        let load_more_cursors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let cursors_sub = load_more_cursors.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        // Short window so 12 rows clearly overflow and scrolling near the end can be exercised.
+        let win = cx.open_window(
+            gpui::size(gpui::px(600.), gpui::px(260.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| {
+                    if let ActivityEvent::LoadMore { cursor } = event {
+                        cursors_sub.borrow_mut().push(cursor.clone());
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let c1 = ChannelId::from("C0GEN");
+        let mk_item = |key: &str, feed_ts: &str, unread: bool, text: &str| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread,
+            feed_ts: Ts::from(feed_ts),
+            key: key.into(),
+            channel: c1.clone(),
+            thread_ts: None,
+            ts: Ts::from(feed_ts),
+            actor: Some(UserId::from("U0BOB")),
+            reaction: None,
+            count: u32::from(unread),
+            message: Some(Message {
+                ts: Ts::from(feed_ts),
+                user: Some(UserId::from("U0BOB")),
+                text: text.into(),
+                ..Default::default()
+            }),
+            reply_users: Vec::new(),
+        };
+
+        // Page 1: 12 items (1795200012 .. 1795200001), with next_cursor "c2".
+        let page1_items: Vec<ActivityItem> = (1..=12)
+            .rev()
+            .map(|n| {
+                mk_item(
+                    &format!("k-{n:02}"),
+                    &format!("17952000{n:02}.000100"),
+                    n == 12,
+                    &format!("row {n}"),
+                )
+            })
+            .collect();
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: page1_items,
+                        next_cursor: Some("c2".into()),
+                    },
+                    cx,
+                );
+                // Select k-06 (index 6 in descending 12..=1).
+                f.selected = Some(6);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // At scroll top (offset.y == 0), no continuation page is requested.
+        assert!(
+            load_more_cursors.borrow().is_empty(),
+            "opening page one at scroll top must not eagerly fetch page two"
+        );
+
+        // Scroll near the end and draw twice: LoadMore("c2") fires exactly once while in flight.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(
+                    f.list.max_offset_for_scrollbar().y > px(0.),
+                    "12 rows in 260px window must overflow"
+                );
+                f.list.scroll_to_end();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *load_more_cursors.borrow(),
+            vec!["c2".to_owned()],
+            "scrolling near end must emit LoadMore once while in flight"
+        );
+
+        // Table of paging transitions: stale cursor ignored, append with dedupe/sort/selection
+        // & page-one-only unread count (Item B), error + retry guard, stale error ignored,
+        // final page with no cursor stopping requests, and page-one refresh resetting paging
+        // (then old page-two arrival/error ignored — Item A).
+        enum Step {
+            Append(&'static str, SlackFeed),
+            MoreError(&'static str, &'static str),
+            RetryMore,
+            Refresh(SlackFeed),
+            ScrollToBottom,
+        }
+        struct Case {
+            name: &'static str,
+            step: Step,
+            expected_emitted: &'static [&'static str],
+            expected_selected_key: Option<&'static str>,
+            expected_count: usize,
+            expected_unread: u32,
+            expected_head_tail: (&'static str, &'static str),
+            expected_next_cursor: Option<&'static str>,
+            expected_more_failed: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "stale cursor response does not append or overwrite next_cursor",
+                step: Step::Append(
+                    "stale_c1",
+                    SlackFeed {
+                        items: vec![mk_item("k-stale", "1795100000.000100", true, "stale")],
+                        next_cursor: Some("c_bad".into()),
+                    },
+                ),
+                expected_emitted: &[],
+                expected_selected_key: Some("k-06"),
+                expected_count: 12,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-01"),
+                expected_next_cursor: Some("c2"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "append page 2 dedupes k-01, sorts out-of-order feed_ts, keeps selected k-06, keeps page-1 unread count",
+                step: Step::Append(
+                    "c2",
+                    SlackFeed {
+                        items: vec![
+                            // Duplicate of existing k-01 with flipped unread: existing row must win.
+                            mk_item("k-01", "1795200001.000100", true, "dup should drop"),
+                            // Newer feed_ts sorting ABOVE k-06 (shifts k-06 from index 6 to index 7);
+                            // unread on page 2 must NOT inflate rail unread_count (Item B).
+                            mk_item("k-08b", "1795200008.500100", true, "late reaction"),
+                            // Six older rows so the list grows well past NEAR_END_PX.
+                            mk_item("k-00f", "1795200000.600100", false, "older row 6"),
+                            mk_item("k-00e", "1795200000.500100", false, "older row 5"),
+                            mk_item("k-00d", "1795200000.400100", false, "older row 4"),
+                            mk_item("k-00c", "1795200000.300100", false, "older row 3"),
+                            mk_item("k-00b", "1795200000.200100", false, "older row 2"),
+                            mk_item("k-00a", "1795200000.100100", false, "older row 1"),
+                        ],
+                        next_cursor: Some("c3".into()),
+                    },
+                ),
+                expected_emitted: &[],
+                expected_selected_key: Some("k-06"),
+                expected_count: 19,
+                expected_unread: 1, // page-one k-12 only; k-08b came from page 2
+                expected_head_tail: ("k-12", "k-00a"),
+                expected_next_cursor: Some("c3"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "scrolling to bottom requests c3 once",
+                step: Step::ScrollToBottom,
+                expected_emitted: &["c3"],
+                expected_selected_key: Some("k-06"),
+                expected_count: 19,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-00a"),
+                expected_next_cursor: Some("c3"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "continuation error for matching c3 keeps cursor and stops auto-looping",
+                step: Step::MoreError("c3", "rate_limited"),
+                expected_emitted: &[],
+                expected_selected_key: Some("k-06"),
+                expected_count: 19,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-00a"),
+                expected_next_cursor: Some("c3"),
+                expected_more_failed: true,
+            },
+            Case {
+                name: "retry re-emits c3 and clears Failed state",
+                step: Step::RetryMore,
+                expected_emitted: &["c3"],
+                expected_selected_key: Some("k-06"),
+                expected_count: 19,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-00a"),
+                expected_next_cursor: Some("c3"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "final page with no cursor appends and clears next_cursor",
+                step: Step::Append(
+                    "c3",
+                    SlackFeed {
+                        items: vec![mk_item("k-old", "1795199999.000100", false, "oldest")],
+                        next_cursor: None,
+                    },
+                ),
+                expected_emitted: &[],
+                expected_selected_key: Some("k-06"),
+                expected_count: 20,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-old"),
+                expected_next_cursor: None,
+                expected_more_failed: false,
+            },
+            Case {
+                name: "scrolling to bottom after cursor is gone emits no further request",
+                step: Step::ScrollToBottom,
+                expected_emitted: &[],
+                expected_selected_key: Some("k-06"),
+                expected_count: 20,
+                expected_unread: 1,
+                expected_head_tail: ("k-12", "k-old"),
+                expected_next_cursor: None,
+                expected_more_failed: false,
+            },
+            Case {
+                name: "page-one refresh replaces rows and resets paging with a fresh cursor",
+                step: Step::Refresh(SlackFeed {
+                    items: (1..=12)
+                        .rev()
+                        .map(|n| {
+                            mk_item(
+                                &format!("r-{n:02}"),
+                                &format!("17953000{n:02}.000100"),
+                                n == 12,
+                                &format!("refreshed {n}"),
+                            )
+                        })
+                        .collect(),
+                    next_cursor: Some("c2_fresh".into()),
+                }),
+                expected_emitted: &[],
+                expected_selected_key: None,
+                expected_count: 12,
+                expected_unread: 1,
+                expected_head_tail: ("r-12", "r-01"),
+                expected_next_cursor: Some("c2_fresh"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "late old page-two arrival after page-one refresh is ignored",
+                step: Step::Append(
+                    "c2",
+                    SlackFeed {
+                        items: vec![mk_item("k-late", "1795200000.000100", true, "late old p2")],
+                        next_cursor: Some("c_stale_next".into()),
+                    },
+                ),
+                expected_emitted: &[],
+                expected_selected_key: None,
+                expected_count: 12,
+                expected_unread: 1,
+                expected_head_tail: ("r-12", "r-01"),
+                expected_next_cursor: Some("c2_fresh"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "late old page-two error after page-one refresh does not show Failed footer",
+                step: Step::MoreError("c2", "old_timeout"),
+                expected_emitted: &[],
+                expected_selected_key: None,
+                expected_count: 12,
+                expected_unread: 1,
+                expected_head_tail: ("r-12", "r-01"),
+                expected_next_cursor: Some("c2_fresh"),
+                expected_more_failed: false,
+            },
+            Case {
+                name: "after refresh, scrolling to bottom requests the fresh cursor",
+                step: Step::ScrollToBottom,
+                expected_emitted: &["c2_fresh"],
+                expected_selected_key: None,
+                expected_count: 12,
+                expected_unread: 1,
+                expected_head_tail: ("r-12", "r-01"),
+                expected_next_cursor: Some("c2_fresh"),
+                expected_more_failed: false,
+            },
+        ];
+
+        let anchored_key = |f: &ActivityFeed| -> Option<(String, ListOffset)> {
+            let top = f.list.logical_scroll_top();
+            match f.visible_entries.get(top.item_ix)? {
+                VisibleEntry::Row(ix) => Some((f.items[*ix].entry.as_ref()?.key.clone(), top)),
+                VisibleEntry::DayHeader(_) => None,
+            }
+        };
+
+        let mut anchor_checked = false;
+        for case in cases {
+            load_more_cursors.borrow_mut().clear();
+            let anchor_before = if case.name.contains("sorts out-of-order feed_ts") {
+                let before = vcx
+                    .update(|_, cx| anchored_key(feed.read(cx)))
+                    .expect("precondition: list must be anchored on a row before k-08b append");
+                assert!(
+                    before.1.item_ix > 4,
+                    "precondition: viewport must be scrolled below k-08b's insertion index (4), got {before:?}"
+                );
+                Some(before)
+            } else {
+                None
+            };
+            vcx.update(|window, cx| {
+                feed.update(cx, |f, cx| match case.step {
+                    Step::Append(cursor, page) => f.append_remote(cursor, page, cx),
+                    Step::MoreError(cursor, err) => f.show_more_error(cursor, err, cx),
+                    Step::RetryMore => {
+                        f.retry_next_page(cx);
+                    }
+                    Step::Refresh(page) => f.show_remote(page, cx),
+                    Step::ScrollToBottom => {
+                        f.list.scroll_to_end();
+                        cx.notify();
+                    }
+                });
+                let _ = window.draw(cx);
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+
+            if let Some((before_key, before_top)) = anchor_before {
+                anchor_checked = true;
+                vcx.update(|_, cx| {
+                    let f = feed.read(cx);
+                    let (after_key, after_top) = anchored_key(f)
+                        .expect("anchored row must remain a row after k-08b append");
+                    assert_eq!(
+                        after_key, before_key,
+                        "appending k-08b above the viewport must keep the anchored row identity (before={before_top:?}, after={after_top:?})"
+                    );
+                    assert_eq!(
+                        after_top.item_ix,
+                        before_top.item_ix + 1,
+                        "anchor index must shift by +1 for the single row inserted above it"
+                    );
+                    assert_eq!(
+                        after_top.offset_in_item, before_top.offset_in_item,
+                        "pixel offset inside the anchored row must stay intact"
+                    );
+                });
+            }
+
+            let emitted: Vec<String> = load_more_cursors.borrow().clone();
+            let expected_emitted: Vec<String> = case
+                .expected_emitted
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            assert_eq!(emitted, expected_emitted, "emitted cursors: {}", case.name);
+
+            vcx.update(|_, cx| {
+                let f = feed.read(cx);
+                assert_eq!(f.items.len(), case.expected_count, "count: {}", case.name);
+                assert_eq!(
+                    f.unread_count(),
+                    case.expected_unread,
+                    "unread: {}",
+                    case.name
+                );
+                assert_eq!(
+                    f.next_cursor.as_deref(),
+                    case.expected_next_cursor,
+                    "next_cursor: {}",
+                    case.name
+                );
+                assert_eq!(
+                    matches!(f.more_load, MoreLoad::Failed(_)),
+                    case.expected_more_failed,
+                    "more_load failed state: {}",
+                    case.name
+                );
+                let first_key = f.items[0].entry.as_ref().expect("head entry").key.as_str();
+                let last_key = f
+                    .items
+                    .last()
+                    .expect("non-empty")
+                    .entry
+                    .as_ref()
+                    .expect("tail entry")
+                    .key
+                    .as_str();
+                assert_eq!(
+                    (first_key, last_key),
+                    case.expected_head_tail,
+                    "order head/tail: {}",
+                    case.name
+                );
+                // Verify full descending feed_ts ordering.
+                for pair in f.items.windows(2) {
+                    assert!(
+                        pair[0].feed_ts >= pair[1].feed_ts,
+                        "feed_ts must stay descending: {}",
+                        case.name
+                    );
+                }
+                let selected_key = f
+                    .selected
+                    .and_then(|pos| f.visible_cache.get(pos).copied())
+                    .and_then(|ix| f.items.get(ix))
+                    .and_then(|item| item.entry.as_ref())
+                    .map(|entry| entry.key.as_str());
+                assert_eq!(
+                    selected_key, case.expected_selected_key,
+                    "selected row: {}",
+                    case.name
+                );
+            });
+        }
+        assert!(
+            anchor_checked,
+            "out-of-order feed_ts scroll-anchor check must actually run"
+        );
+    }
+
+    #[test]
+    fn context_line_and_agent_badge_model() {
+        struct ContextCase {
+            name: &'static str,
+            ctx: RowContext,
+            expected: ContextLineParts<'static>,
+        }
+        let context_cases = [
+            ContextCase {
+                name: "thread carries thread icon and bold channel target",
+                ctx: RowContext::Thread {
+                    label: "# pushed-partnersense".into(),
+                },
+                expected: ContextLineParts {
+                    icon: Some(IconName::MessageSquareText),
+                    prefix: "Thread in",
+                    target: "# pushed-partnersense",
+                    suffix: "",
+                },
+            },
+            ContextCase {
+                name: "mention in thread carries @ icon, target, and thread suffix",
+                ctx: RowContext::Mention {
+                    label: "# eng-order-private".into(),
+                    thread: true,
+                },
+                expected: ContextLineParts {
+                    icon: Some(IconName::AtSign),
+                    prefix: "Mention in",
+                    target: "# eng-order-private",
+                    suffix: "thread",
+                },
+            },
+            ContextCase {
+                name: "mention in channel omits thread suffix",
+                ctx: RowContext::Mention {
+                    label: "# random".into(),
+                    thread: false,
+                },
+                expected: ContextLineParts {
+                    icon: Some(IconName::AtSign),
+                    prefix: "Mention in",
+                    target: "# random",
+                    suffix: "",
+                },
+            },
+            ContextCase {
+                name: "reaction/channel context carries channel target only",
+                ctx: RowContext::Channel {
+                    label: "# pushed-partnersense".into(),
+                },
+                expected: ContextLineParts {
+                    icon: None,
+                    prefix: "",
+                    target: "# pushed-partnersense",
+                    suffix: "",
+                },
+            },
+            ContextCase {
+                name: "dm context",
+                ctx: RowContext::Dm,
+                expected: ContextLineParts {
+                    icon: None,
+                    prefix: "Direct message",
+                    target: "",
+                    suffix: "",
+                },
+            },
+            ContextCase {
+                name: "app context",
+                ctx: RowContext::App,
+                expected: ContextLineParts {
+                    icon: None,
+                    prefix: "App",
+                    target: "",
+                    suffix: "",
+                },
+            },
+        ];
+        for case in &context_cases {
+            assert_eq!(
+                context_line_parts(&case.ctx),
+                case.expected,
+                "context case: {}",
+                case.name
+            );
+        }
+
+        // AGENT badge: shown only when user.agent_status == "consistently_an_agent" AND no "+N".
+        let mut fixtures = crate::fixtures::load();
+        let u_agent = UserId::from("U_HOMEROS");
+        let u_bot = UserId::from("U_REGULAR_BOT");
+        let u_human = UserId::from("U_HUMAN");
+        let u_other = UserId::from("U_OTHER");
+        fixtures.users_mut().push(User {
+            id: u_agent.clone(),
+            name: "homeros".into(),
+            is_bot: true,
+            agent_status: Some("consistently_an_agent".into()),
+            ..Default::default()
+        });
+        fixtures.users_mut().push(User {
+            id: u_bot.clone(),
+            name: "azrepos".into(),
+            is_bot: true,
+            agent_status: Some("not_an_agent".into()),
+            ..Default::default()
+        });
+        fixtures.users_mut().push(User {
+            id: u_human.clone(),
+            name: "human".into(),
+            ..Default::default()
+        });
+        let agent_cases: &[(&str, ActivityKind, &UserId, Vec<UserId>, bool)] = &[
+            (
+                "AI agent mention shows AGENT badge",
+                ActivityKind::Mention,
+                &u_agent,
+                vec![],
+                true,
+            ),
+            (
+                "AI agent thread with +1 hides AGENT badge (Homeros +1)",
+                ActivityKind::Thread,
+                &u_agent,
+                vec![u_agent.clone(), u_other],
+                false,
+            ),
+            (
+                "non-agent bot omits AGENT badge",
+                ActivityKind::Mention,
+                &u_bot,
+                vec![],
+                false,
+            ),
+            (
+                "human user omits AGENT badge",
+                ActivityKind::Mention,
+                &u_human,
+                vec![],
+                false,
+            ),
+        ];
+        for (case, kind, actor, reply_users, expected_agent) in agent_cases {
+            let row = from_remote(
+                ActivityItem {
+                    kind: *kind,
+                    feed_ts: Ts::from(DAY_ONE),
+                    key: format!("k-{case}"),
+                    channel: ChannelId::from("C1"),
+                    thread_ts: (*kind == ActivityKind::Thread).then(|| Ts::from(DAY_ONE)),
+                    ts: Ts::from(DAY_ONE),
+                    actor: Some((*actor).clone()),
+                    message: Some(Message {
+                        ts: Ts::from(DAY_ONE),
+                        user: Some((*actor).clone()),
+                        text: "hello".into(),
+                        ..Default::default()
+                    }),
+                    reply_users: reply_users.clone(),
+                    ..Default::default()
+                },
+                true,
+                &fixtures,
+            );
+            assert_eq!(row.is_agent, *expected_agent, "agent case: {case}");
+        }
+    }
+
+    #[gpui::test]
+    fn filter_popover_escape_and_count_badge(cx: &mut gpui::TestAppContext) {
+        let count_cases: &[(&str, ActivityTab, FilterBy, usize)] = &[
+            (
+                "All tab with no popover filters shows no badge (0)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy::default(),
+                0,
+            ),
+            (
+                "Mentions tab expands to Slack's 4 mention sub-filters -> (4)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy::default(),
+                4,
+            ),
+            (
+                "Threads tab -> (1)",
+                ActivityTab::Fixed(FixedTab::Threads),
+                FilterBy::default(),
+                1,
+            ),
+            (
+                "DMs tab covers DMs + Apps -> (2)",
+                ActivityTab::Fixed(FixedTab::Dms),
+                FilterBy::default(),
+                2,
+            ),
+            (
+                "DMs tab narrowed to Apps only -> (1)",
+                ActivityTab::Fixed(FixedTab::Dms),
+                FilterBy {
+                    apps: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "Mentions tab + VIP popover filter -> (5)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    vip: true,
+                    ..Default::default()
+                },
+                5,
+            ),
+            (
+                "All tab + Threads + VIP popover filters -> (2)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    threads: true,
+                    vip: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "Reactions view -> (1); Unreads / Section views -> (0)",
+                ActivityTab::Added(AddedView::Reactions),
+                FilterBy::default(),
+                1,
+            ),
+            (
+                "Unreads added view -> (0)",
+                ActivityTab::Added(AddedView::Unreads),
+                FilterBy::default(),
+                0,
+            ),
+            (
+                "Sidebar section view -> (0)",
+                ActivityTab::Added(AddedView::Section {
+                    id: "L1".into(),
+                    name: "Checkout".into(),
+                }),
+                FilterBy::default(),
+                0,
+            ),
+        ];
+        for (case, tab, filters, expected) in count_cases {
+            assert_eq!(
+                active_filter_count(tab, *filters),
+                *expected,
+                "count case: {case}"
+            );
+        }
+
+        // Escape dismisses open Filter by popover and "+" add-view popover, and returns false when
+        // neither is open.
+        let fx = Arc::new(crate::fixtures::load());
+        let feed = cx.update(|cx| ActivityFeed::new(fx, cx));
+        feed.update(cx, |f, cx| {
+            assert!(!f.dismiss_popover(cx));
+            f.filter_popover_open = true;
+            assert!(f.dismiss_popover(cx));
+            assert!(!f.filter_popover_open);
+            f.add_menu_open = true;
+            assert!(f.dismiss_popover(cx));
+            assert!(!f.add_menu_open);
+        });
+    }
+
+    #[test]
+    fn add_view_menu_section_emoji_and_open_icon() {
+        let fixtures = crate::fixtures::load();
+        let sections = SectionIndex::from_sections(&[
+            ChannelSection {
+                id: "L_STARS".into(),
+                name: String::new(),
+                kind: SectionKind::Stars,
+                emoji: String::new(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_SQUADS".into(),
+                name: "SQUADS / TEAMS".into(),
+                kind: SectionKind::Standard,
+                emoji: "man-woman-girl-boy".into(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_CHECKOUT".into(),
+                name: "SQUAD CHECKOUT".into(),
+                kind: SectionKind::Standard,
+                emoji: "moneybag".into(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_OFFICE".into(),
+                name: "OFFICE".into(),
+                kind: SectionKind::Standard,
+                emoji: "office".into(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_STATUS".into(),
+                name: "STATUS".into(),
+                kind: SectionKind::Standard,
+                emoji: "anatomical_heart".into(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_PLAIN".into(),
+                name: "NO EMOJI".into(),
+                kind: SectionKind::Standard,
+                emoji: String::new(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+            ChannelSection {
+                id: "L_UNKNOWN".into(),
+                name: "BAD EMOJI".into(),
+                kind: SectionKind::Standard,
+                emoji: "definitely_not_a_real_emoji_xyz".into(),
+                next_id: None,
+                channel_ids: Vec::new(),
+            },
+        ]);
+        let cases: &[(&str, AddedView, ViewLeading<'_>)] = &[
+            (
+                "custom section with man-woman-girl-boy uses its emoji",
+                AddedView::Section {
+                    id: "L_SQUADS".into(),
+                    name: "SQUADS / TEAMS".into(),
+                },
+                ViewLeading::Emoji("man-woman-girl-boy"),
+            ),
+            (
+                "custom section with moneybag uses its emoji",
+                AddedView::Section {
+                    id: "L_CHECKOUT".into(),
+                    name: "SQUAD CHECKOUT".into(),
+                },
+                ViewLeading::Emoji("moneybag"),
+            ),
+            (
+                "custom section with office uses its emoji",
+                AddedView::Section {
+                    id: "L_OFFICE".into(),
+                    name: "OFFICE".into(),
+                },
+                ViewLeading::Emoji("office"),
+            ),
+            (
+                "custom section with anatomical_heart uses its emoji",
+                AddedView::Section {
+                    id: "L_STATUS".into(),
+                    name: "STATUS".into(),
+                },
+                ViewLeading::Emoji("anatomical_heart"),
+            ),
+            (
+                "section without emoji falls back to Folder icon",
+                AddedView::Section {
+                    id: "L_PLAIN".into(),
+                    name: "NO EMOJI".into(),
+                },
+                ViewLeading::Icon(IconName::Folder),
+            ),
+            (
+                "section with unknown emoji falls back to Folder icon",
+                AddedView::Section {
+                    id: "L_UNKNOWN".into(),
+                    name: "BAD EMOJI".into(),
+                },
+                ViewLeading::Icon(IconName::Folder),
+            ),
+            (
+                "Starred uses Star icon",
+                AddedView::Starred,
+                ViewLeading::Icon(IconName::Star),
+            ),
+            (
+                "Unreads uses Inbox icon",
+                AddedView::Unreads,
+                ViewLeading::Icon(IconName::Inbox),
+            ),
+            (
+                "Reactions uses smiley icon",
+                AddedView::Reactions,
+                ViewLeading::Icon(IconName::FaceSlightlySmiling),
+            ),
+        ];
+        for (case, view, expected) in cases {
+            assert_eq!(
+                view_leading(view, &sections, &fixtures),
+                *expected,
+                "case: {case}"
+            );
+        }
+        assert_eq!(add_view_button_icon(false), IconName::Plus);
+        assert_eq!(add_view_button_icon(true), IconName::X);
+    }
+
+    #[test]
+    fn activity_day_headers_and_stamps_by_age() {
+        // Anchor: Thursday, December 17th, 2026 03:00:00 UTC (same wall clock as qa2 captures).
+        let now_unix: i64 = 1_797_476_400; // 2026-12-17 03:00:00 UTC
+        let now = LocalCivil::from_unix_with_offset(now_unix, 0);
+        assert_eq!((now.year, now.month, now.day), (2026, 12, 17));
+        assert_eq!(weekday_name(now.day_index), "Thursday");
+
+        // 1. Wide full-month expansion (`expand_month_name` over `messages::activity_stamp`) +
+        //    live relative stamps (`activity_row_stamp`).
+        let month_cases: &[(&str, &str, &str)] = &[
+            (
+                "short December expands to full month",
+                "Dec 9th",
+                "December 9th",
+            ),
+            (
+                "short November expands to full month",
+                "Nov 23rd",
+                "November 23rd",
+            ),
+            (
+                "short December with year expands to full month",
+                "Dec 9th, 2025",
+                "December 9th, 2025",
+            ),
+            ("May is unchanged", "May 1st", "May 1st"),
+            ("short January expands", "Jan 2nd", "January 2nd"),
+            (
+                "relative and weekday stamps unchanged",
+                "Yesterday",
+                "Yesterday",
+            ),
+            ("weekday unchanged", "Thursday", "Thursday"),
+            ("clock unchanged", "8:17 PM", "8:17 PM"),
+        ];
+        for (case, input, expected) in month_cases {
+            assert_eq!(
+                expand_month_name((*input).to_owned()),
+                *expected,
+                "month expansion case: {case}"
+            );
+        }
+        // Live `activity_row_stamp` emits full month for >= 8 days old and keeps recent labels.
+        let live_now = now_secs();
+        let live_stamp_cases: &[(&str, i64, bool)] = &[
+            ("30s ago -> Just now", 30, false),
+            ("19m ago -> 19 mins", 19 * 60, false),
+            (
+                "10 days ago uses full month (not 3-letter abbrev)",
+                10 * 86_400,
+                true,
+            ),
+            ("373 days ago uses full month + year", 373 * 86_400, true),
+        ];
+        for (case, elapsed, expect_full_month) in live_stamp_cases {
+            let ts = Ts::from(format!("{}.000100", live_now - *elapsed).as_str());
+            let stamp = activity_row_stamp(&ts, false);
+            if *expect_full_month {
+                let first_word = stamp.split(' ').next().unwrap_or("");
+                assert!(
+                    FULL_MONTHS.contains(&first_word),
+                    "expected full month in '{stamp}' for case: {case}"
+                );
+            } else if *elapsed < 60 {
+                assert_eq!(stamp, "Just now", "case: {case}");
+            } else {
+                assert_eq!(stamp, "19 mins", "case: {case}");
+            }
+        }
+
+        // 2. Day header labels (`oYPq`) and list interleaving (`ActivityList ta`):
+        //    no header above the first item; header inserted whenever local calendar day changes.
+        let mk = |secs: i64| item(ActivityKind::Mention, &format!("{secs}.000100"), false);
+        let items = vec![
+            mk(now_unix - (6 * 3600 + 43 * 60)), // 0: Dec 16 20:17 (first item -> no header!)
+            mk(now_unix - 10 * 3600),            // 1: Dec 16 17:00 (same day -> no header)
+            mk(now_unix - 2 * 86_400),           // 2: Dec 15 -> "Tuesday, December 15th"
+            mk(now_unix - 7 * 86_400),           // 3: Dec 10 -> "Thursday, December 10th"
+            mk(now_unix - 8 * 86_400),           // 4: Dec 9  -> "Wednesday, December 9th"
+            mk(now_unix - 373 * 86_400),         // 5: Dec 9, 2025 -> "December 9th, 2025"
+        ];
+        let visible: Vec<usize> = (0..items.len()).collect();
+        let mut entries = Vec::new();
+        let mut row_indices = Vec::new();
+        build_visible_entries_with(
+            &items,
+            &visible,
+            &now,
+            |ts| ts.secs().map(|s| LocalCivil::from_unix_with_offset(s, 0)),
+            &mut entries,
+            &mut row_indices,
+        );
+        assert_eq!(
+            entries,
+            vec![
+                VisibleEntry::Row(0),
+                VisibleEntry::Row(1),
+                VisibleEntry::DayHeader("Tuesday, December 15th".into()),
+                VisibleEntry::Row(2),
+                VisibleEntry::DayHeader("Thursday, December 10th".into()),
+                VisibleEntry::Row(3),
+                VisibleEntry::DayHeader("Wednesday, December 9th".into()),
+                VisibleEntry::Row(4),
+                VisibleEntry::DayHeader("December 9th, 2025".into()),
+                VisibleEntry::Row(5),
+            ]
+        );
+        assert_eq!(row_indices, vec![0, 1, 3, 5, 7, 9]);
+        // When row 0 is Today and row 1 is Yesterday, the header reads "Yesterday".
+        assert_eq!(
+            activity_day_header_at(
+                &LocalCivil::from_unix_with_offset(now_unix - 86_400, 0),
+                &now
+            ),
+            "Yesterday"
+        );
+        assert_eq!(activity_day_header_at(&now, &now), "Today");
+        // Year boundary: Slack checks the year before "Yesterday", so on Jan 1 the day before
+        // reads "December 31st, 2026" and Dec 30 reads "December 30th, 2026".
+        let jan1_unix: i64 = 1_798_761_600; // 2027-01-01 00:00:00 UTC
+        let jan1 = LocalCivil::from_unix_with_offset(jan1_unix, 0);
+        assert_eq!((jan1.year, jan1.month, jan1.day), (2027, 1, 1));
+        assert_eq!(
+            activity_day_header_at(
+                &LocalCivil::from_unix_with_offset(jan1_unix - 86_400, 0),
+                &jan1
+            ),
+            "December 31st, 2026"
+        );
+        assert_eq!(
+            activity_day_header_at(
+                &LocalCivil::from_unix_with_offset(jan1_unix - 2 * 86_400, 0),
+                &jan1
+            ),
+            "December 30th, 2026"
+        );
+    }
+
+    #[gpui::test]
+    fn activity_order_tie_breaks_and_tab_scroll_reset(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut a = item(ActivityKind::Mention, "100.0", false);
+        a.feed_ts = Ts::from("200.0");
+        a.id = ItemId::new(
+            Some("a-key".into()),
+            ActivityKind::Mention,
+            ChannelId::from("C1"),
+            Ts::from("100.0"),
+            Ts::from("200.0"),
+            None,
+            None,
+            None,
+        );
+        let mut b = item(ActivityKind::Reaction, "150.0", false);
+        b.feed_ts = Ts::from("200.0");
+        b.id = ItemId::new(
+            Some("b-key".into()),
+            ActivityKind::Reaction,
+            ChannelId::from("C1"),
+            Ts::from("150.0"),
+            Ts::from("200.0"),
+            None,
+            None,
+            None,
+        );
+        let mut c = item(ActivityKind::Thread, "300.0", false);
+        c.feed_ts = Ts::from("300.0");
+        c.id = ItemId::new(
+            Some("c-key".into()),
+            ActivityKind::Thread,
+            ChannelId::from("C1"),
+            Ts::from("300.0"),
+            Ts::from("300.0"),
+            None,
+            None,
+            None,
+        );
+        let mut list = [b, c, a];
+        list.sort_by(compare_activity_order);
+        let keys: Vec<&str> = list
+            .iter()
+            .filter_map(|row| row.id.0.entry_key.as_deref())
+            .collect();
+        // Newest feed_ts first; ties break by ascending key (Slack `ReSP Y`).
+        assert_eq!(keys, vec!["c-key", "a-key", "b-key"]);
+
+        // Switching tabs resets virtualized list scroll anchor to top even when Mentions shares
+        // at least 4 leading rows with All (so a non-resetting key diff would stay scrolled).
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(600.), gpui::px(220.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let c1 = ChannelId::from("C0GEN");
+        let mk = |key: &str, kind: ActivityKind, feed_ts: &str| ActivityItem {
+            kind,
+            unread: false,
+            feed_ts: Ts::from(feed_ts),
+            key: key.into(),
+            channel: c1.clone(),
+            thread_ts: None,
+            ts: Ts::from(feed_ts),
+            actor: Some(UserId::from("U0BOB")),
+            reaction: None,
+            count: 0,
+            message: Some(Message {
+                ts: Ts::from(feed_ts),
+                user: Some(UserId::from("U0BOB")),
+                text: format!("row {key}"),
+                ..Default::default()
+            }),
+            reply_users: Vec::new(),
+        };
+        // 6 leading Mentions shared verbatim by All and Mentions, followed by 6 DMs so both
+        // tabs overflow the 220px viewport.
+        let mut rows: Vec<ActivityItem> = (1..=6)
+            .rev()
+            .map(|n| {
+                mk(
+                    &format!("m-{n:02}"),
+                    ActivityKind::Mention,
+                    &format!("17952002{n:02}.000100"),
+                )
+            })
+            .collect();
+        rows.extend((1..=6).rev().map(|n| {
+            mk(
+                &format!("d-{n:02}"),
+                ActivityKind::Dm,
+                &format!("17952001{n:02}.000100"),
+            )
+        }));
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: rows,
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            feed.update(cx, |f, cx| {
+                f.list.scroll_to(ListOffset {
+                    item_ix: 4,
+                    offset_in_item: px(20.),
+                });
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let before = feed.read(cx).list.logical_scroll_top();
+            assert!(
+                before.item_ix >= 3,
+                "precondition: scroll_to must take effect on All before switching tabs, got {before:?}"
+            );
+            feed.update(cx, |f, cx| {
+                f.select_tab(ActivityTab::Fixed(FixedTab::Mentions), cx);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(
+                feed.read(cx).list.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                "switching to Mentions must reset scroll to top despite sharing 6 leading rows with All"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn activity_scroll_prepend_deferred_snapshot_retry_footer_and_snippet_clamp(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        // 1. Snippet clamp: 1 line may wrap to 2; 2 lines clamp each line to 1 so line 1 cannot
+        //    hide line 2 and its ellipsis under max_h(40px).
+        assert_eq!(snippet_line_clamp(0), 2);
+        assert_eq!(snippet_line_clamp(1), 2);
+        assert_eq!(snippet_line_clamp(2), 1);
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = ChannelId::from("C0GEN");
+        let u_bob = UserId::from("U0ACT_BOB");
+        fx.channels.push(slackless_core::types::Conversation {
+            id: ch.clone(),
+            name: Some("initial-name".into()),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: u_bob.clone(),
+            name: "bob".into(),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Bob Old".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(600.), gpui::px(220.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let mk = |key: &str, feed_ts: &str| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread: false,
+            feed_ts: Ts::from(feed_ts),
+            key: key.into(),
+            channel: ch.clone(),
+            thread_ts: None,
+            ts: Ts::from(feed_ts),
+            actor: Some(u_bob.clone()),
+            reaction: None,
+            count: 0,
+            message: Some(Message {
+                ts: Ts::from(feed_ts),
+                user: Some(u_bob.clone()),
+                text: format!("line1 {key}\nline2 {key}\nline3"),
+                ..Default::default()
+            }),
+            reply_users: Vec::new(),
+        };
+
+        // 2. Page-one show_remote prepending one new row at the top shifts the scroll anchor by
+        //    +1 while preserving the anchored row's identity and pixel offset.
+        let initial_rows: Vec<ActivityItem> = (1..=10)
+            .rev()
+            .map(|n| mk(&format!("p-{n:02}"), &format!("17952001{n:02}.000100")))
+            .collect();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: initial_rows.clone(),
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            feed.update(cx, |f, cx| {
+                f.list.scroll_to(ListOffset {
+                    item_ix: 4,
+                    offset_in_item: px(15.),
+                });
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let before = feed.read(cx).list.logical_scroll_top();
+            assert_eq!(before.item_ix, 4);
+            let before_key = match feed.read(cx).visible_entries[before.item_ix] {
+                VisibleEntry::Row(ix) => {
+                    feed.read(cx).items[ix].entry.as_ref().unwrap().key.clone()
+                }
+                VisibleEntry::DayHeader(_) => panic!("expected row"),
+            };
+            let mut with_top = vec![mk("p-11", "1795200111.000100")];
+            with_top.extend(initial_rows);
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: with_top,
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let after = feed.read(cx).list.logical_scroll_top();
+            let after_key = match feed.read(cx).visible_entries[after.item_ix] {
+                VisibleEntry::Row(ix) => {
+                    feed.read(cx).items[ix].entry.as_ref().unwrap().key.clone()
+                }
+                VisibleEntry::DayHeader(_) => panic!("expected row"),
+            };
+            assert_eq!(after_key, before_key);
+            assert_eq!(after.item_ix, before.item_ix + 1);
+            assert_eq!(after.offset_in_item, before.offset_in_item);
+        });
+
+        // 3. Footer retry when request_next_page returns false (no cursor) must sync_list_footer
+        //    so no empty footer slot remains in ListState.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.in_flight_cursor = Some("dead-cursor".into());
+                f.next_cursor = None;
+                f.show_more_error("dead-cursor", "network", cx);
+                assert_eq!(
+                    f.list.item_count(),
+                    f.visible_entries.len() + 1,
+                    "precondition: Failed footer slot present"
+                );
+                assert!(!f.retry_next_page(cx));
+                assert_eq!(
+                    f.list.item_count(),
+                    f.visible_entries.len(),
+                    "retry returning false must drop the empty footer slot via sync_list_footer"
+                );
+            });
+        });
+
+        // 4. Deferred snapshot refresh (hidden Activity): defer_fixtures marks dirty without
+        //    updating rows; flushing via set_fixtures updates labels, author, agent flag, and
+        //    reaction_body (mentions, channels, custom emoji) WITHOUT recomputing non-reaction
+        //    snippet_lines.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.in_flight_cursor = Some("c_react".into());
+                f.append_remote(
+                    "c_react",
+                    SlackFeed {
+                        items: vec![ActivityItem {
+                            kind: ActivityKind::Reaction,
+                            unread: false,
+                            feed_ts: Ts::from("1795200000.000100"),
+                            key: "react-cont".into(),
+                            channel: ch.clone(),
+                            thread_ts: None,
+                            ts: Ts::from("1795200000.000100"),
+                            actor: Some(u_bob.clone()),
+                            reaction: Some(slackless_core::api::ActivityReaction {
+                                name: "shipit_alias".into(),
+                                user: Some(u_bob.clone()),
+                            }),
+                            count: 1,
+                            message: Some(Message {
+                                ts: Ts::from("1795200000.000100"),
+                                user: Some(UserId::from("U0ME")),
+                                text: "ping <@U0LATE> in <#C0GEN>".into(),
+                                ..Default::default()
+                            }),
+                            reply_users: Vec::new(),
+                        }],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        let mut fx2 = crate::fixtures::load();
+        fx2.sample = false;
+        fx2.channels.push(slackless_core::types::Conversation {
+            id: ch.clone(),
+            name: Some("renamed-channel".into()),
+            ..Default::default()
+        });
+        fx2.users_mut().push(User {
+            id: u_bob.clone(),
+            name: "bob".into(),
+            is_bot: true,
+            agent_status: Some("consistently_an_agent".into()),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Bob New".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fx2.users_mut().push(User {
+            id: UserId::from("U0LATE"),
+            name: "late-user".into(),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Late User".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fx2.custom_emoji_aliases
+            .insert("shipit_alias".into(), "rocket".into());
+        let fx2 = Arc::new(fx2);
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                let react_ix = f
+                    .items
+                    .iter()
+                    .position(|it| it.kind == ActivityKind::Reaction)
+                    .expect("appended reaction row");
+                let before_react = f.items[react_ix]
+                    .reaction_body
+                    .as_deref()
+                    .expect("reaction_body")
+                    .to_owned();
+                assert_eq!(
+                    before_react, "Reacted :shipit_alias: to: ping @U0LATE in #initial-name",
+                    "precondition: before fx2 reaction_body has raw emoji alias, unresolved user id, and old channel name"
+                );
+                // Plant a sentinel on snippet_lines of the non-reaction row to prove snapshot
+                // refresh does NOT re-run non-reaction rich-text/snippet derivation.
+                f.items[0].snippet_lines = vec![SharedString::from("SENTINEL_KEEP")];
+                f.defer_fixtures(fx2.clone(), cx);
+                assert!(f.fixtures_dirty, "defer_fixtures must mark dirty");
+                assert_eq!(
+                    f.items[0].author_line.as_ref(),
+                    "Bob Old",
+                    "defer_fixtures must not refresh rows while Activity is hidden"
+                );
+                assert_eq!(
+                    f.items[react_ix].reaction_body.as_deref(),
+                    Some(before_react.as_str()),
+                    "defer_fixtures must not recompute reaction_body while hidden"
+                );
+                // Now Activity is shown: set_fixtures flushes the dirty snapshot even though
+                // `shares_data` is already true (same Arc).
+                f.set_fixtures(fx2.clone(), cx);
+                assert!(!f.fixtures_dirty);
+                assert_eq!(f.items[0].author_line.as_ref(), "Bob New");
+                assert!(f.items[0].is_agent);
+                assert!(matches!(
+                    &f.items[0].context,
+                    RowContext::Mention { label, .. } if label.contains("renamed-channel")
+                ));
+                assert_eq!(
+                    f.items[0].snippet_lines,
+                    vec![SharedString::from("SENTINEL_KEEP")],
+                    "snapshot refresh must not re-walk rich text or reallocate non-reaction snippets"
+                );
+                let after_react = f.items[react_ix]
+                    .reaction_body
+                    .as_deref()
+                    .expect("recomputed reaction_body");
+                assert_eq!(
+                    after_react, "Reacted 🚀 to: ping @Late User in #renamed-channel",
+                    "snapshot refresh must recompute reaction_body with arrived mentions, channels, and custom emoji"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn activity_auto_fill_wheel_step_paging_and_keyless_dedupe(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+
+        let load_more_cursors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let cursors_sub = load_more_cursors.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(600.), gpui::px(420.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| {
+                    if let ActivityEvent::LoadMore { cursor } = event {
+                        cursors_sub.borrow_mut().push(cursor.clone());
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let c1 = ChannelId::from("C0GEN");
+        let mk = |key: &str, kind: ActivityKind, feed_ts: &str, ts: &str| ActivityItem {
+            kind,
+            unread: false,
+            feed_ts: Ts::from(feed_ts),
+            key: key.into(),
+            channel: c1.clone(),
+            thread_ts: None,
+            ts: Ts::from(ts),
+            actor: Some(UserId::from("U0BOB")),
+            reaction: None,
+            count: 0,
+            message: Some(Message {
+                ts: Ts::from(ts),
+                user: Some(UserId::from("U0BOB")),
+                text: format!("msg {feed_ts}"),
+                ..Default::default()
+            }),
+            reply_users: Vec::new(),
+        };
+
+        // 1. Item F: show_remote dedupes page one consistently with append_remote, and keyless
+        //    rows with distinct feed_ts do NOT collide while exact keyless duplicates DO dedupe.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk("dup-key", ActivityKind::Dm, "1795200010.000100", "1795200010.000100"),
+                            mk("dup-key", ActivityKind::Dm, "1795200010.000100", "1795200010.000100"),
+                            mk("", ActivityKind::Reaction, "1795200009.000100", "1795200001.000100"),
+                            mk("", ActivityKind::Reaction, "1795200009.000100", "1795200001.000100"),
+                            // Same ts/channel/kind/actor but DIFFERENT feed_ts -> distinct entry!
+                            mk("", ActivityKind::Reaction, "1795200008.000100", "1795200001.000100"),
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    f.items.len(),
+                    3,
+                    "page one must dedupe duplicate keyed and identical keyless rows while keeping distinct keyless feed_ts"
+                );
+            });
+        });
+
+        // 2. Item D: sparse filtered tab (Mentions with 1 match -> does not overflow 420px window)
+        //    auto-loads at most 3 continuation pages per tab session, then stops; switching tabs
+        //    resets the auto-fill budget.
+        let mut p1: Vec<ActivityItem> = (1..=10)
+            .rev()
+            .map(|n| {
+                mk(
+                    &format!("dm-{n:02}"),
+                    ActivityKind::Dm,
+                    &format!("17952001{n:02}.000100"),
+                    &format!("17952001{n:02}.000100"),
+                )
+            })
+            .collect();
+        p1.push(mk(
+            "m-01",
+            ActivityKind::Mention,
+            "1795200100.000100",
+            "1795200100.000100",
+        ));
+
+        load_more_cursors.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: p1,
+                        next_cursor: Some("af-1".into()),
+                    },
+                    cx,
+                );
+                f.select_tab(ActivityTab::Fixed(FixedTab::Mentions), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // Feed 3 sparse continuation pages (no mentions in any of them): auto-fill fires for
+        // af-1, af-2, af-3 and STOPS before af-4 (cap = 3 per tab session).
+        let auto_fill_steps: &[(&str, &str, &str, &[&str])] = &[
+            (
+                "auto-fill page 1 landed -> requests af-2",
+                "af-1",
+                "af-2",
+                &["af-2"],
+            ),
+            (
+                "auto-fill page 2 landed -> requests af-3",
+                "af-2",
+                "af-3",
+                &["af-3"],
+            ),
+            (
+                "auto-fill page 3 landed -> cap of 3 reached, stops before af-4",
+                "af-3",
+                "af-4",
+                &[],
+            ),
+        ];
+        assert_eq!(
+            *load_more_cursors.borrow(),
+            vec!["af-1".to_owned()],
+            "non-overflowing Mentions tab must auto-request first continuation page"
+        );
+        for (case, landing_cursor, next_cursor, expected_next) in auto_fill_steps {
+            load_more_cursors.borrow_mut().clear();
+            vcx.update(|window, cx| {
+                feed.update(cx, |f, cx| {
+                    f.append_remote(
+                        landing_cursor,
+                        SlackFeed {
+                            items: vec![mk(
+                                &format!("dm-{landing_cursor}"),
+                                ActivityKind::Dm,
+                                "1795200050.000100",
+                                "1795200050.000100",
+                            )],
+                            next_cursor: Some((*next_cursor).into()),
+                        },
+                        cx,
+                    );
+                });
+                let _ = window.draw(cx);
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            let emitted: Vec<String> = load_more_cursors.borrow().clone();
+            let expected: Vec<String> = expected_next.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(emitted, expected, "auto-fill case: {case}");
+        }
+
+        // 3. Item E (wheel trigger): after auto-fill hits its cap of 3 on the short Mentions tab,
+        //    an explicit downward wheel gesture over the list still requests `af-4` once.
+        load_more_cursors.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(300.), px(260.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *load_more_cursors.borrow(),
+            vec!["af-4".to_owned()],
+            "downward wheel gesture on a short list must request the next page"
+        );
+
+        // Land af-4 with cursor "kb-next", then switch to All (14 overflowing rows) and test
+        // Item E (keyboard step paging): stepping forward into the last NEAR_END_ROWS emits LoadMore.
+        load_more_cursors.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.append_remote(
+                    "af-4",
+                    SlackFeed {
+                        items: vec![mk(
+                            "dm-af4",
+                            ActivityKind::Dm,
+                            "1795200040.000100",
+                            "1795200040.000100",
+                        )],
+                        next_cursor: Some("kb-next".into()),
+                    },
+                    cx,
+                );
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            load_more_cursors.borrow().is_empty(),
+            "overflowing All tab at scroll top must not auto-fill"
+        );
+
+        // Step forward across rows: stays silent while far from the end, emits "kb-next" once
+        // selection enters the last NEAR_END_ROWS.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                let total = f.visible_cache.len();
+                assert!(total > NEAR_END_ROWS + 2);
+                for step_ix in 0..(total - NEAR_END_ROWS) {
+                    f.step(true, cx);
+                    assert_eq!(f.selected, Some(step_ix));
+                }
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            load_more_cursors.borrow().is_empty(),
+            "stepping before the last NEAR_END_ROWS must not trigger LoadMore"
+        );
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.step(true, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *load_more_cursors.borrow(),
+            vec!["kb-next".to_owned()],
+            "stepping into the last NEAR_END_ROWS must emit LoadMore"
         );
     }
 }

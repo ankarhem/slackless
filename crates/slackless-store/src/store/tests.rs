@@ -109,12 +109,12 @@ fn migrate_is_idempotent() {
              ('message_revision','message_current','message_fts','conversation','user',
               'team','channel_section','custom_emoji','prefs','local_state','offline_queue',
               'outbox','bot_profile','huddle_transcript','huddle_transcript_fts',
-              'file_transcript','message_file')",
+              'file_transcript','message_file','channel_history_floor')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 17);
+    assert_eq!(tables, 18);
     let legacy_reaction: i64 = store
         .conn
         .query_row(
@@ -371,6 +371,70 @@ fn upsert_round_trips_through_channel_history() {
     assert_eq!(
         store.revisions(&ws(), &general(), &first.ts).unwrap().len(),
         1
+    );
+}
+
+/// The forward and range reads a detached far-back view pages with: bounds are exclusive above
+/// and after, inclusive at `min_ts`; thread replies and other channels never count.
+#[test]
+fn forward_and_range_history_reads_respect_bounds_order_and_channel_level_rows() {
+    let mut store = Store::open_in_memory().unwrap();
+    let other = ChannelId::from("C0OTHER");
+    let ts = |n: u32| Ts::from(format!("17000000{n:02}.000100").as_str());
+    for n in [3, 1, 4, 2] {
+        let m = msg(ts(n).as_str(), "U1", &format!("m{n}"));
+        store.upsert_message(&ws(), &general(), &m).unwrap();
+    }
+    let mut reply = msg(ts(5).as_str(), "U1", "reply");
+    reply.thread_ts = Some(ts(2));
+    store.upsert_message(&ws(), &general(), &reply).unwrap();
+    let stray = msg(ts(0).as_str(), "U1", "elsewhere");
+    store.upsert_message(&ws(), &other, &stray).unwrap();
+
+    let after = |from: u32, limit| -> Vec<String> {
+        (store
+            .channel_history_after(&ws(), &general(), &ts(from), limit)
+            .unwrap())
+        .into_iter()
+        .map(|m| m.message.text)
+        .collect()
+    };
+    assert_eq!(after(2, 50), ["m3", "m4"]);
+    assert_eq!(after(1, 2), ["m2", "m3"]);
+    assert!(after(4, 50).is_empty());
+
+    let oldest = store.oldest_channel_message(&ws(), &general()).unwrap();
+    assert_eq!(oldest, Some(ts(1)));
+    let none = store.oldest_channel_message(&ws(), &ChannelId::from("C0EMPTY"));
+    assert_eq!(none.unwrap(), None);
+
+    for (min, before, limit, expected) in [
+        (1, None, 50, 4),
+        (2, Some(4), 50, 2),
+        (2, Some(2), 50, 0),
+        (1, None, 3, 3),
+        (5, None, 50, 0),
+    ] {
+        let before = before.map(ts);
+        let count = store
+            .count_channel_messages_in_range(&ws(), &general(), &ts(min), before.as_ref(), limit)
+            .unwrap();
+        assert_eq!(count, expected, "min {min} before {before:?} limit {limit}");
+    }
+
+    let mut by_ts: Vec<String> = (store
+        .messages_by_ts(&ws(), &general(), &[ts(4), ts(0), ts(5), ts(9)])
+        .unwrap())
+    .into_iter()
+    .map(|m| m.message.text)
+    .collect();
+    by_ts.sort();
+    assert_eq!(by_ts, ["m4", "reply"]);
+    assert!(
+        store
+            .messages_by_ts(&ws(), &general(), &[])
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -6345,4 +6409,331 @@ fn transcripts_and_inline_file_body_invariants() {
         1
     );
     assert!(store.local_message_revision() > rev0);
+}
+
+#[test]
+fn contiguous_history_floor_invariants_and_persistence() {
+    let mk = |sec: i64, text: &str| Message {
+        ts: Ts::from(format!("{sec}.000100")),
+        user: Some(UserId::from("U1")),
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    let base = 1_700_000_000_i64;
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+
+    enum IslandKind {
+        OldThreadRoot,
+        StrayTombstone,
+        OfflineGap,
+    }
+    let cases = [
+        (
+            "old thread root far back",
+            IslandKind::OldThreadRoot,
+            "C_ROOT",
+        ),
+        (
+            "stray tombstone below tail",
+            IslandKind::StrayTombstone,
+            "C_TOMB",
+        ),
+        (
+            "offline gap between tail pages",
+            IslandKind::OfflineGap,
+            "C_GAP",
+        ),
+    ];
+    let mut store = Store::open_in_memory().unwrap();
+    for (label, kind, ch_name) in cases {
+        let ch = ChannelId::from(ch_name);
+        match kind {
+            IslandKind::OldThreadRoot => {
+                let mut root = mk(base + 10 * 10, "ancient-root");
+                root.reply_count = Some(1);
+                let mut reply = mk(base + 11 * 10, "ancient-reply");
+                reply.thread_ts = Some(root.ts.clone());
+                store
+                    .upsert_replies_page(&ws(), &ch, &[root.clone(), reply], base + 200)
+                    .unwrap();
+                // Island alone does not establish a contiguous history floor.
+                assert_eq!(
+                    store.history_floor(&ws(), &ch).unwrap(),
+                    None,
+                    "{label}: replies page alone must not set history_floor"
+                );
+                // Write tail page 100..110.
+                let tail: Vec<Message> = (100..110_i64)
+                    .map(|i| mk(base + i * 10, &format!("tail-{i}")))
+                    .collect();
+                store
+                    .upsert_history_page(&ws(), &ch, &tail, base + 2_000)
+                    .unwrap();
+                // Thread root remains readable for threads/search/archive...
+                assert_eq!(
+                    store.thread_replies(&ws(), &ch, &root.ts).unwrap().len(),
+                    2,
+                    "{label}: thread root + reply remain readable via thread_replies"
+                );
+                assert!(
+                    !store
+                        .search(&ws(), &SearchQuery::parse("ancient-root"), 10)
+                        .unwrap()
+                        .is_empty(),
+                    "{label}: thread root remains searchable"
+                );
+            }
+            IslandKind::StrayTombstone => {
+                store
+                    .record_deletion(&ws(), &ch, &t(20), Some(&t(21)), None)
+                    .unwrap();
+                assert_eq!(
+                    store.history_floor(&ws(), &ch).unwrap(),
+                    None,
+                    "{label}: stray tombstone alone must not set history_floor"
+                );
+                let tail: Vec<Message> = (100..110_i64)
+                    .map(|i| mk(base + i * 10, &format!("tail-{i}")))
+                    .collect();
+                store
+                    .upsert_history_page(&ws(), &ch, &tail, base + 2_000)
+                    .unwrap();
+                // Even a tombstone written AFTER the tail cannot lower F.
+                store
+                    .record_deletion(&ws(), &ch, &t(5), Some(&t(22)), None)
+                    .unwrap();
+            }
+            IslandKind::OfflineGap => {
+                let old_page: Vec<Message> = (10..20_i64)
+                    .map(|i| mk(base + i * 10, &format!("old-{i}")))
+                    .collect();
+                store
+                    .upsert_history_page(&ws(), &ch, &old_page, base + 500)
+                    .unwrap();
+                assert_eq!(store.history_floor(&ws(), &ch).unwrap(), Some(t(10)));
+                // Newer tail page 100..110 does not reach old tail 19 -> offline gap raises F.
+                let new_tail: Vec<Message> = (100..110_i64)
+                    .map(|i| mk(base + i * 10, &format!("tail-{i}")))
+                    .collect();
+                store
+                    .upsert_history_page(&ws(), &ch, &new_tail, base + 2_000)
+                    .unwrap();
+            }
+        }
+
+        // Common invariants for every case: F == t(100), live contiguous reads stop at F.
+        assert_eq!(
+            store.history_floor(&ws(), &ch).unwrap(),
+            Some(t(100)),
+            "{label}: history_floor must be t(100)"
+        );
+        let initial = store
+            .contiguous_channel_history(&ws(), &ch, None, 200)
+            .unwrap();
+        let initial_tss: Vec<Ts> = initial.iter().map(|r| r.message.ts.clone()).collect();
+        let expected_tail: Vec<Ts> = (100..110_i64).map(&t).collect();
+        assert_eq!(
+            initial_tss, expected_tail,
+            "{label}: initial contiguous history must exclude rows below F"
+        );
+        assert!(
+            store
+                .contiguous_channel_history(&ws(), &ch, Some(&t(100)), 50)
+                .unwrap()
+                .is_empty(),
+            "{label}: paging older than F must stop cleanly at F without crossing the hole"
+        );
+        assert_eq!(
+            store
+                .contiguous_channel_history_after(&ws(), &ch, &t(0), 50)
+                .unwrap()
+                .first()
+                .map(|r| r.message.ts.clone()),
+            Some(t(100)),
+            "{label}: contiguous_channel_history_after must start at F, never an island"
+        );
+        // Contiguous older page anchored at F=t(100) lowers F to t(80).
+        let older_page: Vec<Message> = (80..100_i64)
+            .map(|i| mk(base + i * 10, &format!("p-{i}")))
+            .collect();
+        store
+            .upsert_contiguous_history_page(&ws(), &ch, &older_page, base + 2_100, Some(&t(100)))
+            .unwrap();
+        assert_eq!(
+            store.history_floor(&ws(), &ch).unwrap(),
+            Some(t(80)),
+            "{label}: contiguous page anchored at F must lower F"
+        );
+        // Disjoint backfill span strictly below F is ignored; adjacent span lowers F.
+        store
+            .extend_history_floor_with_span(&ws(), &ch, &t(30), &t(40))
+            .unwrap();
+        assert_eq!(
+            store.history_floor(&ws(), &ch).unwrap(),
+            Some(t(80)),
+            "{label}: disjoint backfill span below F must not move F"
+        );
+        store
+            .extend_history_floor_with_span(&ws(), &ch, &t(60), &t(80))
+            .unwrap();
+        assert_eq!(
+            store.history_floor(&ws(), &ch).unwrap(),
+            Some(t(60)),
+            "{label}: adjacent backfill span reaching F lowers F to span start"
+        );
+    }
+
+    // Persistence across store reopen on disk.
+    let dir =
+        std::env::temp_dir().join(format!("slackless-store-floor-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("floor.sqlite");
+    let _ = std::fs::remove_file(&path);
+    let ch = ChannelId::from("C_PERSIST");
+    {
+        let mut s = Store::open(&path).unwrap();
+        let root = mk(base + 10 * 10, "old-root");
+        s.upsert_replies_page(&ws(), &ch, &[root], base + 100)
+            .unwrap();
+        let tail: Vec<Message> = (100..105_i64)
+            .map(|i| mk(base + i * 10, &format!("tail-{i}")))
+            .collect();
+        s.upsert_history_page(&ws(), &ch, &tail, base + 2_000)
+            .unwrap();
+        assert_eq!(s.history_floor(&ws(), &ch).unwrap(), Some(t(100)));
+    }
+    {
+        let s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.history_floor(&ws(), &ch).unwrap(),
+            Some(t(100)),
+            "F must persist across store reopen"
+        );
+        assert!(
+            s.contiguous_channel_history(&ws(), &ch, Some(&t(100)), 50)
+                .unwrap()
+                .is_empty(),
+            "reopened store must still stop at F and exclude the older island"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_floor_anchor_guard_prev_run_merge_and_unverified_tail_rules() {
+    let base = 1_700_000_000_i64;
+    let mk = |i: i64, text: &str| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        user: Some(UserId::from("U1")),
+        text: text.into(),
+        ..Default::default()
+    };
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+
+    let mut store = Store::open_in_memory().unwrap();
+
+    // S3: anchor > cur_tail && page_min > cur_tail must NOT merge across the unproven gap.
+    let ch_s3 = ChannelId::from("C_S3");
+    let run1: Vec<Message> = (10..20_i64).map(|i| mk(i, &format!("r1-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch_s3, &run1, base + 500)
+        .unwrap();
+    assert_eq!(store.history_floor(&ws(), &ch_s3).unwrap(), Some(t(10)));
+    assert_eq!(store.history_tail(&ws(), &ch_s3).unwrap(), Some(t(19)));
+
+    // Anchor at t(60) > cur_tail t(19), page is [40..50] with page_min t(40) > t(19):
+    // must NOT keep F=t(10); must raise F to t(40) via gap rule.
+    let gapped: Vec<Message> = (40..50_i64).map(|i| mk(i, &format!("g-{i}"))).collect();
+    store
+        .upsert_contiguous_history_page(&ws(), &ch_s3, &gapped, base + 900, Some(&t(60)))
+        .unwrap();
+    assert_eq!(
+        store.history_floor(&ws(), &ch_s3).unwrap(),
+        Some(t(40)),
+        "S3: anchor > tail with page_min > tail must not claim contiguity over the gap"
+    );
+    assert_eq!(store.history_tail(&ws(), &ch_s3).unwrap(), Some(t(49)));
+
+    // By contrast, anchor > cur_tail (t(70) > t(49)) WITH page_min <= cur_tail (t(48) <= t(49))
+    // proves the span [48..70) and merges cleanly.
+    let bridging: Vec<Message> = (48..55_i64).map(|i| mk(i, &format!("b-{i}"))).collect();
+    store
+        .upsert_contiguous_history_page(&ws(), &ch_s3, &bridging, base + 1_000, Some(&t(70)))
+        .unwrap();
+    assert_eq!(store.history_floor(&ws(), &ch_s3).unwrap(), Some(t(40)));
+    assert_eq!(store.history_tail(&ws(), &ch_s3).unwrap(), Some(t(54)));
+
+    // S4: gap remembers [old_F, old_tail]; live appends keep it; paging back to old_tail drops F
+    // straight to old_F in one step.
+    let ch_s4 = ChannelId::from("C_S4");
+    let old_run: Vec<Message> = (10..20_i64).map(|i| mk(i, &format!("old-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch_s4, &old_run, base + 500)
+        .unwrap();
+    let new_run: Vec<Message> = (100..110_i64).map(|i| mk(i, &format!("new-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch_s4, &new_run, base + 2_000)
+        .unwrap();
+    assert_eq!(store.history_floor(&ws(), &ch_s4).unwrap(), Some(t(100)));
+    // A live message advances tail without losing the remembered older run.
+    store
+        .upsert_message(&ws(), &ch_s4, &mk(110, "live-110"))
+        .unwrap();
+    assert_eq!(store.history_tail(&ws(), &ch_s4).unwrap(), Some(t(110)));
+    // Intermediate page [50..100) lowers F to t(50) while still remembering [10..19].
+    let mid_page: Vec<Message> = (50..100_i64).map(|i| mk(i, &format!("mid-{i}"))).collect();
+    store
+        .upsert_contiguous_history_page(&ws(), &ch_s4, &mid_page, base + 2_100, Some(&t(100)))
+        .unwrap();
+    assert_eq!(store.history_floor(&ws(), &ch_s4).unwrap(), Some(t(50)));
+    // One page reaching old_tail t(19) drops F directly to old_F t(10).
+    let bridge_page: Vec<Message> = (19..50_i64).map(|i| mk(i, &format!("br-{i}"))).collect();
+    store
+        .upsert_contiguous_history_page(&ws(), &ch_s4, &bridge_page, base + 2_200, Some(&t(50)))
+        .unwrap();
+    assert_eq!(
+        store.history_floor(&ws(), &ch_s4).unwrap(),
+        Some(t(10)),
+        "S4: reaching old_tail by a contiguous page must drop F to old_F at once"
+    );
+    let contiguous_tss: Vec<Ts> = store
+        .contiguous_channel_history(&ws(), &ch_s4, None, 200)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.message.ts)
+        .collect();
+    let expected_tss: Vec<Ts> = (10..=110_i64).map(&t).collect();
+    assert_eq!(contiguous_tss, expected_tss);
+
+    // S2 (store): unverified tail prevents live upsert_messages from advancing tail_ts so the
+    // first history page after reconnect applies the gap rule cleanly.
+    let ch_s2 = ChannelId::from("C_S2");
+    let pre: Vec<Message> = (10..20_i64).map(|i| mk(i, &format!("pre-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch_s2, &pre, base + 500)
+        .unwrap();
+    store.mark_history_tails_unverified(&ws()).unwrap();
+    store
+        .upsert_message(&ws(), &ch_s2, &mk(50, "live-after-reconnect"))
+        .unwrap();
+    assert_eq!(
+        store.history_tail(&ws(), &ch_s2).unwrap(),
+        Some(t(19)),
+        "S2: live message while tail unverified must not advance tail_ts"
+    );
+    let post_page: Vec<Message> = (45..=50_i64).map(|i| mk(i, &format!("post-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch_s2, &post_page, base + 3_000)
+        .unwrap();
+    assert_eq!(
+        store.history_floor(&ws(), &ch_s2).unwrap(),
+        Some(t(45)),
+        "S2: gapped prefetch page must raise F to page_min instead of counting as overlap"
+    );
+    assert_eq!(store.history_tail(&ws(), &ch_s2).unwrap(), Some(t(50)));
+    // Now verified: subsequent live message advances tail_ts again.
+    store
+        .upsert_message(&ws(), &ch_s2, &mk(51, "live-verified"))
+        .unwrap();
+    assert_eq!(store.history_tail(&ws(), &ch_s2).unwrap(), Some(t(51)));
 }

@@ -388,7 +388,7 @@ fn activity_feed_live() {
     println!("{}", serde_json::to_string_pretty(&resp.data).unwrap());
 
     // messages.list hydration of the first few rows.
-    let feed = rt.block_on(api.activity_feed(10)).unwrap();
+    let feed = rt.block_on(api.activity_feed(10, None)).unwrap();
     let ids: Vec<(ChannelId, Vec<Ts>)> = feed
         .items
         .iter()

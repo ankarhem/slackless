@@ -71,6 +71,9 @@ pub struct WorkspaceData {
     pub(super) users: Vec<User>,
     /// Active `@handle` user groups (`usergroups.list`).
     pub usergroups: Vec<Usergroup>,
+    /// Usergroup ids the signed-in user belongs to (`client.userBoot` `subteams.self` and
+    /// `subteam_self_added` / `subteam_self_removed` RTM updates).
+    pub self_usergroups: HashSet<UsergroupId>,
     /// Workspace slash commands from `client.appCommands` (merged into `/` autocomplete).
     pub app_commands: Vec<slackless_core::api::AppCommand>,
     pub channels: Vec<Conversation>,
@@ -516,6 +519,12 @@ impl Fixtures {
             .filter(|h| !h.is_empty())
     }
 
+    /// Whether the signed-in user belongs to `id` (O(1) hash lookup backed by boot
+    /// `subteams.self` and live `subteam_self_added` / `subteam_self_removed` RTM updates).
+    pub fn is_in_usergroup(&self, id: &UsergroupId) -> bool {
+        self.self_usergroups.contains(id)
+    }
+
     pub fn presence(&self, user: &UserId) -> Option<Presence> {
         self.presence
             .read()
@@ -647,6 +656,18 @@ impl Fixtures {
             .get(&host_id)
             .and_then(|&ix| self.teams.get(ix))
             .or_else(|| self.workspaces.iter().find(|t| t.id == host_id))
+    }
+
+    /// The organization hosting a Slack Connect conversation, only when it isn't your own:
+    /// Slack names the owner ("Owned by …") only for a channel another organization hosts.
+    /// A sibling workspace of your own Enterprise Grid organization is your own too.
+    pub fn foreign_channel_owner(&self, conversation: &Conversation) -> Option<&Team> {
+        let own = self.own_team();
+        let own_org = own.and_then(|team| team.enterprise_id.as_ref());
+        self.channel_owner_team(conversation).filter(|host| {
+            own.map(|team| &team.id) != Some(&host.id)
+                && (own_org.is_none() || host.enterprise_id.as_ref() != own_org)
+        })
     }
 
     /// The other organizations a Slack Connect conversation is shared with, in Slack's own

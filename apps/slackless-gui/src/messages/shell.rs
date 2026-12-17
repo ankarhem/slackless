@@ -120,6 +120,89 @@ pub(crate) fn new_messages_divider(cx: &App) -> Div {
         )
 }
 
+/// Loading indicator shown while a jump or reveal is fetching messages.
+pub(crate) fn loading_history_row(label: &'static str, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .debug_selector(|| "jump-loading-row".to_owned())
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_2()
+        .text_xs()
+        .text_color(muted)
+        .child(
+            Icon::new(IconName::RefreshCw)
+                .size(px(14.))
+                .text_color(muted),
+        )
+        .child(label)
+}
+
+/// Slack's "Jump to recent"-style bar pinned under a detached far-back transcript so the reader
+/// can return to the live tail in one click (and see when new messages arrived while detached).
+pub(crate) fn detached_jump_recent_bar(
+    new_count: usize,
+    list: WeakEntity<MessageList>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (bg, border, fg, muted, accent) = (
+        theme.secondary,
+        theme.border,
+        theme.foreground,
+        theme.muted_foreground,
+        theme.link,
+    );
+    let status = match new_count {
+        0 => "Viewing older messages".to_owned(),
+        1 => "1 new message".to_owned(),
+        n => format!("{n} new messages"),
+    };
+    let status_color = if new_count > 0 { accent } else { muted };
+    h_flex()
+        .id("detached-jump-recent-bar")
+        .debug_selector(|| "detached-jump-recent-bar".to_owned())
+        .w_full()
+        .items_center()
+        .justify_between()
+        .px_4()
+        .py_1p5()
+        .bg(bg)
+        .border_t_1()
+        .border_color(border)
+        .text_xs()
+        .cursor_pointer()
+        .hover(move |el| el.bg(bg.opacity(0.85)))
+        .on_click(move |_, _, cx| {
+            let _ = list.update(cx, |list, cx| list.jump(Jump::Recent, cx));
+        })
+        .child(
+            div()
+                .font_weight(if new_count > 0 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(status_color)
+                .child(status),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child("Jump to recent")
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(px(12.))
+                        .text_color(fg),
+                ),
+        )
+}
+
 /// The hover group a deleted message's "Show" / "Hide" links reveal themselves through.
 const DELETED_GROUP: &str = "deleted-row";
 

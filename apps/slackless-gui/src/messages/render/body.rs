@@ -23,7 +23,7 @@ use super::CodeModel;
 use super::inline::{flags, hex_color, unicode_glyph};
 use super::model::{
     ParagraphBuilder, RunStyle, Segment, TextOpts, Tone, line_segments, mention_style,
-    mrkdwn_fences, push_link, strip_quote_prefix,
+    mrkdwn_fences, push_link, self_mention_style, strip_quote_prefix, usergroup_mention_style,
 };
 use crate::fixtures::Fixtures;
 
@@ -258,12 +258,17 @@ fn push_element(
             }
         }
         RichTextElement::User(el) => {
-            let label = format!("@{}", fixtures.mention_name(&el.user_id));
-            builder.push_link(
-                &label,
-                LinkTarget::Profile(el.user_id.clone()),
-                mention_style(true),
-            );
+            if fixtures.user(&el.user_id).is_none() && el.user_id != fixtures.self_user {
+                builder.push_unresolved_mention();
+            } else {
+                let label = format!("@{}", fixtures.mention_name(&el.user_id));
+                let style = if el.user_id == fixtures.self_user {
+                    self_mention_style()
+                } else {
+                    mention_style(true)
+                };
+                builder.push_link(&label, LinkTarget::Profile(el.user_id.clone()), style);
+            }
         }
         RichTextElement::Channel(el) => {
             let label = fixtures
@@ -282,11 +287,11 @@ fn push_element(
                 .usergroup_handle(&el.usergroup_id)
                 .map(|handle| format!("@{handle}"))
                 .unwrap_or_else(|| "@group".to_owned());
-            builder.push_text(&label, mention_style(true));
+            builder.push_text(&label, usergroup_mention_style(&el.usergroup_id, fixtures));
         }
         RichTextElement::Team(_) => builder.push_text("@workspace", muted),
         RichTextElement::Broadcast(el) => {
-            builder.push_text(&format!("@{}", el.range.as_str()), mention_style(true));
+            builder.push_text(&format!("@{}", el.range.as_str()), self_mention_style());
         }
         RichTextElement::Emoji(el) => {
             let run = style(el.style.as_ref());
@@ -675,6 +680,230 @@ mod tests {
                 assert_eq!(markers, vec!["5.", "6."]);
             }
             _ => panic!("expected List"),
+        }
+    }
+
+    #[test]
+    fn mention_tones_and_unresolved_placeholders_match_slack() {
+        use slackless_core::domain::mrkdwn::parse_mrkdwn_spans;
+        use slackless_core::types::rich_text::{
+            BroadcastElement, BroadcastRange, UserElement, UsergroupElement,
+        };
+        use slackless_core::types::{UserId, Usergroup, UsergroupId};
+
+        let mut fixtures = crate::fixtures::load();
+        let me = fixtures.self_user.clone();
+        let other = fixtures
+            .users_mut()
+            .iter()
+            .find(|u| u.id != me)
+            .expect("peer user in fixtures")
+            .id
+            .clone();
+        let unknown = UserId::from("U0B6YBCJ5G");
+        let my_group = UsergroupId::from("S0MYGRP");
+        let other_group = UsergroupId::from("S0OTHGRP");
+        let my_ug = Usergroup {
+            id: my_group.clone(),
+            handle: "checkout".into(),
+            name: "Checkout".into(),
+            ..Default::default()
+        };
+        fixtures.usergroups.push(my_ug);
+        fixtures.self_usergroups.insert(my_group.clone());
+        // Even if `extra["users"]` were present without `self_usergroups` membership, the O(1)
+        // `self_usergroups` set is the source of truth.
+        let mut other_ug = Usergroup {
+            id: other_group.clone(),
+            handle: "design".into(),
+            name: "Design".into(),
+            ..Default::default()
+        };
+        other_ug.extra.insert(
+            "users".into(),
+            crate::blockkit::serde_json::json!([me.as_str()]),
+        );
+        fixtures.usergroups.push(other_ug);
+
+        let opts = TextOpts {
+            emoji_text: false,
+            verbatim: false,
+        };
+        let inspect_single_run = |segments: &[Segment]| -> Tone {
+            assert_eq!(
+                segments.len(),
+                1,
+                "every mention kind must stay inside one inline text segment"
+            );
+            let Segment::Text { pieces, .. } = &segments[0] else {
+                panic!("expected Segment::Text");
+            };
+            assert_eq!(pieces.len(), 1);
+            pieces[0].runs[0].1.tone
+        };
+
+        // (case, rich-text element, mrkdwn source, expected tone)
+        let cases: [(&str, RichTextElement, String, Tone); 8] = [
+            (
+                "self mention",
+                RichTextElement::User(UserElement {
+                    user_id: me.clone(),
+                    style: None,
+                }),
+                format!("<@{me}>"),
+                Tone::SelfMention,
+            ),
+            (
+                "other user mention",
+                RichTextElement::User(UserElement {
+                    user_id: other.clone(),
+                    style: None,
+                }),
+                format!("<@{other}>"),
+                Tone::Mention,
+            ),
+            (
+                "unresolved user mention",
+                RichTextElement::User(UserElement {
+                    user_id: unknown.clone(),
+                    style: None,
+                }),
+                format!("<@{unknown}>"),
+                Tone::UnresolvedMention,
+            ),
+            (
+                "broadcast @here",
+                RichTextElement::Broadcast(BroadcastElement {
+                    range: BroadcastRange::Here,
+                    style: None,
+                }),
+                "<!here>".into(),
+                Tone::SelfMention,
+            ),
+            (
+                "broadcast @channel",
+                RichTextElement::Broadcast(BroadcastElement {
+                    range: BroadcastRange::Channel,
+                    style: None,
+                }),
+                "<!channel>".into(),
+                Tone::SelfMention,
+            ),
+            (
+                "broadcast @everyone",
+                RichTextElement::Broadcast(BroadcastElement {
+                    range: BroadcastRange::Everyone,
+                    style: None,
+                }),
+                "<!everyone>".into(),
+                Tone::SelfMention,
+            ),
+            (
+                "usergroup in self_usergroups",
+                RichTextElement::Usergroup(UsergroupElement {
+                    usergroup_id: my_group.clone(),
+                    style: None,
+                }),
+                format!("<!subteam^{my_group}|@checkout>"),
+                Tone::SelfMention,
+            ),
+            (
+                "usergroup not in self_usergroups",
+                RichTextElement::Usergroup(UsergroupElement {
+                    usergroup_id: other_group.clone(),
+                    style: None,
+                }),
+                format!("<!subteam^{other_group}|@design>"),
+                Tone::Mention,
+            ),
+        ];
+
+        for (case, element, mrkdwn, expected_tone) in cases {
+            let rich = containers(
+                &[RichTextContainer::Section(RichTextSection {
+                    elements: vec![element],
+                })],
+                &fixtures,
+                opts,
+                false,
+            );
+            let Container::Paragraph(rich_segs) = &rich[0] else {
+                panic!("{case}: expected Paragraph from rich text");
+            };
+            assert_eq!(
+                inspect_single_run(rich_segs),
+                expected_tone,
+                "{case}: rich-text path"
+            );
+
+            let spans = parse_mrkdwn_spans(&mrkdwn);
+            let mrkdwn_segs = line_segments(&spans, &fixtures, opts, false);
+            assert_eq!(
+                inspect_single_run(&mrkdwn_segs),
+                expected_tone,
+                "{case}: mrkdwn path"
+            );
+        }
+
+        // Unresolved mention surrounded by prose must stay in ONE inline TextPiece so following
+        // text does not wrap to a sibling line and copying preserves the full inline sequence.
+        let inline_rich = containers(
+            &[RichTextContainer::Section(RichTextSection {
+                elements: vec![
+                    RichTextElement::Text(TextElement {
+                        text: "hi ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::User(UserElement {
+                        user_id: unknown.clone(),
+                        style: None,
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: " there".into(),
+                        style: None,
+                    }),
+                ],
+            })],
+            &fixtures,
+            opts,
+            false,
+        );
+        let Container::Paragraph(rich_inline_segs) = &inline_rich[0] else {
+            panic!("expected Paragraph");
+        };
+        let mrkdwn_inline_segs = line_segments(
+            &parse_mrkdwn_spans(&format!("hi <@{unknown}> there")),
+            &fixtures,
+            opts,
+            false,
+        );
+        for (label, segs) in [
+            ("rich-text", rich_inline_segs),
+            ("mrkdwn", &mrkdwn_inline_segs),
+        ] {
+            assert_eq!(
+                segs.len(),
+                1,
+                "{label}: unresolved mention must not split paragraph into flex-wrap siblings"
+            );
+            let Segment::Text { pieces, .. } = &segs[0] else {
+                panic!("{label}: expected Segment::Text");
+            };
+            assert_eq!(pieces.len(), 1);
+            assert_eq!(
+                pieces[0].text.as_ref(),
+                format!(
+                    "hi {} there",
+                    super::super::model::UNRESOLVED_MENTION_PLACEHOLDER
+                ),
+                "{label}: text stays contiguous with inline figure-space placeholder"
+            );
+            let tones: Vec<Tone> = pieces[0].runs.iter().map(|(_, s)| s.tone).collect();
+            assert_eq!(
+                tones,
+                vec![Tone::Text, Tone::UnresolvedMention, Tone::Text],
+                "{label}: runs keep surrounding prose and unresolved placeholder inline"
+            );
         }
     }
 }

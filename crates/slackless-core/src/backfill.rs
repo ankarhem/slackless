@@ -342,12 +342,20 @@ pub trait HistorySink {
         cursor: Option<String>,
     ) -> impl Future<Output = Result<Page<Message>, ApiError>> + Send;
     /// Stores one history page requested at `fetched_at`, naming the channels its unfurls point
-    /// at and announcing the change; `Err` stops the walk.
+    /// at and announcing the change; `Err` stops the walk. `epoch` is the websocket connection
+    /// epoch the request started in ([`HistorySink::conn_epoch`]); a page whose request predates
+    /// the latest connect must not mark the tail verified.
     fn store(
         &mut self,
         items: Vec<Message>,
         fetched_at: i64,
+        epoch: Option<u64>,
     ) -> impl Future<Output = Result<(), CoreError>> + Send;
+    /// The websocket connection epoch when a page request starts, when this walk shares the
+    /// app's websocket. `None` for a headless walk whose pages may always verify the tail.
+    fn conn_epoch(&self) -> Option<u64> {
+        None
+    }
     /// Stores one replies page requested at `fetched_at`.
     fn store_replies(
         &mut self,
@@ -415,6 +423,7 @@ pub async fn walk_history<S: HistorySink>(
         }
         let from_top = latest.is_none() && cursor.is_none();
         let fetched_at = now_epoch_secs();
+        let epoch = sink.conn_epoch();
         let page = sink.fetch(latest.clone(), cursor.clone()).await?;
         let next = match page.next_cursor.clone() {
             // Paging on would loop, and stopping must not pass for the end of history.
@@ -443,7 +452,7 @@ pub async fn walk_history<S: HistorySink>(
             Vec::new()
         };
         let messages = page.items.len() as u64;
-        sink.store(page.items, fetched_at).await?;
+        sink.store(page.items, fetched_at, epoch).await?;
         stats.pages_fetched += 1;
         stats.messages_stored += messages;
 
@@ -610,6 +619,9 @@ enum Background<'a> {
 }
 
 impl<B: Backend> HistorySink for BackfillSink<'_, B> {
+    fn conn_epoch(&self) -> Option<u64> {
+        Some(self.backfill.conn_epoch.load(Ordering::SeqCst))
+    }
     async fn fetch(
         &mut self,
         latest: Option<Ts>,
@@ -646,9 +658,14 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         }
     }
 
-    async fn store(&mut self, items: Vec<Message>, fetched_at: i64) -> Result<(), CoreError> {
+    async fn store(
+        &mut self,
+        items: Vec<Message>,
+        fetched_at: i64,
+        epoch: Option<u64>,
+    ) -> Result<(), CoreError> {
         self.backfill
-            .store_history_page(self.channel, items, fetched_at)
+            .store_history_page(self.channel, items, fetched_at, epoch)
             .await?;
         self.announce()
     }
@@ -665,11 +682,29 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
     }
 
     async fn record_span(&mut self, span: &Synced) -> Result<(), CoreError> {
-        self.backfill
-            .lock()
-            .entry(self.channel.clone())
-            .and_modify(|stored| stored.absorb(span))
-            .or_insert_with(|| span.clone());
+        let top_span = {
+            let mut synced = self.backfill.lock();
+            let entry = synced
+                .entry(self.channel.clone())
+                .and_modify(|stored| stored.absorb(span))
+                .or_insert_with(|| span.clone());
+            entry
+                .history
+                .spans()
+                .first()
+                .filter(|s| {
+                    s.oldest.as_str() != EMPTY_HISTORY_TS && s.newest.as_str() != EMPTY_HISTORY_TS
+                })
+                .map(|s| (s.oldest.clone(), s.newest.clone()))
+        };
+        if let Some((oldest, newest)) = top_span {
+            let ws = self.backfill.workspace.clone();
+            let ch = self.channel.clone();
+            with_store(&self.backfill.store, move |store| {
+                store.extend_history_floor_with_span(&ws, &ch, &oldest, &newest)
+            })
+            .await?;
+        }
         self.backfill.persist_synced().await;
         Ok(())
     }
@@ -1335,6 +1370,9 @@ pub(crate) struct Backfill<B: Backend> {
     pub(crate) unfurls: Unfurls<B>,
     /// Shared pause/resume & progress state reported via [`Event::BackfillProgress`].
     pub(crate) control: BackfillControl,
+    /// Connection epoch shared with the client (see `Core::conn_epoch`): a page whose request
+    /// began before the latest websocket connect must not mark the tail verified.
+    pub conn_epoch: Arc<AtomicU64>,
 }
 
 impl<B: Backend> Backfill<B> {
@@ -1726,11 +1764,20 @@ impl<B: Backend> Backfill<B> {
         channel: &ChannelId,
         items: Vec<Message>,
         fetched_at: i64,
+        epoch: Option<u64>,
     ) -> Result<(), CoreError> {
         self.unfurls.resolve(items.iter());
         let (ws, target) = (self.workspace.clone(), channel.clone());
+        let conn_epoch = Arc::clone(&self.conn_epoch);
         let tombstoned = with_store(&self.store, move |store| {
-            store.upsert_history_page(&ws, &target, &items, fetched_at)
+            let may_verify_tail = epoch.is_none_or(|e| conn_epoch.load(Ordering::SeqCst) == e);
+            store.upsert_history_page_with_verification(
+                &ws,
+                &target,
+                &items,
+                fetched_at,
+                may_verify_tail,
+            )
         })
         .await?;
         if tombstoned > 0 {
@@ -1883,6 +1930,7 @@ mod tests {
                 crate::client::TaskTracker::default(),
             ),
             control: BackfillControl::new(TeamId::from("T1")),
+            conn_epoch: Arc::new(AtomicU64::new(0)),
         };
         (backfill, rx)
     }
@@ -2322,6 +2370,7 @@ mod tests {
                 crate::client::TaskTracker::default(),
             ),
             control: BackfillControl::new(bf.workspace.clone()),
+            conn_epoch: Arc::new(AtomicU64::new(0)),
         };
         bf2.run(ChannelId::from("C1")).await;
         assert_eq!(fake.calls().len(), 1);

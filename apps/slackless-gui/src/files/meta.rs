@@ -5,10 +5,31 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{App, Hsla};
 use slackless_core::types::{File, FileMode};
 
-/// Largest rendered thumbnail box (px); images scale down to fit, keeping their aspect.
+/// Largest rendered thumbnail box (px) for video/Block Kit fallbacks; images scale down to fit.
 pub(super) const MAX_THUMB_W: f32 = 360.;
 pub(super) const MAX_THUMB_H: f32 = 240.;
+/// Slack's minimum container side for single-image thumbnails (`OhBn` `getDimensions`).
+pub(super) const MIN_IMAGE_BOX: f32 = 108.;
 pub(super) const CARD_W: f32 = 340.;
+
+/// Which message column is rendering an inline image attachment; determines Slack's breakpoint
+/// height caps (`OhBn` `w`: `large` for the channel pane, `medium` for the thread panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSurface {
+    /// Main channel transcript (`>= 636px` container: landscape 235, portrait 354, square 314).
+    Channel,
+    /// Side thread panel (`472..636px` container: landscape 154, portrait 276, square 206).
+    Thread,
+}
+
+/// Fitted container box and inner image dimensions for a single inline image attachment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ImageBox {
+    pub box_w: f32,
+    pub box_h: f32,
+    pub img_w: f32,
+    pub img_h: f32,
+}
 /// Inline preview threshold when the user disabled "show large files" (2 MiB).
 pub(super) const INLINE_MAX_BYTES: i64 = 2 * 1024 * 1024;
 
@@ -95,9 +116,17 @@ pub(crate) fn video_playback_url(file: &File) -> Option<String> {
         })
 }
 
-/// A live image's thumbnail URL, sized for the inline preview on a 2x display; for a GIF its
-/// animated rendition, which Slack plays inline.
-pub(super) fn remote_thumbnail(file: &File) -> Option<String> {
+/// Pick the smallest Slack thumbnail rendition whose resolution covers `(box_w, box_h)` at
+/// `scale_factor` (avoiding 2.25× unnecessary decoded bytes when `thumb_360` or `thumb_480`
+/// already fits). Uses the `ObjectFit::Cover` scale when `original_w`/`original_h` are known so a
+/// wide panorama or tall portrait inside a square gallery tile is never upscaled from a smaller
+/// long-side tier. For animated GIFs, prefers the animated rendition sized for the target.
+pub(super) fn remote_thumbnail_for_box(
+    file: &File,
+    box_w: f32,
+    box_h: f32,
+    scale_factor: f32,
+) -> Option<String> {
     if !file
         .mimetype
         .as_deref()
@@ -105,17 +134,54 @@ pub(super) fn remote_thumbnail(file: &File) -> Option<String> {
     {
         return None;
     }
-    [
-        file.thumb_480_gif.as_deref(),
-        file.thumb_360_gif.as_deref(),
-        file.thumb_480.as_deref(),
-        file.thumb_360.as_deref(),
-        file.thumb_720.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|url| is_decodable_image_url(url))
-    .map(str::to_owned)
+    let scale = scale_factor.clamp(1.0, 3.0);
+    let target_w = box_w * scale;
+    let target_h = box_h * scale;
+    let needed = match (
+        file.original_w.filter(|&w| w > 0),
+        file.original_h.filter(|&h| h > 0),
+    ) {
+        (Some(w), Some(h)) => {
+            let (orig_w, orig_h) = (w as f32, h as f32);
+            let cover_scale = (target_w / orig_w).max(target_h / orig_h);
+            orig_w.max(orig_h) * cover_scale
+        }
+        _ => target_w.max(target_h),
+    };
+    let gifs = if needed <= 360. {
+        [file.thumb_360_gif.as_deref(), file.thumb_480_gif.as_deref()]
+    } else {
+        [file.thumb_480_gif.as_deref(), file.thumb_360_gif.as_deref()]
+    };
+    let statics = if needed <= 360. {
+        [
+            file.thumb_360.as_deref(),
+            file.thumb_480.as_deref(),
+            file.thumb_720.as_deref(),
+        ]
+    } else if needed <= 480. {
+        [
+            file.thumb_480.as_deref(),
+            file.thumb_720.as_deref(),
+            file.thumb_360.as_deref(),
+        ]
+    } else {
+        [
+            file.thumb_720.as_deref(),
+            file.thumb_480.as_deref(),
+            file.thumb_360.as_deref(),
+        ]
+    };
+    gifs.into_iter()
+        .chain(statics)
+        .flatten()
+        .find(|url| is_decodable_image_url(url))
+        .map(str::to_owned)
+}
+
+/// Default thumbnail check / fallback at standard preview size.
+pub(super) fn remote_thumbnail(file: &File) -> Option<String> {
+    remote_thumbnail_for_box(file, MAX_THUMB_W, MAX_THUMB_H, 2.0)
 }
 
 pub(super) fn is_audio(file: &File) -> bool {
@@ -487,6 +553,77 @@ pub(crate) fn resolve_video_preview_size(
     match chosen {
         Some((w, h)) => fit(Some(w), Some(h)),
         None => fit(None, None),
+    }
+}
+
+/// Best matched `(width, height)` pair for an inline image file, matching Slack's `OhBn`
+/// `getFileDimensions` (`shouldUseThumbDimensions: true`): always reads width and height from
+/// the same thumbnail/original pair so mismatched sources can never distort aspect ratio, and
+/// honors 90°/270° `image_exif_rotation` on `original_w/h`.
+pub(crate) fn image_dimensions(file: &File) -> Option<(i64, i64)> {
+    positive_dims(
+        extra_i64(file, "thumb_1024_w"),
+        extra_i64(file, "thumb_1024_h"),
+    )
+    .or_else(|| {
+        positive_dims(
+            extra_i64(file, "thumb_960_w"),
+            extra_i64(file, "thumb_960_h"),
+        )
+    })
+    .or_else(|| {
+        positive_dims(
+            extra_i64(file, "thumb_720_w"),
+            extra_i64(file, "thumb_720_h"),
+        )
+    })
+    .or_else(|| positive_dims(file.thumb_480_w, file.thumb_480_h))
+    .or_else(|| positive_dims(file.thumb_360_w, file.thumb_360_h))
+    .or_else(|| {
+        positive_dims(file.original_w, file.original_h).map(|(w, h)| {
+            let swapped = matches!(extra_i64(file, "image_exif_rotation"), Some(5..=8));
+            if swapped { (h, w) } else { (w, h) }
+        })
+    })
+}
+
+/// Slack's single-image container and inner image sizing (`OhBn` `getDimensions` +
+/// `getImageDimensionsForContainer`): caps height by surface breakpoint and orientation
+/// (`Channel`: 235 landscape / 354 portrait / 314 square; `Thread`: 154 / 276 / 206), leaves
+/// width free up to the pane cap, enforces the 108px minimum container box, and never stretches
+/// or upscales the inner image.
+pub(crate) fn single_image_box(dims: Option<(i64, i64)>, surface: ImageSurface) -> ImageBox {
+    let (max_w, max_land, max_port, max_sq) = match surface {
+        ImageSurface::Channel => (716., 235., 354., 314.),
+        ImageSurface::Thread => (540., 154., 276., 206.),
+    };
+    let Some((ow, oh)) = dims.filter(|&(w, h)| w > 0 && h > 0) else {
+        let fallback_w = (max_land * 1.5_f32).round().min(max_w);
+        return ImageBox {
+            box_w: fallback_w,
+            box_h: max_land,
+            img_w: fallback_w,
+            img_h: max_land,
+        };
+    };
+    let (w, h) = (ow as f32, oh as f32);
+    let aspect = w / h;
+    let max_h = if ow > oh {
+        max_land
+    } else if ow < oh {
+        max_port
+    } else {
+        max_sq
+    };
+    let d = w.min(max_w).max(MIN_IMAGE_BOX);
+    let box_h = (d / aspect).min(max_h).min(h).floor().max(MIN_IMAGE_BOX);
+    let box_w = (box_h * aspect).floor().min(d).max(MIN_IMAGE_BOX);
+    let scale = (box_w / w).min(box_h / h).min(1.0);
+    ImageBox {
+        box_w,
+        box_h,
+        img_w: w * scale,
+        img_h: h * scale,
     }
 }
 

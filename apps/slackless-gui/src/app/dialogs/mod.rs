@@ -225,7 +225,12 @@ impl App {
                     sync_pref("time24", settings.clock_24h.to_string());
                 }
                 if prev.names != settings.names {
-                    sync_pref("display_real_names", (settings.names == 0).to_string());
+                    let team_default = (self.fixtures.own_team()).is_some_and(|team| {
+                        crate::fixtures::team_shows_real_names(team, "display_real_names")
+                    });
+                    let stored =
+                        crate::fixtures::real_names_override(settings.names == 0, team_default);
+                    sync_pref("display_real_names_override", stored.to_string());
                 }
                 if prev.jumbomoji != settings.jumbomoji {
                     sync_pref("jumbomoji", settings.jumbomoji.to_string());

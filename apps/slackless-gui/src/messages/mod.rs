@@ -68,12 +68,15 @@ pub(crate) use render::{
 };
 use rows::transcript_row;
 #[cfg(test)]
-pub(crate) use rows::{AuthorBadge, classify_author_badge, external_file_sharing_label};
+pub(crate) use rows::{AuthorBadge, classify_author_badge};
 pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
-pub use rows::{message_row, message_row_linked};
+pub use rows::{message_row, message_row_in_thread, message_row_linked};
 pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
 pub use shell::Jump;
-pub(crate) use shell::{DeletedRow, date_divider, deleted_hide, deleted_row, new_messages_divider};
+pub(crate) use shell::{
+    DeletedRow, date_divider, deleted_hide, deleted_row, detached_jump_recent_bar,
+    loading_history_row, new_messages_divider,
+};
 pub use time::set_timezone_override;
 pub(crate) use time::{
     day_and_time_with, default_custom_datetime, local_utc_offset, parse_local_schedule,
@@ -114,6 +117,62 @@ pub(super) const APP_ICON: f32 = 13.;
 /// Rows from the top within which scrolling asks for the next older page: close enough that
 /// the page lands before the reader reaches the edge.
 const NEAR_TOP_ROWS: usize = 2;
+/// Rows from the bottom of a detached far-back window within which scrolling asks for the next
+/// newer page until the detached window meets the loaded live tail.
+const NEAR_BOTTOM_ROWS: usize = 20;
+/// Maximum number of messages retained in a detached far-back window before trimming from the far
+/// end to keep memory bounded while scrolling across long spans.
+pub(crate) const DETACHED_WINDOW_CAP: usize = 600;
+/// Initial backoff (seconds) after a failed older/newer page fetch in a detached window.
+const DETACHED_ERROR_BACKOFF_BASE_SECS: u64 = 5;
+/// Maximum backoff (seconds) after repeated failed older/newer page fetches in a detached window.
+const DETACHED_ERROR_BACKOFF_MAX_SECS: u64 = 30;
+
+/// Where a detached far-back transcript pages newer/older messages from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachedSource {
+    /// Local SQLite holds every message between the detached window and the live tail.
+    Local,
+    /// The detached window came from a remote jump past unfetched pages; paging newer and older
+    /// asks core (`oldest=` / `latest=`) rather than reading across a gap in SQLite.
+    Remote,
+}
+
+/// How a pending jump finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpFinish {
+    /// The target timestamp was reached: scroll to it and highlight if a message was targeted.
+    Reached,
+    /// History ended before the target (beginning of channel or plan limit): scroll to row 0
+    /// without highlighting.
+    Start,
+    /// Loading failed: clear the pending jump and loading row without highlighting or snapping.
+    Failed,
+}
+
+struct DetachedTail {
+    /// Previously loaded live tail, oldest first; re-attached once newer paging meets it.
+    tail: Vec<Rc<Message>>,
+    source: DetachedSource,
+    /// Monotonic generation identifying this detached window; stale page answers are dropped.
+    generation: u64,
+    /// Oldest contiguous ts known to be in SQLite (`None` for a purely `Local` window where
+    /// everything is in SQLite, or for a `Remote` window that has not yet connected to SQLite).
+    store_oldest: Option<Ts>,
+    /// Number of non-hidden messages added to `tail` while viewing this detached window.
+    tail_new_count: usize,
+    /// True once paging older reached the start of channel history.
+    hit_start: bool,
+    /// Backoff deadline after a failed older-page request on `(anchor_ts, retry_after)`.
+    older_retry_after: Option<(Ts, std::time::Instant)>,
+    /// Backoff deadline after a failed newer-page request on `(anchor_ts, retry_after)`.
+    newer_retry_after: Option<(Ts, std::time::Instant)>,
+    older_error_count: u32,
+    newer_error_count: u32,
+    /// Toast-once guards per detached window so transient errors never storm notifications.
+    toasted_older_error: bool,
+    toasted_newer_error: bool,
+}
 
 pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -211,11 +270,26 @@ pub enum MessageListEvent {
         change: MessageChange,
     },
     /// The transcript scrolled to (near) the top of `channel`; the root reads the next older
-    /// page from the store, strictly older than `before` (the oldest message shown). Emitted
-    /// at most once per oldest message until the window refreshes.
+    /// page from the store (or core when detached remote), strictly older than `before` (the
+    /// oldest message shown). Emitted at most once per oldest message until the window refreshes.
     NeedOlder {
         channel: ChannelId,
         before: Ts,
+        /// `Some(gen)` when emitted from a detached window (must still match when the page lands).
+        detached_gen: Option<u64>,
+    },
+    /// While viewing a detached far-back window, the transcript scrolled near its bottom; the
+    /// root pages the next newer batch strictly after `after` until it meets the loaded live tail.
+    NeedNewer {
+        channel: ChannelId,
+        after: Ts,
+        source: DetachedSource,
+        generation: u64,
+    },
+    /// A pending jump was superseded or cancelled (e.g. `Jump::Recent`); stop any in-flight
+    /// remote history fetch for `channel`.
+    CancelJump {
+        channel: ChannelId,
     },
     /// A message's avatar or name was clicked: show that user's profile.
     OpenProfile(UserId),
@@ -295,6 +369,8 @@ struct MessageData {
     open_thread: Option<Ts>,
     /// Message briefly highlighted after jumping to it (from search, Later, pins, or links).
     highlighted: Option<Ts>,
+    /// Loading label while a jump or reveal is fetching messages; draws a loading row at the top.
+    loading_jump: Option<&'static str>,
     /// The message being edited in place; its WYSIWYG draft is `edit_composer`.
     editing: Option<Ts>,
     edit_composer: Entity<Composer>,
@@ -377,6 +453,12 @@ pub struct MessageList {
     /// Oldest message a [`MessageListEvent::NeedOlder`] covered (in flight or landed); a
     /// window refresh forgets it so the top of the list re-asks.
     requested_older: Option<Ts>,
+    /// Newest message a [`MessageListEvent::NeedNewer`] covered while detached.
+    requested_newer: Option<Ts>,
+    /// Per-channel saved live tail while showing a detached far-back window around a jump target.
+    detached: HashMap<ChannelId, DetachedTail>,
+    /// Monotonic counter assigning a unique generation to each detached window.
+    next_detached_generation: u64,
     /// The latest jump or reveal: a history load for an earlier one finishes nothing.
     jump_id: u64,
     /// A "Jump to…" target (unix seconds) waiting for older history to land.
@@ -389,6 +471,13 @@ pub struct MessageList {
     pending_initial_unread_jump: bool,
     /// Timer that clears the jump-to highlight after a short flash.
     highlight_clear: gpui_kit::gpui::Task<()>,
+    /// Inclusive `(min_ix, max_ix)` row indices rendered in the current frame (reset at the start
+    /// of each `Render::render` so a stale max never triggers `NeedNewer` after scrolling up, and
+    /// used both for tall-viewport `NeedNewer` and to scope `refresh_detached_window` to visible
+    /// rows).
+    rendered_range: Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    /// Prevents queuing multiple deferred `request_newer_near_bottom` checks within one frame.
+    newer_check_queued: Rc<std::cell::Cell<bool>>,
     /// Bounded LRU of recent channels whose attachment textures stay warm (oldest at front).
     warm_media: VecDeque<(ChannelId, Vec<String>)>,
     /// Non-avatar image URLs evicted past [`WARM_MEDIA_CHANNELS`] queued for GPU texture cleanup
@@ -450,6 +539,8 @@ impl MessageList {
                     if !scroller.read(cx).is_following_tail() {
                         list.pending_initial_unread_jump = false;
                     }
+                    list.request_older_near_top(&scroller, cx);
+                    list.request_newer_near_bottom(&scroller, cx);
                 }),
             ];
             let data = cx.new(|_| {
@@ -465,6 +556,7 @@ impl MessageList {
                     active: None,
                     open_thread: None,
                     highlighted: None,
+                    loading_jump: None,
                     editing: None,
                     edit_composer,
                     bodies: RefCell::default(),
@@ -483,11 +575,16 @@ impl MessageList {
                 data,
                 scroller,
                 requested_older: None,
+                requested_newer: None,
+                detached: HashMap::new(),
+                next_detached_generation: 0,
                 jump_id: 0,
                 pending_jump: None,
                 pending_highlight: None,
                 pending_initial_unread_jump: false,
                 highlight_clear: gpui_kit::gpui::Task::ready(()),
+                rendered_range: Rc::new(std::cell::Cell::new(None)),
+                newer_check_queued: Rc::new(std::cell::Cell::new(false)),
                 warm_media: VecDeque::new(),
                 pending_evict_urls: Vec::new(),
                 _subscriptions: subscriptions,
@@ -658,12 +755,22 @@ impl MessageList {
         if self.channel != channel {
             let leaving = self.channel.clone();
             let old_urls = collect_channel_media_urls(&self.data.read(cx).messages);
-            self.record_warm_media_and_evict_stale(leaving, &channel, old_urls);
-            self.pending_jump = None;
+            self.record_warm_media_and_evict_stale(leaving.clone(), &channel, old_urls);
+            // Restore the live tail of any detached far-back view before leaving so returning
+            // opens at the live tail instead of a stale detached window.
+            if let Some(saved) = self.detached.remove(&leaving) {
+                self.messages.insert(leaving.clone(), saved.tail);
+            }
+            if self.pending_jump.take().is_some() {
+                self.jump_id += 1;
+                cx.emit(MessageListEvent::CancelJump { channel: leaving });
+            }
             self.pending_highlight = None;
+            self.requested_newer = None;
             self.data.update(cx, |data, _| {
                 data.toggled_deleted.clear();
                 data.highlighted = None;
+                data.loading_jump = None;
             });
         }
         self.channel = channel.clone();
@@ -707,10 +814,26 @@ impl MessageList {
 
     /// Append a message to `channel`'s history (live event or optimistic local send). Appends
     /// to the visible conversation also advance the virtual list by one row, tail-anchored.
+    /// While `channel` is viewing a detached far-back window, live appends go to the saved live
+    /// tail so they never create a hole at the bottom of the detached transcript.
     pub fn append(&mut self, channel: ChannelId, message: Message, cx: &mut Context<Self>) {
-        let visible = channel == self.channel && !message.hidden;
         let message = Rc::new(message);
+        if let Some(detached) = self.detached.get_mut(&channel) {
+            let count_as_new = !message.hidden;
+            detached.tail.push(message);
+            if count_as_new {
+                detached.tail_new_count = detached.tail_new_count.saturating_add(1);
+                if channel == self.channel {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let visible = channel == self.channel && !message.hidden;
         if visible {
+            // A live message while the initial unread jump is still pending means the unread
+            // page never landed: stay at the live tail instead of jumping later.
+            self.pending_initial_unread_jump = false;
             self.data.update(cx, |data, _| {
                 data.messages.push(message.clone());
                 data.recompute_first_unread();
@@ -725,10 +848,191 @@ impl MessageList {
         cx.notify();
     }
 
-    /// Bring the newest message into view, as Slack does after you send one.
+    /// Bring the newest message into view, as Slack does after you send one. If the channel is
+    /// viewing a detached far-back window, re-attaches the saved live tail first.
     pub fn show_latest(&mut self, cx: &mut Context<Self>) {
+        self.reattach_tail(cx);
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    /// Re-attach the saved live tail for the open conversation if it is detached.
+    pub fn reattach_tail(&mut self, cx: &mut Context<Self>) {
+        if let Some(saved) = self.detached.remove(&self.channel) {
+            self.messages.insert(self.channel.clone(), saved.tail);
+            self.requested_older = None;
+            self.requested_newer = None;
+            self.sync(cx);
+        }
+    }
+
+    /// Whether `channel` is currently showing a detached far-back window.
+    pub fn detached_source(&self, channel: &ChannelId) -> Option<DetachedSource> {
+        self.detached.get(channel).map(|d| d.source)
+    }
+
+    /// Generation number of `channel`'s active detached window, if detached.
+    pub fn detached_generation(&self, channel: &ChannelId) -> Option<u64> {
+        self.detached.get(channel).map(|d| d.generation)
+    }
+
+    /// Record SQLite's contiguous floor `floor` on an active `Local` detached window so scrolling
+    /// up to or below `floor` asks Slack (`FetchHistoryBefore`) instead of stopping at SQLite.
+    pub fn set_detached_store_oldest(&mut self, channel: &ChannelId, generation: u64, floor: Ts) {
+        if let Some(detached) = self.detached.get_mut(channel)
+            && detached.generation == generation
+        {
+            detached.store_oldest = Some(match detached.store_oldest.take() {
+                Some(cur) => cur.min(floor),
+                None => floor,
+            });
+        }
+    }
+
+    /// Whether paging strictly older than `before` in `channel`'s detached window must go to core
+    /// (`FetchHistoryBefore`) rather than local SQLite.
+    pub fn detached_older_is_remote(&self, channel: &ChannelId, before: &Ts) -> bool {
+        let Some(detached) = self.detached.get(channel) else {
+            return false;
+        };
+        match detached.source {
+            DetachedSource::Remote => true,
+            DetachedSource::Local => detached
+                .store_oldest
+                .as_ref()
+                .is_some_and(|floor| before <= floor),
+        }
+    }
+
+    /// Oldest message `ts` of the saved live tail when `channel` is detached, or of the loaded
+    /// transcript otherwise (used to measure SQLite gap distance against the live tail).
+    pub fn live_tail_oldest(&self, channel: &ChannelId, cx: &App) -> Option<Ts> {
+        if let Some(detached) = self.detached.get(channel) {
+            detached.tail.first().map(|m| m.ts.clone())
+        } else if *channel == self.channel {
+            self.oldest_loaded(cx)
+        } else {
+            self.messages
+                .get(channel)
+                .and_then(|v| v.first())
+                .map(|m| m.ts.clone())
+        }
+    }
+
+    /// Active detached window `(generation, visible ts list)` for refreshing visible rows from
+    /// SQLite on `Event::StoreChanged`. Limited to the currently rendered (or scroll-top fallback)
+    /// slice so busy channels never decode up to 600 rows per event.
+    pub fn detached_window_tss(&self, channel: &ChannelId, cx: &App) -> Option<(u64, Vec<Ts>)> {
+        let detached = self.detached.get(channel)?;
+        if *channel != self.channel {
+            return Some((detached.generation, Vec::new()));
+        }
+        let msgs = &self.data.read(cx).messages;
+        if msgs.is_empty() {
+            return Some((detached.generation, Vec::new()));
+        }
+        let (start, end) = match self.rendered_range.get() {
+            Some((lo, hi)) => {
+                const OVERSCAN: usize = 10;
+                let start = lo.saturating_sub(OVERSCAN).min(msgs.len());
+                let end = hi.saturating_add(1 + OVERSCAN).min(msgs.len());
+                (start, end.max(start))
+            }
+            None => {
+                const FALLBACK_VISIBLE_ROWS: usize = 40;
+                let start = self
+                    .scroller
+                    .read(cx)
+                    .logical_scroll_top()
+                    .item_ix
+                    .min(msgs.len());
+                let end = start.saturating_add(FALLBACK_VISIBLE_ROWS).min(msgs.len());
+                (start, end)
+            }
+        };
+        let tss = msgs[start..end].iter().map(|m| m.ts.clone()).collect();
+        Some((detached.generation, tss))
+    }
+
+    /// Refresh rows of an active detached window in place by `ts` (e.g. edits, deletes,
+    /// reactions, reply counts arriving via `StoreChanged`), preserving unchanged allocations
+    /// and scroll position.
+    pub fn refresh_detached_rows(
+        &mut self,
+        channel: &ChannelId,
+        generation: u64,
+        updated: Vec<Message>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .detached
+            .get(channel)
+            .is_some_and(|d| d.generation == generation)
+        {
+            return;
+        }
+        if updated.is_empty() {
+            return;
+        }
+        let mut by_ts: HashMap<Ts, Message> =
+            updated.into_iter().map(|m| (m.ts.clone(), m)).collect();
+        let mut changed = false;
+        if let Some(history) = self.messages.get_mut(channel) {
+            for slot in history.iter_mut() {
+                if let Some(fresh) = by_ts.remove(&slot.ts)
+                    && **slot != fresh
+                {
+                    *slot = Rc::new(fresh);
+                    changed = true;
+                }
+            }
+        }
+        if changed && *channel == self.channel {
+            self.refresh(cx);
+        }
+    }
+
+    /// Number of new live messages received in `channel`'s saved tail while detached.
+    #[cfg(test)]
+    pub fn detached_tail_new_count(&self, channel: &ChannelId) -> usize {
+        self.detached.get(channel).map_or(0, |d| d.tail_new_count)
+    }
+
+    /// Length of `channel`'s saved live tail while detached.
+    #[cfg(test)]
+    pub fn detached_tail_len(&self, channel: &ChannelId) -> Option<usize> {
+        self.detached.get(channel).map(|d| d.tail.len())
+    }
+
+    /// Whether a far-back jump is currently showing the top loading row.
+    #[cfg(test)]
+    pub fn is_loading_jump(&self, cx: &App) -> bool {
+        self.data.read(cx).loading_jump.is_some()
+    }
+
+    /// The exact label of the top loading row while a jump is pending.
+    #[cfg(test)]
+    pub fn loading_jump_label_for_test(&self, cx: &App) -> Option<&'static str> {
+        self.data.read(cx).loading_jump
+    }
+
+    fn set_loading_jump(&mut self, loading: Option<&'static str>, cx: &mut Context<Self>) {
+        let changed = self.data.update(cx, |data, cx| {
+            if data.loading_jump != loading {
+                data.loading_jump = loading;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            if !self.data.read(cx).messages.is_empty() {
+                self.scroller
+                    .update(cx, |scroller, cx| scroller.remeasure_items(0..1, cx));
+            }
+            cx.notify();
+        }
     }
 
     /// Whether the newest message is in view (new ones keep it so).
@@ -749,8 +1053,70 @@ impl MessageList {
         history: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
+        self.set_history_with_floor(channel, history, None, cx);
+    }
+
+    /// Like [`Self::set_history`], optionally enforcing a contiguous floor `floor`: any cached
+    /// rows with `ts < floor` are dropped so a raised floor (e.g. after an offline gap) never
+    /// leaves pre-gap rows stitched directly above the post-gap page.
+    pub fn set_history_with_floor(
+        &mut self,
+        channel: ChannelId,
+        history: Vec<Message>,
+        floor: Option<&Ts>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(detached) = self.detached.get_mut(&channel) {
+            if !history.is_empty() {
+                let prev_newest = detached.tail.last().map(|m| m.ts.clone());
+                if let Some(floor) = floor {
+                    let drop_n = detached
+                        .tail
+                        .iter()
+                        .take_while(|message| message.ts < *floor)
+                        .count();
+                    if drop_n > 0 {
+                        detached.tail.drain(..drop_n);
+                    }
+                }
+                let oldest = &history[0].ts;
+                let pages = detached
+                    .tail
+                    .iter()
+                    .take_while(|message| message.ts < *oldest)
+                    .count();
+                let refreshed = detached.tail.split_off(pages);
+                detached.tail.extend(reuse_unchanged(refreshed, history));
+                if let Some(prev) = prev_newest {
+                    let newly_added = detached
+                        .tail
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.ts > prev)
+                        .filter(|m| !m.hidden)
+                        .count();
+                    if newly_added > 0 {
+                        detached.tail_new_count =
+                            detached.tail_new_count.saturating_add(newly_added);
+                        if channel == self.channel {
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let merged = match self.messages.remove(&channel) {
             Some(mut stored) if !history.is_empty() => {
+                if let Some(floor) = floor {
+                    let drop_n = stored
+                        .iter()
+                        .take_while(|message| message.ts < *floor)
+                        .count();
+                    if drop_n > 0 {
+                        stored.drain(..drop_n);
+                    }
+                }
                 let oldest = &history[0].ts;
                 let pages = stored
                     .iter()
@@ -786,11 +1152,13 @@ impl MessageList {
         if unchanged {
             return;
         }
-        // A refresh that changed the list may overtake an in-flight older-page read; forget the
-        // request so the top of the list re-asks.
-        self.requested_older = None;
         if !preserves_window {
             return self.sync(cx);
+        }
+        // Keep an in-flight older-page request across tail/in-place updates (S5): only forget it
+        // when the front of the window itself moved (`prefix > 0`).
+        if prefix > 0 {
+            self.requested_older = None;
         }
         self.data.update(cx, |data, _| {
             data.messages = history;
@@ -809,35 +1177,327 @@ impl MessageList {
         cx.notify();
     }
 
-    /// Prepend a page of `older` history to `channel` (a [`MessageListEvent::NeedOlder`]
-    /// read, oldest first), keeping the reader's place: the scroller anchors to its top row,
-    /// which shifts down by the rows added above it. Messages already stored are skipped, so
-    /// a repeated or out-of-order page cannot reorder the list.
+    /// Prepend or interleave a page of `older` history into `channel` (a
+    /// [`MessageListEvent::NeedOlder`] read, oldest first), keeping the reader's place: each
+    /// inserted run is spliced at its exact index so any top row newer than the insertion point
+    /// keeps the exact same message and pixel offset without a full remeasure. Existing rows
+    /// whose verified copy differs (edits or deletions) are replaced and individually remeasured.
     pub fn prepend_history(
         &mut self,
         channel: ChannelId,
         older: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
-        let Some(history) = self.messages.get_mut(&channel) else {
-            return;
-        };
+        let history = self.messages.entry(channel.clone()).or_default();
         merge_older(history, older);
         if channel != self.channel {
             return;
         }
-        let shown = self.data.read(cx).messages.len();
-        let history = history_of(&self.messages, &self.channel);
-        let added = history.len().saturating_sub(shown);
-        if added == 0 {
+        let prev_shown = self.data.read(cx).messages.clone();
+        let next_shown = history_of(&self.messages, &self.channel);
+        if same_messages(&prev_shown, &next_shown) {
             return;
         }
+        let next_len = next_shown.len();
+        let (splices, replaced) = diff_sorted_history(&prev_shown, &next_shown);
         self.data.update(cx, |data, _| {
-            data.messages = history;
+            data.messages = next_shown;
             data.recompute_first_unread();
         });
-        self.scroller
-            .update(cx, |scroller, cx| scroller.prepend(added, cx));
+        self.scroller.update(cx, |scroller, cx| {
+            if prev_shown.is_empty() {
+                scroller.reset(next_len, cx);
+            } else {
+                for splice in splices {
+                    match splice {
+                        HistorySplice::Insert { at, count } => {
+                            scroller.splice(at..at, count, cx);
+                        }
+                        HistorySplice::Remove { at, count } => {
+                            scroller.splice(at..at + count, 0, cx);
+                        }
+                    }
+                }
+                for ix in replaced {
+                    scroller.remeasure_items(ix..ix + 1, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Prepend a page of `older` history into an active detached far-back window, verified by
+    /// `generation` and `before == oldest_loaded`. Caps the far (newest) end of the window to
+    /// [`DETACHED_WINDOW_CAP`] so scrolling back stays bounded in memory.
+    pub fn prepend_detached_older(
+        &mut self,
+        channel: ChannelId,
+        generation: u64,
+        before: &Ts,
+        mut older: Vec<Message>,
+        hit_start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if channel != self.channel || self.oldest_loaded(cx).as_ref() != Some(before) {
+            return;
+        }
+        let Some(detached) = self.detached.get_mut(&channel) else {
+            return;
+        };
+        if detached.generation != generation {
+            return;
+        }
+        detached.older_retry_after = None;
+        detached.older_error_count = 0;
+        older.retain(|m| m.ts < *before);
+        if hit_start || older.is_empty() {
+            detached.hit_start = true;
+        }
+        if older.is_empty() {
+            return;
+        }
+        let history = self.messages.entry(channel.clone()).or_default();
+        merge_older(history, older);
+        if history.len() > DETACHED_WINDOW_CAP {
+            history.truncate(DETACHED_WINDOW_CAP);
+            if let Some(detached) = self.detached.get_mut(&channel)
+                && let Some(floor) = detached.store_oldest.as_ref()
+                && history.last().is_some_and(|newest| newest.ts < *floor)
+            {
+                detached.source = DetachedSource::Remote;
+            }
+        }
+        let (prev_visible, prev_first) = {
+            let shown = &self.data.read(cx).messages;
+            (shown.len(), shown.first().map(|m| m.ts.clone()))
+        };
+        let visible = history_of(&self.messages, &self.channel);
+        let added_front = prev_first.as_ref().map_or(visible.len(), |first| {
+            visible.iter().take_while(|m| m.ts < *first).count()
+        });
+        let visible_len = visible.len();
+        let dropped_back = prev_visible
+            .saturating_add(added_front)
+            .saturating_sub(visible_len);
+        if added_front == 0 && dropped_back == 0 {
+            return;
+        }
+        if added_front > 0 && self.requested_older.as_ref() == Some(before) {
+            self.requested_older = None;
+        }
+        self.data.update(cx, |data, _| {
+            data.messages = visible;
+            data.recompute_first_unread();
+        });
+        if let Some((lo, hi)) = self.rendered_range.get() {
+            let last = visible_len.saturating_sub(1);
+            self.rendered_range.set(Some((
+                lo.saturating_add(added_front).min(last),
+                hi.saturating_add(added_front).min(last),
+            )));
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            if prev_visible == 0 {
+                scroller.reset(visible_len, cx);
+            } else {
+                if added_front > 0 {
+                    scroller.prepend(added_front, cx);
+                }
+                if dropped_back > 0 {
+                    scroller.splice(visible_len..visible_len + dropped_back, 0, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Display a non-contiguous far-back `window` around a jump target as a detached transcript
+    /// instead of prepending it directly under the live tail (which would leave a silent hole).
+    /// The previously loaded live tail is saved and automatically re-attached once newer paging
+    /// ([`Self::append_newer_history`]) meets or overlaps it.
+    pub fn set_detached_history(
+        &mut self,
+        channel: ChannelId,
+        mut window: Vec<Message>,
+        source: DetachedSource,
+        cx: &mut Context<Self>,
+    ) {
+        window.sort_by(|a, b| a.ts.cmp(&b.ts));
+        window.dedup_by(|later, earlier| later.ts == earlier.ts);
+        if window.is_empty() {
+            return;
+        }
+        let (saved_tail, tail_new_count) = self
+            .detached
+            .remove(&channel)
+            .map(|d| (d.tail, d.tail_new_count))
+            .or_else(|| self.messages.remove(&channel).map(|tail| (tail, 0)))
+            .unwrap_or_default();
+        // If the window already touches or overlaps the saved live tail, merge contiguously and
+        // stay attached (no hole exists).
+        let overlaps_tail = saved_tail
+            .first()
+            .zip(window.last())
+            .is_some_and(|(tail_first, win_last)| win_last.ts >= tail_first.ts);
+        if overlaps_tail {
+            let mut merged = saved_tail;
+            merge_older(&mut merged, window);
+            self.messages.insert(channel.clone(), merged);
+            self.touch_cache(&channel);
+            self.requested_older = None;
+            self.requested_newer = None;
+            if channel == self.channel {
+                self.sync(cx);
+            }
+            return;
+        }
+        self.next_detached_generation = self.next_detached_generation.wrapping_add(1).max(1);
+        let generation = self.next_detached_generation;
+        self.detached.insert(
+            channel.clone(),
+            DetachedTail {
+                tail: saved_tail,
+                source,
+                generation,
+                store_oldest: None,
+                tail_new_count,
+                hit_start: false,
+                older_retry_after: None,
+                newer_retry_after: None,
+                older_error_count: 0,
+                newer_error_count: 0,
+                toasted_older_error: false,
+                toasted_newer_error: false,
+            },
+        );
+        self.messages
+            .insert(channel.clone(), window.into_iter().map(Rc::new).collect());
+        self.touch_cache(&channel);
+        self.requested_older = None;
+        self.requested_newer = None;
+        if channel == self.channel {
+            self.sync(cx);
+        }
+    }
+
+    /// Append a page of `newer` history to a detached far-back transcript (oldest first), verified
+    /// by `generation` and `after == newest_loaded`. When `connected_to_store` is set, switches
+    /// subsequent newer paging to `DetachedSource::Local` (SQLite). Caps the far (oldest) end of
+    /// the window to [`DETACHED_WINDOW_CAP`] to bound memory. Once the window meets or overlaps
+    /// the saved live tail (or `reached_tail` is true), stitches the saved tail back on and ends
+    /// detached mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_newer_history(
+        &mut self,
+        channel: ChannelId,
+        generation: u64,
+        after: &Ts,
+        mut newer: Vec<Message>,
+        reached_tail: bool,
+        connected_to_store: Option<Ts>,
+        cx: &mut Context<Self>,
+    ) {
+        if channel != self.channel || self.newest_loaded(cx).as_ref() != Some(after) {
+            return;
+        }
+        let Some(detached) = self.detached.get_mut(&channel) else {
+            return;
+        };
+        if detached.generation != generation {
+            return;
+        }
+        detached.newer_retry_after = None;
+        detached.newer_error_count = 0;
+        if let Some(floor) = connected_to_store {
+            detached.source = DetachedSource::Local;
+            detached.store_oldest = Some(match detached.store_oldest.take() {
+                Some(cur) => cur.min(floor),
+                None => floor,
+            });
+        }
+        newer.sort_by(|a, b| a.ts.cmp(&b.ts));
+        newer.dedup_by(|later, earlier| later.ts == earlier.ts);
+        let history = self.messages.entry(channel.clone()).or_default();
+        let last_existing = history.last().map(|m| m.ts.clone());
+        newer.retain(|m| last_existing.as_ref().is_none_or(|last| m.ts > *last));
+        history.extend(newer.into_iter().map(Rc::new));
+        let newest_win = history.last().map(|m| m.ts.clone());
+        let meets_tail = reached_tail
+            || self
+                .detached
+                .get(&channel)
+                .and_then(|d| d.tail.first())
+                .zip(newest_win.as_ref())
+                .is_some_and(|(tail_first, win_last)| *win_last >= tail_first.ts);
+        if meets_tail && let Some(saved) = self.detached.remove(&channel) {
+            let cut = history.last().map(|m| m.ts.clone());
+            history.extend(
+                saved
+                    .tail
+                    .into_iter()
+                    .filter(|m| cut.as_ref().is_none_or(|last| m.ts > *last)),
+            );
+            if history.len() > DETACHED_WINDOW_CAP {
+                let excess = history.len() - DETACHED_WINDOW_CAP;
+                history.drain(..excess);
+                self.requested_older = None;
+            }
+            self.requested_newer = None;
+        } else if history.len() > DETACHED_WINDOW_CAP {
+            let excess = history.len() - DETACHED_WINDOW_CAP;
+            history.drain(..excess);
+            if let Some(detached) = self.detached.get_mut(&channel) {
+                detached.hit_start = false;
+            }
+        }
+        let prev_visible = self.data.read(cx).messages.len();
+        let visible = history_of(&self.messages, &self.channel);
+        let dropped_front = visible.first().map_or(prev_visible, |new_first| {
+            self.data
+                .read(cx)
+                .messages
+                .iter()
+                .take_while(|m| m.ts < new_first.ts)
+                .count()
+        });
+        let surviving = prev_visible.saturating_sub(dropped_front);
+        let visible_len = visible.len();
+        let added_back = visible_len.saturating_sub(surviving);
+        if dropped_front == 0 && added_back == 0 {
+            return;
+        }
+        if added_back > 0 && self.requested_newer.as_ref() == Some(after) {
+            self.requested_newer = None;
+        }
+        self.data.update(cx, |data, _| {
+            data.messages = visible;
+            data.recompute_first_unread();
+        });
+        if let Some((lo, hi)) = self.rendered_range.get() {
+            self.rendered_range.set(Some((
+                lo.saturating_sub(dropped_front),
+                hi.saturating_sub(dropped_front),
+            )));
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            if prev_visible == 0 {
+                scroller.reset(visible_len, cx);
+            } else {
+                let was_tail = scroller.is_following_tail();
+                if dropped_front > 0 {
+                    scroller.splice(0..dropped_front, 0, cx);
+                }
+                if added_back > 0 {
+                    // Keep the reader anchored at the bottom of the previous page if they had
+                    // scrolled to the bottom of the detached window, rather than leaping past the
+                    // newly loaded newer messages.
+                    scroller.append(added_back, cx);
+                    if was_tail && surviving > 0 {
+                        scroller.scroll_to_item(surviving - 1, cx);
+                    }
+                }
+            }
+        });
         cx.notify();
     }
 
@@ -872,6 +1532,8 @@ impl MessageList {
     /// Rebuild the render snapshot for the current conversation and reset the list onto it.
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.requested_older = None;
+        self.rendered_range.set(None);
+        self.newer_check_queued.set(false);
         let history = history_of(&self.messages, &self.channel);
         let last_read = self.fixtures.last_read(&self.channel).cloned();
         let count = history.len();
@@ -929,11 +1591,158 @@ impl MessageList {
             }
             oldest.ts.clone()
         };
+        let detached_gen = if let Some(detached) = self.detached.get(&self.channel) {
+            if detached.hit_start {
+                return;
+            }
+            if detached
+                .older_retry_after
+                .as_ref()
+                .is_some_and(|(ts, until)| ts == &before && std::time::Instant::now() < *until)
+            {
+                return;
+            }
+            Some(detached.generation)
+        } else {
+            None
+        };
         self.requested_older = Some(before.clone());
         cx.emit(MessageListEvent::NeedOlder {
             channel: self.channel.clone(),
             before,
+            detached_gen,
         });
+    }
+
+    /// While viewing a detached far-back window, ask the root for the next newer page when the
+    /// reader scrolls near its bottom (or the window is shorter than the look-ahead), until it
+    /// meets the saved live tail.
+    fn request_newer_near_bottom(
+        &mut self,
+        scroller: &Entity<MessageScrollerState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detached) = self.detached.get(&self.channel) else {
+            return;
+        };
+        let source = detached.source;
+        let generation = detached.generation;
+        let (count, newest) = {
+            let messages = &self.data.read(cx).messages;
+            (messages.len(), messages.last().map(|m| m.ts.clone()))
+        };
+        let Some(after) = newest else {
+            return;
+        };
+        if detached
+            .newer_retry_after
+            .as_ref()
+            .is_some_and(|(ts, until)| ts == &after && std::time::Instant::now() < *until)
+        {
+            return;
+        }
+        let near_bottom = {
+            let state = scroller.read(cx);
+            let top = state.logical_scroll_top().item_ix;
+            !state.is_scrolled_up()
+                || count <= NEAR_BOTTOM_ROWS
+                || top.saturating_add(NEAR_BOTTOM_ROWS) >= count
+                || self.rendered_range.get().is_some_and(|(min_ix, max_ix)| {
+                    top >= min_ix
+                        && top <= max_ix
+                        && max_ix.saturating_add(NEAR_BOTTOM_ROWS) >= count
+                })
+        };
+        if !near_bottom || self.requested_newer.as_ref() == Some(&after) {
+            return;
+        }
+        self.requested_newer = Some(after.clone());
+        cx.emit(MessageListEvent::NeedNewer {
+            channel: self.channel.clone(),
+            after,
+            source,
+            generation,
+        });
+    }
+
+    /// Record a failed newer-history fetch for a detached window: arms exponential backoff so
+    /// subsequent renders do not storm retries, and returns `true` only on the first error in
+    /// this detached window (toast once per window).
+    pub fn record_newer_error(
+        &mut self,
+        channel: &ChannelId,
+        generation: u64,
+        after: &Ts,
+        cx: &App,
+    ) -> bool {
+        if *channel != self.channel || self.newest_loaded(cx).as_ref() != Some(after) {
+            return false;
+        }
+        let Some(detached) = self.detached.get_mut(channel) else {
+            return false;
+        };
+        if detached.generation != generation {
+            return false;
+        }
+        detached.newer_error_count = detached.newer_error_count.saturating_add(1);
+        let secs = (DETACHED_ERROR_BACKOFF_BASE_SECS
+            << detached.newer_error_count.saturating_sub(1).min(3))
+        .min(DETACHED_ERROR_BACKOFF_MAX_SECS);
+        detached.newer_retry_after = Some((
+            after.clone(),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        ));
+        self.requested_newer = None;
+        !std::mem::replace(&mut detached.toasted_newer_error, true)
+    }
+
+    /// Record a failed older-history fetch for a detached window: arms exponential backoff so
+    /// subsequent renders do not storm retries, and returns `true` only on the first error in
+    /// this detached window (toast once per window).
+    pub fn record_older_error(
+        &mut self,
+        channel: &ChannelId,
+        generation: u64,
+        before: &Ts,
+        cx: &App,
+    ) -> bool {
+        if *channel != self.channel || self.oldest_loaded(cx).as_ref() != Some(before) {
+            return false;
+        }
+        let Some(detached) = self.detached.get_mut(channel) else {
+            return false;
+        };
+        if detached.generation != generation {
+            return false;
+        }
+        detached.older_error_count = detached.older_error_count.saturating_add(1);
+        let secs = (DETACHED_ERROR_BACKOFF_BASE_SECS
+            << detached.older_error_count.saturating_sub(1).min(3))
+        .min(DETACHED_ERROR_BACKOFF_MAX_SECS);
+        detached.older_retry_after = Some((
+            before.clone(),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        ));
+        self.requested_older = None;
+        !std::mem::replace(&mut detached.toasted_older_error, true)
+    }
+
+    /// Clear detached paging retry backoffs on reconnect so a stalled detached window retries
+    /// immediately on the next frame.
+    pub fn clear_detached_retry_backoffs(&mut self, cx: &mut Context<Self>) {
+        let mut cleared = false;
+        for detached in self.detached.values_mut() {
+            if detached.older_retry_after.take().is_some()
+                || detached.newer_retry_after.take().is_some()
+            {
+                cleared = true;
+            }
+            detached.older_error_count = 0;
+            detached.newer_error_count = 0;
+        }
+        if cleared {
+            cx.notify();
+        }
     }
 
     /// A history-since request covers every page older than the oldest loaded message, so the
@@ -947,12 +1756,18 @@ impl MessageList {
         self.requested_older = None;
     }
 
-    /// A jump or reveal replaces any still waiting for its history.
-    fn start_jump(&mut self) {
+    /// A jump or reveal replaces any still waiting for its history, and disarms the initial
+    /// unread scroll so an async history load cannot yank the reader away from the target.
+    fn start_jump(&mut self, cx: &mut Context<Self>) {
         self.jump_id += 1;
+        self.pending_initial_unread_jump = false;
         // The history load a waiting jump asked for stops, so the top of the list asks again.
         if self.pending_jump.take().is_some() {
             self.requested_older = None;
+            self.set_loading_jump(None, cx);
+            cx.emit(MessageListEvent::CancelJump {
+                channel: self.channel.clone(),
+            });
         }
         self.pending_highlight = None;
     }
@@ -1338,8 +2153,49 @@ impl MessageList {
     }
 
     #[cfg(test)]
+    pub(crate) fn messages_snapshot_for_test(&self, cx: &App) -> Vec<(Ts, String)> {
+        self.data
+            .read(cx)
+            .messages
+            .iter()
+            .map(|m| (m.ts.clone(), m.text.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_to_item_for_test(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_top_ix_for_test(&self, cx: &App) -> usize {
+        self.scroller.read(cx).logical_scroll_top().item_ix
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_message_text_for_test(&self, cx: &App) -> Option<String> {
         self.data.read(cx).messages.last().map(|m| m.text.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highlighted_for_test(&self, cx: &App) -> Option<Ts> {
+        self.data.read(cx).highlighted.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requested_older_for_test(&self) -> Option<Ts> {
+        self.requested_older.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requested_newer_for_test(&self) -> Option<Ts> {
+        self.requested_newer.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_hit_start_for_test(&self, channel: &ChannelId) -> bool {
+        self.detached.get(channel).is_some_and(|d| d.hit_start)
     }
 
     /// A one-key shortcut on the focused message, routed through the row's own
@@ -1376,11 +2232,12 @@ impl MessageList {
     }
 
     /// The date divider's "Jump to…": scroll to the newest message, or to the first message
-    /// at or after a point in time, asking the root to page older history in first when the
-    /// loaded window starts after it.
+    /// at or after a point in time, asking the root to page history in first when the loaded
+    /// window does not cover it. While detached, re-attaches immediately when `since` falls inside
+    /// the saved live tail, or fetches a fresh window when `since` falls in the gap or earlier.
     pub fn jump(&mut self, jump: Jump, cx: &mut Context<Self>) {
         const DAY: i64 = 86_400;
-        self.start_jump();
+        self.start_jump(cx);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -1396,12 +2253,57 @@ impl MessageList {
             Jump::LastMonth => now - 30 * DAY,
             Jump::Beginning => 0,
         };
-        let starts_after = self
-            .oldest_loaded(cx)
-            .and_then(|ts| ts.secs())
-            .is_some_and(|oldest| oldest > since);
-        if starts_after {
+        if let Some(detached) = self.detached.get(&self.channel) {
+            if since > 0
+                && detached
+                    .tail
+                    .first()
+                    .and_then(|m| m.ts.secs())
+                    .is_some_and(|tail_first| since >= tail_first)
+            {
+                self.reattach_tail(cx);
+                self.scroll_to_time(since, cx);
+                return;
+            }
+            let oldest_secs = self.oldest_loaded(cx).and_then(|ts| ts.secs());
+            let newest_secs = self.newest_loaded(cx).and_then(|ts| ts.secs());
+            if since > 0
+                && oldest_secs.is_some_and(|oldest| oldest <= since)
+                && newest_secs.is_some_and(|newest| newest >= since)
+            {
+                self.scroll_to_time(since, cx);
+                return;
+            }
+            let label = if newest_secs.is_some_and(|newest| since > newest) {
+                "Loading newer messages…"
+            } else if oldest_secs.is_none() {
+                "Loading messages…"
+            } else {
+                "Loading older messages…"
+            };
             self.pending_jump = Some(since);
+            self.set_loading_jump(Some(label), cx);
+            self.mark_older_requested(cx);
+            cx.emit(MessageListEvent::NeedHistorySince {
+                channel: self.channel.clone(),
+                since,
+                jump: self.jump_id,
+            });
+            return;
+        }
+        let oldest = self.oldest_loaded(cx);
+        let starts_after = oldest
+            .as_ref()
+            .and_then(Ts::secs)
+            .is_none_or(|oldest| oldest > since);
+        if starts_after {
+            let label = if oldest.is_none() {
+                "Loading messages…"
+            } else {
+                "Loading older messages…"
+            };
+            self.pending_jump = Some(since);
+            self.set_loading_jump(Some(label), cx);
             self.mark_older_requested(cx);
             cx.emit(MessageListEvent::NeedHistorySince {
                 channel: self.channel.clone(),
@@ -1420,20 +2322,67 @@ impl MessageList {
         if self.data.read(cx).first_unread_ix.is_none() {
             return;
         }
-        self.start_jump();
+        self.start_jump(cx);
         self.scroll_to_first_unread(true, cx);
     }
 
     /// One-time unread scroll when opening a conversation (`mark_read == 0`): scrolls cleanly
-    /// to the first unread message without flashing or remeasuring, and disarms itself so
-    /// subsequent `Event::StoreChanged` refreshes (e.g. background backfill) never pull the
-    /// reader back while scrolling.
+    /// to the first unread message without flashing or remeasuring, and disarms itself once
+    /// `first_unread_ix` is present (or the channel has no unread) or if the reader has already
+    /// scrolled away, so a one-row first paint that precedes the unread page does not consume the
+    /// jump while subsequent background backfill refreshes never pull the reader back.
     pub fn scroll_to_unread_once(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.pending_initial_unread_jump || self.data.read(cx).messages.is_empty() {
+        if !self.pending_initial_unread_jump {
             return false;
         }
-        self.pending_initial_unread_jump = false;
-        self.scroll_to_first_unread(false, cx)
+        if !self.scroller.read(cx).is_following_tail() {
+            self.pending_initial_unread_jump = false;
+            return false;
+        }
+        let (is_empty, has_first_unread, last_read) = {
+            let data = self.data.read(cx);
+            (
+                data.messages.is_empty(),
+                data.first_unread_ix.is_some(),
+                data.last_read.clone(),
+            )
+        };
+        if is_empty {
+            return false;
+        }
+        if has_first_unread {
+            self.pending_initial_unread_jump = false;
+            return self.scroll_to_first_unread(false, cx);
+        }
+        if !self.channel_has_unread(last_read.as_ref()) {
+            self.pending_initial_unread_jump = false;
+        }
+        false
+    }
+
+    fn channel_has_unread(&self, last_read: Option<&Ts>) -> bool {
+        if let Some(counts) = self.fixtures.counts.get(&self.channel) {
+            if counts.is_unread() {
+                return true;
+            }
+            if let (Some(latest), Some(read)) = (counts.latest.as_ref(), last_read)
+                && latest > read
+            {
+                return true;
+            }
+        }
+        self.fixtures
+            .conversation(&self.channel)
+            .is_some_and(|conv| {
+                conv.unread_count_display
+                    .or(conv.unread_count)
+                    .is_some_and(|n| n > 0)
+                    || conv
+                        .latest
+                        .as_ref()
+                        .zip(last_read)
+                        .is_some_and(|(latest, read)| latest.ts() > read)
+            })
     }
 
     fn scroll_to_first_unread(&mut self, highlight: bool, cx: &mut Context<Self>) -> bool {
@@ -1454,39 +2403,76 @@ impl MessageList {
         }
     }
 
-    /// Jump `jump`'s older history landed (or ran out): scroll to its target and highlight it,
-    /// unless a later jump replaced it.
-    pub fn finish_jump(&mut self, jump: u64, cx: &mut Context<Self>) {
+    /// Jump `jump`'s history landed (or ran out / failed): clear the loading row, scroll
+    /// according to `finish`, and highlight the targeted message ONLY on [`JumpFinish::Reached`],
+    /// unless a later jump replaced it. Returns `true` when a message reveal ended in
+    /// [`JumpFinish::Start`] (target message unavailable in history) so the caller can toast.
+    pub fn finish_jump(&mut self, jump: u64, finish: JumpFinish, cx: &mut Context<Self>) -> bool {
         if !self.is_current_jump(jump) {
-            return;
+            return false;
         }
-        if let Some(ts) = self.pending_highlight.take() {
-            self.pending_jump = None;
-            let landed = {
-                let messages = &self.data.read(cx).messages;
-                messages
-                    .iter()
-                    .position(|message| message.ts >= ts)
-                    .map(|ix| (ix, messages[ix].ts.clone()))
-            };
-            if let Some((ix, landed_ts)) = landed {
-                self.scroller
-                    .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
-                self.flash_highlight(landed_ts, cx);
-                return;
+        self.set_loading_jump(None, cx);
+        let pending_highlight = self.pending_highlight.take();
+        let pending_jump = self.pending_jump.take();
+        match finish {
+            JumpFinish::Failed => false,
+            JumpFinish::Start => {
+                if !self.data.read(cx).messages.is_empty() {
+                    self.scroller
+                        .update(cx, |scroller, cx| scroller.scroll_to_item(0, cx));
+                }
+                pending_highlight.is_some()
             }
-        }
-        if let Some(since) = self.pending_jump.take() {
-            self.scroll_to_time(since, cx);
+            JumpFinish::Reached => {
+                if let Some(ts) = pending_highlight {
+                    let landed = {
+                        let messages = &self.data.read(cx).messages;
+                        let covered = messages.first().is_some_and(|first| first.ts <= ts);
+                        messages
+                            .iter()
+                            .position(|message| message.ts >= ts)
+                            .map(|ix| {
+                                (
+                                    ix,
+                                    messages[ix].ts.clone(),
+                                    covered || messages[ix].ts == ts,
+                                )
+                            })
+                    };
+                    if let Some((ix, landed_ts, highlight)) = landed {
+                        self.scroller
+                            .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
+                        if highlight {
+                            self.flash_highlight(landed_ts, cx);
+                        }
+                        return false;
+                    }
+                }
+                if let Some(since) = pending_jump {
+                    self.scroll_to_time(since, cx);
+                }
+                false
+            }
         }
     }
 
     /// A permalink, search hit, or saved item landed on `ts`: scroll the transcript onto it
-    /// and briefly highlight the row, asking the root for older history first when the loaded
-    /// window starts after it.
+    /// and briefly highlight the row, asking the root for history first when the loaded window
+    /// does not cover it.
     pub fn reveal(&mut self, ts: &Ts, cx: &mut Context<Self>) {
-        self.start_jump();
+        self.start_jump(cx);
+        // If we are viewing a detached far-back window and `ts` lives inside the saved live tail,
+        // re-attach the tail immediately so `ts` lands without a round trip.
+        if self
+            .detached
+            .get(&self.channel)
+            .and_then(|d| d.tail.first())
+            .is_some_and(|tail_first| *ts >= tail_first.ts)
+        {
+            self.reattach_tail(cx);
+        }
         let since = ts.secs().unwrap_or(0);
+        let detached = self.detached.contains_key(&self.channel);
         let (target, newest) = {
             let messages = &self.data.read(cx).messages;
             let target = messages
@@ -1506,9 +2492,9 @@ impl MessageList {
                     .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
                 self.flash_highlight(landed, cx);
             }
-            None if newest.is_some() => {
-                // `ts` is newer than every loaded message; stay at the newest row rather than
-                // requesting older history and snapping to row 0.
+            None if newest.is_some() && !detached => {
+                // `ts` is newer than every loaded message at the live tail; stay at the newest row
+                // rather than requesting older history and snapping to row 0.
                 if let Some((ix, newest_ts)) = newest {
                     self.scroller
                         .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
@@ -1516,31 +2502,49 @@ impl MessageList {
                 }
             }
             _ => {
+                let label =
+                    if detached && newest.as_ref().is_some_and(|(_, newest_ts)| ts > newest_ts) {
+                        "Loading newer messages…"
+                    } else if newest.is_none() {
+                        "Loading messages…"
+                    } else {
+                        "Loading older messages…"
+                    };
                 self.pending_jump = Some(since);
                 self.pending_highlight = Some(ts.clone());
+                self.set_loading_jump(Some(label), cx);
                 self.mark_older_requested(cx);
                 cx.emit(MessageListEvent::NeedHistorySince {
                     channel: self.channel.clone(),
                     since,
                     jump: self.jump_id,
                 });
-                self.scroll_to_time(since, cx);
+                if !detached {
+                    self.scroll_to_time(since, cx);
+                }
             }
         }
     }
 
     fn flash_highlight(&mut self, ts: Ts, cx: &mut Context<Self>) {
-        self.data
-            .update(cx, |data, _| data.highlighted = Some(ts.clone()));
-        self.refresh(cx);
+        // The highlight outline paints as an absolute inset overlay, so toggling it never shifts
+        // row heights and needs only a repaint (no `scroller.remeasure`).
+        self.data.update(cx, |data, cx| {
+            data.highlighted = Some(ts.clone());
+            cx.notify();
+        });
+        cx.notify();
         self.highlight_clear = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(2500))
                 .await;
             let _ = this.update(cx, |list, cx| {
                 if list.data.read(cx).highlighted.as_ref() == Some(&ts) {
-                    list.data.update(cx, |data, _| data.highlighted = None);
-                    list.refresh(cx);
+                    list.data.update(cx, |data, cx| {
+                        data.highlighted = None;
+                        cx.notify();
+                    });
+                    cx.notify();
                 }
             });
         });
@@ -1552,6 +2556,15 @@ impl MessageList {
             .read(cx)
             .messages
             .first()
+            .map(|message| message.ts.clone())
+    }
+
+    /// The newest message of the open conversation's loaded window.
+    pub fn newest_loaded(&self, cx: &App) -> Option<Ts> {
+        self.data
+            .read(cx)
+            .messages
+            .last()
             .map(|message| message.ts.clone())
     }
 
@@ -1773,18 +2786,74 @@ fn reuse_unchanged(
     })
 }
 
-/// Merge `older` (a page of history in any order) into `history` (oldest first), skipping
-/// messages whose `ts` is already present, so a repeated or out-of-order page can neither
-/// duplicate nor reorder the list. A page that fits before one loaded message (an older page
-/// landing in front, the usual case) goes in with a single splice.
+/// One sequential virtual-list splice computed by [`diff_sorted_history`].
+enum HistorySplice {
+    Insert { at: usize, count: usize },
+    Remove { at: usize, count: usize },
+}
+
+/// Diff two timestamp-sorted visible message lists into sequential scroller splices plus final
+/// indices of rows replaced in place, so middle insertions preserve any scroll anchor below them.
+fn diff_sorted_history(
+    prev: &[Rc<Message>],
+    next: &[Rc<Message>],
+) -> (Vec<HistorySplice>, Vec<usize>) {
+    let mut splices = Vec::new();
+    let mut replaced = Vec::new();
+    let (mut i, mut j, mut cur) = (0usize, 0usize, 0usize);
+    while i < prev.len() && j < next.len() {
+        match prev[i].ts.cmp(&next[j].ts) {
+            std::cmp::Ordering::Equal => {
+                if !Rc::ptr_eq(&prev[i], &next[j]) && prev[i] != next[j] {
+                    replaced.push(cur);
+                }
+                i += 1;
+                j += 1;
+                cur += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let start_j = j;
+                while j < next.len() && next[j].ts < prev[i].ts {
+                    j += 1;
+                }
+                let count = j - start_j;
+                splices.push(HistorySplice::Insert { at: cur, count });
+                cur += count;
+            }
+            std::cmp::Ordering::Less => {
+                let start_i = i;
+                while i < prev.len() && prev[i].ts < next[j].ts {
+                    i += 1;
+                }
+                splices.push(HistorySplice::Remove {
+                    at: cur,
+                    count: i - start_i,
+                });
+            }
+        }
+    }
+    if j < next.len() {
+        splices.push(HistorySplice::Insert {
+            at: cur,
+            count: next.len() - j,
+        });
+    }
+    if i < prev.len() {
+        splices.push(HistorySplice::Remove {
+            at: cur,
+            count: prev.len() - i,
+        });
+    }
+    (splices, replaced)
+}
+
+/// Merge `older` (a page of history in any order) into `history` (oldest first), inserting new
+/// timestamps in order and replacing any shown row whose verified copy differs (so edits or
+/// deletion tombstones replace stale raw rows while unchanged rows keep their `Rc` allocation).
+/// A disjoint page that fits before one loaded message goes in with a single splice.
 fn merge_older(history: &mut Vec<Rc<Message>>, mut older: Vec<Message>) {
     older.sort_by(|a, b| a.ts.cmp(&b.ts));
     older.dedup_by(|later, earlier| later.ts == earlier.ts);
-    older.retain(|message| {
-        history
-            .binary_search_by(|shown| shown.ts.cmp(&message.ts))
-            .is_err()
-    });
     let (Some(first), Some(last)) = (older.first(), older.last()) else {
         return;
     };
@@ -1793,15 +2862,23 @@ fn merge_older(history: &mut Vec<Rc<Message>>, mut older: Vec<Message>) {
         history.splice(at..at, older.into_iter().map(Rc::new));
         return;
     }
-    let mut older = older.into_iter().map(Rc::new).peekable();
-    let mut merged = Vec::with_capacity(history.len() + older.len());
+    let mut incoming = older.into_iter().peekable();
+    let mut merged = Vec::with_capacity(history.len() + incoming.len());
     for shown in history.drain(..) {
-        while let Some(message) = older.next_if(|message| message.ts < shown.ts) {
-            merged.push(message);
+        while let Some(message) = incoming.next_if(|message| message.ts < shown.ts) {
+            merged.push(Rc::new(message));
         }
-        merged.push(shown);
+        if let Some(updated) = incoming.next_if(|message| message.ts == shown.ts) {
+            if *shown == updated {
+                merged.push(shown);
+            } else {
+                merged.push(Rc::new(updated));
+            }
+        } else {
+            merged.push(shown);
+        }
     }
-    merged.extend(older);
+    merged.extend(incoming.map(Rc::new));
     *history = merged;
 }
 
@@ -1813,32 +2890,70 @@ impl Render for MessageList {
             }
         }
         let scroller = self.scroller.clone();
+        self.rendered_range.set(None);
         self.request_older_near_top(&scroller, cx);
+        self.request_newer_near_bottom(&scroller, cx);
         let data = self.data.clone();
         let this = cx.entity();
         let now = CivilTime::now();
         let background = cx.theme().background;
+        let detached_new_count = self
+            .detached
+            .get(&self.channel)
+            .map(|detached| detached.tail_new_count);
+        if data.read(cx).messages.is_empty()
+            && let Some(label) = data.read(cx).loading_jump
+        {
+            return v_flex()
+                .size_full()
+                .bg(background)
+                .child(loading_history_row(label, cx))
+                .into_any_element();
+        }
 
-        MessageScroller::new("message-list", scroller, move |ix, window, cx| {
+        let scroller_for_rows = scroller.clone();
+        let rendered_range = self.rendered_range.clone();
+        let newer_check_queued = self.newer_check_queued.clone();
+        let is_detached = detached_new_count.is_some();
+        let scroller_el = MessageScroller::new("message-list", scroller, move |ix, window, cx| {
             // Block Kit text inputs need a window-created textarea before the row renders.
-            let (kit, with_inputs) = {
+            let (kit, with_inputs, msg_count) = {
                 let store = data.read(cx);
-                if store.messages.is_empty() {
+                let len = store.messages.len();
+                if len == 0 {
                     return div();
                 }
                 let message = &store.messages[ix];
                 let has_inputs = message.blocks.iter().any(
                     |block| matches!(block, Block::Unknown { r#type, .. } if r#type == "input"),
                 );
-                (store.kit.clone(), has_inputs.then(|| message.clone()))
+                (store.kit.clone(), has_inputs.then(|| message.clone()), len)
             };
+            rendered_range.set(Some(match rendered_range.get() {
+                Some((lo, hi)) => (lo.min(ix), hi.max(ix)),
+                None => (ix, ix),
+            }));
+            if is_detached
+                && ix.saturating_add(NEAR_BOTTOM_ROWS) >= msg_count
+                && !newer_check_queued.replace(true)
+            {
+                let this = this.clone();
+                let scroller = scroller_for_rows.clone();
+                let queued = newer_check_queued.clone();
+                cx.defer(move |cx| {
+                    queued.set(false);
+                    this.update(cx, |list, cx| {
+                        list.request_newer_near_bottom(&scroller, cx);
+                    });
+                });
+            }
             if let Some(message) = with_inputs {
                 blockkit::prepare_inputs(&kit, &message, window, cx);
             }
             let store = data.read(cx);
             transcript_row(store, ix, &this, &now, cx)
         })
-        .jump_button(true)
+        .jump_button(detached_new_count.is_none())
         // Rows carry their own gap (see `ROW_GAP`), so a row that shows nothing takes no space;
         // this replaces the scroller's default 32px row padding.
         .with_row_style(
@@ -1847,6 +2962,21 @@ impl Render for MessageList {
                 .pl(px(GUTTER))
                 .pr(px(GUTTER)),
         )
-        .with_bottom_fade(background)
+        .with_bottom_fade(background);
+
+        if let Some(new_count) = detached_new_count {
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .child(div().flex_1().min_h_0().child(scroller_el))
+                .child(detached_jump_recent_bar(
+                    new_count,
+                    cx.entity().downgrade(),
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            scroller_el.into_any_element()
+        }
     }
 }

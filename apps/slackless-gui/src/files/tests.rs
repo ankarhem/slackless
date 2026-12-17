@@ -8,11 +8,12 @@ use slackless_core::types::{File, FileId, FileMode};
 
 use super::gallery::{COMPACT_BELOW, WIDE_FROM, gallery_tiles_for_dims};
 use super::meta::{
-    FileTileTone, INLINE_MAX_BYTES, MAX_THUMB_H, MAX_THUMB_W, SNIPPET_MAX_EXPANDED_LINES,
-    audio_wave_bars, clip_vtt_url, download_url, external_provider_label, external_subtitle,
-    file_ext, file_icon_kind, file_name, fit, format_duration, human_size, inline_allowed,
-    inline_clip_transcript, is_audio, is_decodable_image_url, is_snippet, is_video,
-    media_duration_ms, parse_webvtt, remote_thumbnail, resolve_video_preview_size,
+    FileTileTone, INLINE_MAX_BYTES, ImageSurface, MAX_THUMB_H, MAX_THUMB_W,
+    SNIPPET_MAX_EXPANDED_LINES, audio_wave_bars, clip_vtt_url, download_url,
+    external_provider_label, external_subtitle, file_ext, file_icon_kind, file_name, fit,
+    format_duration, human_size, image_dimensions, inline_allowed, inline_clip_transcript,
+    is_audio, is_decodable_image_url, is_snippet, is_video, media_duration_ms, parse_webvtt,
+    remote_thumbnail, remote_thumbnail_for_box, resolve_video_preview_size, single_image_box,
     snippet_hidden_lines, snippet_is_truncated, snippet_lines, snippet_visible_and_omitted,
     video_dimensions, video_playback_url, video_poster_url,
 };
@@ -105,6 +106,131 @@ fn video_dimensions_and_preview_aspect_ratio_fallbacks() {
 }
 
 #[test]
+fn single_image_box_matches_slack_surfaces_and_preserves_aspect() {
+    // (case, dims, surface, expected box (w, h), expected inner img (w, h))
+    type ImageCase = (
+        &'static str,
+        Option<(i64, i64)>,
+        ImageSurface,
+        (f32, f32),
+        (f32, f32),
+    );
+    let cases: &[ImageCase] = &[
+        (
+            "channel 16:9 landscape fills 235pt height",
+            Some((1920, 1080)),
+            ImageSurface::Channel,
+            (417.0, 235.0),
+            (417.0, 234.56),
+        ),
+        (
+            "channel wide 1.82:1 matches QA2 427x235",
+            Some((1818, 1000)),
+            ImageSurface::Channel,
+            (427.0, 235.0),
+            (427.0, 234.87),
+        ),
+        (
+            "channel 480x60 terminal strip letterboxes to 480x108 keeping 8:1 aspect",
+            Some((480, 60)),
+            ImageSurface::Channel,
+            (480.0, 108.0),
+            (480.0, 60.0),
+        ),
+        (
+            "channel 1912x240 ultra-wide caps width at 716 and letterboxes to 108pt height",
+            Some((1912, 240)),
+            ImageSurface::Channel,
+            (716.0, 108.0),
+            (716.0, 89.87),
+        ),
+        (
+            "channel portrait caps at 354pt height",
+            Some((1080, 1920)),
+            ImageSurface::Channel,
+            (199.0, 354.0),
+            (199.0, 353.78),
+        ),
+        (
+            "channel square caps at 314x314",
+            Some((800, 800)),
+            ImageSurface::Channel,
+            (314.0, 314.0),
+            (314.0, 314.0),
+        ),
+        (
+            "channel tiny image stays unscaled inside 108x108 min frame",
+            Some((80, 50)),
+            ImageSurface::Channel,
+            (108.0, 108.0),
+            (80.0, 50.0),
+        ),
+        (
+            "thread 16:9 landscape caps at 154pt height",
+            Some((1920, 1080)),
+            ImageSurface::Thread,
+            (273.0, 154.0),
+            (273.0, 153.56),
+        ),
+        (
+            "thread wide screenshot matches QA2 376x154",
+            Some((2442, 1000)),
+            ImageSurface::Thread,
+            (376.0, 154.0),
+            (376.0, 153.97),
+        ),
+        (
+            "thread portrait caps at 276pt height",
+            Some((1080, 1920)),
+            ImageSurface::Thread,
+            (155.0, 276.0),
+            (155.0, 275.56),
+        ),
+        (
+            "thread square caps at 206x206",
+            Some((800, 800)),
+            ImageSurface::Thread,
+            (206.0, 206.0),
+            (206.0, 206.0),
+        ),
+    ];
+
+    for &(case, dims, surface, (exp_bw, exp_bh), (exp_iw, exp_ih)) in cases {
+        let got = single_image_box(dims, surface);
+        assert!(
+            (got.box_w - exp_bw).abs() < 0.2 && (got.box_h - exp_bh).abs() < 0.2,
+            "{case}: box expected ({exp_bw}, {exp_bh}), got ({}, {})",
+            got.box_w,
+            got.box_h
+        );
+        assert!(
+            (got.img_w - exp_iw).abs() < 0.2 && (got.img_h - exp_ih).abs() < 0.2,
+            "{case}: img expected ({exp_iw}, {exp_ih}), got ({}, {})",
+            got.img_w,
+            got.img_h
+        );
+        if let Some((w, h)) = dims {
+            let src_ratio = w as f32 / h as f32;
+            let dst_ratio = got.img_w / got.img_h;
+            assert!(
+                (src_ratio - dst_ratio).abs() < 0.02,
+                "{case}: aspect ratio drifted ({src_ratio} vs {dst_ratio})"
+            );
+        }
+    }
+
+    // `image_dimensions` uses matched dimension pairs and applies 90/270-degree EXIF rotation.
+    let mut rotated = File {
+        id: FileId::from("F0IMG_ROT"),
+        original_w: Some(1920),
+        original_h: Some(1080),
+        ..Default::default()
+    };
+    rotated.extra.insert("image_exif_rotation".into(), json!(6));
+    assert_eq!(image_dimensions(&rotated), Some((1080, 1920)));
+}
+
+#[test]
 fn file_classification_naming_urls_and_icon_kinds() {
     let bare = File {
         id: FileId::from("F0BARE"),
@@ -187,6 +313,122 @@ fn file_classification_naming_urls_and_icon_kinds() {
     assert!(!is_decodable_image_url(
         "https://files.slack.com/files-pri/T1-F1/img_1217.HEIC"
     ));
+
+    // Box x scale factor thumbnail selection avoids decoding 720px thumbs (~2.25x bytes) when
+    // 360 or 480 already covers the rendered box at the active display scale.
+    let multi = File {
+        mimetype: Some("image/png".into()),
+        thumb_360: Some("https://t/360.png".into()),
+        thumb_480: Some("https://t/480.png".into()),
+        thumb_720: Some("https://t/720.png".into()),
+        ..Default::default()
+    };
+    let gif = File {
+        mimetype: Some("image/gif".into()),
+        thumb_360: Some("https://t/360.png".into()),
+        thumb_480: Some("https://t/480.png".into()),
+        thumb_720: Some("https://t/720.png".into()),
+        thumb_360_gif: Some("https://t/360.gif".into()),
+        thumb_480_gif: Some("https://t/480.gif".into()),
+        ..Default::default()
+    };
+    for (case, file, box_w, box_h, scale, expected) in [
+        (
+            "tiny 108x108 @2x picks 360",
+            &multi,
+            108.,
+            108.,
+            2.0,
+            "https://t/360.png",
+        ),
+        (
+            "thread square 206x206 @2x picks 480",
+            &multi,
+            206.,
+            206.,
+            2.0,
+            "https://t/480.png",
+        ),
+        (
+            "channel 16:9 417x235 @1x picks 480",
+            &multi,
+            417.,
+            235.,
+            1.0,
+            "https://t/480.png",
+        ),
+        (
+            "channel 16:9 417x235 @2x picks 720",
+            &multi,
+            417.,
+            235.,
+            2.0,
+            "https://t/720.png",
+        ),
+        (
+            "gif 200x200 @1x picks 360_gif",
+            &gif,
+            200.,
+            200.,
+            1.0,
+            "https://t/360.gif",
+        ),
+        (
+            "gif 250x250 @2x picks 480_gif",
+            &gif,
+            250.,
+            250.,
+            2.0,
+            "https://t/480.gif",
+        ),
+    ] {
+        assert_eq!(
+            remote_thumbnail_for_box(file, box_w, box_h, scale).as_deref(),
+            Some(expected),
+            "{case}"
+        );
+    }
+    // Cover-scaled gallery tiles: a 3:1 panorama or 1:3 portrait in a 180x180 @1x square tile
+    // needs long-side 540px to cover without upscaling (picking thumb_720, not thumb_360), while
+    // a 1:1 square image in the same tile stays on thumb_360.
+    let panorama = File {
+        original_w: Some(1500),
+        original_h: Some(500),
+        ..multi.clone()
+    };
+    let portrait = File {
+        original_w: Some(500),
+        original_h: Some(1500),
+        ..multi.clone()
+    };
+    let square = File {
+        original_w: Some(1000),
+        original_h: Some(1000),
+        ..multi.clone()
+    };
+    for (case, file, expected) in [
+        (
+            "3:1 panorama in 180x180 cover tile picks 720",
+            &panorama,
+            "https://t/720.png",
+        ),
+        (
+            "1:3 portrait in 180x180 cover tile picks 720",
+            &portrait,
+            "https://t/720.png",
+        ),
+        (
+            "1:1 square in 180x180 cover tile picks 360",
+            &square,
+            "https://t/360.png",
+        ),
+    ] {
+        assert_eq!(
+            remote_thumbnail_for_box(file, 180., 180., 1.0).as_deref(),
+            Some(expected),
+            "{case}"
+        );
+    }
     let video_with_mp4_thumb = File {
         mimetype: Some("video/mp4".into()),
         thumb_video: Some("https://files.slack.com/files-tmb/T1-F1/clip.mp4".into()),
@@ -1504,4 +1746,86 @@ fn snippet_card_truncated_offline_error_and_clip_vtt_fetch_update_store_and_rend
             status.error
         );
     });
+}
+
+#[gpui::test]
+fn letterboxed_image_shrinks_inside_narrow_container_without_clipping(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, VisualTestContext, div, px};
+    use slackless_core::types::{Message, Ts};
+
+    use super::attachments_for_surface;
+    use crate::fixtures::Fixtures;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fixtures = Arc::new(crate::fixtures::load());
+    // 1912x240 ultra-wide image -> box 716x108, inner 716x89.87 (letterboxed: img_h < box_h - 2).
+    let msg = Message {
+        ts: Ts::from("1700000010.000100"),
+        files: vec![File {
+            id: FileId::from("F_WIDE_LB"),
+            name: Some("terminal.png".into()),
+            mimetype: Some("image/png".into()),
+            original_w: Some(1912),
+            original_h: Some(240),
+            thumb_480: Some("https://files.slack.com/t/480.png".into()),
+            thumb_720: Some("https://files.slack.com/t/720.png".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    struct NarrowHost {
+        fixtures: Arc<Fixtures>,
+        msg: Message,
+    }
+    impl Render for NarrowHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().w(px(280.)).children(attachments_for_surface(
+                &self.fixtures,
+                None,
+                &self.msg,
+                ImageSurface::Channel,
+                None,
+                cx,
+            ))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(400.), gpui::px(300.)),
+        move |window, cx| {
+            let host = cx.new(|_| NarrowHost { fixtures, msg });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let frame_bounds = vcx
+        .debug_bounds("file-open-F_WIDE_LB")
+        .expect("file-open-F_WIDE_LB");
+    let inner_bounds = vcx
+        .debug_bounds("file-inner-F_WIDE_LB")
+        .expect("file-inner-F_WIDE_LB");
+    assert!(
+        f32::from(frame_bounds.size.width) <= 280.5,
+        "frame must shrink to narrow container width; got {:?}",
+        frame_bounds.size.width
+    );
+    assert!(
+        f32::from(inner_bounds.size.width) <= f32::from(frame_bounds.size.width),
+        "letterboxed inner wrapper must shrink with frame instead of clipping at 714px; inner={:?} frame={:?}",
+        inner_bounds.size.width,
+        frame_bounds.size.width
+    );
 }

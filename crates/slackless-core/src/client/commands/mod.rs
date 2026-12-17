@@ -126,7 +126,10 @@ impl<B: Backend> Core<B> {
                 subscribed,
             } => self.set_thread_subscribed(channel, thread_ts, last_read, subscribed),
             MessagingCommand::FetchThreads => self.fetch_threads(),
-            MessagingCommand::FetchActivity { with_bodies } => self.fetch_activity(with_bodies),
+            MessagingCommand::FetchActivity {
+                with_bodies,
+                cursor,
+            } => self.fetch_activity(with_bodies, cursor),
             MessagingCommand::MarkActivity { entries, read } => self.mark_activity(entries, read),
             MessagingCommand::LoadSaved => self.fetch_saved(),
             MessagingCommand::SaveItem {
@@ -166,6 +169,24 @@ impl<B: Backend> Core<B> {
         match command {
             ChannelCommand::OpenConversation(channel) => self.open_conversation(channel),
             ChannelCommand::FetchLatestHistory(channel) => self.fetch_latest_history(channel),
+            ChannelCommand::FetchHistoryUntil { channel, since } => {
+                self.fetch_history_until(channel, since);
+            }
+            ChannelCommand::FetchHistoryAfter {
+                channel,
+                after,
+                generation,
+            } => {
+                self.fetch_history_after(channel, after, generation);
+            }
+            ChannelCommand::FetchHistoryBefore {
+                channel,
+                before,
+                generation,
+            } => {
+                self.fetch_history_before(channel, before, generation);
+            }
+            ChannelCommand::CancelHistoryJump(channel) => self.cancel_history_jump(&channel),
             ChannelCommand::CloseConversation(channel) => self.close_conversation(&channel),
             ChannelCommand::LeaveConversation(channel) => self.leave_conversation(channel),
             ChannelCommand::JoinConversation(channel) => self.join_conversation(channel),

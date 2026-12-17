@@ -29,6 +29,21 @@ impl<B: Backend> Core<B> {
                         let reconnected = self.has_connected_once;
                         self.has_connected_once = true;
                         self.is_offline = false;
+                        self.conn_epoch.fetch_add(1, Ordering::SeqCst);
+                        // Mark every channel's tail unverified synchronously on EVERY connect
+                        // (including cold launch) before any live RTM message arrives on the new
+                        // session so live writes cannot advance `tail_ts` across a gap before the
+                        // first history page runs.
+                        let ws = self.workspace.clone();
+                        if let Err(err) =
+                            with_store(&self.store, move |s| s.mark_history_tails_unverified(&ws))
+                                .await
+                        {
+                            tracing::warn!(
+                                %err,
+                                "failed to mark history tails unverified on connect"
+                            );
+                        }
                         self.backfill.control.connection_restored();
                         self.subscribe_dm_presence();
                         if reconnected {
@@ -36,6 +51,7 @@ impl<B: Backend> Core<B> {
                             let tasks = self.tasks.clone();
                             let conversations_asked = Arc::clone(&self.conversations_asked);
                             self.spawn("reconnect counts", async move {
+                                let counts_epoch = ctx.conn_epoch.load(Ordering::SeqCst);
                                 let counts = ctx.backend.counts().await?;
                                 let counts_dm_ids: Vec<ChannelId> = counts
                                     .mpims
@@ -55,7 +71,7 @@ impl<B: Backend> Core<B> {
                                     )
                                     .await
                                 });
-                                prefetch_targets(ctx, targets, true).await
+                                prefetch_targets(ctx, targets, true, counts_epoch).await
                             });
                         }
                         let in_mem: Vec<(i64, QueuedMutation)> =
@@ -198,6 +214,18 @@ impl<B: Backend> Core<B> {
                                     .then(|| cancel.channel_id.clone()),
                                 call_id: None,
                             }));
+                    }
+                    SlackEvent::SubteamSelfAdded(ev) if !ev.subteam_id.as_str().is_empty() => {
+                        self.events.emit(Event::SelfUsergroupChanged {
+                            usergroup: ev.subteam_id.clone(),
+                            added: true,
+                        });
+                    }
+                    SlackEvent::SubteamSelfRemoved(ev) if !ev.subteam_id.as_str().is_empty() => {
+                        self.events.emit(Event::SelfUsergroupChanged {
+                            usergroup: ev.subteam_id.clone(),
+                            added: false,
+                        });
                     }
                     _ => {}
                 }

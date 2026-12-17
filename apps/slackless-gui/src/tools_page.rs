@@ -786,7 +786,7 @@ impl Render for ToolsPage {
                         let cid = ch.id.clone();
                         let (icon, label) = self.connect_channel_display(ch);
                         let ext_teams = self.fixtures.shared_teams(ch);
-                        let owner = self.fixtures.channel_owner_team(ch);
+                        let owner = self.fixtures.foreign_channel_owner(ch);
                         let detail_note = if ch.is_external_connect() {
                             let mut parts = Vec::new();
                             if !ext_teams.is_empty() {

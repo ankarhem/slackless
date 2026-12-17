@@ -1042,10 +1042,12 @@ impl App {
         .on_action(
             cx.listener(|this, _: &ShowShortcuts, window, cx| this.open_shortcuts(window, cx)),
         )
-        .on_action(cx.listener(|this, _: &OpenDms, _, cx| this.show_nav(NavItem::Dms, cx)))
         .on_action(
-            cx.listener(|this, _: &OpenActivity, _, cx| this.show_nav(NavItem::Activity, cx)),
+            cx.listener(|this, _: &OpenDms, window, cx| this.show_nav(NavItem::Dms, window, cx)),
         )
+        .on_action(cx.listener(|this, _: &OpenActivity, window, cx| {
+            this.show_nav(NavItem::Activity, window, cx)
+        }))
         .on_action(cx.listener(|this, _: &OpenDrafts, _, cx| this.open_drafts(cx)))
         .on_action(cx.listener(|this, _: &OpenCatchUp, window, cx| this.open_catchup(window, cx)))
         .on_action(
@@ -1892,6 +1894,21 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != self.window_title_page {
+            self.window_title_page = self.page;
+            self.sync_window_title_in(window);
+        }
+        // Leaving Activity unmounts its FocusHandle; hand stranded focus back to the app root so
+        // shell shortcuts keep dispatching.
+        if self.page != MainPage::Activity
+            && self
+                .activity
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.focus.focus(window, cx);
+        }
         // Owned color copies: `cx.theme()` borrows `cx`, so nothing may outlive the
         // statement that reads it across the `cx.listener` calls in the helpers below.
         let background = cx.theme().background;

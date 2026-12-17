@@ -923,7 +923,7 @@ impl ChannelDetails {
         let border = cx.theme().border;
         let host = host_team(conversation);
         let own = own_team(&self.fixtures);
-        let owner_team = self.fixtures.channel_owner_team(conversation);
+        let owner_team = self.fixtures.foreign_channel_owner(conversation);
         let mut section = v_flex()
             .flex_none()
             .gap_1()

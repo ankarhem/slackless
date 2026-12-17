@@ -70,6 +70,19 @@ impl From<HuddleEvent> for Event {
     }
 }
 
+/// Outcome of [`crate::ChannelCommand::FetchHistoryUntil`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryRangeOutcome {
+    /// Messages covering `since` were loaded (contiguously in SQLite when `detached` is `None`,
+    /// or as a detached window around `since` when `detached` is `Some`).
+    Reached,
+    /// History ended before `since` (channel start, `since == 0`, or plan retention limit).
+    Start,
+    /// The history request failed (`message` describes the error; `network` is `true` only for
+    /// transport/outage/5xx/rate-limit errors where falling back to local raw rows is appropriate).
+    Failed { message: String, network: bool },
+}
+
 /// Ordered control and store-sync events the core emits to a front-end.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -77,6 +90,48 @@ pub enum Event {
     Connection(ConnectionState),
     /// Messages of `channel` changed in the store; re-read it.
     StoreChanged { channel: ChannelId },
+    /// Older history requested by [`crate::ChannelCommand::FetchHistoryUntil`] finished.
+    HistoryRangeLoaded {
+        channel: ChannelId,
+        since: i64,
+        outcome: HistoryRangeOutcome,
+        /// Non-contiguous detached window around the target (oldest first), NOT persisted as a
+        /// disconnected island into SQLite. Present when the jump skipped past the contiguous walk.
+        detached: Option<Vec<Message>>,
+    },
+    /// Newer history page requested by [`crate::ChannelCommand::FetchHistoryAfter`] finished.
+    HistoryNewerLoaded {
+        channel: ChannelId,
+        after: Ts,
+        /// Detached-window generation echoed from the request so stale pages are dropped.
+        generation: u64,
+        /// Messages strictly newer than `after`, oldest first.
+        messages: Vec<Message>,
+        /// True when Slack reported no newer messages past this page.
+        reached_tail: bool,
+        /// When this page reached or overlapped SQLite's contiguous history, core persisted it
+        /// and reports the updated oldest contiguous ts in SQLite so the front-end can switch
+        /// subsequent newer paging to SQLite.
+        connected_to_store: Option<Ts>,
+        /// Present when the remote request failed.
+        error: Option<String>,
+    },
+    /// Older history page requested by [`crate::ChannelCommand::FetchHistoryBefore`] finished.
+    HistoryOlderLoaded {
+        channel: ChannelId,
+        before: Ts,
+        /// Detached-window generation echoed from the request so stale pages are dropped.
+        generation: u64,
+        /// Messages strictly older than `before`, oldest first.
+        messages: Vec<Message>,
+        /// True when Slack reported no older messages past this page.
+        hit_start: bool,
+        /// Present when the remote request failed.
+        error: Option<String>,
+        /// True when `error` was caused by a transport/network/5xx/rate-limit outage (rather than
+        /// a permanent Slack API error like `channel_not_found` or a 4xx response).
+        network_error: bool,
+    },
     /// These conversations were added or updated in the store.
     Conversations(Vec<ChannelId>),
     /// An opened channel's `conversations.info` refresh (already merged into the store).
@@ -148,9 +203,11 @@ pub enum Event {
     DndPaused { user: UserId, paused: bool },
     /// The followed threads of `MessagingCommand::FetchThreads`.
     ThreadsView(Box<api::ThreadsView>),
-    /// The answer to `MessagingCommand::FetchActivity`.
+    /// The answer to `MessagingCommand::FetchActivity`. `cursor` is the cursor that page was
+    /// requested with (`None` for page one, `Some(cursor)` for a continuation page).
     ActivityView {
         feed: Result<Box<api::ActivityFeed>, String>,
+        cursor: Option<String>,
     },
     /// The DM of `ChannelCommand::OpenDm` opened (or was already open): its conversation id.
     ConversationOpened(ChannelId),
@@ -207,6 +264,11 @@ pub enum Event {
     },
     /// Active `@handle` user groups from `usergroups.list`.
     Usergroups(Vec<crate::types::Usergroup>),
+    /// Usergroup ids the signed-in user belongs to, from `client.userBoot` (`subteams.self`).
+    SelfUsergroups(Vec<UsergroupId>),
+    /// Live membership change for the signed-in user (`subteam_self_added` /
+    /// `subteam_self_removed` over RTM).
+    SelfUsergroupChanged { usergroup: UsergroupId, added: bool },
     /// A user group this client created, announced once `usergroups.create` accepted it.
     UsergroupCreated(crate::types::Usergroup),
     /// The backgrounds a huddle can show (`huddles.listBackgrounds`).

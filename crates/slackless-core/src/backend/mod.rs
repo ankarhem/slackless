@@ -73,6 +73,23 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         latest: Option<Ts>,
         cursor: Option<String>,
     ) -> impl Future<Output = api::Result<Page<Message>>> + Send;
+    /// One page of channel history strictly newer than `oldest` (`conversations.history` with
+    /// `oldest=` and no `latest`), used for paging forward out of a detached far-back window and
+    /// anchoring at channel creation.
+    fn history_page_after(
+        &self,
+        channel: ChannelId,
+        oldest: Ts,
+        cursor: Option<String>,
+    ) -> impl Future<Output = api::Result<Page<Message>>> + Send {
+        let _ = (channel, oldest, cursor);
+        async {
+            Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            })
+        }
+    }
     /// One page of a thread (`conversations.replies`): the root followed by its replies.
     fn replies_page(
         &self,
@@ -220,8 +237,11 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
     }
     /// The followed threads of the Threads view (`subscriptions.thread.getView`), page one.
     fn threads_view(&self) -> impl Future<Output = api::Result<ThreadsView>> + Send;
-    /// The Activity view's feed (`activity.feed`), page one.
-    fn activity_feed(&self) -> impl Future<Output = api::Result<ActivityFeed>> + Send;
+    /// One page of the Activity view's feed (`activity.feed`); `cursor = None` fetches page one.
+    fn activity_feed(
+        &self,
+        cursor: Option<String>,
+    ) -> impl Future<Output = api::Result<ActivityFeed>> + Send;
     /// `messages.list`: the bodies of the given (channel, ts) pairs, batched per call.
     fn messages_list(
         &self,

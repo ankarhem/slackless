@@ -19,7 +19,7 @@ use gpui_kit::gpui::{
     TextLayout, TextRun, TransformationMatrix, Window, WindowId, px, size, transparent_black,
 };
 
-use super::render::RunTheme;
+use super::render::{RunTheme, UNRESOLVED_MENTION_PLACEHOLDER};
 use super::{APP_ICON, APP_ICON_SLOT, LinkHandler, LinkTarget, route_link};
 use crate::hover_card::{self, LinkTrigger, Trigger};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -320,6 +320,8 @@ pub(super) struct SelectableParagraph {
     pub(super) code_border: Hsla,
     /// App chips' icon slots ([`APP_ICON_SLOT`]): text offsets the icons are painted at.
     pub(super) icons: Vec<usize>,
+    /// Visual-only placeholder byte ranges (e.g. unresolved-mention pills) omitted from copied text.
+    pub(super) omitted: Vec<Range<usize>>,
 }
 
 /// What one paragraph keeps between frames: its selection handle (and the subscription
@@ -354,6 +356,7 @@ impl SelectableParagraph {
         let mut code: Vec<(Range<usize>, Hsla)> = Vec::new();
         let mut washes = Vec::new();
         let mut icons = Vec::new();
+        let mut omitted = Vec::new();
         let mut at = 0;
         for run in &mut runs {
             let span = at..at + run.len;
@@ -364,22 +367,23 @@ impl SelectableParagraph {
             if wash == theme.link_wash && text.get(span.clone()) == Some(APP_ICON_SLOT) {
                 icons.push(span.start);
             }
+            if wash == theme.unresolved_mention_wash
+                && text.get(span.clone()) == Some(UNRESOLVED_MENTION_PLACEHOLDER)
+            {
+                omitted.push(span.clone());
+            }
             if run.font.family == theme.code_font.family {
-                match code.last_mut() {
-                    Some((last, last_wash)) if last.end == span.start && *last_wash == wash => {
-                        last.end = span.end;
-                    }
-                    _ => code.push((span, wash)),
-                }
+                merge_adjacent_wash(&mut code, span, wash);
                 continue;
             }
-            washes.push((span, wash));
+            merge_adjacent_wash(&mut washes, span, wash);
         }
         Self {
             code,
             is_code_block: false,
             washes,
             icons,
+            omitted,
             code_border: theme.foreground.opacity(0.13),
             styled: StyledText::new(text.clone()).with_runs(runs),
             id,
@@ -469,7 +473,8 @@ impl SelectableParagraph {
         }
     }
 
-    /// A run wash under the text, laid out as GPUI lays out a run background.
+    /// A run wash under the text (mention pill or app chip), with Slack's 3px rounded corners
+    /// and subtle horizontal padding (`.c-member_slug--link`, `.c-member_slug--mention`).
     fn paint_wash(
         &self,
         layout: &TextLayout,
@@ -478,10 +483,17 @@ impl SelectableParagraph {
         window: &mut Window,
     ) {
         for bounds in self.range_quads(layout, range) {
+            let pill = Bounds::new(
+                Point::new(bounds.origin.x - px(1.5), bounds.origin.y + px(1.)),
+                gpui_kit::gpui::Size::new(
+                    bounds.size.width + px(3.),
+                    (bounds.size.height - px(2.)).max(px(1.)),
+                ),
+            );
             window.paint_quad(PaintQuad {
-                bounds,
+                bounds: pill,
                 background: wash.into(),
-                corner_radii: Corners::default(),
+                corner_radii: Corners::all(px(3.)),
                 border_widths: Edges::default(),
                 border_color: transparent_black(),
                 border_style: BorderStyle::default(),
@@ -862,6 +874,22 @@ impl SelectableParagraph {
     }
 }
 
+/// Merge `span` into `washes`' last entry when it directly abuts it with the same colour so
+/// multi-run chips (such as an app chip's icon slot + label) paint as one rounded pill instead
+/// of two overlapping quads with a double-alpha seam.
+pub(super) fn merge_adjacent_wash(
+    washes: &mut Vec<(Range<usize>, Hsla)>,
+    span: Range<usize>,
+    wash: Hsla,
+) {
+    match washes.last_mut() {
+        Some((last, last_wash)) if last.end == span.start && *last_wash == wash => {
+            last.end = span.end;
+        }
+        _ => washes.push((span, wash)),
+    }
+}
+
 /// Word range around `offset` (UAX #29 word boundaries, every script), strictly clamped to
 /// `bounds` so double-clicking inside an inline code span never bleeds into adjacent prose.
 fn word_range_bounded(text: &str, bounds: Range<usize>, offset: usize) -> Option<Range<usize>> {
@@ -914,13 +942,15 @@ impl Element for SelectableParagraph {
                         let local_for_copy = local_range.clone();
                         let projected_for_copy = projected.clone();
                         let text_for_copy = self.text.clone();
+                        let omitted_for_copy = self.omitted.clone();
                         handle.copy_with(
                             move |_| {
                                 if let Some(range) = local_for_copy.borrow().as_ref() {
-                                    return text_for_copy
-                                        .get(range.clone())
-                                        .unwrap_or_default()
-                                        .to_owned();
+                                    return extract_copied_text(
+                                        &text_for_copy,
+                                        range.clone(),
+                                        &omitted_for_copy,
+                                    );
                                 }
                                 projected_for_copy.borrow().clone()
                             },
@@ -1021,9 +1051,11 @@ impl Element for SelectableParagraph {
             let mut out = projected.borrow_mut();
             out.clear();
             for range in projection.ranges().iter().flatten() {
-                if let Some(slice) = self.text.get(range.clone()) {
-                    out.push_str(slice);
-                }
+                out.push_str(&extract_copied_text(
+                    &self.text,
+                    range.clone(),
+                    &self.omitted,
+                ));
             }
         }
         for (range, wash) in &self.washes {
@@ -1081,9 +1113,72 @@ impl Element for SelectableParagraph {
     }
 }
 
+/// Extract `range` from `text` while skipping any visual-only `omitted` byte spans (such as
+/// unresolved-mention figure-space placeholders) so clipboard copies never leak placeholder spaces.
+pub(super) fn extract_copied_text(
+    text: &str,
+    range: Range<usize>,
+    omitted: &[Range<usize>],
+) -> String {
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len());
+    if start >= end {
+        return String::new();
+    }
+    if omitted.is_empty() {
+        return text.get(start..end).unwrap_or_default().to_owned();
+    }
+    let mut out = String::with_capacity(end - start);
+    let mut cursor = start;
+    for omit in omitted {
+        if omit.end <= cursor {
+            continue;
+        }
+        if omit.start >= end {
+            break;
+        }
+        if omit.start > cursor
+            && let Some(slice) = text.get(cursor..omit.start)
+        {
+            out.push_str(slice);
+        }
+        cursor = omit.end.min(end);
+    }
+    if cursor < end
+        && let Some(slice) = text.get(cursor..end)
+    {
+        out.push_str(slice);
+    }
+    out
+}
+
 #[cfg(test)]
 mod word_bounds_tests {
-    use super::word_range_bounded;
+    use super::{extract_copied_text, word_range_bounded};
+
+    #[test]
+    fn extract_copied_text_omits_unresolved_mention_placeholder() {
+        let ph = super::UNRESOLVED_MENTION_PLACEHOLDER;
+        let text = format!("hi {ph} there");
+        let ph_range = 3..3 + ph.len();
+        assert_eq!(
+            extract_copied_text(&text, 0..text.len(), std::slice::from_ref(&ph_range)),
+            "hi  there",
+            "full paragraph copy omits the figure-space placeholder"
+        );
+        assert_eq!(
+            extract_copied_text(&text, ph_range.clone(), std::slice::from_ref(&ph_range)),
+            "",
+            "selecting only the placeholder copies nothing"
+        );
+        assert_eq!(
+            extract_copied_text(&text, 0..3 + 3, std::slice::from_ref(&ph_range)),
+            "hi ",
+            "partial selection into the placeholder omits its spaces"
+        );
+        // Literal figure spaces outside an omitted span stay intact.
+        assert_eq!(extract_copied_text("a\u{2007}b", 0..5, &[]), "a\u{2007}b");
+    }
 
     /// Double-clicking a word selects it whatever script it is written in, and stays inside
     /// the inline-code pill it was clamped to.
@@ -1105,5 +1200,40 @@ mod word_bounds_tests {
         }
         let clamped = word_range_bounded("x μόρο y", 2..11, 6).expect("a word");
         assert_eq!(&"x μόρο y"[clamped], "μόρο");
+    }
+
+    #[test]
+    fn adjacent_same_colour_washes_merge_while_distinct_or_gapped_stay_separate() {
+        use gpui_kit::gpui::Hsla;
+        let blue = Hsla::blue();
+        let yellow = Hsla::red();
+
+        type Wash = (std::ops::Range<usize>, Hsla);
+        // (case, input (range, colour) sequence, expected merged washes)
+        let cases: &[(&str, &[Wash], &[Wash])] = &[
+            (
+                "app chip icon slot + label merge into one continuous wash",
+                &[(0..10, blue), (10..18, blue)],
+                &[(0..18, blue)],
+            ),
+            (
+                "mentions separated by a space stay two distinct pills",
+                &[(0..6, blue), (7..14, blue)],
+                &[(0..6, blue), (7..14, blue)],
+            ),
+            (
+                "adjacent runs of different colours stay separate",
+                &[(0..6, yellow), (6..12, blue)],
+                &[(0..6, yellow), (6..12, blue)],
+            ),
+        ];
+
+        for &(case, inputs, expected) in cases {
+            let mut washes = Vec::new();
+            for (range, colour) in inputs {
+                super::merge_adjacent_wash(&mut washes, range.clone(), *colour);
+            }
+            assert_eq!(washes.as_slice(), expected, "{case}");
+        }
     }
 }

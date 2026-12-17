@@ -4732,3 +4732,162 @@ fn popout_files_window_syncs_empty_and_populated_items_from_files_page(cx: &mut 
         );
     });
 }
+
+#[gpui::test]
+fn popout_thread_and_huddle_drawer_use_thread_image_caps(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::types::{File, FileId};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    let ch = fx.channels[0].id.clone();
+    let root_ts = Ts::from("1700000900.000100");
+    let reply_ts = Ts::from("1700000901.000100");
+    let make_img_msg = |ts: Ts, file_id: &str, thread_ts: Option<Ts>| Message {
+        ts,
+        user: Some(fx.self_user.clone()),
+        text: "screenshot".into(),
+        thread_ts,
+        files: vec![File {
+            id: FileId::from(file_id),
+            name: Some("shot.png".into()),
+            mimetype: Some("image/png".into()),
+            original_w: Some(1920),
+            original_h: Some(1080),
+            thumb_480: Some("https://files.slack.com/t/480.png".into()),
+            thumb_720: Some("https://files.slack.com/t/720.png".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let conv_msg = make_img_msg(root_ts.clone(), "F_POP_CONV", None);
+    let thread_msg = make_img_msg(reply_ts.clone(), "F_POP_THREAD", Some(root_ts.clone()));
+    fx.messages.insert(ch.clone(), vec![conv_msg]);
+    fx.threads
+        .insert((ch.clone(), root_ts.clone()), vec![thread_msg.clone()]);
+    let fixtures = Arc::new(fx);
+
+    // 1. Popout Conversation -> Channel cap (235pt); Popout Thread -> Thread cap (154pt).
+    for (case, kind, selector, expected_h) in [
+        (
+            "popout conversation uses Channel cap",
+            PopoutKind::Conversation {
+                channel: ch.clone(),
+                on_jump: Rc::new(|_, _, _, _| {}),
+            },
+            "file-open-F_POP_CONV",
+            235.0_f32,
+        ),
+        (
+            "popout thread uses Thread cap",
+            PopoutKind::Thread {
+                channel: ch.clone(),
+                thread_ts: root_ts.clone(),
+                on_jump: Rc::new(|_, _, _, _| {}),
+            },
+            "file-open-F_POP_THREAD",
+            154.0_f32,
+        ),
+    ] {
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(900.), px(700.)), move |window, cx| {
+            let pop = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind,
+                        title: case.into(),
+                        fixtures: fx_in,
+                        store: None,
+                        team: None,
+                        send: Arc::new(|_| {}),
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            gpui_kit::component::Root::new(pop, window, cx)
+        });
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{case}: {selector} must render"));
+        let h = f32::from(bounds.size.height);
+        assert!(
+            (h - expected_h).abs() <= 1.0,
+            "{case}: expected height ~{expected_h}pt, got {h}pt"
+        );
+    }
+
+    // 2. Huddle thread drawer uses Thread cap (154pt).
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: ch.clone(),
+                call_id: "R_IMG_CAP".into(),
+                thread_root_ts: Some(root_ts.clone()),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+    let pop_slot = Rc::new(RefCell::new(None));
+    let pop_in = pop_slot.clone();
+    let fx_h = fixtures.clone();
+    let state_weak = state.downgrade();
+    let win_h = cx.open_window(gpui::size(px(1100.), px(760.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_weak,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fx_h,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *pop_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let pop_h = pop_slot.borrow_mut().take().expect("huddle popout");
+    let mut vcx_h = gpui_kit::VisualTestContext::from_window(win_h.into(), cx);
+    vcx_h.update(|window, cx| {
+        pop_h.update(cx, |win, cx| {
+            win.huddle_drawer = Some(HuddleDrawer::Thread);
+            win.huddle_thread_local = vec![thread_msg];
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let drawer_bounds = vcx_h
+        .debug_bounds("file-open-F_POP_THREAD")
+        .expect("huddle drawer image must render");
+    let drawer_h = f32::from(drawer_bounds.size.height);
+    assert!(
+        (drawer_h - 154.0).abs() <= 1.0,
+        "huddle thread drawer must use Thread cap (~154pt), got {drawer_h}pt"
+    );
+}

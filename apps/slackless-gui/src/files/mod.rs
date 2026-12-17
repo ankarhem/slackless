@@ -21,7 +21,7 @@ use crate::fixtures::Fixtures;
 use crate::image_viewer::ImageClick;
 
 use cards::{external_file_card, file_card, pdf_card};
-use gallery::{Gallery, GalleryImage, image_attachment, thumbnail};
+use gallery::{Gallery, GalleryImage, fixture_thumbnail, has_thumbnail, image_attachment};
 use media_cards::{audio_card, video_card};
 use meta::{inline_allowed, is_audio, is_external_file, is_snippet};
 use snippet::SnippetCard;
@@ -29,6 +29,7 @@ use snippet::SnippetCard;
 #[cfg(test)]
 pub(crate) use media_cards::set_clip_transcript_expanded;
 pub(crate) use media_cards::{clip_transcript_status, fetch_clip_vtt_if_needed};
+pub use meta::ImageSurface;
 pub(crate) use meta::{
     clip_vtt_url, download_url, file_ext, file_icon, fit, human_size, inline_clip_transcript,
     is_decodable_image_url, is_pdf, is_video, media_duration_ms, pdf_thumb_url, video_playback_url,
@@ -38,13 +39,14 @@ pub(crate) use meta::{
 /// The message's attachments, or `None` when it has no files. `on_open` makes image
 /// attachments open the viewer on click (the transcript and thread panel provide it; static
 /// cards do not). Two or more images and nothing else show as Slack's [`Gallery`].
+#[cfg(test)]
 pub fn attachments(
     fixtures: &Fixtures,
     message: &Message,
     on_open: Option<&ImageClick>,
     cx: &App,
 ) -> Option<Div> {
-    attachments_in_channel(fixtures, None, message, on_open, cx)
+    attachments_for_surface(fixtures, None, message, ImageSurface::Channel, on_open, cx)
 }
 
 /// Same as [`attachments`], additionally tagging inline video cards with their source `channel`
@@ -53,6 +55,26 @@ pub fn attachments_in_channel(
     fixtures: &Fixtures,
     channel: Option<&ChannelId>,
     message: &Message,
+    on_open: Option<&ImageClick>,
+    cx: &App,
+) -> Option<Div> {
+    attachments_for_surface(
+        fixtures,
+        channel,
+        message,
+        ImageSurface::Channel,
+        on_open,
+        cx,
+    )
+}
+
+/// Same as [`attachments_in_channel`], with an explicit [`ImageSurface`] (`Channel` vs `Thread`)
+/// controlling Slack's single-image thumbnail height breakpoint.
+pub fn attachments_for_surface(
+    fixtures: &Fixtures,
+    channel: Option<&ChannelId>,
+    message: &Message,
+    surface: ImageSurface,
     on_open: Option<&ImageClick>,
     cx: &App,
 ) -> Option<Div> {
@@ -74,9 +96,12 @@ pub fn attachments_in_channel(
             {
                 return None;
             }
+            if !has_thumbnail(fixtures, file) {
+                return None;
+            }
             Some(GalleryImage {
                 ix,
-                source: thumbnail(fixtures, file)?,
+                fixture: fixture_thumbnail(fixtures, file),
                 file: file.clone(),
             })
         })
@@ -114,15 +139,18 @@ pub fn attachments_in_channel(
                 file: file.clone(),
                 order_base,
             })
+        } else if inline_allowed(file, show_large) && has_thumbnail(fixtures, file) {
+            div().child(image_attachment(
+                file,
+                ix,
+                fixture_thumbnail(fixtures, file),
+                surface,
+                on_open,
+            ))
+        } else if is_external_file(file) {
+            external_file_card(file, cx)
         } else {
-            match inline_allowed(file, show_large)
-                .then(|| thumbnail(fixtures, file))
-                .flatten()
-            {
-                Some(source) => image_attachment(file, ix, source, on_open, cx),
-                None if is_external_file(file) => external_file_card(file, cx),
-                None => file_card(file, cx),
-            }
+            file_card(file, cx)
         });
     }
     Some(column)

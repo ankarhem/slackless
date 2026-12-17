@@ -1,34 +1,54 @@
 //! Inline image previews, Slack's multi-image [`Gallery`], and hover Download buttons.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Div, ElementId, ImageSource, InteractiveElement as _, IntoElement,
+    AnyElement, App, ElementId, Image, ImageSource, InteractiveElement as _, IntoElement,
     MouseButton, ObjectFit, ParentElement as _, RenderOnce, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
 use slackless_core::types::File;
 
-use super::meta::{download_url, file_name, fit, remote_thumbnail};
+use super::meta::{
+    ImageSurface, download_url, file_name, image_dimensions, remote_thumbnail,
+    remote_thumbnail_for_box, single_image_box,
+};
 use crate::fixtures::Fixtures;
 use crate::image_viewer::{ImageClick, ImageOrigin};
 
-/// A file's preview: its fixture pixels, else (live) its thumbnail url; `None` for a file
-/// that is not an image.
-pub(super) fn thumbnail(fixtures: &Fixtures, file: &File) -> Option<ImageSource> {
-    match fixtures.thumbnails.get(&file.id) {
-        Some(image) => Some(ImageSource::Image(image.clone())),
-        None => remote_thumbnail(file).map(|url| ImageSource::from(SharedString::from(url))),
-    }
+/// Fixture thumbnail pixels if pre-decoded, else `None` (live images resolve their exact
+/// `thumb_360` / `thumb_480` / `thumb_720` tier against the rendered box size × display scale).
+pub(super) fn has_thumbnail(fixtures: &Fixtures, file: &File) -> bool {
+    fixtures.thumbnails.contains_key(&file.id) || remote_thumbnail(file).is_some()
 }
 
-/// One image of a [`Gallery`]: its index in `Message::files` (the viewer's origin), its
-/// preview and the file.
+pub(super) fn fixture_thumbnail(fixtures: &Fixtures, file: &File) -> Option<Arc<Image>> {
+    fixtures.thumbnails.get(&file.id).cloned()
+}
+
+fn image_source_for_box(
+    fixture: Option<&Arc<Image>>,
+    file: &File,
+    box_w: f32,
+    box_h: f32,
+    scale_factor: f32,
+) -> Option<ImageSource> {
+    if let Some(image) = fixture {
+        return Some(ImageSource::Image(image.clone()));
+    }
+    remote_thumbnail_for_box(file, box_w, box_h, scale_factor)
+        .map(|url| ImageSource::from(SharedString::from(url)))
+}
+
+/// One image of a [`Gallery`]: its index in `Message::files` (the viewer's origin), optional
+/// fixture pixels, and the file.
 pub(super) struct GalleryImage {
     pub(super) ix: usize,
-    pub(super) source: ImageSource,
+    pub(super) fixture: Option<Arc<Image>>,
     pub(super) file: File,
 }
 
@@ -170,6 +190,7 @@ impl RenderOnce for Gallery {
             });
         let mut column = v_flex().relative().w_full().gap_1().child(header);
         if !is_collapsed {
+            let scale_factor = window.scale_factor();
             let tiles = gallery_tiles(width.read(cx).unwrap_or(WIDE_FROM), &self.images);
             let row = h_flex()
                 .flex_wrap()
@@ -179,6 +200,7 @@ impl RenderOnce for Gallery {
                         image,
                         w,
                         h,
+                        scale_factor,
                         self.on_open.as_ref(),
                         cx,
                     ))
@@ -218,15 +240,20 @@ fn image_tile(
     image: &GalleryImage,
     w: f32,
     h: f32,
+    scale_factor: f32,
     on_open: Option<&ImageClick>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let file = &image.file;
+    let Some(source) = image_source_for_box(image.fixture.as_ref(), file, w, h, scale_factor)
+    else {
+        return div().into_any_element();
+    };
     let group = SharedString::from(format!("file-tile-{}", file.id));
     let name = file_name(file);
     let download = download_url(file).map(|url| (url, name.clone()));
-    let source_for_menu = image.source.clone();
+    let source_for_menu = source.clone();
     div()
         .id(SharedString::from(format!("file-open-{}", file.id)))
         .debug_selector(|| format!("file-open-{}", file.id))
@@ -245,7 +272,7 @@ fn image_tile(
                 .on_click(move |_, window, cx| on_open(origin.clone(), window, cx))
         })
         .child(
-            crate::media::Picture::new(image.source.clone())
+            crate::media::Picture::new(source)
                 .fit(ObjectFit::Cover)
                 .radius(px(8.))
                 .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref())),
@@ -302,76 +329,130 @@ pub(super) fn download_button(file: &File, group: SharedString, cx: &App) -> Opt
     )
 }
 
+/// Single inline image attachment whose thumbnail tier (`thumb_360` / `thumb_480` / `thumb_720`)
+/// is chosen at render time from its fitted box size × `window.scale_factor()`.
+#[derive(IntoElement)]
+pub(super) struct SingleImageAttachment {
+    file: File,
+    ix: usize,
+    fixture: Option<Arc<Image>>,
+    surface: ImageSurface,
+    on_open: Option<ImageClick>,
+}
+
 pub(super) fn image_attachment(
     file: &File,
     ix: usize,
-    image: ImageSource,
+    fixture: Option<Arc<Image>>,
+    surface: ImageSurface,
     on_open: Option<&ImageClick>,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
-    let (w, h) = fit(file.original_w, file.original_h);
-    // Slack's `.p-file_image_thumbnail__wrapper`: an 8px-radius frame with a 1px border of
-    // the foreground at 13% and the zoom cursor; clicking opens the image viewer.
-    let openable = on_open.is_some();
-    let group = SharedString::from(format!("file-tile-{}", file.id));
-    let mut frame = div()
-        .id(SharedString::from(format!("file-open-{}", file.id)))
-        .debug_selector(|| format!("file-open-{}", file.id))
-        .group(group.clone())
-        .relative()
-        .w(px(w))
-        .h(px(h))
-        .rounded_lg()
-        .overflow_hidden()
-        .bg(theme.secondary)
-        .border_1()
-        .border_color(if openable {
-            theme.foreground.opacity(0.13)
-        } else {
-            theme.border
-        });
-    if let Some(on_open) = on_open {
-        let on_open = on_open.clone();
-        let origin = ImageOrigin::File(ix);
-        frame = frame
-            .cursor_pointer()
-            .on_click(move |_, window, cx| on_open(origin.clone(), window, cx));
+) -> SingleImageAttachment {
+    SingleImageAttachment {
+        file: file.clone(),
+        ix,
+        fixture,
+        surface,
+        on_open: on_open.cloned(),
     }
-    let name = file_name(file);
-    let download = download_url(file).map(|url| (url, name.clone()));
-    let source_for_menu = image.clone();
-    v_flex()
-        .gap_1()
-        .child(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(name.clone())
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .text_color(theme.muted_foreground)
-                        .size(px(12.)),
-                ),
-        )
-        .child(
-            frame
-                .child(
-                    crate::media::Picture::new(image)
-                        .radius(px(8.))
-                        .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref())),
-                )
-                .children(download_button(file, group, cx))
-                .context_menu(move |menu, _, _| {
-                    crate::media::image_context_menu(
-                        menu,
-                        source_for_menu.clone(),
-                        download.clone(),
-                        None,
-                        name.clone(),
-                    )
-                }),
-        )
+}
+
+impl RenderOnce for SingleImageAttachment {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let file = &self.file;
+        let layout = single_image_box(image_dimensions(file), self.surface);
+        let Some(image) = image_source_for_box(
+            self.fixture.as_ref(),
+            file,
+            layout.box_w,
+            layout.box_h,
+            window.scale_factor(),
+        ) else {
+            return div();
+        };
+        // Slack's `.p-file_image_thumbnail__wrapper`: an 8px-radius frame with a 1px border of
+        // the foreground at 13% and the zoom cursor; clicking opens the image viewer.
+        let openable = self.on_open.is_some();
+        let group = SharedString::from(format!("file-tile-{}", file.id));
+        let mut frame = div()
+            .id(SharedString::from(format!("file-open-{}", file.id)))
+            .debug_selector(|| format!("file-open-{}", file.id))
+            .group(group.clone())
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .max_w_full()
+            .w(px(layout.box_w))
+            .h(px(layout.box_h))
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(if openable {
+                theme.foreground.opacity(0.13)
+            } else {
+                theme.border
+            });
+        if let Some(on_open) = self.on_open {
+            let origin = ImageOrigin::File(self.ix);
+            frame = frame
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_open(origin.clone(), window, cx));
+        }
+        let name = file_name(file);
+        let download = download_url(file).map(|url| (url, name.clone()));
+        let source_for_menu = image.clone();
+        let smaller_than_frame =
+            layout.img_w < layout.box_w - 2. || layout.img_h < layout.box_h - 2.;
+        let picture = crate::media::Picture::new(image)
+            .fit(ObjectFit::Contain)
+            .radius(if smaller_than_frame { px(0.) } else { px(8.) })
+            .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref()));
+        let picture_child = if smaller_than_frame {
+            // `max_w_full()` / `max_h_full()` (without `flex_none`) lets the letterboxed wrapper
+            // shrink with `frame` on narrow panes so `Picture`'s `ObjectFit::Contain` scales the
+            // image down instead of clipping it against `frame`'s `overflow_hidden()`.
+            let inner_id = format!("file-inner-{}", file.id);
+            div()
+                .debug_selector(move || inner_id.clone())
+                .w(px(layout.img_w.min((layout.box_w - 2.).max(1.))))
+                .h(px(layout.img_h.min((layout.box_h - 2.).max(1.))))
+                .max_w_full()
+                .max_h_full()
+                .child(picture)
+                .into_any_element()
+        } else {
+            picture.into_any_element()
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(name.clone())
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .text_color(theme.muted_foreground)
+                            .size(px(12.)),
+                    ),
+            )
+            .child(
+                frame
+                    .child(picture_child)
+                    .children(download_button(file, group, cx))
+                    .context_menu(move |menu, _, _| {
+                        crate::media::image_context_menu(
+                            menu,
+                            source_for_menu.clone(),
+                            download.clone(),
+                            None,
+                            name.clone(),
+                        )
+                    }),
+            )
+    }
 }

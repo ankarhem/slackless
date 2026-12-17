@@ -562,13 +562,22 @@ pub fn danger_text(cx: &App) -> Hsla {
 }
 
 /// Slack's highlight for a mention addressed to you (your `@name`, `@here` / `@channel`): its
-/// `hgl-3` yellow as text and wash. The dark wash is measured off Slack's own render (about
-/// 10% yellow over the transcript); light uses Slack's token (18%).
+/// `hgl-3` yellow text and wash (`--dt_color-content-hgl-3` / `--dt_color-surf-hgl-3`).
 pub fn self_mention(cx: &App) -> (Hsla, Hsla) {
     if cx.theme().mode.is_dark() {
-        (color(0xDE_A7_00), color(0xFF_C6_00).opacity(0.1))
+        (color(0xDE_A7_00), color(0xA0_73_00).opacity(0.18))
     } else {
-        (color(0x6B_50_00), color(0xA0_73_00).opacity(0.18))
+        (color(0x6B_50_00), color(0xFF_C6_00).opacity(0.18))
+    }
+}
+
+/// Slack's pill for another user's `@mention` or a usergroup mention: its `hgl-1` blue text
+/// and wash (`--dt_color-content-hgl-1` / `--dt_color-surf-hgl-1`).
+pub fn mention(cx: &App) -> (Hsla, Hsla) {
+    if cx.theme().mode.is_dark() {
+        (color(0x2B_A5_CE), color(0x03_66_96).opacity(0.25))
+    } else {
+        (color(0x12_64_A3), color(0x36_C5_F0).opacity(0.13))
     }
 }
 

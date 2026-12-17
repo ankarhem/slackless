@@ -33,7 +33,7 @@ pub use semantic::{
 #[cfg(test)]
 pub use store::WorkspaceHuddleTranscriptSegment;
 pub use store::{
-    ConversationSummary, CustomEmoji, DigestChannel, HuddleTranscriptSegment,
+    ConversationSummary, CustomEmoji, DigestChannel, HistoryFloorState, HuddleTranscriptSegment,
     HuddleTranscriptSession, IntegrityMode, IntegrityReport, MemberCounts,
     NewHuddleTranscriptSegment, NewOutboxItem, OutboxItem, OutboxKind, OutboxStatus,
     RecentFileTranscript, Revision, StorageBreakdown, Store, StoreFileInfo, StoreStats,

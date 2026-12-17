@@ -40,7 +40,8 @@ use crate::types::{
 use crate::unfurl::{Unfurls, event_messages};
 use crate::{
     ChannelCommand, CollabCommand, Command, Event, FailedMutation, HUDDLE_MEDIA_CHANNEL_CAPACITY,
-    HuddleCommand, HuddleEvent, HuddleMediaEvent, MessagingCommand, WorkspaceCommand, apply_event,
+    HistoryRangeOutcome, HuddleCommand, HuddleEvent, HuddleMediaEvent, MessagingCommand,
+    WorkspaceCommand, apply_event,
 };
 
 /// The store shared between the core (writer) and front-ends (readers).
@@ -373,6 +374,8 @@ pub(super) struct TaskCtx<B: Backend> {
     pub workspace: TeamId,
     pub events: Emitter,
     pub unfurls: Unfurls<B>,
+    /// Connection epoch shared with [`Core::conn_epoch`].
+    pub conn_epoch: Arc<AtomicU64>,
 }
 
 /// Runs a fallible store closure on tokio's blocking pool without panicking on cancellation.
@@ -502,6 +505,8 @@ struct ExplicitBackfill {
     handle: AbortHandle,
 }
 
+type HistoryJumpMap = Arc<Mutex<HashMap<ChannelId, (u64, Option<AbortHandle>)>>>;
+
 pub(crate) struct Core<B: Backend> {
     backend: B,
     store: SharedStore,
@@ -510,6 +515,11 @@ pub(crate) struct Core<B: Backend> {
     huddle_media: HuddleMediaSender,
     backfill: Backfill<B>,
     backfills: HashMap<ChannelId, AbortHandle>,
+    /// In-flight far-back history jumps (`FetchHistoryUntil`), keyed by channel so a later jump,
+    /// cancel, or channel close stops spending API requests immediately. Each completed or aborted
+    /// task removes its own entry via a drop guard.
+    history_jumps: HistoryJumpMap,
+    next_history_jump_id: u64,
     /// Active explicit archive backfill task (either whole-workspace or single-channel).
     explicit_backfill: Option<ExplicitBackfill>,
     /// Names the foreign channels shared-message unfurls point at (shared with `backfill`).
@@ -565,6 +575,9 @@ pub(crate) struct Core<B: Backend> {
     /// Becomes `true` after the first RTM `Connected` transition so subsequent reconnects refresh
     /// `client.counts` and prefetch any messages missed while disconnected or asleep.
     has_connected_once: bool,
+    /// Bumped on every RTM `Connected` (hello). A history request captures it when it starts; a
+    /// page whose request began before the latest connect must not mark the tail verified.
+    conn_epoch: Arc<AtomicU64>,
     /// Outgoing mutations persisted in SQLite `offline_queue`, flushed FIFO on reconnect.
     offline_queue: VecDeque<(i64, QueuedMutation)>,
     /// Serializes `offline_queue` flushes across reconnect flaps and manual retries so rows are
@@ -661,6 +674,7 @@ impl<B: Backend> Core<B> {
         if backfill_paused {
             control.pause();
         }
+        let conn_epoch = Arc::new(AtomicU64::new(0));
         let backfill = Backfill {
             backend: backend.clone(),
             store: Arc::clone(&store),
@@ -670,6 +684,7 @@ impl<B: Backend> Core<B> {
             page_delay: PAGE_DELAY,
             unfurls: unfurls.clone(),
             control,
+            conn_epoch: Arc::clone(&conn_epoch),
         };
         Self {
             backend,
@@ -679,6 +694,8 @@ impl<B: Backend> Core<B> {
             huddle_media,
             backfill,
             backfills: HashMap::new(),
+            history_jumps: Arc::new(Mutex::new(HashMap::new())),
+            next_history_jump_id: 0,
             explicit_backfill: None,
             unfurls,
             tasks,
@@ -700,6 +717,7 @@ impl<B: Backend> Core<B> {
             sections_order: Arc::new(Mutex::new(None)),
             is_offline: false,
             has_connected_once: false,
+            conn_epoch,
             offline_queue: persisted,
             offline_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -717,6 +735,7 @@ impl<B: Backend> Core<B> {
             workspace: self.workspace.clone(),
             events: self.events.clone(),
             unfurls: self.unfurls.clone(),
+            conn_epoch: Arc::clone(&self.conn_epoch),
         }
     }
 

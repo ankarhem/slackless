@@ -181,9 +181,11 @@ pub enum MessagingCommand {
     },
     /// Fetch the followed threads from Slack (`subscriptions.thread.getView`).
     FetchThreads,
-    /// Fetch Slack's Activity feed (`activity.feed`), optionally hydrating row bodies.
+    /// Fetch a page of Slack's Activity feed (`activity.feed`), optionally hydrating row bodies.
+    /// `cursor = None` fetches page one; `Some(cursor)` fetches the next older page.
     FetchActivity {
         with_bodies: bool,
+        cursor: Option<String>,
     },
     /// Mark feed entries read (`activity.markRead`) or unread (`activity.markUnread`).
     MarkActivity {
@@ -247,6 +249,30 @@ pub enum ChannelCommand {
     /// Fetch a single page of recent history (`conversations.history`, limit 50) without moving
     /// the read cursor or starting background backfill.
     FetchLatestHistory(ChannelId),
+    /// Fetch older history pages of `channel` from Slack (starting strictly before SQLite's own
+    /// oldest stored channel message) until reaching `since` (unix seconds) or the beginning of
+    /// history, then announce [`crate::Event::HistoryRangeLoaded`].
+    FetchHistoryUntil { channel: ChannelId, since: i64 },
+    /// Fetch one page of channel history strictly newer than `after` (`conversations.history`
+    /// with `oldest=after`, no `latest`), used when scrolling forward out of a detached far-back
+    /// window until it meets the loaded tail. Emits [`crate::Event::HistoryNewerLoaded`] echoing
+    /// `generation`.
+    FetchHistoryAfter {
+        channel: ChannelId,
+        after: Ts,
+        generation: u64,
+    },
+    /// Fetch one page of channel history strictly older than `before` (`conversations.history`
+    /// with `latest=before`), used when scrolling upward from a remote detached window without
+    /// writing disconnected islands into SQLite. Emits [`crate::Event::HistoryOlderLoaded`]
+    /// echoing `generation`.
+    FetchHistoryBefore {
+        channel: ChannelId,
+        before: Ts,
+        generation: u64,
+    },
+    /// Cancel any in-flight [`Self::FetchHistoryUntil`] task for `channel`.
+    CancelHistoryJump(ChannelId),
     /// Stop backfilling a conversation (it stays in the store).
     CloseConversation(ChannelId),
     /// Leave a channel on Slack (`conversations.leave`).

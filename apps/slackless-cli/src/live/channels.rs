@@ -284,7 +284,12 @@ impl HistorySink for CliSink<'_> {
         .await
     }
 
-    async fn store(&mut self, items: Vec<Message>, fetched_at: i64) -> Result<(), CoreError> {
+    async fn store(
+        &mut self,
+        items: Vec<Message>,
+        fetched_at: i64,
+        _epoch: Option<u64>,
+    ) -> Result<(), CoreError> {
         self.archive.store_mut().upsert_history_page(
             self.workspace,
             self.channel,

@@ -402,6 +402,11 @@ impl Sidebar {
         }
     }
 
+    /// Current unread Activity count displayed on the rail tile.
+    pub fn activity_unread(&self) -> u32 {
+        self.activity_unread
+    }
+
     /// Unread Activity rows (the root pushes the live feed's count; fixture mode derives
     /// it), for the rail tile and the dock badge.
     pub fn set_activity_unread(&mut self, count: u32, cx: &mut Context<Self>) {

@@ -353,6 +353,9 @@ pub(super) struct WorkspaceState {
     pub(super) peer_dnd_paused: HashMap<UserId, bool>,
     /// Live mode: active `@handle` user groups from `usergroups.list`, injected into snapshots.
     pub(super) usergroups: Vec<Usergroup>,
+    /// Live mode: usergroup ids the signed-in user belongs to (`client.userBoot` `subteams.self`
+    /// plus live `subteam_self_added` / `subteam_self_removed` RTM updates).
+    pub(super) self_usergroups: HashSet<slackless_core::types::UsergroupId>,
     /// Live mode: workspace slash commands from `client.appCommands`, injected into snapshots.
     pub(super) app_commands: Vec<slackless_core::api::AppCommand>,
     /// Per-conversation visit counts for Cmd+K Quick Switcher frecency ranking.
@@ -388,6 +391,29 @@ pub(super) struct WorkspaceState {
     /// Live mode: channels whose stored history has no older page left; the transcript
     /// stops asking for them.
     pub(super) history_complete: HashSet<ChannelId>,
+    /// Live mode: channels whose true beginning of history was confirmed by Slack (a remote
+    /// `HistoryRangeOutcome::Start` without a detached gap, or a contiguous history page Slack
+    /// answered with `has_more = false`). Distinct from `history_complete` (local SQLite
+    /// exhaustion) so `Jump::Beginning` still queries Slack when only local storage ran out.
+    pub(super) remote_history_start_known: HashSet<ChannelId>,
+    /// Live mode: attached (`generation == 0`) `FetchHistoryBefore` currently in flight for a
+    /// channel, preserved across `StoreChanged` reloads and cleared only when its answer arrives,
+    /// the channel changes, or the connection reconnects.
+    pub(super) in_flight_attached_older: Option<(ChannelId, Ts)>,
+    /// Live mode: channels currently displaying unverified raw SQLite rows loaded below the
+    /// contiguous floor while offline or after a network error (`Some(anchor)` = lowest proven
+    /// floor `F` crossed; `None` = channel had no floor row yet). On reconnect, the next
+    /// older-page request goes to Slack from this anchor to verify and fill the range.
+    pub(super) unverified_history_anchor: HashMap<ChannelId, Option<Ts>>,
+    /// Live mode: channels with no persisted floor row ("floor unknown") or an unverified tail
+    /// for which we have already asked Slack for the latest page (`FetchLatestHistory`) in this
+    /// connection epoch.
+    pub(super) initial_history_requested: HashSet<ChannelId>,
+    /// Live mode: per-channel backoff deadline and consecutive error count after a failed
+    /// attached (`generation == 0`) network `FetchHistoryBefore`, cleared on reconnect, channel
+    /// switch, or a successful older page so persistent online API errors keep paging local raw
+    /// rows without stalling or hammering Slack.
+    pub(super) attached_older_retry_after: HashMap<ChannelId, (std::time::Instant, u32)>,
     /// The user opened a conversation themselves; until then live reloads open the one most
     /// recently read in Slack.
     pub(super) chosen: bool,
@@ -591,6 +617,14 @@ struct WorkspaceSlot {
 /// How long a live reload waits for more events, so a burst (boot hydration) reads the store
 /// once.
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(40);
+
+/// A far-back jump waiting on [`ChannelCommand::FetchHistoryUntil`] to write older pages
+/// from Slack into SQLite before local paging resumes.
+pub(super) struct PendingRemoteJump {
+    pub(super) channel: ChannelId,
+    pub(super) since: i64,
+    pub(super) jump: u64,
+}
 
 /// What a live reload re-reads from the store.
 pub(super) enum Reload {
@@ -887,10 +921,14 @@ pub struct App {
     window_handle: gpui::AnyWindowHandle,
     /// The window title last set, so it is only set on change.
     window_title: String,
+    /// The page `window_title` was computed for: render re-titles the window when it changes.
+    window_title_page: MainPage,
     /// The pending, debounced save of the window frame (replacing it cancels the last one).
     window_state_save: gpui::Task<()>,
     /// Live mode: the newest history read started; an overtaken read is dropped.
     history_generation: u64,
+    /// Live mode: a far-back message/date jump waiting on `FetchHistoryUntil` to land in SQLite.
+    pending_remote_jump: Option<PendingRemoteJump>,
     /// Live mode: the newest thread read started; an overtaken read is dropped.
     thread_generation: u64,
     /// Live mode: the newest debounced store reload started (a snapshot or a people patch);

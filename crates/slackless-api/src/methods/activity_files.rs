@@ -396,16 +396,20 @@ impl SlackApi {
             .data)
     }
 
-    /// `activity.feed`, page one (the view's first `limit` items, newest first; the next
-    /// page's cursor rides in [`ActivityFeed::next_cursor`]). Row bodies arrive separately
-    /// through [`SlackApi::messages_list`] when the feed itself carried none.
-    pub async fn activity_feed(&self, limit: u32) -> Result<ActivityFeed> {
-        let params = vec![
+    /// `activity.feed`: one page of up to `limit` items, newest first; pass the previous
+    /// page's [`ActivityFeed::next_cursor`] as `cursor` to load older items (`None` for page
+    /// one). Row bodies arrive separately through [`SlackApi::messages_list`] when the feed
+    /// itself carried none.
+    pub async fn activity_feed(&self, limit: u32, cursor: Option<String>) -> Result<ActivityFeed> {
+        let mut params = vec![
             ("types", ACTIVITY_TYPES.to_owned()),
             ("mode", "chrono_v1".to_owned()),
             ("limit", limit.to_string()),
             ("is_activity_inbox", "true".to_owned()),
         ];
+        if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+            params.push(("cursor", cursor));
+        }
         let resp = self
             .call::<ActivityFeedWire>(method::ACTIVITY_FEED, params)
             .await?;

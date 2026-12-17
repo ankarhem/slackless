@@ -28,6 +28,363 @@ impl App {
                 self.apply_read_marker(channel, ts, cx);
             }
             Event::StoreChanged { channel } => self.on_store_changed_event(channel, cx),
+            Event::HistoryRangeLoaded {
+                channel,
+                since,
+                outcome,
+                detached,
+            } => {
+                if self
+                    .pending_remote_jump
+                    .as_ref()
+                    .is_some_and(|pending| pending.channel == *channel && pending.since == *since)
+                    && let Some(pending) = self.pending_remote_jump.take()
+                    && self.channel == pending.channel
+                    && self.messages.read(cx).is_current_jump(pending.jump)
+                {
+                    match outcome {
+                        slackless_core::HistoryRangeOutcome::Failed {
+                            message: err,
+                            network,
+                        } => {
+                            if (self.is_connection_offline() || *network)
+                                && let Some(inspect) = self.bridge.inspect_raw_history_since(
+                                    pending.channel.clone(),
+                                    pending.since,
+                                    self.messages
+                                        .read(cx)
+                                        .live_tail_oldest(&pending.channel, cx),
+                                    1,
+                                )
+                            {
+                                let epoch = self.workspace_epoch;
+                                let err = err.clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let (raw_oldest, _) =
+                                        cx.background_executor().spawn(inspect).await;
+                                    let has_raw =
+                                        raw_oldest.as_ref().and_then(Ts::secs).is_some_and(
+                                            |secs| pending.since <= 0 || secs <= pending.since,
+                                        );
+                                    let _ = this.update_in(cx, |app, window, cx| {
+                                        if app.workspace_epoch != epoch
+                                            || app.channel != pending.channel
+                                            || !app.messages.read(cx).is_current_jump(pending.jump)
+                                        {
+                                            return;
+                                        }
+                                        if has_raw {
+                                            app.load_since_with_mode(
+                                                &pending.channel,
+                                                pending.since,
+                                                pending.jump,
+                                                false,
+                                                None,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            if !app.is_connection_offline() {
+                                                notify(
+                                                    "Couldn't load older messages",
+                                                    err,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            app.messages.update(cx, |list, cx| {
+                                                list.finish_jump(
+                                                    pending.jump,
+                                                    crate::messages::JumpFinish::Failed,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    });
+                                })
+                                .detach();
+                            } else {
+                                notify("Couldn't load older messages", err.clone(), window, cx);
+                                self.messages.update(cx, |list, cx| {
+                                    list.finish_jump(
+                                        pending.jump,
+                                        crate::messages::JumpFinish::Failed,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                        slackless_core::HistoryRangeOutcome::Reached
+                        | slackless_core::HistoryRangeOutcome::Start => {
+                            if let Some(window_msgs) = detached {
+                                self.resolve_named_users(window_msgs);
+                                let finish = if matches!(
+                                    outcome,
+                                    slackless_core::HistoryRangeOutcome::Reached
+                                ) {
+                                    crate::messages::JumpFinish::Reached
+                                } else {
+                                    crate::messages::JumpFinish::Start
+                                };
+                                let reveal_unavailable = self.messages.update(cx, |list, cx| {
+                                    list.set_detached_history(
+                                        pending.channel.clone(),
+                                        window_msgs.clone(),
+                                        crate::messages::DetachedSource::Remote,
+                                        cx,
+                                    );
+                                    list.finish_jump(pending.jump, finish, cx)
+                                });
+                                if reveal_unavailable {
+                                    notify(
+                                        "Message not available",
+                                        "This message is no longer available in channel history.",
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                self.load_since(
+                                    &pending.channel,
+                                    pending.since,
+                                    pending.jump,
+                                    false,
+                                    Some(outcome.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Event::HistoryNewerLoaded {
+                channel,
+                after,
+                generation,
+                messages,
+                reached_tail,
+                connected_to_store,
+                error,
+            } => {
+                let matches = self.channel == *channel && {
+                    let list = self.messages.read(cx);
+                    list.detached_generation(channel) == Some(*generation)
+                        && list.newest_loaded(cx).as_ref() == Some(after)
+                };
+                if !matches {
+                    return;
+                }
+                if let Some(err) = error {
+                    let should_toast = self.messages.update(cx, |list, cx| {
+                        list.record_newer_error(channel, *generation, after, cx)
+                    });
+                    if should_toast {
+                        notify("Couldn't load newer messages", err.clone(), window, cx);
+                    }
+                } else {
+                    self.resolve_named_users(messages);
+                    self.messages.update(cx, |list, cx| {
+                        list.append_newer_history(
+                            channel.clone(),
+                            *generation,
+                            after,
+                            messages.clone(),
+                            *reached_tail,
+                            connected_to_store.clone(),
+                            cx,
+                        );
+                    });
+                }
+            }
+            Event::HistoryOlderLoaded {
+                channel,
+                before,
+                generation,
+                messages,
+                hit_start,
+                error,
+                network_error,
+            } => {
+                if *generation == 0 {
+                    if self.ws.in_flight_attached_older.as_ref()
+                        == Some(&(channel.clone(), before.clone()))
+                    {
+                        self.ws.in_flight_attached_older = None;
+                    }
+                    let expected_unverified = self
+                        .ws
+                        .unverified_history_anchor
+                        .get(channel)
+                        .and_then(|a| a.as_ref())
+                        == Some(before);
+                    let matches = self.channel == *channel && {
+                        let list = self.messages.read(cx);
+                        list.detached_generation(channel).is_none()
+                            && (list.oldest_loaded(cx).as_ref() == Some(before)
+                                || expected_unverified)
+                    };
+                    if !matches {
+                        return;
+                    }
+                    if let Some(err) = error {
+                        if self.is_connection_offline() || *network_error {
+                            if *network_error && !self.is_connection_offline() {
+                                self.record_attached_older_network_error(channel);
+                            }
+                            let raw_before = self
+                                .messages
+                                .read(cx)
+                                .oldest_loaded(cx)
+                                .unwrap_or_else(|| before.clone());
+                            if let Some(read) =
+                                self.bridge.raw_history(channel.clone(), Some(raw_before))
+                            {
+                                let epoch = self.workspace_epoch;
+                                let channel = channel.clone();
+                                let anchor = before.clone();
+                                let err = err.clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let raw_older = cx.background_executor().spawn(read).await;
+                                    let _ = this.update_in(cx, |app, window, cx| {
+                                        if app.workspace_epoch != epoch || app.channel != channel {
+                                            return;
+                                        }
+                                        if !raw_older.is_empty() {
+                                            app.ws
+                                                .unverified_history_anchor
+                                                .entry(channel.clone())
+                                                .or_insert(Some(anchor));
+                                            app.resolve_named_users(&raw_older);
+                                            app.messages.update(cx, |list, cx| {
+                                                list.prepend_history(
+                                                    channel.clone(),
+                                                    raw_older,
+                                                    cx,
+                                                );
+                                            });
+                                        } else if !app.is_connection_offline() {
+                                            notify("Couldn't load older messages", err, window, cx);
+                                        }
+                                    });
+                                })
+                                .detach();
+                            } else if !self.is_connection_offline() {
+                                notify("Couldn't load older messages", err.clone(), window, cx);
+                            }
+                        } else {
+                            notify("Couldn't load older messages", err.clone(), window, cx);
+                        }
+                        return;
+                    }
+                    self.ws.attached_older_retry_after.remove(channel);
+                    if *hit_start {
+                        self.ws.remote_history_start_known.insert(channel.clone());
+                        self.ws.history_complete.insert(channel.clone());
+                        self.ws.unverified_history_anchor.remove(channel);
+                    }
+                    if !messages.is_empty() {
+                        // N2: read the freshly persisted page back from SQLite so tombstones
+                        // (`deleted = 1`) in this range render immediately as deleted rows.
+                        if let Some(read) = self.bridge.history_page_after_fetch(
+                            channel.clone(),
+                            before.clone(),
+                            messages.len().saturating_add(64),
+                        ) {
+                            let epoch = self.workspace_epoch;
+                            let channel = channel.clone();
+                            let fallback = messages.clone();
+                            let fallback_min = fallback.first().map(|m| m.ts.clone());
+                            let hit_start = *hit_start;
+                            cx.spawn(async move |this, cx| {
+                                let (stored_rows, store_floor) =
+                                    cx.background_executor().spawn(read).await;
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.workspace_epoch != epoch
+                                        || app.channel != channel
+                                        || app
+                                            .messages
+                                            .read(cx)
+                                            .detached_generation(&channel)
+                                            .is_some()
+                                    {
+                                        return;
+                                    }
+                                    let page = if !stored_rows.is_empty() {
+                                        stored_rows
+                                    } else {
+                                        fallback
+                                    };
+                                    app.resolve_named_users(&page);
+                                    app.messages.update(cx, |list, cx| {
+                                        list.prepend_history(channel.clone(), page, cx);
+                                    });
+                                    if hit_start {
+                                        app.ws.unverified_history_anchor.remove(&channel);
+                                    } else if app
+                                        .ws
+                                        .unverified_history_anchor
+                                        .contains_key(&channel)
+                                    {
+                                        let new_floor = store_floor.or(fallback_min);
+                                        let oldest = app.messages.read(cx).oldest_loaded(cx);
+                                        if new_floor
+                                            .as_ref()
+                                            .zip(oldest.as_ref())
+                                            .is_some_and(|(f, o)| f <= o)
+                                        {
+                                            app.ws.unverified_history_anchor.remove(&channel);
+                                        } else if let Some(floor) = new_floor {
+                                            app.ws
+                                                .unverified_history_anchor
+                                                .insert(channel.clone(), Some(floor));
+                                            app.messages.update(cx, |list, _| {
+                                                list.forget_older_request();
+                                            });
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        } else {
+                            self.resolve_named_users(messages);
+                            self.messages.update(cx, |list, cx| {
+                                list.prepend_history(channel.clone(), messages.clone(), cx);
+                            });
+                        }
+                    }
+                    return;
+                }
+                let matches = self.channel == *channel && {
+                    let list = self.messages.read(cx);
+                    list.detached_generation(channel) == Some(*generation)
+                        && list.oldest_loaded(cx).as_ref() == Some(before)
+                };
+                if !matches {
+                    return;
+                }
+                if let Some(err) = error {
+                    let should_toast = self.messages.update(cx, |list, cx| {
+                        list.record_older_error(channel, *generation, before, cx)
+                    });
+                    if should_toast {
+                        notify("Couldn't load older messages", err.clone(), window, cx);
+                    }
+                } else {
+                    self.resolve_named_users(messages);
+                    self.messages.update(cx, |list, cx| {
+                        list.prepend_detached_older(
+                            channel.clone(),
+                            *generation,
+                            before,
+                            messages.clone(),
+                            *hit_start,
+                            cx,
+                        );
+                    });
+                }
+            }
             Event::AuthExpired(error) => tracing::warn!(
                 error = %error,
                 "Slack rejected the saved session; sign in again with `slackless-gui --sign-in`"
@@ -162,14 +519,24 @@ impl App {
                 });
                 self.sync_thread_sidebar_counts(cx);
             }
-            Event::ActivityView { feed } => match feed.as_deref() {
+            Event::ActivityView { feed, cursor } => match feed.as_deref() {
                 Ok(feed) => {
-                    self.activity
-                        .update(cx, |view, cx| view.show_remote(feed.clone(), cx));
+                    self.activity.update(cx, |view, cx| {
+                        if let Some(cursor) = cursor.as_deref() {
+                            view.append_remote(cursor, feed.clone(), cx);
+                        } else {
+                            view.show_remote(feed.clone(), cx);
+                        }
+                    });
                 }
                 Err(text) => {
-                    self.activity
-                        .update(cx, |view, cx| view.show_error(text, cx));
+                    self.activity.update(cx, |view, cx| {
+                        if let Some(cursor) = cursor.as_deref() {
+                            view.show_more_error(cursor, text, cx);
+                        } else {
+                            view.show_error(text, cx);
+                        }
+                    });
                 }
             },
             Event::ConversationOpened(channel) => {
@@ -270,6 +637,7 @@ impl App {
                     self.ws.connection,
                     Some(slackless_core::rtm::ConnectionState::Connected { .. })
                 );
+                let was_offline = self.is_connection_offline();
                 let offline = matches!(
                     state,
                     slackless_core::rtm::ConnectionState::Reconnecting { .. }
@@ -281,6 +649,61 @@ impl App {
                 if became_connected && !self.fixtures.sample {
                     self.bridge.send(MessagingCommand::LoadScheduledMessages);
                     crate::media::retry_failed_images(cx, true);
+                    self.ws.in_flight_attached_older = None;
+                    self.ws.attached_older_retry_after.clear();
+                    self.ws.initial_history_requested.clear();
+                    let open_channel = self.channel.clone();
+                    self.messages.update(cx, |list, cx| {
+                        list.clear_detached_retry_backoffs(cx);
+                        if list.detached_source(&open_channel).is_none() {
+                            list.forget_older_request();
+                        }
+                    });
+                    if self.ws.unverified_history_anchor.get(&open_channel) == Some(&None)
+                        && self.bridge.is_live()
+                        && self
+                            .ws
+                            .initial_history_requested
+                            .insert(open_channel.clone())
+                    {
+                        self.bridge
+                            .send(ChannelCommand::FetchLatestHistory(open_channel));
+                    } else if self.bridge.is_live()
+                        && !open_channel.as_str().is_empty()
+                        && let Some(read_state) =
+                            self.bridge.history_floor_state(open_channel.clone())
+                    {
+                        let epoch = self.workspace_epoch;
+                        cx.spawn(async move |this, cx| {
+                            let state = cx.background_executor().spawn(read_state).await;
+                            if state.is_some_and(|st| !st.tail_verified) {
+                                let _ = this.update(cx, |app, _| {
+                                    if app.workspace_epoch == epoch
+                                        && app.channel == open_channel
+                                        && !app.is_connection_offline()
+                                        && app.bridge.is_live()
+                                        && app
+                                            .ws
+                                            .initial_history_requested
+                                            .insert(open_channel.clone())
+                                    {
+                                        app.bridge
+                                            .send(ChannelCommand::FetchLatestHistory(open_channel));
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                } else if offline
+                    && !was_offline
+                    && !self.fixtures.sample
+                    && self.messages.read(cx).oldest_loaded(cx).is_none()
+                {
+                    // Floor-unknown channel showing empty while online: fall back to raw stored
+                    // rows as soon as the connection drops offline.
+                    let open_channel = self.channel.clone();
+                    self.load_history(&open_channel, cx);
                 }
                 if became_connected {
                     self.dnd_connected(self.workspace, cx);
@@ -381,6 +804,20 @@ impl App {
             Event::Usergroups(groups) => {
                 self.ws.usergroups = groups.clone();
                 self.reload_live(window, cx);
+            }
+            Event::SelfUsergroups(ids) => {
+                self.ws.self_usergroups = ids.iter().cloned().collect();
+                self.reload_live(window, cx);
+            }
+            Event::SelfUsergroupChanged { usergroup, added } => {
+                let changed = if *added {
+                    self.ws.self_usergroups.insert(usergroup.clone())
+                } else {
+                    self.ws.self_usergroups.remove(usergroup)
+                };
+                if changed {
+                    self.reload_live(window, cx);
+                }
             }
             Event::HuddleBackgrounds(backgrounds) => {
                 cx.set_global(crate::huddle_state::HuddleBackgrounds(
@@ -677,6 +1114,11 @@ impl App {
     fn on_store_changed_event(&mut self, channel: &ChannelId, cx: &mut Context<Self>) {
         if *channel == self.channel {
             self.load_history(channel, cx);
+            if self.messages.read(cx).detached_source(channel)
+                == Some(crate::messages::DetachedSource::Local)
+            {
+                self.refresh_detached_window(channel, cx);
+            }
             // The channel's people are the history's recent authors: stale now.
             self.channel_people = None;
             self.load_join_people(cx);

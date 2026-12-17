@@ -329,10 +329,18 @@ impl App {
     }
 
     /// Compute Slack's window title (Window menu, Mission Control):
-    /// "<conversation> (Channel|DM) - <workspace> - N new items - <app>".
+    /// "<conversation> (Channel|DM) - <workspace> - N new items - <app>", or the page's name
+    /// in place of the conversation while a full-page view Slack titles that way is shown.
     fn compute_window_title(&self) -> String {
         let mut parts = Vec::with_capacity(4);
-        if let Some(conversation) = self.fixtures.conversation(&self.channel) {
+        let page = match self.page {
+            MainPage::Activity => Some("Activity"),
+            MainPage::Files => Some("Files"),
+            _ => None,
+        };
+        if let Some(page) = page {
+            parts.push(page.to_owned());
+        } else if let Some(conversation) = self.fixtures.conversation(&self.channel) {
             let kind = match conversation.kind() {
                 ConversationKind::Im | ConversationKind::Mpim => "DM",
                 ConversationKind::PublicChannel | ConversationKind::PrivateChannel => "Channel",

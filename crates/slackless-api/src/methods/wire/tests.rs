@@ -51,7 +51,32 @@ fn auth_test_and_user_boot_tolerate_missing_null_and_drifted_fields() {
     assert!(boot.starred.is_empty());
     assert!(boot.channels_priority.is_empty());
     assert!(boot.unchanged_channel_ids.is_empty());
+    assert!(boot.subteams.is_none());
     assert!(boot.extra.contains_key("future_field"));
+
+    let with_subteams: UserBoot = serde_json::from_value(json!({
+        "subteams": { "self": ["S01CHECKOUT", "S02ENG", 42] }
+    }))
+    .expect("userBoot subteams.self parses");
+    assert_eq!(
+        with_subteams.subteams.expect("subteams present").self_ids,
+        vec![
+            crate::types::UsergroupId::from("S01CHECKOUT"),
+            crate::types::UsergroupId::from("S02ENG"),
+        ]
+    );
+
+    let empty_subteams: UserBoot = serde_json::from_value(json!({
+        "subteams": { "self": [] }
+    }))
+    .expect("userBoot empty subteams.self parses");
+    assert_eq!(
+        empty_subteams
+            .subteams
+            .expect("empty subteams still present")
+            .self_ids,
+        Vec::<crate::types::UsergroupId>::new()
+    );
 }
 
 #[test]
@@ -508,6 +533,140 @@ fn activity_feed_and_saved_list_drifted_and_edge_shapes() {
     assert_eq!(rows[1].entry().kind, "keyword");
     assert_eq!(rows[2].kind, ActivityKind::Mention);
     assert_eq!(rows[2].entry().kind, "at_user_group");
+
+    // Row timestamp/message selection per kind (`CWeN uU`): bundled rows (`thread_v2`, `dm`,
+    // `bot_dm_bundle`, `channel`) target `feed_ts` when the bundle's `latest_message`/`latest_ts`
+    // is newer (e.g. own reply after `feed_ts`), whereas `message_reaction` keeps `message.ts` as
+    // the reacted-to message while preserving `feed_ts` for sorting/stamping.
+    let ts_cases: &[(&str, serde_json::Value, &str, &str, bool)] = &[
+        (
+            "mention keeps message.ts and feed_ts",
+            json!({
+                "feed_ts": "200.1", "key": "at_user-C1-200.1",
+                "item": { "type": "at_user", "message": { "channel": "C1", "ts": "200.1" } }
+            }),
+            "200.1",
+            "200.1",
+            false,
+        ),
+        (
+            "reaction targets older message.ts while preserving newer feed_ts",
+            json!({
+                "feed_ts": "250.1", "key": "message_reaction-C1-100.1",
+                "item": {
+                    "type": "message_reaction",
+                    "message": { "channel": "C1", "ts": "100.1" },
+                    "reaction": { "name": "pray", "user": "U2" }
+                }
+            }),
+            "250.1",
+            "100.1",
+            false,
+        ),
+        (
+            "thread_v2 targets feed_ts over newer latest_ts",
+            json!({
+                "feed_ts": "210.1", "key": "thread_v2-C1-100.0",
+                "item": {
+                    "type": "thread_v2",
+                    "bundle_info": {
+                        "payload": {
+                            "thread_entry": {
+                                "channel_id": "C1",
+                                "thread_ts": "100.0",
+                                "latest_ts": "299.9"
+                            }
+                        }
+                    }
+                }
+            }),
+            "210.1",
+            "210.1",
+            false,
+        ),
+        (
+            "dm targets feed_ts over newer latest_message while keeping inline fallback",
+            json!({
+                "feed_ts": "220.1", "key": "dm-D1",
+                "item": {
+                    "type": "dm",
+                    "bundle_info": {
+                        "payload": {
+                            "dm_entry": {
+                                "latest_message": { "channel": "D1", "ts": "299.9", "user": "UME", "text": "my reply" }
+                            }
+                        }
+                    }
+                }
+            }),
+            "220.1",
+            "220.1",
+            true,
+        ),
+        (
+            "bot_dm_bundle targets feed_ts over newer payload.message while keeping inline fallback",
+            json!({
+                "feed_ts": "230.1", "key": "bot_dm_bundle-D2",
+                "item": {
+                    "type": "bot_dm_bundle",
+                    "bundle_info": {
+                        "payload": {
+                            "message": { "channel": "D2", "ts": "299.9", "user": "UME", "text": "my reply" }
+                        }
+                    }
+                }
+            }),
+            "230.1",
+            "230.1",
+            true,
+        ),
+        (
+            "channel targets feed_ts over newer latest_message while keeping inline fallback",
+            json!({
+                "feed_ts": "240.1", "key": "channel-C9",
+                "item": {
+                    "type": "channel",
+                    "bundle_info": {
+                        "payload": {
+                            "channel_entry": {
+                                "latest_message": { "channel": "C9", "ts": "299.9", "user": "UME", "text": "my reply" }
+                            }
+                        }
+                    }
+                }
+            }),
+            "240.1",
+            "240.1",
+            true,
+        ),
+    ];
+    for (case, wire_json, expected_feed_ts, expected_ts, expected_inline) in ts_cases {
+        let wire: ActivityItemWire = serde_json::from_value(wire_json.clone()).unwrap();
+        let parsed = row(wire).expect(case);
+        assert_eq!(
+            parsed.feed_ts.as_str(),
+            *expected_feed_ts,
+            "feed_ts: {case}"
+        );
+        assert_eq!(parsed.ts.as_str(), *expected_ts, "ts: {case}");
+        assert_eq!(
+            parsed.message.is_some(),
+            *expected_inline,
+            "inline message: {case}"
+        );
+        if *expected_inline {
+            assert_eq!(
+                parsed.actor.as_ref().map(|u| u.as_str()),
+                Some("UME"),
+                "fallback actor: {case}"
+            );
+            assert_eq!(
+                parsed.message.as_ref().map(|m| m.ts.as_str()),
+                Some("299.9"),
+                "fallback message keeps its own ts so hydration still requests feed_ts: {case}"
+            );
+        }
+    }
 
     // Hyphen-less key falls back to ActivityKind::type_name().
     let fallback_item = ActivityItem {

@@ -22,7 +22,7 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::gpui::{self, AppContext as _, Context, Entity, EventEmitter, Subscription, Window};
 use slackless_core::api::ConversationCounts;
 use slackless_core::auth::Session;
-use slackless_core::store::Store;
+use slackless_core::store::{HistoryFloorState, Store};
 use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, User, UserId};
 use slackless_core::{Client, ClientHandles, Command, Event, HuddleMediaEvent, SharedStore};
 
@@ -704,16 +704,38 @@ impl CoreBridge {
     /// Locally preserved deleted messages are always included (tagged with [`DELETED_EXTRA_KEY`])
     /// so the UI can render either a minimal clickable row or the expanded message.
     pub fn history_sync(&self, channel: &ChannelId) -> Vec<Message> {
+        self.history_sync_with_floor(channel).0
+    }
+
+    /// Like [`Self::history_sync`], also returning the channel's persisted contiguous floor state
+    /// (`floor`, `tail`, `tail_verified`) from the same read-only WAL lookup.
+    pub fn history_sync_with_floor(
+        &self,
+        channel: &ChannelId,
+    ) -> (Vec<Message>, Option<HistoryFloorState>) {
         let Some(session) = self.session.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(store) = self.read_store().and_then(|s| s.lock().ok()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        match store.channel_history(&session.team_id, channel, None, INITIAL_HISTORY_LIMIT) {
+        let state = store
+            .history_floor_state(&session.team_id, channel)
+            .ok()
+            .flatten();
+        if state.is_none() {
+            return (Vec::new(), None);
+        }
+        let rows = match store.contiguous_channel_history(
+            &session.team_id,
+            channel,
+            None,
+            INITIAL_HISTORY_LIMIT,
+        ) {
             Ok(rows) => rows.into_iter().map(row_to_message).collect(),
             Err(_) => Vec::new(),
-        }
+        };
+        (rows, state)
     }
 
     /// Synchronous read of all persisted V13 outbox items for this workspace (FIFO order).
@@ -762,10 +784,248 @@ impl CoreBridge {
             let Ok(store) = store.lock() else {
                 return Vec::new();
             };
-            match store.channel_history(&team, &channel, before.as_ref(), HISTORY_LIMIT) {
+            match store.contiguous_channel_history(&team, &channel, before.as_ref(), HISTORY_LIMIT)
+            {
                 Ok(rows) => rows.into_iter().map(row_to_message).collect(),
                 Err(e) => {
                     tracing::warn!(%channel, error = %e, "could not read channel history from local store");
+                    Vec::new()
+                }
+            }
+        })
+    }
+
+    /// Live mode: like [`Self::history`], also reporting `channel`'s persisted contiguous floor
+    /// state (`None` means "floor unknown", e.g. only replies pages were stored).
+    pub fn history_with_floor(
+        &self,
+        channel: ChannelId,
+        before: Option<Ts>,
+    ) -> Option<
+        impl Future<Output = (Vec<Message>, Option<HistoryFloorState>)> + Send + 'static + use<>,
+    > {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return (Vec::new(), None);
+            };
+            let state = store.history_floor_state(&team, &channel).ok().flatten();
+            if state.is_none() {
+                return (Vec::new(), None);
+            }
+            let rows = match store.contiguous_channel_history(
+                &team,
+                &channel,
+                before.as_ref(),
+                HISTORY_LIMIT,
+            ) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not read channel history from local store");
+                    Vec::new()
+                }
+            };
+            (rows, state)
+        })
+    }
+
+    /// Live mode: read `channel`'s persisted contiguous floor state (`floor`, `tail`,
+    /// `tail_verified`) off the UI thread.
+    pub fn history_floor_state(
+        &self,
+        channel: ChannelId,
+    ) -> Option<impl Future<Output = Option<HistoryFloorState>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return None;
+            };
+            store.history_floor_state(&team, &channel).ok().flatten()
+        })
+    }
+
+    /// Live mode: read back a freshly fetched contiguous older page strictly older than `before`
+    /// from SQLite (including locally preserved `deleted = 1` tombstones tagged with
+    /// [`DELETED_EXTRA_KEY`]) alongside the channel's updated contiguous floor.
+    pub fn history_page_after_fetch(
+        &self,
+        channel: ChannelId,
+        before: Ts,
+        limit: usize,
+    ) -> Option<impl Future<Output = (Vec<Message>, Option<Ts>)> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return (Vec::new(), None);
+            };
+            let rows = match store.contiguous_channel_history(
+                &team,
+                &channel,
+                Some(&before),
+                limit.max(HISTORY_LIMIT),
+            ) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not read fetched history page from local store");
+                    Vec::new()
+                }
+            };
+            let floor = store.history_floor(&team, &channel).ok().flatten();
+            (rows, floor)
+        })
+    }
+
+    /// Offline / network-error fallback: read raw stored channel history below the contiguous
+    /// floor (oldest first, deleted tombstones tagged with [`DELETED_EXTRA_KEY`]).
+    pub fn raw_history(
+        &self,
+        channel: ChannelId,
+        before: Option<Ts>,
+    ) -> Option<impl Future<Output = Vec<Message>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return Vec::new();
+            };
+            match store.channel_history(&team, &channel, before.as_ref(), HISTORY_LIMIT) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not read raw channel history from local store");
+                    Vec::new()
+                }
+            }
+        })
+    }
+
+    /// Offline fallback: read up to `HISTORY_LIMIT` raw stored channel messages strictly newer
+    /// than `after` (oldest first), ignoring the contiguous floor.
+    pub fn raw_history_after(
+        &self,
+        channel: ChannelId,
+        after: Ts,
+    ) -> Option<impl Future<Output = Vec<Message>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return Vec::new();
+            };
+            match store.channel_history_after(&team, &channel, &after, HISTORY_LIMIT) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not read raw newer channel history from local store");
+                    Vec::new()
+                }
+            }
+        })
+    }
+
+    /// Live mode: a read of up to `HISTORY_LIMIT` stored channel messages strictly newer than
+    /// `after` (oldest first), for paging forward out of a detached far-back window until it
+    /// meets the loaded tail. `None` offline.
+    pub fn history_after(
+        &self,
+        channel: ChannelId,
+        after: Ts,
+    ) -> Option<impl Future<Output = Vec<Message>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return Vec::new();
+            };
+            match store.contiguous_channel_history_after(&team, &channel, &after, HISTORY_LIMIT) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not read newer channel history from local store");
+                    Vec::new()
+                }
+            }
+        })
+    }
+
+    /// Live mode: inspect SQLite's oldest stored channel message and count stored channel messages
+    /// in `[since, before)` (capped at `count_limit`) without decoding JSON payloads. `None` offline.
+    pub fn inspect_history_since(
+        &self,
+        channel: ChannelId,
+        since: i64,
+        before: Option<Ts>,
+        count_limit: usize,
+    ) -> Option<impl Future<Output = (Option<Ts>, usize)> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return (None, 0);
+            };
+            let oldest = store.history_floor(&team, &channel).ok().flatten();
+            let min_ts = Ts::new(format!("{}.000000", since.max(0)));
+            let count = store
+                .count_contiguous_channel_messages_in_range(
+                    &team,
+                    &channel,
+                    &min_ts,
+                    before.as_ref(),
+                    count_limit,
+                )
+                .unwrap_or(0);
+            (oldest, count)
+        })
+    }
+
+    /// Offline fallback: inspect SQLite's oldest raw channel message (even below the contiguous
+    /// floor) and count raw stored channel messages in `[since, before)`.
+    pub fn inspect_raw_history_since(
+        &self,
+        channel: ChannelId,
+        since: i64,
+        before: Option<Ts>,
+        count_limit: usize,
+    ) -> Option<impl Future<Output = (Option<Ts>, usize)> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return (None, 0);
+            };
+            let oldest = store.oldest_channel_message(&team, &channel).ok().flatten();
+            let min_ts = Ts::new(format!("{}.000000", since.max(0)));
+            let count = store
+                .count_channel_messages_in_range(
+                    &team,
+                    &channel,
+                    &min_ts,
+                    before.as_ref(),
+                    count_limit,
+                )
+                .unwrap_or(0);
+            (oldest, count)
+        })
+    }
+
+    /// Live mode: re-read stored channel rows for exact `tss` (deleted tombstones tagged with
+    /// [`DELETED_EXTRA_KEY`]), used to refresh visible rows of a detached local window on
+    /// `Event::StoreChanged`. `None` offline.
+    pub fn messages_by_ts(
+        &self,
+        channel: ChannelId,
+        tss: Vec<Ts>,
+    ) -> Option<impl Future<Output = Vec<Message>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let Ok(store) = store.lock() else {
+                return Vec::new();
+            };
+            match store.messages_by_ts(&team, &channel, &tss) {
+                Ok(rows) => rows.into_iter().map(row_to_message).collect(),
+                Err(e) => {
+                    tracing::warn!(%channel, error = %e, "could not refresh detached rows from local store");
                     Vec::new()
                 }
             }
@@ -865,6 +1125,11 @@ impl CoreBridge {
         {
             tracing::warn!(error = %e, "core has stopped; command dropped");
         }
+    }
+
+    /// Whether a live core command channel is connected (as opposed to offline / fixture mode).
+    pub fn is_live(&self) -> bool {
+        self.commands.is_some()
     }
 
     /// Clone a lightweight command forwarder for popped-out secondary GPUI windows.

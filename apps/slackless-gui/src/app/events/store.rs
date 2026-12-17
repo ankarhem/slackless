@@ -145,10 +145,11 @@ impl App {
                         bots.entry(id).or_insert(profile);
                     }
                 }
-                // Presence, usergroups, and app_commands are transient (never stored), so they ride along.
+                // Presence, usergroups, self_usergroups, and app_commands are transient (never stored), so they ride along.
                 snapshot.presence = app.ws.presence.clone();
                 snapshot.bots = app.ws.bots.clone();
                 snapshot.usergroups = app.ws.usergroups.clone();
+                snapshot.self_usergroups = app.ws.self_usergroups.clone();
                 snapshot.app_commands = app.ws.app_commands.clone();
                 app.apply_snapshot(Arc::new(snapshot), window, cx);
             });
@@ -193,8 +194,15 @@ impl App {
             .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
         self.details
             .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
-        self.activity
-            .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
+        let activity_visible =
+            self.page == MainPage::Activity || self.activity.read(cx).has_open_popout();
+        self.activity.update(cx, |view, cx| {
+            if activity_visible {
+                view.set_fixtures(fixtures.clone(), cx);
+            } else {
+                view.defer_fixtures(fixtures.clone(), cx);
+            }
+        });
         self.files_page
             .update(cx, |page, cx| page.set_fixtures(fixtures.clone(), cx));
         self.tools_page
@@ -234,8 +242,15 @@ impl App {
                 .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
             self.messages
                 .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
-            self.activity
-                .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
+            let activity_visible =
+                self.page == MainPage::Activity || self.activity.read(cx).has_open_popout();
+            self.activity.update(cx, |view, cx| {
+                if activity_visible {
+                    view.set_fixtures(fixtures.clone(), cx);
+                } else {
+                    view.defer_fixtures(fixtures.clone(), cx);
+                }
+            });
             self.unreads
                 .update(cx, |view, cx| view.set_fixtures(fixtures.clone(), cx));
             self.compose
@@ -356,87 +371,494 @@ impl App {
     }
 
     pub(in crate::app) fn load_history(&mut self, channel: &ChannelId, cx: &mut Context<Self>) {
-        let Some(read) = self.bridge.history(channel.clone(), None) else {
+        let Some(read) = self.bridge.history_with_floor(channel.clone(), None) else {
             return;
         };
-        // The reload drops any older-history read in flight (see `load_older`), so the top of
-        // the list has to ask again.
+        // Bump `history_generation` so older `load_history` snapshots drop, while preserving any
+        // in-flight attached older-page request across `StoreChanged` reloads (S5).
         self.history_generation += 1;
-        self.messages
-            .update(cx, |list, _| list.forget_older_request());
         let generation = self.history_generation;
         let epoch = self.workspace_epoch;
         let channel = channel.clone();
         cx.spawn(async move |this, cx| {
-            let history = cx.background_executor().spawn(read).await;
-            this.update(cx, |app, cx| {
-                if app.workspace_epoch == epoch
-                    && app.history_generation == generation
-                    && app.channel == channel
-                {
-                    app.resolve_named_users(&history);
-                    let newest = history
-                        .last()
-                        .map(|message| message.ts.clone())
-                        .or_else(|| {
-                            app.ws
-                                .counts
-                                .get(&channel)
-                                .filter(|c| c.is_unread())
-                                .and_then(|c| c.latest.clone())
-                        });
-                    let (mark_read_mode, no_bg_mark_read) = {
-                        let settings = app.preferences.read(cx).settings();
-                        (settings.mark_read, settings.no_bg_mark_read)
-                    };
-                    app.messages.update(cx, |list, cx| {
-                        list.set_history(channel.clone(), history, cx);
-                        if mark_read_mode == 0 {
-                            list.scroll_to_unread_once(cx);
-                        }
-                    });
-                    let allow_mark = app.transcript_visible(cx)
-                        && mark_read_mode != 2
-                        && (!no_bg_mark_read || app.window_active);
-                    if allow_mark && let Some(newest) = newest {
-                        app.mark_read(&channel, newest, cx);
+            let (history, floor_state) = cx.background_executor().spawn(read).await;
+            let raw_fallback = this
+                .update(cx, |app, cx| {
+                    if app.workspace_epoch != epoch
+                        || app.history_generation != generation
+                        || app.channel != channel
+                    {
+                        return None;
                     }
+                    if let Some(state) = floor_state {
+                        let floor = state.floor;
+                        if state.tail_verified {
+                            app.ws.initial_history_requested.remove(&channel);
+                        } else if !app.is_connection_offline()
+                            && app.bridge.is_live()
+                            && app.ws.initial_history_requested.insert(channel.clone())
+                        {
+                            app.bridge
+                                .send(ChannelCommand::FetchLatestHistory(channel.clone()));
+                        }
+                        let keep_unverified =
+                            if app.ws.unverified_history_anchor.contains_key(&channel) {
+                                let oldest_shown = app.messages.read(cx).oldest_loaded(cx);
+                                match oldest_shown.as_ref() {
+                                    Some(oldest) if oldest < &floor => {
+                                        app.ws
+                                            .unverified_history_anchor
+                                            .insert(channel.clone(), Some(floor.clone()));
+                                        true
+                                    }
+                                    _ => {
+                                        app.ws.unverified_history_anchor.remove(&channel);
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                        let drop_below = (!keep_unverified).then_some(&floor);
+                        if drop_below.is_some()
+                            && app
+                                .messages
+                                .read(cx)
+                                .oldest_loaded(cx)
+                                .as_ref()
+                                .is_some_and(|oldest| oldest < &floor)
+                        {
+                            app.ws.history_complete.remove(&channel);
+                            app.ws.remote_history_start_known.remove(&channel);
+                            if app
+                                .ws
+                                .in_flight_attached_older
+                                .as_ref()
+                                .is_some_and(|(ch, before)| ch == &channel && before < &floor)
+                            {
+                                app.ws.in_flight_attached_older = None;
+                            }
+                        }
+                        app.apply_loaded_history(&channel, history, drop_below, cx);
+                        return None;
+                    }
+                    // Floor unknown (N1): e.g. only replies pages exist for this channel.
+                    // Offline, fall back to raw stored rows per S1; online, show nothing as proven
+                    // and ask Slack for the first page.
+                    if app.is_connection_offline() {
+                        return app.bridge.raw_history(channel.clone(), None);
+                    }
+                    if !app.ws.unverified_history_anchor.contains_key(&channel) {
+                        app.apply_loaded_history(&channel, Vec::new(), None, cx);
+                    }
+                    if app.bridge.is_live()
+                        && app.ws.initial_history_requested.insert(channel.clone())
+                    {
+                        app.bridge
+                            .send(ChannelCommand::FetchLatestHistory(channel.clone()));
+                    }
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(raw_read) = raw_fallback {
+                let raw = cx.background_executor().spawn(raw_read).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.workspace_epoch == epoch
+                        && app.history_generation == generation
+                        && app.channel == channel
+                    {
+                        if !raw.is_empty() {
+                            app.ws
+                                .unverified_history_anchor
+                                .entry(channel.clone())
+                                .or_insert(None);
+                        }
+                        app.apply_loaded_history(&channel, raw, None, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_loaded_history(
+        &mut self,
+        channel: &ChannelId,
+        history: Vec<Message>,
+        floor: Option<&Ts>,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolve_named_users(&history);
+        let newest = history.last().map(|message| message.ts.clone());
+        let (mark_read_mode, no_bg_mark_read) = {
+            let settings = self.preferences.read(cx).settings();
+            (settings.mark_read, settings.no_bg_mark_read)
+        };
+        self.messages.update(cx, |list, cx| {
+            list.set_history_with_floor(channel.clone(), history, floor, cx);
+            if mark_read_mode == 0 {
+                list.scroll_to_unread_once(cx);
+            }
+        });
+        let allow_mark = self.transcript_visible(cx)
+            && mark_read_mode != 2
+            && (!no_bg_mark_read || self.window_active);
+        if allow_mark && let Some(newest) = newest {
+            self.mark_read(channel, newest, cx);
+        }
+    }
+
+    /// Whether attached (`generation == 0`) remote older-page fetches for `channel` are currently
+    /// backed off after a network/outage failure.
+    pub(in crate::app) fn is_attached_older_backed_off(&self, channel: &ChannelId) -> bool {
+        self.ws
+            .attached_older_retry_after
+            .get(channel)
+            .is_some_and(|(until, _)| std::time::Instant::now() < *until)
+    }
+
+    /// Record a network/outage failure on an attached older-page fetch for `channel` with
+    /// exponential backoff (5s -> 10s -> 20s -> 40s -> 60s), cleared on reconnect or success.
+    pub(in crate::app) fn record_attached_older_network_error(&mut self, channel: &ChannelId) {
+        const BASE_SECS: u64 = 5;
+        const MAX_SECS: u64 = 60;
+        let count = self
+            .ws
+            .attached_older_retry_after
+            .get(channel)
+            .map_or(0, |(_, c)| *c)
+            .saturating_add(1);
+        let delay_secs = (BASE_SECS << count.saturating_sub(1).min(4)).min(MAX_SECS);
+        self.ws.attached_older_retry_after.insert(
+            channel.clone(),
+            (
+                std::time::Instant::now() + std::time::Duration::from_secs(delay_secs),
+                count,
+            ),
+        );
+    }
+
+    /// Deduplicated attached (`generation == 0`) `FetchHistoryBefore` dispatch (S5).
+    pub(in crate::app) fn send_attached_older_fetch(&mut self, channel: ChannelId, before: Ts) {
+        if self.ws.in_flight_attached_older.as_ref() == Some(&(channel.clone(), before.clone())) {
+            return;
+        }
+        self.ws.in_flight_attached_older = Some((channel.clone(), before.clone()));
+        self.bridge.send(ChannelCommand::FetchHistoryBefore {
+            channel,
+            before,
+            generation: 0,
+        });
+    }
+
+    /// Offline / network-error fallback (S1): read raw stored channel history strictly older than
+    /// `before` without sending `FetchHistoryBefore` or toasting, marking `channel` unverified so
+    /// the next older request after reconnect verifies/fills the range from Slack.
+    pub(in crate::app) fn load_older_raw_fallback(
+        &self,
+        channel: ChannelId,
+        before: Ts,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(read) = self
+            .bridge
+            .raw_history(channel.clone(), Some(before.clone()))
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let raw_older = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.workspace_epoch != epoch || app.channel != channel {
+                    return;
                 }
-            })
+                let matches = {
+                    let list = app.messages.read(cx);
+                    list.detached_generation(&channel).is_none()
+                        && list.oldest_loaded(cx).as_ref() == Some(&before)
+                };
+                if !matches || raw_older.is_empty() {
+                    return;
+                }
+                app.ws
+                    .unverified_history_anchor
+                    .entry(channel.clone())
+                    .or_insert(Some(before));
+                app.resolve_named_users(&raw_older);
+                app.messages.update(cx, |list, cx| {
+                    list.prepend_history(channel.clone(), raw_older, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Live mode: refresh visible rows of a detached local window by `ts` when `Event::StoreChanged`
+    /// arrives so edits, deletes, reactions, and reply counts update without losing the window.
+    pub(in crate::app) fn refresh_detached_window(
+        &mut self,
+        channel: &ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((generation, tss)) = self.messages.read(cx).detached_window_tss(channel, cx)
+        else {
+            return;
+        };
+        if tss.is_empty() {
+            return;
+        }
+        let Some(read) = self.bridge.messages_by_ts(channel.clone(), tss) else {
+            return;
+        };
+        let epoch = self.workspace_epoch;
+        let channel = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let updated = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.workspace_epoch != epoch
+                    || app.channel != channel
+                    || app.messages.read(cx).detached_generation(&channel) != Some(generation)
+                {
+                    return;
+                }
+                app.resolve_named_users(&updated);
+                app.messages.update(cx, |list, cx| {
+                    list.refresh_detached_rows(&channel, generation, updated, cx);
+                });
+            });
         })
         .detach();
     }
 
     /// Live mode: the transcript reached the top of `channel`; read the next older page from
-    /// the store, off the UI thread, and prepend it. A page a newer reload overtook is
-    /// dropped (the reload forgets the request, so the top re-asks); an empty page marks the
-    /// channel fully loaded.
+    /// the store (or core when detached remote), off the UI thread, and prepend it. Any stale
+    /// answer (overtaken reload, closed/switched detached window, or changed `oldest_loaded`) is
+    /// dropped; an empty attached read marks the channel fully loaded.
     pub(in crate::app) fn load_older(
         &mut self,
         channel: &ChannelId,
         before: Ts,
+        detached_gen: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        if self.ws.history_complete.contains(channel) {
+        if let Some(detached_gen) = detached_gen {
+            if self.messages.read(cx).detached_generation(channel) != Some(detached_gen) {
+                return;
+            }
+            if self
+                .messages
+                .read(cx)
+                .detached_older_is_remote(channel, &before)
+            {
+                if self.is_connection_offline() {
+                    if let Some(read) = self
+                        .bridge
+                        .raw_history(channel.clone(), Some(before.clone()))
+                    {
+                        let epoch = self.workspace_epoch;
+                        let channel = channel.clone();
+                        cx.spawn(async move |this, cx| {
+                            let older = cx.background_executor().spawn(read).await;
+                            let _ = this.update(cx, |app, cx| {
+                                if app.workspace_epoch != epoch
+                                    || app.channel != channel
+                                    || older.is_empty()
+                                {
+                                    return;
+                                }
+                                app.resolve_named_users(&older);
+                                app.messages.update(cx, |list, cx| {
+                                    list.prepend_detached_older(
+                                        channel.clone(),
+                                        detached_gen,
+                                        &before,
+                                        older,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            });
+                        })
+                        .detach();
+                    }
+                } else if self.bridge.is_live() {
+                    self.bridge.send(ChannelCommand::FetchHistoryBefore {
+                        channel: channel.clone(),
+                        before,
+                        generation: detached_gen,
+                    });
+                } else {
+                    self.messages.update(cx, |list, cx| {
+                        list.record_older_error(channel, detached_gen, &before, cx);
+                    });
+                }
+                return;
+            }
+            let Some(read) = self.bridge.history(channel.clone(), Some(before.clone())) else {
+                return;
+            };
+            let epoch = self.workspace_epoch;
+            let channel = channel.clone();
+            cx.spawn(async move |this, cx| {
+                let older = cx.background_executor().spawn(read).await;
+                let raw_fallback = this
+                    .update(cx, |app, cx| {
+                        if app.workspace_epoch != epoch || app.channel != channel {
+                            return None;
+                        }
+                        let matches = {
+                            let list = app.messages.read(cx);
+                            list.detached_generation(&channel) == Some(detached_gen)
+                                && list.oldest_loaded(cx).as_ref() == Some(&before)
+                        };
+                        if !matches {
+                            return None;
+                        }
+                        if older.is_empty() {
+                            if app.is_connection_offline() {
+                                return app
+                                    .bridge
+                                    .raw_history(channel.clone(), Some(before.clone()));
+                            }
+                            if app.bridge.is_live()
+                                && !app.ws.remote_history_start_known.contains(&channel)
+                            {
+                                app.messages.update(cx, |list, _| {
+                                    list.set_detached_store_oldest(
+                                        &channel,
+                                        detached_gen,
+                                        before.clone(),
+                                    );
+                                });
+                                app.bridge.send(ChannelCommand::FetchHistoryBefore {
+                                    channel: channel.clone(),
+                                    before: before.clone(),
+                                    generation: detached_gen,
+                                });
+                            } else {
+                                app.messages.update(cx, |list, cx| {
+                                    list.prepend_detached_older(
+                                        channel.clone(),
+                                        detached_gen,
+                                        &before,
+                                        older,
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }
+                            return None;
+                        }
+                        app.resolve_named_users(&older);
+                        app.messages.update(cx, |list, cx| {
+                            list.prepend_detached_older(
+                                channel.clone(),
+                                detached_gen,
+                                &before,
+                                older,
+                                false,
+                                cx,
+                            );
+                        });
+                        None
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(raw_read) = raw_fallback {
+                    let raw_older = cx.background_executor().spawn(raw_read).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.workspace_epoch != epoch
+                            || app.channel != channel
+                            || raw_older.is_empty()
+                        {
+                            return;
+                        }
+                        app.resolve_named_users(&raw_older);
+                        app.messages.update(cx, |list, cx| {
+                            list.prepend_detached_older(
+                                channel.clone(),
+                                detached_gen,
+                                &before,
+                                raw_older,
+                                false,
+                                cx,
+                            );
+                        });
+                    });
+                }
+            })
+            .detach();
             return;
         }
-        let Some(read) = self.bridge.history(channel.clone(), Some(before)) else {
+        if self.ws.history_complete.contains(channel)
+            || self
+                .messages
+                .read(cx)
+                .detached_generation(channel)
+                .is_some()
+        {
+            return;
+        }
+        // S1 reconnect verification: when online again after showing raw stored rows below `F`,
+        // ask Slack starting from the unverified boundary so missing messages are filled in order.
+        // While backed off after a persistent online network error, keep paging raw rows below
+        // `before` (`oldest_loaded`) so reading never stalls or hammers Slack.
+        if !self.is_connection_offline()
+            && self.bridge.is_live()
+            && let Some(unverified_anchor) = self.ws.unverified_history_anchor.get(channel).cloned()
+        {
+            if self.is_attached_older_backed_off(channel) {
+                self.load_older_raw_fallback(channel.clone(), before, self.workspace_epoch, cx);
+                return;
+            }
+            match unverified_anchor {
+                Some(anchor) => {
+                    self.send_attached_older_fetch(channel.clone(), anchor);
+                }
+                None => {
+                    if self.ws.initial_history_requested.insert(channel.clone()) {
+                        self.bridge
+                            .send(ChannelCommand::FetchLatestHistory(channel.clone()));
+                    }
+                }
+            }
+            return;
+        }
+        let Some(read) = self.bridge.history(channel.clone(), Some(before.clone())) else {
             return;
         };
-        let generation = self.history_generation;
         let epoch = self.workspace_epoch;
         let channel = channel.clone();
         cx.spawn(async move |this, cx| {
             let older = cx.background_executor().spawn(read).await;
             this.update(cx, |app, cx| {
-                if app.workspace_epoch != epoch
-                    || app.history_generation != generation
-                    || app.channel != channel
-                {
+                if app.workspace_epoch != epoch || app.channel != channel {
+                    return;
+                }
+                let matches = {
+                    let list = app.messages.read(cx);
+                    list.detached_generation(&channel).is_none()
+                        && list.oldest_loaded(cx).as_ref() == Some(&before)
+                };
+                if !matches {
                     return;
                 }
                 if older.is_empty() {
-                    app.ws.history_complete.insert(channel);
+                    if app.is_connection_offline() {
+                        app.load_older_raw_fallback(channel, before, epoch, cx);
+                    } else if app.bridge.is_live()
+                        && !app.ws.remote_history_start_known.contains(&channel)
+                    {
+                        if app.is_attached_older_backed_off(&channel) {
+                            app.load_older_raw_fallback(channel, before, epoch, cx);
+                        } else {
+                            app.send_attached_older_fetch(channel, before);
+                        }
+                    } else {
+                        app.ws.history_complete.insert(channel);
+                    }
                     return;
                 }
                 app.resolve_named_users(&older);
@@ -448,71 +870,607 @@ impl App {
         .detach();
     }
 
-    /// Live mode: page older stored history into `channel` until it reaches `since` (unix
-    /// seconds), the beginning, or a page cap that bounds memory, for the date divider's
-    /// "Jump to…"; then the list scrolls to its target. A later jump stops it.
+    /// Live mode: while viewing a detached far-back window, page the next newer batch strictly
+    /// after `after` (from local SQLite for `Local`, or via core `oldest=` for `Remote`) until
+    /// it meets the saved live tail.
+    pub(in crate::app) fn load_newer(
+        &mut self,
+        channel: &ChannelId,
+        after: Ts,
+        source: crate::messages::DetachedSource,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.messages.read(cx).detached_generation(channel) != Some(generation) {
+            return;
+        }
+        if source == crate::messages::DetachedSource::Remote {
+            if self.bridge.is_live() {
+                self.bridge.send(ChannelCommand::FetchHistoryAfter {
+                    channel: channel.clone(),
+                    after,
+                    generation,
+                });
+            } else {
+                self.messages.update(cx, |list, cx| {
+                    list.record_newer_error(channel, generation, &after, cx);
+                });
+            }
+            return;
+        }
+        let Some(read) = self.bridge.history_after(channel.clone(), after.clone()) else {
+            return;
+        };
+        let epoch = self.workspace_epoch;
+        let channel = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let newer = cx.background_executor().spawn(read).await;
+            this.update(cx, |app, cx| {
+                if app.workspace_epoch != epoch || app.channel != channel {
+                    return;
+                }
+                let matches = {
+                    let list = app.messages.read(cx);
+                    list.detached_generation(&channel) == Some(generation)
+                        && list.newest_loaded(cx).as_ref() == Some(&after)
+                };
+                if !matches {
+                    return;
+                }
+                let reached_tail = newer.is_empty();
+                app.resolve_named_users(&newer);
+                app.messages.update(cx, |list, cx| {
+                    list.append_newer_history(
+                        channel.clone(),
+                        generation,
+                        &after,
+                        newer,
+                        reached_tail,
+                        None,
+                        cx,
+                    );
+                });
+            })
+        })
+        .detach();
+    }
+
+    /// Live mode: resolve a "Jump to…" or message reveal to `since` (unix seconds).
+    ///
+    /// Inspects SQLite against the live tail's oldest message first (never the detached window):
+    /// - If SQLite does not cover `since` and `allow_remote` is set, asks core for
+    ///   [`ChannelCommand::FetchHistoryUntil`] immediately without inflating the live tail.
+    /// - If SQLite covers `since` but more than `CONTIGUOUS_LOCAL_CAP` messages sit between `since`
+    ///   and the live tail, opens a fresh detached `Local` window directly around `since` (keeping
+    ///   the saved live tail at its pre-jump length).
+    /// - Otherwise re-attaches the live tail (if detached) and pages the contiguous local span in.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn load_since(
         &mut self,
         channel: &ChannelId,
         since: i64,
         jump: u64,
+        allow_remote: bool,
+        remote_outcome: Option<slackless_core::HistoryRangeOutcome>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        /// Pages one jump may load; past it the list stops at the oldest page read.
+        self.load_since_with_mode(
+            channel,
+            since,
+            jump,
+            allow_remote,
+            remote_outcome,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn load_since_with_mode(
+        &mut self,
+        channel: &ChannelId,
+        since: i64,
+        jump: u64,
+        allow_remote: bool,
+        remote_outcome: Option<slackless_core::HistoryRangeOutcome>,
+        force_raw_offline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        /// Maximum contiguous pages loaded onto the live tail before opening a detached Local window.
         const JUMP_PAGES: usize = 20;
-        let generation = self.history_generation;
+        const CONTIGUOUS_LOCAL_CAP: usize = JUMP_PAGES * 200;
+        if !allow_remote && !force_raw_offline {
+            self.ws.history_complete.remove(channel);
+        }
         let epoch = self.workspace_epoch;
         let channel = channel.clone();
-        cx.spawn(async move |this, cx| {
-            for _ in 0..JUMP_PAGES {
-                let read = this.update(cx, |app, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let inspect = this
+                .update(cx, |app, cx| {
                     if app.workspace_epoch != epoch
-                        || app.history_generation != generation
                         || app.channel != channel
-                        || app.ws.history_complete.contains(&channel)
                         || !app.messages.read(cx).is_current_jump(jump)
                     {
                         return None;
                     }
-                    let before = app.messages.read(cx).oldest_loaded(cx)?;
-                    app.bridge.history(channel.clone(), Some(before))
-                });
-                let Ok(Some(read)) = read else {
-                    break;
-                };
-                let older = cx.background_executor().spawn(read).await;
-                let reached = older
-                    .first()
-                    .and_then(|message| message.ts.secs())
-                    .is_none_or(|secs| secs <= since);
-                let landed = this.update(cx, |app, cx| {
+                    let tail_oldest = app.messages.read(cx).live_tail_oldest(&channel, cx);
+                    app.bridge.inspect_history_since(
+                        channel.clone(),
+                        since,
+                        tail_oldest,
+                        CONTIGUOUS_LOCAL_CAP + 1,
+                    )
+                })
+                .ok()
+                .flatten();
+            let Some(inspect_fut) = inspect else {
+                return;
+            };
+            let (mut oldest_stored, mut gap_count) =
+                cx.background_executor().spawn(inspect_fut).await;
+            let floor_before_raw = oldest_stored.clone();
+            let mut use_raw = false;
+            let raw_inspect = this
+                .update(cx, |app, cx| {
                     if app.workspace_epoch != epoch
-                        || app.history_generation != generation
                         || app.channel != channel
+                        || !app.messages.read(cx).is_current_jump(jump)
                     {
-                        return false;
+                        return None;
                     }
-                    if older.is_empty() {
-                        app.ws.history_complete.insert(channel.clone());
+                    let offline = force_raw_offline || app.is_connection_offline();
+                    let sqlite_covers = since > 0
+                        && oldest_stored
+                            .as_ref()
+                            .and_then(Ts::secs)
+                            .is_some_and(|secs| secs <= since);
+                    if !sqlite_covers && offline {
+                        let tail_oldest = app.messages.read(cx).live_tail_oldest(&channel, cx);
+                        app.bridge.inspect_raw_history_since(
+                            channel.clone(),
+                            since,
+                            tail_oldest,
+                            CONTIGUOUS_LOCAL_CAP + 1,
+                        )
                     } else {
-                        app.resolve_named_users(&older);
-                        app.messages.update(cx, |list, cx| {
-                            list.prepend_history(channel.clone(), older, cx)
-                        });
+                        None
                     }
-                    true
-                });
-                if reached || !matches!(landed, Ok(true)) {
-                    break;
+                })
+                .ok()
+                .flatten();
+            if let Some(raw_fut) = raw_inspect {
+                let (raw_oldest, raw_gap_count) = cx.background_executor().spawn(raw_fut).await;
+                oldest_stored = raw_oldest;
+                gap_count = raw_gap_count;
+                use_raw = true;
+            }
+
+            enum Plan {
+                Abort,
+                AskRemote,
+                DetachedLocal { channel_created: Option<i64> },
+                ContiguousLocal,
+            }
+
+            let plan = this
+                .update(cx, |app, cx| {
+                    if app.workspace_epoch != epoch
+                        || app.channel != channel
+                        || !app.messages.read(cx).is_current_jump(jump)
+                    {
+                        return Plan::Abort;
+                    }
+                    let offline = force_raw_offline || app.is_connection_offline();
+                    let sqlite_covers = since > 0
+                        && oldest_stored
+                            .as_ref()
+                            .and_then(Ts::secs)
+                            .is_some_and(|secs| secs <= since);
+                    let need_remote = !sqlite_covers
+                        && !offline
+                        && allow_remote
+                        && app.bridge.is_live()
+                        && !(since <= 0 && app.ws.remote_history_start_known.contains(&channel));
+                    if need_remote {
+                        app.pending_remote_jump = Some(PendingRemoteJump {
+                            channel: channel.clone(),
+                            since,
+                            jump,
+                        });
+                        app.bridge.send(ChannelCommand::FetchHistoryUntil {
+                            channel: channel.clone(),
+                            since,
+                        });
+                        return Plan::AskRemote;
+                    }
+                    if gap_count > CONTIGUOUS_LOCAL_CAP {
+                        let channel_created =
+                            app.fixtures.conversation(&channel).and_then(|c| c.created);
+                        Plan::DetachedLocal { channel_created }
+                    } else {
+                        // Target is within contiguous range of the live tail: re-attach before
+                        // prepending so the local walk never reads against a stale detached window.
+                        if app.messages.read(cx).detached_source(&channel).is_some() {
+                            app.messages.update(cx, |list, cx| list.reattach_tail(cx));
+                        }
+                        Plan::ContiguousLocal
+                    }
+                })
+                .unwrap_or(Plan::Abort);
+
+            let mut reached = false;
+            let mut exhausted_local = false;
+            let mut aborted = false;
+
+            match plan {
+                Plan::Abort | Plan::AskRemote => return,
+                Plan::DetachedLocal { channel_created } => {
+                    let before_creation =
+                        since <= 0 || channel_created.is_some_and(|created| since < created);
+                    let read = this.update(cx, |app, cx| {
+                        if app.workspace_epoch != epoch
+                            || app.channel != channel
+                            || !app.messages.read(cx).is_current_jump(jump)
+                        {
+                            return None;
+                        }
+                        if before_creation {
+                            let anchor = channel_created.map_or(0, |c| c.saturating_sub(1).max(0));
+                            let after = Ts::new(format!("{anchor}.000000"));
+                            if use_raw {
+                                app.bridge
+                                    .raw_history_after(channel.clone(), after)
+                                    .map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                            } else {
+                                app.bridge.history_after(channel.clone(), after).map(|f| {
+                                    Box::pin(f)
+                                        as std::pin::Pin<
+                                            Box<
+                                                dyn std::future::Future<Output = Vec<Message>>
+                                                    + Send,
+                                            >,
+                                        >
+                                })
+                            }
+                        } else {
+                            let window_latest =
+                                Ts::new(format!("{}.999999", since.saturating_add(60)));
+                            if use_raw {
+                                app.bridge
+                                    .raw_history(channel.clone(), Some(window_latest))
+                                    .map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                            } else {
+                                app.bridge
+                                    .history(channel.clone(), Some(window_latest))
+                                    .map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                            }
+                        }
+                    });
+                    if let Ok(Some(read)) = read {
+                        let mut window_msgs = cx.background_executor().spawn(read).await;
+                        let mut fallback_to_start = before_creation;
+                        if !before_creation
+                            && !window_msgs.is_empty()
+                            && !window_msgs
+                                .first()
+                                .and_then(|m| m.ts.secs())
+                                .is_some_and(|secs| secs <= since)
+                        {
+                            let exact_latest = Ts::new(format!("{since}.999999"));
+                            let exact = this.update(cx, |app, cx| {
+                                if app.workspace_epoch != epoch
+                                    || app.channel != channel
+                                    || !app.messages.read(cx).is_current_jump(jump)
+                                {
+                                    return None;
+                                }
+                                if use_raw {
+                                    app.bridge
+                                        .raw_history(channel.clone(), Some(exact_latest))
+                                        .map(|f| {
+                                            Box::pin(f)
+                                                as std::pin::Pin<
+                                                    Box<
+                                                        dyn std::future::Future<
+                                                                Output = Vec<Message>,
+                                                            > + Send,
+                                                    >,
+                                                >
+                                        })
+                                } else {
+                                    app.bridge.history(channel.clone(), Some(exact_latest)).map(
+                                        |f| {
+                                            Box::pin(f)
+                                                as std::pin::Pin<
+                                                    Box<
+                                                        dyn std::future::Future<
+                                                                Output = Vec<Message>,
+                                                            > + Send,
+                                                    >,
+                                                >
+                                        },
+                                    )
+                                }
+                            });
+                            if let Ok(Some(exact_read)) = exact {
+                                let exact_msgs = cx.background_executor().spawn(exact_read).await;
+                                if !exact_msgs.is_empty() {
+                                    window_msgs = exact_msgs;
+                                }
+                            }
+                        }
+                        if window_msgs.is_empty() && !before_creation {
+                            let anchor = channel_created.map_or(0, |c| c.saturating_sub(1).max(0));
+                            let after = Ts::new(format!("{anchor}.000000"));
+                            let fallback = this.update(cx, |app, cx| {
+                                if app.workspace_epoch != epoch
+                                    || app.channel != channel
+                                    || !app.messages.read(cx).is_current_jump(jump)
+                                {
+                                    return None;
+                                }
+                                if use_raw {
+                                    app.bridge
+                                        .raw_history_after(channel.clone(), after)
+                                        .map(|f| {
+                                            Box::pin(f)
+                                                as std::pin::Pin<
+                                                    Box<
+                                                        dyn std::future::Future<
+                                                                Output = Vec<Message>,
+                                                            > + Send,
+                                                    >,
+                                                >
+                                        })
+                                } else {
+                                    app.bridge.history_after(channel.clone(), after).map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                                }
+                            });
+                            if let Ok(Some(read_after)) = fallback {
+                                window_msgs = cx.background_executor().spawn(read_after).await;
+                                fallback_to_start = true;
+                            }
+                        }
+                        if !window_msgs.is_empty() {
+                            let _ = this.update(cx, |app, cx| {
+                                if app.workspace_epoch != epoch
+                                    || app.channel != channel
+                                    || !app.messages.read(cx).is_current_jump(jump)
+                                {
+                                    aborted = true;
+                                    return;
+                                }
+                                app.resolve_named_users(&window_msgs);
+                                let floor = (!app.ws.remote_history_start_known.contains(&channel))
+                                    .then(|| {
+                                        if use_raw {
+                                            floor_before_raw.clone()
+                                        } else {
+                                            oldest_stored.clone()
+                                        }
+                                    })
+                                    .flatten();
+                                app.messages.update(cx, |list, cx| {
+                                    list.set_detached_history(
+                                        channel.clone(),
+                                        window_msgs,
+                                        crate::messages::DetachedSource::Local,
+                                        cx,
+                                    );
+                                    if let Some(floor) = floor
+                                        && let Some(det_gen) = list.detached_generation(&channel)
+                                    {
+                                        list.set_detached_store_oldest(&channel, det_gen, floor);
+                                    }
+                                });
+                                reached = !fallback_to_start
+                                    && since > 0
+                                    && app
+                                        .messages
+                                        .read(cx)
+                                        .oldest_loaded(cx)
+                                        .and_then(|ts| ts.secs())
+                                        .is_some_and(|secs| secs <= since);
+                            });
+                        } else {
+                            exhausted_local = true;
+                        }
+                    } else {
+                        aborted = true;
+                    }
+                }
+                Plan::ContiguousLocal => {
+                    for _ in 0..=JUMP_PAGES {
+                        let step = this.update(cx, |app, cx| {
+                            if app.workspace_epoch != epoch
+                                || app.channel != channel
+                                || !app.messages.read(cx).is_current_jump(jump)
+                            {
+                                return Err(());
+                            }
+                            let before = app.messages.read(cx).oldest_loaded(cx);
+                            if since > 0
+                                && before
+                                    .as_ref()
+                                    .and_then(|ts| ts.secs())
+                                    .is_some_and(|secs| secs <= since)
+                            {
+                                return Ok(None);
+                            }
+                            let fut = if use_raw {
+                                app.bridge
+                                    .raw_history(channel.clone(), before.clone())
+                                    .map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                            } else {
+                                app.bridge
+                                    .history(channel.clone(), before.clone())
+                                    .map(|f| {
+                                        Box::pin(f)
+                                            as std::pin::Pin<
+                                                Box<
+                                                    dyn std::future::Future<Output = Vec<Message>>
+                                                        + Send,
+                                                >,
+                                            >
+                                    })
+                            };
+                            Ok(fut.map(|read| (before, read)))
+                        });
+                        let (before, read) = match step {
+                            Ok(Ok(Some(pair))) => pair,
+                            Ok(Ok(None)) => {
+                                reached = this
+                                    .update(cx, |app, cx| {
+                                        since > 0
+                                            && app
+                                                .messages
+                                                .read(cx)
+                                                .oldest_loaded(cx)
+                                                .and_then(|ts| ts.secs())
+                                                .is_some_and(|secs| secs <= since)
+                                    })
+                                    .unwrap_or(false);
+                                break;
+                            }
+                            _ => {
+                                aborted = true;
+                                break;
+                            }
+                        };
+                        let older = cx.background_executor().spawn(read).await;
+                        if older.is_empty() {
+                            exhausted_local = true;
+                            break;
+                        }
+                        let landed = this.update(cx, |app, cx| {
+                            if app.workspace_epoch != epoch
+                                || app.channel != channel
+                                || !app.messages.read(cx).is_current_jump(jump)
+                            {
+                                return Err(());
+                            }
+                            if use_raw {
+                                app.ws
+                                    .unverified_history_anchor
+                                    .entry(channel.clone())
+                                    .or_insert_with(|| floor_before_raw.clone());
+                            }
+                            app.resolve_named_users(&older);
+                            app.messages.update(cx, |list, cx| {
+                                if before.is_none() {
+                                    list.set_history(channel.clone(), older, cx);
+                                } else {
+                                    list.prepend_history(channel.clone(), older, cx);
+                                }
+                            });
+                            Ok(since > 0
+                                && app
+                                    .messages
+                                    .read(cx)
+                                    .oldest_loaded(cx)
+                                    .and_then(|ts| ts.secs())
+                                    .is_some_and(|secs| secs <= since))
+                        });
+                        match landed {
+                            Ok(Ok(true)) => {
+                                reached = true;
+                                break;
+                            }
+                            Ok(Ok(false)) => {}
+                            _ => {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            let _ = this.update(cx, |app, cx| {
-                if app.workspace_epoch == epoch
-                    && app.history_generation == generation
-                    && app.channel == channel
+
+            if aborted {
+                return;
+            }
+
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.workspace_epoch != epoch
+                    || app.channel != channel
+                    || !app.messages.read(cx).is_current_jump(jump)
                 {
-                    app.messages
-                        .update(cx, |list, cx| list.finish_jump(jump, cx));
+                    return;
+                }
+                let hit_start = matches!(
+                    remote_outcome,
+                    Some(slackless_core::HistoryRangeOutcome::Start)
+                );
+                if hit_start {
+                    app.ws.remote_history_start_known.insert(channel.clone());
+                }
+                if !use_raw
+                    && exhausted_local
+                    && !allow_remote
+                    && (hit_start || remote_outcome.is_none())
+                    && app.messages.read(cx).detached_source(&channel).is_none()
+                    && app.messages.read(cx).oldest_loaded(cx).is_some()
+                {
+                    app.ws.history_complete.insert(channel.clone());
+                }
+                let finish = if reached && !hit_start {
+                    crate::messages::JumpFinish::Reached
+                } else {
+                    crate::messages::JumpFinish::Start
+                };
+                let reveal_unavailable = app
+                    .messages
+                    .update(cx, |list, cx| list.finish_jump(jump, finish, cx));
+                if reveal_unavailable {
+                    notify(
+                        "Message not available",
+                        "This message is no longer available in channel history.",
+                        window,
+                        cx,
+                    );
                 }
             });
         })

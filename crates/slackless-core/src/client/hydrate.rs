@@ -46,16 +46,18 @@ impl<B: Backend> Core<B> {
         spawn_fetch_saved(&self.tasks, self.backend.clone(), self.events.clone());
     }
 
-    /// The Activity feed (`activity.feed`): announces [`Event::ActivityView`] when it lands,
-    /// or the same event carrying the error text when it does not. `with_bodies` also
-    /// hydrates the rows through `messages.list` (the view wants bodies; the boot fetch
-    /// that feeds the badges does not).
-    pub(super) fn fetch_activity(&self, with_bodies: bool) {
+    /// One page of the Activity feed (`activity.feed`): announces [`Event::ActivityView`] when it
+    /// lands, or the same event carrying the error text when it does not. `with_bodies` also
+    /// hydrates the rows through `messages.list` (the view wants bodies; the boot fetch that feeds
+    /// the badges does not). Passing a non-empty `cursor` fetches the next older page and marks
+    /// the event as a continuation.
+    pub(super) fn fetch_activity(&self, with_bodies: bool, cursor: Option<String>) {
         spawn_fetch_activity(
             &self.tasks,
             self.backend.clone(),
             self.events.clone(),
             with_bodies,
+            cursor,
         );
     }
 }
@@ -71,6 +73,9 @@ async fn run_hydrate<B: Backend>(
     if let Err(e) = with_store(&ctx.store, move |s| s.drop_ephemeral(&ws)).await {
         ctx.events.report("store", e);
     }
+    // A counts snapshot can only prove a tail when no websocket connect happened since it was
+    // requested (see `TaskCtx::conn_epoch`).
+    let counts_epoch = ctx.conn_epoch.load(Ordering::SeqCst);
     let (
         boot_res,
         dms_res,
@@ -97,6 +102,7 @@ async fn run_hydrate<B: Backend>(
         Ok(boot) => {
             let team = boot.team.clone();
             let prefs = boot.prefs.clone();
+            let self_subteams = boot.subteams.as_ref().map(|s| s.self_ids.clone());
             let ws = ctx.workspace.clone();
             let stored = with_store(&ctx.store, move |store| {
                 // `client.userBoot` objects omit `is_member`, so a row the membership
@@ -139,6 +145,9 @@ async fn run_hydrate<B: Backend>(
                         *self_user_id.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(me.clone());
                         ctx.events.emit(Event::UsersChanged(vec![me]));
+                    }
+                    if let Some(self_subteams) = self_subteams {
+                        ctx.events.emit(Event::SelfUsergroups(self_subteams));
                     }
                 }
                 Err(e) => ctx.events.report("hydrate", e),
@@ -252,7 +261,7 @@ async fn run_hydrate<B: Backend>(
                 let events = ctx.events.clone();
                 let ctx_pre = ctx.clone();
                 spawn_tracked(&tasks, &events, "unread prefetch", async move {
-                    prefetch_targets(ctx_pre, targets, false).await
+                    prefetch_targets(ctx_pre, targets, false, counts_epoch).await
                 });
             }
             ctx.events.emit(Event::Counts(Box::new(counts)));
@@ -315,7 +324,7 @@ async fn run_hydrate<B: Backend>(
     // The Activity badges need the feed's unread state; last, so the boot's own events
     // keep their order. The boot fetch skips the `messages.list` hydration (the view
     // asks for it with bodies when it opens).
-    spawn_fetch_activity(&tasks, ctx.backend.clone(), ctx.events.clone(), false);
+    spawn_fetch_activity(&tasks, ctx.backend.clone(), ctx.events.clone(), false, None);
     spawn_fetch_saved(&tasks, ctx.backend.clone(), ctx.events.clone());
 }
 
@@ -331,21 +340,26 @@ fn spawn_fetch_activity<B: Backend>(
     backend: B,
     events: Emitter,
     with_bodies: bool,
+    cursor: Option<String>,
 ) {
+    let cursor = cursor.filter(|c| !c.is_empty());
     spawn_tracked(tasks, &events.clone(), "activity.feed", async move {
-        match backend.activity_feed().await {
+        let requested_cursor = cursor.clone();
+        match backend.activity_feed(cursor).await {
             Ok(mut feed) => {
                 if with_bodies {
                     hydrate_activity(&backend, &events, &mut feed).await;
                 }
                 events.emit(Event::ActivityView {
                     feed: Ok(Box::new(feed)),
+                    cursor: requested_cursor,
                 });
                 Ok(())
             }
             Err(e) => {
                 events.emit(Event::ActivityView {
                     feed: Err(e.to_string()),
+                    cursor: requested_cursor,
                 });
                 Err(e.into())
             }
@@ -643,6 +657,7 @@ pub(super) async fn prefetch_targets<B: Backend>(
     ctx: TaskCtx<B>,
     targets: Vec<(ChannelId, Option<Ts>)>,
     force_recent: bool,
+    counts_epoch: u64,
 ) -> Result<(), CoreError> {
     let mut fetched = 0usize;
     for (channel, latest) in targets {
@@ -650,23 +665,25 @@ pub(super) async fn prefetch_targets<B: Backend>(
             && !latest_ts.as_str().is_empty()
         {
             let (ws_check, ch_check) = (ctx.workspace.clone(), channel.clone());
-            let already_present = if force_recent {
-                let target_ts = latest_ts.clone();
-                with_store(&ctx.store, move |s| {
-                    s.message(&ws_check, &ch_check, &target_ts)
-                        .map(|m| m.is_some())
-                })
-                .await?
-            } else {
-                let local_newest = with_store(&ctx.store, move |s| {
-                    s.channel_history(&ws_check, &ch_check, None, 1)
-                        .map(|rows| rows.into_iter().last().map(|r| r.message.ts))
-                })
-                .await?;
-                local_newest
-                    .as_ref()
-                    .is_some_and(|local| local >= latest_ts)
-            };
+            let target_ts = latest_ts.clone();
+            let conn_epoch = Arc::clone(&ctx.conn_epoch);
+            let already_present = with_store(&ctx.store, move |s| {
+                let state = s.history_floor_state(&ws_check, &ch_check)?;
+                if force_recent || state.as_ref().is_some_and(|st| !st.tail_verified) {
+                    let has_msg = s.message(&ws_check, &ch_check, &target_ts)?.is_some();
+                    let tail_covers = state.as_ref().is_some_and(|st| st.tail >= target_ts);
+                    let counts_current = conn_epoch.load(Ordering::SeqCst) == counts_epoch;
+                    if has_msg && tail_covers && counts_current {
+                        s.mark_history_tail_verified(&ws_check, &ch_check)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    Ok(state.is_some_and(|st| st.tail >= target_ts))
+                }
+            })
+            .await?;
             if already_present {
                 continue;
             }
@@ -675,6 +692,7 @@ pub(super) async fn prefetch_targets<B: Backend>(
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
         let fetched_at = now_epoch_secs();
+        let epoch = ctx.conn_epoch.load(Ordering::SeqCst);
         let items = match wait_out_rate_limits(|| {
             ctx.backend
                 .recent_history(channel.clone(), crate::backend::UNREADS_HISTORY_LIMIT)
@@ -694,8 +712,16 @@ pub(super) async fn prefetch_targets<B: Backend>(
         }
         ctx.unfurls.resolve(items.iter());
         let (ws_put, target) = (ctx.workspace.clone(), channel.clone());
+        let conn_epoch = Arc::clone(&ctx.conn_epoch);
         with_store(&ctx.store, move |s| {
-            s.upsert_history_page(&ws_put, &target, &items, fetched_at)
+            let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
+            s.upsert_history_page_with_verification(
+                &ws_put,
+                &target,
+                &items,
+                fetched_at,
+                may_verify_tail,
+            )
         })
         .await?;
         ctx.events.emit(Event::StoreChanged { channel });
@@ -711,7 +737,10 @@ pub(super) async fn hydrate_messages_batch<B: Backend>(
 ) -> HashMap<(ChannelId, Ts), Message> {
     let mut grouped: HashMap<ChannelId, Vec<Ts>> = HashMap::new();
     for (channel, ts) in missing {
-        grouped.entry(channel).or_default().push(ts);
+        let stamps = grouped.entry(channel).or_default();
+        if !stamps.contains(&ts) {
+            stamps.push(ts);
+        }
     }
     if grouped.is_empty() {
         return HashMap::new();
@@ -735,27 +764,67 @@ pub(super) async fn hydrate_messages_batch<B: Backend>(
 }
 
 /// Fills each Activity row's body through `messages.list`, one batched call per
-/// [`api`] channel cap.
+/// [`api`] channel cap. Bundled rows that kept an inline fallback `latest_message` with
+/// `message.ts != item.ts` are still requested and overwritten only when `messages.list` returns
+/// a hit. For `thread_v2` rows, also requests each thread's root message in the same batch so
+/// `reply_users` is populated for Slack's `" +N"` other-participants count.
 pub(super) async fn hydrate_activity<B: Backend>(
     backend: &B,
     events: &Emitter,
     feed: &mut crate::api::ActivityFeed,
 ) {
-    let missing = feed
-        .items
-        .iter()
-        .filter(|item| item.message.is_none())
-        .map(|item| (item.channel.clone(), item.ts.clone()))
-        .collect::<Vec<_>>();
+    let needs_body =
+        |item: &crate::api::ActivityItem| item.message.as_ref().is_none_or(|msg| msg.ts != item.ts);
+    let mut missing = Vec::new();
+    for item in &feed.items {
+        if needs_body(item) {
+            missing.push((item.channel.clone(), item.ts.clone()));
+        }
+        if item.kind == crate::api::ActivityKind::Thread
+            && item.reply_users.is_empty()
+            && let Some(root_ts) = item.thread_ts.as_ref().filter(|ts| !ts.as_str().is_empty())
+        {
+            missing.push((item.channel.clone(), root_ts.clone()));
+        }
+    }
     let lookup = hydrate_messages_batch(backend, events, missing).await;
     if lookup.is_empty() {
         return;
     }
     for item in &mut feed.items {
-        if item.message.is_none() {
-            item.message = lookup
-                .get(&(item.channel.clone(), item.ts.clone()))
-                .cloned();
+        if needs_body(item)
+            && let Some(hydrated) = lookup.get(&(item.channel.clone(), item.ts.clone()))
+        {
+            // A bundled row (DM, app DM, channel) took its author and thread from the bundle's
+            // latest message, which may be another one: the fetched message decides both. A
+            // mention or thread row keeps what the feed said unless the message names a user.
+            // A thread parent comes back with `thread_ts == ts`; it is not a reply.
+            use crate::api::ActivityKind as Kind;
+            if matches!(item.kind, Kind::Dm | Kind::App | Kind::Channel) {
+                item.actor = hydrated.user.clone();
+                item.thread_ts = (hydrated.thread_ts.clone()).filter(|root| *root != hydrated.ts);
+            } else if item.kind != Kind::Reaction && hydrated.user.is_some() {
+                item.actor = hydrated.user.clone();
+            }
+            item.message = Some(hydrated.clone());
+        }
+        if item.kind == crate::api::ActivityKind::Thread
+            && item.reply_users.is_empty()
+            && let Some(root_ts) = item.thread_ts.as_ref().filter(|ts| !ts.as_str().is_empty())
+        {
+            if let Some(root) = lookup.get(&(item.channel.clone(), root_ts.clone()))
+                && !root.reply_users.is_empty()
+            {
+                item.reply_users = root.reply_users.clone();
+            } else if let Some(msg) = item.message.as_ref() {
+                if !msg.reply_users.is_empty() {
+                    item.reply_users = msg.reply_users.clone();
+                } else if let Some(root) = msg.root.as_deref()
+                    && !root.reply_users.is_empty()
+                {
+                    item.reply_users = root.reply_users.clone();
+                }
+            }
         }
     }
 }

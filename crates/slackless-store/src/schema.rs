@@ -2,10 +2,13 @@
 //! [`MIGRATIONS`] moves the schema one version forward and is applied in its own transaction.
 //! Never edit a shipped migration: append a new one.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
-use crate::store::{decode_json_value, extract_inline_file_body, extract_inline_file_transcript};
-use crate::types::Message;
+use crate::store::{
+    decode_json_value, extract_inline_file_body, extract_inline_file_transcript, parse_ts_key,
+    ts_key,
+};
+use crate::types::{Message, Ts};
 use crate::{Result, StoreError};
 
 /// Version 1: the append-only revision log, current-state tables and the FTS5 index.
@@ -415,7 +418,47 @@ CREATE INDEX IF NOT EXISTS message_current_subtype
     ON message_current (workspace_id, subtype, ts_key DESC);
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+/// Version 15: persist each channel's proven contiguous history interval `[floor_ts, tail_ts]`
+/// so live transcript readers stop at `floor_ts` and fetch from Slack below it instead of
+/// crossing gaps into stray thread roots, tombstones, or older backfill spans.
+const V15: &str = r#"
+CREATE TABLE channel_history_floor (
+    workspace_id TEXT NOT NULL,
+    channel_id   TEXT NOT NULL,
+    floor_ts     TEXT NOT NULL,
+    floor_key    INTEGER NOT NULL,
+    tail_ts      TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, channel_id)
+) WITHOUT ROWID;
+"#;
+
+/// Version 16: extend `channel_history_floor` with one remembered pre-gap proven run
+/// (`prev_floor_ts`, `prev_tail_ts`) and `tail_verified` (defaulting to `0` so upgraded V14/V15
+/// rows verify their tail on first unanchored history fetch or open). Each column is added only
+/// when missing: the never-released 8-column V15 build created them itself, so a database it
+/// opened is at `user_version = 15` with them already present.
+const V16_COLUMNS: [(&str, &str); 3] = [
+    (
+        "prev_floor_ts",
+        "ALTER TABLE channel_history_floor ADD COLUMN prev_floor_ts TEXT",
+    ),
+    (
+        "prev_tail_ts",
+        "ALTER TABLE channel_history_floor ADD COLUMN prev_tail_ts TEXT",
+    ),
+    (
+        "tail_verified",
+        "ALTER TABLE channel_history_floor ADD COLUMN tail_verified INTEGER NOT NULL DEFAULT 0",
+    ),
+];
+
+/// Version 16 has no SQL of its own: [`migrate_v16`] adds whichever of [`V16_COLUMNS`]
+/// `channel_history_floor` is missing.
+const V16: &str = "";
+
+const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
+];
 
 /// The schema version this build migrates to.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -427,9 +470,13 @@ pub(crate) fn schema_version(conn: &Connection) -> Result<u32> {
 #[cfg(test)]
 pub(crate) fn apply_up_to_for_test(conn: &Connection, target_version: usize) {
     for (i, sql) in MIGRATIONS[..target_version].iter().enumerate() {
-        conn.execute_batch(sql).unwrap();
-        conn.pragma_update(None, "user_version", i as u32 + 1)
-            .unwrap();
+        let version = i as u32 + 1;
+        if version == 16 {
+            migrate_v16(conn).unwrap();
+        } else {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
     }
 }
 
@@ -459,14 +506,41 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             return Ok(());
         }
         let version = current + 1;
-        let sql = MIGRATIONS[current as usize];
-        tx.execute_batch(sql)?;
+        if version == 16 {
+            migrate_v16(&tx)?;
+        } else {
+            tx.execute_batch(MIGRATIONS[current as usize])?;
+        }
         if version == 11 {
             backfill_v11_message_files_and_transcripts(&tx)?;
+        }
+        if version == 15 {
+            backfill_v15_channel_history_floor(&tx)?;
         }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
+}
+
+/// Adds whichever V16 columns `channel_history_floor` does not have yet. A database the
+/// never-released 8-column V15 build opened already has them, so `ALTER TABLE ADD COLUMN` must
+/// not run again on it.
+fn migrate_v16(conn: &Connection) -> Result<()> {
+    let mut present: Vec<String> = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT name FROM pragma_table_info('channel_history_floor')")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            present.push(row?);
+        }
+    }
+    for (column, ddl) in V16_COLUMNS {
+        if !present.iter().any(|name| name == column) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
 }
 
 /// Backfill `message_file` and Slack inline clip transcripts on `message_current.file_transcripts`
@@ -537,6 +611,159 @@ fn backfill_v11_message_files_and_transcripts(tx: &Transaction<'_>) -> Result<()
         if let Some(transcript_text) = combined {
             upd_msg.execute(params![transcript_text, id])?;
         }
+    }
+    Ok(())
+}
+
+/// Parse the newest contiguous `(oldest, newest)` span per channel from a workspace's persisted
+/// `backfill_synced_spans` JSON (supports both `Coverage { history: [...] }` and legacy single
+/// `{ oldest, newest }` records). Logs a warning and falls back to an empty map if the JSON is
+/// malformed.
+fn parse_backfill_top_spans(
+    workspace: &str,
+    raw: &str,
+) -> std::collections::HashMap<String, (String, String)> {
+    let mut out = std::collections::HashMap::new();
+    let parsed = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(_) => {
+            tracing::warn!(
+                workspace,
+                "malformed backfill_synced_spans JSON (expected object) during V15 migration; falling back to conservative floors"
+            );
+            return out;
+        }
+        Err(error) => {
+            tracing::warn!(
+                workspace,
+                %error,
+                "malformed backfill_synced_spans JSON during V15 migration; falling back to conservative floors"
+            );
+            return out;
+        }
+    };
+    for (channel_id, entry) in parsed {
+        let top = if let Some(spans) = entry.get("history").and_then(|v| v.as_array()) {
+            spans
+                .iter()
+                .filter_map(|span| {
+                    let oldest = span.get("oldest")?.as_str()?;
+                    let newest = span.get("newest")?.as_str()?;
+                    if oldest.is_empty() || newest.is_empty() || oldest == "0" || newest == "0" {
+                        return None;
+                    }
+                    Some((oldest.to_owned(), newest.to_owned()))
+                })
+                .max_by_key(|(_, newest)| ts_key(&Ts::from(newest.as_str())))
+        } else {
+            entry
+                .get("oldest")
+                .and_then(|v| v.as_str())
+                .zip(entry.get("newest").and_then(|v| v.as_str()))
+                .filter(|(o, n)| !o.is_empty() && !n.is_empty() && *o != "0" && *n != "0")
+                .map(|(o, n)| (o.to_owned(), n.to_owned()))
+        };
+        if let Some(pair) = top {
+            out.insert(channel_id, pair);
+        }
+    }
+    out
+}
+
+/// Derive an initial contiguous floor for channels in an existing V14 database:
+/// - If `backfill_synced_spans` holds a proven `Coverage` top span whose `oldest` is at or before
+///   the channel's newest stored channel-level row, seed `floor = span.oldest` and
+///   `tail = span.newest` (leaving `tail_verified = 0` after V16 so first paint still shows newer
+///   rows while the first unanchored page decides overlap vs gap).
+/// - Otherwise never assume older stored rows are contiguous: seed `floor = tail = newest` stored
+///   channel-level row (so the next history fetch establishes the page floor and older
+///   islands/gaps are never crossed silently).
+fn backfill_v15_channel_history_floor(tx: &Transaction<'_>) -> Result<()> {
+    let mut synced_by_ws: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, (String, String)>,
+    > = std::collections::HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT workspace_id, value FROM local_state WHERE key = 'backfill_synced_spans'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ws, raw) = row?;
+            let spans = parse_backfill_top_spans(&ws, &raw);
+            synced_by_ws.insert(ws, spans);
+        }
+    }
+
+    // Loose index scan over `message_current_history (workspace_id, channel_id, ts_key)` plus a
+    // per-channel `ORDER BY ts_key DESC LIMIT 1` lookup so large archives never scan every row.
+    let mut channels: Vec<(String, String, String, i64)> = Vec::new();
+    {
+        let mut first_ch = tx.prepare(
+            "SELECT workspace_id, channel_id FROM message_current
+             ORDER BY workspace_id ASC, channel_id ASC LIMIT 1",
+        )?;
+        let mut next_ch_in_ws = tx.prepare(
+            "SELECT channel_id FROM message_current
+             WHERE workspace_id = ?1 AND channel_id > ?2
+             ORDER BY channel_id ASC LIMIT 1",
+        )?;
+        let mut next_ws = tx.prepare(
+            "SELECT workspace_id, channel_id FROM message_current
+             WHERE workspace_id > ?1
+             ORDER BY workspace_id ASC, channel_id ASC LIMIT 1",
+        )?;
+        let mut newest_in_ch = tx.prepare(
+            "SELECT ts, ts_key FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = 'thread_broadcast')
+             ORDER BY ts_key DESC LIMIT 1",
+        )?;
+        let mut cursor: Option<(String, String)> = first_ch
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        while let Some((ws, ch)) = cursor {
+            if let Some((newest_ts, newest_key)) = newest_in_ch
+                .query_row(params![&ws, &ch], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()?
+            {
+                channels.push((ws.clone(), ch.clone(), newest_ts, newest_key));
+            }
+            cursor = if let Some(next_ch) = next_ch_in_ws
+                .query_row(params![&ws, &ch], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                Some((ws, next_ch))
+            } else {
+                next_ws
+                    .query_row(params![&ws], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+            };
+        }
+    }
+
+    let mut ins = tx.prepare_cached(
+        "INSERT OR REPLACE INTO channel_history_floor
+             (workspace_id, channel_id, floor_ts, floor_key, tail_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (ws, ch, newest_ts, newest_key) in channels {
+        let (floor_ts, floor_key, tail_ts) = synced_by_ws
+            .get(&ws)
+            .and_then(|map| map.get(&ch))
+            .and_then(|(oldest, newest)| {
+                let oldest_key = parse_ts_key(&Ts::from(oldest.as_str()))?;
+                let span_newest_key = parse_ts_key(&Ts::from(newest.as_str()))?;
+                (oldest_key <= span_newest_key && oldest_key <= newest_key).then_some((
+                    oldest.as_str(),
+                    oldest_key,
+                    newest.as_str(),
+                ))
+            })
+            .unwrap_or((newest_ts.as_str(), newest_key, newest_ts.as_str()));
+        ins.execute(params![ws, ch, floor_ts, floor_key, tail_ts])?;
     }
     Ok(())
 }
@@ -1024,5 +1251,305 @@ mod tests {
                 .unwrap();
             assert_eq!(hits, 1, "expected FTS hit for {term}");
         }
+    }
+
+    #[test]
+    fn v14_to_v16_migration_seeds_span_newest_tail_unverified() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_up_to_for_test(&conn, 14);
+        assert_eq!(schema_version(&conn).unwrap(), 14);
+
+        let insert_row = |conn: &Connection,
+                          ws: &str,
+                          ch: &str,
+                          ts: &str,
+                          deleted: i64,
+                          thread_ts: Option<&str>| {
+            let json = format!(r#"{{"ts":"{ts}","text":"msg {ts}"}}"#);
+            let key = ts_key(&Ts::from(ts));
+            conn.execute(
+                "INSERT INTO message_current
+                 (workspace_id, channel_id, ts, ts_key, edit_ts, user_id, thread_ts, text,
+                  file_names, deleted, has_link, has_file, is_pinned, reply_count, json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', 'U1', ?5, 'msg', '', ?6, 0, 0, 0, NULL, ?7, 100)",
+                params![ws, ch, ts, key, thread_ts, deleted, json],
+            )
+            .unwrap();
+        };
+
+        // C_NO_COV: old thread root (10) + stray tombstone (20) + tail (100, 101), no Coverage.
+        insert_row(&conn, "T1", "C_NO_COV", "1700000010.000100", 0, None);
+        insert_row(&conn, "T1", "C_NO_COV", "1700000020.000100", 1, None);
+        insert_row(&conn, "T1", "C_NO_COV", "1700000100.000100", 0, None);
+        insert_row(&conn, "T1", "C_NO_COV", "1700000101.000100", 0, None);
+        // Reply row newer than tail must NOT distort channel-level floor/tail.
+        insert_row(
+            &conn,
+            "T1",
+            "C_NO_COV",
+            "1700000999.000100",
+            0,
+            Some("1700000010.000100"),
+        );
+
+        // C_WITH_COV: island (10) + covered span (50..100), newest stored is 100.
+        insert_row(&conn, "T1", "C_WITH_COV", "1700000010.000100", 0, None);
+        insert_row(&conn, "T1", "C_WITH_COV", "1700000050.000100", 0, None);
+        insert_row(&conn, "T1", "C_WITH_COV", "1700000100.000100", 0, None);
+
+        // C_STALE_COV: covered span (50..100) + newer live tail (200) above span.newest.
+        // Must seed floor = span.oldest (50) and tail = span.newest (100), NOT 200, with
+        // tail_verified = 0 so first paint still shows 200 (no upper bound) while the first
+        // unanchored page decides overlap vs gap.
+        insert_row(&conn, "T1", "C_STALE_COV", "1700000050.000100", 0, None);
+        insert_row(&conn, "T1", "C_STALE_COV", "1700000100.000100", 0, None);
+        insert_row(&conn, "T1", "C_STALE_COV", "1700000200.000100", 0, None);
+
+        // C_LEGACY_COV: legacy single-span backfill JSON format covering 50..100.
+        insert_row(&conn, "T1", "C_LEGACY_COV", "1700000010.000100", 0, None);
+        insert_row(&conn, "T1", "C_LEGACY_COV", "1700000050.000100", 0, None);
+        insert_row(&conn, "T1", "C_LEGACY_COV", "1700000100.000100", 0, None);
+
+        // C_REPLIES_ONLY: only thread replies, no channel-level rows -> no floor row.
+        insert_row(
+            &conn,
+            "T1",
+            "C_REPLIES_ONLY",
+            "1700000500.000100",
+            0,
+            Some("1700000001.000100"),
+        );
+
+        // Second workspace T2 in the same DB with its own valid coverage span (40..120) and newer row (150).
+        insert_row(&conn, "T2", "C_WS2", "1700000010.000100", 0, None);
+        insert_row(&conn, "T2", "C_WS2", "1700000040.000100", 0, None);
+        insert_row(&conn, "T2", "C_WS2", "1700000150.000100", 0, None);
+
+        // Third workspace T3 with malformed `backfill_synced_spans` JSON -> logs warning and
+        // falls back conservatively to newest row without panicking.
+        insert_row(&conn, "T3", "C_BAD_JSON", "1700000020.000100", 0, None);
+        insert_row(&conn, "T3", "C_BAD_JSON", "1700000080.000100", 0, None);
+
+        let synced_json = serde_json::json!({
+            "C_WITH_COV": {
+                "history": [
+                    { "newest": "1700000100.000100", "oldest": "1700000050.000100", "complete": false },
+                    { "newest": "1700000012.000100", "oldest": "1700000010.000100", "complete": false }
+                ]
+            },
+            "C_STALE_COV": {
+                "history": [
+                    { "newest": "1700000100.000100", "oldest": "1700000050.000100", "complete": true }
+                ]
+            },
+            "C_LEGACY_COV": {
+                "newest": "1700000100.000100",
+                "oldest": "1700000050.000100",
+                "complete": false
+            }
+        })
+        .to_string();
+        let ws2_synced_json = serde_json::json!({
+            "C_WS2": {
+                "history": [
+                    { "newest": "1700000120.000100", "oldest": "1700000040.000100", "complete": true }
+                ]
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO local_state (workspace_id, key, value)
+             VALUES
+             ('T1', 'backfill_synced_spans', ?1),
+             ('T2', 'backfill_synced_spans', ?2),
+             ('T3', 'backfill_synced_spans', '{not valid json!!!')",
+            params![synced_json, ws2_synced_json],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let cases = [
+            (
+                "no coverage: conservative newest channel-level row, never islands/tombstones/replies",
+                "T1",
+                "C_NO_COV",
+                "1700000101.000100",
+                "1700000101.000100",
+            ),
+            (
+                "matching coverage span: newest contiguous span oldest..newest",
+                "T1",
+                "C_WITH_COV",
+                "1700000050.000100",
+                "1700000100.000100",
+            ),
+            (
+                "coverage behind live tail: seeds top span oldest and tail = span.newest (not 200)",
+                "T1",
+                "C_STALE_COV",
+                "1700000050.000100",
+                "1700000100.000100",
+            ),
+            (
+                "legacy single-span coverage: uses span oldest..newest",
+                "T1",
+                "C_LEGACY_COV",
+                "1700000050.000100",
+                "1700000100.000100",
+            ),
+            (
+                "second workspace in same DB: uses its own coverage span oldest..newest",
+                "T2",
+                "C_WS2",
+                "1700000040.000100",
+                "1700000120.000100",
+            ),
+            (
+                "malformed backfill_synced_spans JSON: falls back conservatively without panicking",
+                "T3",
+                "C_BAD_JSON",
+                "1700000080.000100",
+                "1700000080.000100",
+            ),
+        ];
+        for (label, ws, ch, expected_floor, expected_tail) in cases {
+            let (floor, tail, prev_floor, prev_tail, verified): (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+            ) = conn
+                .query_row(
+                    "SELECT floor_ts, tail_ts, prev_floor_ts, prev_tail_ts, tail_verified
+                     FROM channel_history_floor
+                     WHERE workspace_id = ?1 AND channel_id = ?2",
+                    params![ws, ch],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(floor, expected_floor, "{label}: floor");
+            assert_eq!(tail, expected_tail, "{label}: tail");
+            assert_eq!(prev_floor, None, "{label}: prev_floor_ts starts NULL");
+            assert_eq!(prev_tail, None, "{label}: prev_tail_ts starts NULL");
+            assert_eq!(verified, 0, "{label}: seeded tail_verified must be 0");
+        }
+        let replies_only_floor: Option<String> = conn
+            .query_row(
+                "SELECT floor_ts FROM channel_history_floor
+                 WHERE workspace_id = 'T1' AND channel_id = 'C_REPLIES_ONLY'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            replies_only_floor, None,
+            "channel with only thread replies must not get a floor row"
+        );
+    }
+
+    #[test]
+    fn old_v15_database_migrates_cleanly_to_v16_with_safe_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("slackless-old-v15-migrate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("old_v15.sqlite");
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            apply_up_to_for_test(&conn, 15);
+            assert_eq!(schema_version(&conn).unwrap(), 15);
+            // Populate strictly the 5-column old V15 `channel_history_floor` shape.
+            conn.execute(
+                "INSERT INTO channel_history_floor
+                 (workspace_id, channel_id, floor_ts, floor_key, tail_ts)
+                 VALUES ('T1', 'C1', '1700000050.000100', 1700000050000100, '1700000100.000100')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut store = crate::Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let ws = crate::types::TeamId::from("T1");
+        let ch = crate::types::ChannelId::from("C1");
+        let state = store
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .expect("migrated old-V15 row must survive into V16");
+        assert_eq!(state.floor, Ts::from("1700000050.000100"));
+        assert_eq!(state.tail, Ts::from("1700000100.000100"));
+        assert!(
+            !state.tail_verified,
+            "old-V15 -> V16 must default tail_verified to false"
+        );
+
+        // Live upsert on the migrated old-V15 DB must succeed without 'no such column' and must
+        // not advance the unverified tail across a potential gap.
+        let live = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "live after upgrade".into(),
+            ..Default::default()
+        };
+        store.upsert_message(&ws, &ch, &live).unwrap();
+        let after_live = store.history_floor_state(&ws, &ch).unwrap().unwrap();
+        assert_eq!(after_live.tail, Ts::from("1700000100.000100"));
+        assert!(!after_live.tail_verified);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn eight_column_v15_database_migrates_to_v16_without_duplicate_column_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-eight-col-v15-migrate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("eight_col_v15.sqlite");
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            apply_up_to_for_test(&conn, 15);
+            // The unreleased 8-column V15 build created these columns inside its V15 step.
+            conn.execute_batch(
+                "ALTER TABLE channel_history_floor ADD COLUMN prev_floor_ts TEXT;
+                 ALTER TABLE channel_history_floor ADD COLUMN prev_tail_ts TEXT;
+                 ALTER TABLE channel_history_floor ADD COLUMN tail_verified INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+            assert_eq!(schema_version(&conn).unwrap(), 15);
+            conn.execute(
+                "INSERT INTO channel_history_floor
+                 (workspace_id, channel_id, floor_ts, floor_key, tail_ts, prev_floor_ts, prev_tail_ts, tail_verified)
+                 VALUES ('T1', 'C1', '1700000050.000100', 1700000050000100, '1700000100.000100', NULL, NULL, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = crate::Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let ws = crate::types::TeamId::from("T1");
+        let ch = crate::types::ChannelId::from("C1");
+        let state = store
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .expect("old 8-column V15 row must survive into V16");
+        assert_eq!(state.floor, Ts::from("1700000050.000100"));
+        assert_eq!(state.tail, Ts::from("1700000100.000100"));
+        assert!(
+            state.tail_verified,
+            "an already-present tail_verified column keeps its value"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

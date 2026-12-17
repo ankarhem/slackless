@@ -39,11 +39,11 @@ pub use methods::{
     ScheduledMessageCreated, SearchSort, SectionCreated, SharedInviteAccepted, SharedInviteSent,
     SlackListCellValue, SlackListChoice, SlackListColumn, SlackListData, SlackListRow,
     TeamConnectionsResponse, TeamProfileField, ThreadCounts, ThreadSubscription, ThreadsView,
-    UploadFile, UploadSlot, UserBoot, ViewSubmitResponse, WorkflowStepSummary, WorkflowTriggerInfo,
-    WorkflowTriggerTripResponse, canvas_comment_channel_id, extract_workflow_trigger_id,
-    format_canvas_error, format_list_error, list_comment_channel_id, new_client_msg_id,
-    new_client_token, parse_canvas_comment_threads, parse_canvas_meta_from_file, parse_list_meta,
-    parse_list_record_threads,
+    UploadFile, UploadSlot, UserBoot, UserBootSubteams, ViewSubmitResponse, WorkflowStepSummary,
+    WorkflowTriggerInfo, WorkflowTriggerTripResponse, canvas_comment_channel_id,
+    extract_workflow_trigger_id, format_canvas_error, format_list_error, list_comment_channel_id,
+    new_client_msg_id, new_client_token, parse_canvas_comment_threads, parse_canvas_meta_from_file,
+    parse_list_meta, parse_list_record_threads,
 };
 pub use pagination::{Page, paginate};
 

@@ -42,7 +42,7 @@ use crate::emoji::EmojiChoice;
 use crate::fixtures::Fixtures;
 use crate::later::SaveRequest;
 use crate::messages::{
-    DeletedRow, LinkHandler, LinkTarget, editing_avatar, message_row_linked, same_group,
+    DeletedRow, LinkHandler, LinkTarget, editing_avatar, message_row_in_thread, same_group,
 };
 use crate::slash::{Invocation, SlashKind};
 
@@ -1234,7 +1234,7 @@ impl ThreadPanel {
         let hover_bg = cx.theme().secondary.opacity(0.5);
 
         // Like Slack, a reply continuing the previous author's run drops its avatar and name.
-        let card = message_row_linked(
+        let card = message_row_in_thread(
             &self.fixtures,
             message,
             Some(&handler),

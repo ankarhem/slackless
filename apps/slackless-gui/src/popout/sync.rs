@@ -63,7 +63,7 @@ impl PopoutWindow {
                         };
                         let rows = match query.1 {
                             Some(thread_ts) => guard.thread_replies(&team, &query.0, &thread_ts),
-                            None => guard.channel_history(&team, &query.0, None, 200),
+                            None => guard.contiguous_channel_history(&team, &query.0, None, 200),
                         };
                         rows.ok().map(|list| {
                             list.into_iter()

@@ -17,18 +17,26 @@ use super::inline::{DEFAULT_FLAGS, RunFlags, mention_flags};
 use crate::emoji;
 use crate::fixtures::Fixtures;
 
+/// Inline text placeholder for an unresolved user mention (Slack's `.c-missing_text`):
+/// non-breaking figure spaces painted on a grey pill wash inside the paragraph so it stays in
+/// inline flow; omitted from copied text so clipboard output never contains figure spaces.
+pub(in crate::messages) const UNRESOLVED_MENTION_PLACEHOLDER: &str =
+    "\u{2007}\u{2007}\u{2007}\u{2007}\u{2007}\u{2007}\u{2007}\u{2007}";
+
 /// What a text run draws as beyond its flags: plain text (inline code in its wash), a website
 /// link (underlined when the preference asks), a reference drawn like a link without the
-/// underline (channel mentions), a mention chip on its wash, an app chip on the link wash, or
-/// muted text.
+/// underline (channel mentions), a mention chip on its wash, an app chip on the link wash, an
+/// unresolved-mention grey placeholder pill, or muted text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::messages) enum Tone {
     Text,
     Link,
     Reference,
     Mention,
-    /// A mention addressed to you (your `@name`, `@here` / `@channel`): Slack's yellow.
+    /// A mention addressed to you (your `@name`, `@here` / `@channel`, or a usergroup you belong to): Slack's yellow.
     SelfMention,
+    /// An unresolved user mention: inline figure spaces on a neutral grey pill wash.
+    UnresolvedMention,
     App,
     Muted,
 }
@@ -188,6 +196,16 @@ impl ParagraphBuilder {
     pub(super) fn push_color_swatch(&mut self, hex: String, color: Hsla) {
         self.flush();
         self.segments.push(Segment::ColorSwatch { hex, color });
+    }
+
+    pub(super) fn push_unresolved_mention(&mut self) {
+        self.push_text(
+            UNRESOLVED_MENTION_PLACEHOLDER,
+            RunStyle {
+                tone: Tone::UnresolvedMention,
+                ..RunStyle::plain()
+            },
+        );
     }
 
     /// Drop the line breaks the paragraph ends with: Slack starts what follows (a code
@@ -365,10 +383,17 @@ fn push_span(
             opts,
         ),
         MrkdwnSpan::UserMention { id, label, .. } => {
+            let known_user = fixtures.user(id).is_some() || *id == fixtures.self_user;
+            let explicit_label = label.as_deref().filter(|l| !l.is_empty());
+            if !known_user && explicit_label.is_none() {
+                builder.push_unresolved_mention();
+                return;
+            }
             // Named as the transcript knows the user, else as the text names them.
-            let name = match (fixtures.mention_name(id), label.as_deref()) {
-                (known, Some(label)) if known == id.as_str() && !label.is_empty() => label,
-                (known, _) => known,
+            let name = if known_user {
+                fixtures.mention_name(id)
+            } else {
+                explicit_label.unwrap_or(id.as_str())
             };
             let style = if *id == fixtures.self_user {
                 self_mention_style()
@@ -401,7 +426,7 @@ fn push_span(
                 .unwrap_or(id.as_str());
             builder.push_text(
                 &format!("@{}", name.trim_start_matches('@')),
-                mention_style(true),
+                usergroup_mention_style(id, fixtures),
             );
         }
         MrkdwnSpan::Broadcast { range, .. } => {
@@ -428,10 +453,23 @@ pub(super) fn mention_style(washed: bool) -> RunStyle {
 }
 
 /// The look of a mention addressed to you: Slack's yellow highlight in place of the wash.
-fn self_mention_style() -> RunStyle {
+pub(super) fn self_mention_style() -> RunStyle {
     RunStyle {
         flags: mention_flags(),
         tone: Tone::SelfMention,
+    }
+}
+
+/// The look of a `@usergroup` mention: yellow when the signed-in user belongs to the group
+/// (O(1) lookup against `Fixtures::self_usergroups`), else the regular mention pill.
+pub(super) fn usergroup_mention_style(
+    id: &slackless_core::types::UsergroupId,
+    fixtures: &Fixtures,
+) -> RunStyle {
+    if fixtures.is_in_usergroup(id) {
+        self_mention_style()
+    } else {
+        mention_style(true)
     }
 }
 

@@ -19,7 +19,9 @@ use slackless_core::types::{ChannelId, Message};
 use slackless_core::{CollabCommand, WorkspaceCommand};
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin};
-use crate::messages::{LinkHandler, message_row_linked, reply_bar, same_group};
+use crate::messages::{
+    LinkHandler, message_row_in_thread, message_row_linked, reply_bar, same_group,
+};
 
 use super::{JumpHandler, PopoutKind, PopoutWindow};
 
@@ -238,25 +240,34 @@ impl PopoutWindow {
                 in_thread: !is_conversation
                     && matches!(&self.kind, PopoutKind::Thread { thread_ts, .. } if msg.ts != *thread_ts),
             };
-            let row_body = message_row_linked(
-                &self.fixtures,
-                msg,
-                Some(&handler),
-                Some(links),
-                grouped,
-                cx,
-            );
+            let row_body = if is_conversation {
+                message_row_linked(
+                    &self.fixtures,
+                    msg,
+                    Some(&handler),
+                    Some(links),
+                    grouped,
+                    cx,
+                )
+            } else {
+                message_row_in_thread(
+                    &self.fixtures,
+                    msg,
+                    Some(&handler),
+                    Some(links),
+                    grouped,
+                    cx,
+                )
+            };
             let reply_bar_el = if is_conversation {
                 let jump = on_jump.clone();
                 let ch = channel.clone();
                 let ts = msg.ts.clone();
-                let reply_group = SharedString::from(format!("popout-reply-{ix}"));
                 reply_bar(
                     &self.fixtures,
                     msg,
                     ("popout-thread-chip", ix),
                     msg_group.clone(),
-                    reply_group,
                     move |_, cx| jump(ch.clone(), Some(ts.clone()), true, cx),
                     cx,
                 )

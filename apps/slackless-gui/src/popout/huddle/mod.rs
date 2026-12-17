@@ -16,7 +16,7 @@ use slackless_core::{CollabCommand, HuddleCommand, HuddleControlCommand, Workspa
 
 use crate::actions::{self, ActionHandler};
 use crate::huddle_state::{ActiveEffect, CaptionLine};
-use crate::messages::{message_row_linked, same_group};
+use crate::messages::{message_row_in_thread, same_group};
 
 use super::*;
 

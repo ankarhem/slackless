@@ -31,6 +31,20 @@ pub(super) async fn history_page(
     api.conversations_history(&channel, &opts, cursor).await
 }
 
+pub(super) async fn history_page_after(
+    api: &SlackApi,
+    channel: ChannelId,
+    oldest: Ts,
+    cursor: Option<String>,
+) -> api::Result<Page<Message>> {
+    let opts = HistoryOpts {
+        oldest: Some(oldest),
+        limit: Some(HISTORY_PAGE_LIMIT),
+        ..Default::default()
+    };
+    api.conversations_history(&channel, &opts, cursor).await
+}
+
 pub(super) async fn replies_page(
     api: &SlackApi,
     channel: ChannelId,

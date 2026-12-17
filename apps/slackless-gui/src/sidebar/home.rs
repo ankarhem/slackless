@@ -958,7 +958,7 @@ impl Sidebar {
             Vec::new()
         };
         let owner_team = if shared {
-            self.fixtures.channel_owner_team(conversation)
+            self.fixtures.foreign_channel_owner(conversation)
         } else {
             None
         };

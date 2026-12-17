@@ -66,6 +66,10 @@ pub(super) fn transcript_row(
     let mut row = v_flex()
         .min_w_0()
         .pb(px(if prefs.compact { 0. } else { ROW_GAP }))
+        .when_some(
+            (ix == 0).then_some(store.loading_jump).flatten(),
+            |row, label| row.child(loading_history_row(label, cx)),
+        )
         .when(is_deleted_ghost(message), |row| {
             let ts = message.ts.clone();
             row.debug_selector(move || format!("deleted-{}", ts.as_str()))
@@ -314,26 +318,6 @@ pub(super) fn transcript_row(
                 if message.files.len() == 1 { "" } else { "s" }
             )));
         }
-        if !message.files.is_empty()
-            && let Some(ext_label) = external_file_sharing_label(fixtures, &store.channel, message)
-        {
-            let theme = cx.theme();
-            body = body.child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pt_0p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        Icon::new(IconName::Globe)
-                            .flex_none()
-                            .size(px(11.))
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(div().flex_1().min_w_0().child(ext_label)),
-            );
-        }
         body = body.children(actions::reaction_chips(
             &key,
             &message.reactions,
@@ -346,7 +330,6 @@ pub(super) fn transcript_row(
             message,
             SharedString::from(format!("thread-{}", message.ts.as_str())),
             "msg".into(),
-            "reply-bar".into(),
             {
                 let reply = handler.clone();
                 move |window, cx| reply(MessageAction::ReplyInThread, window, cx)
@@ -447,7 +430,6 @@ pub(super) fn transcript_row(
                     .when(is_ephemeral, |card| {
                         card.child(actions::ephemeral_banner(&row_key, Some(&handler), cx))
                     })
-                    .when(highlighted, |card| card.bg(editing_bg))
                     .when(!highlighted && thread_open, |card| card.bg(thread_bg))
                     .when(!highlighted && !thread_open && active_row, |card| {
                         card.bg(hover_bg)
@@ -456,6 +438,24 @@ pub(super) fn transcript_row(
                         !saved && !keyword_hit && !highlighted && !thread_open && revealed,
                         |card| card.bg(hover_bg),
                     )
+            })
+            .when(!editing && highlighted, |card| {
+                // Slack outlines a jumped-to message with an accent ring (`#2ba5ce` dark /
+                // `#1264a3` light). Painted as an absolute inset overlay before the row content
+                // so it never shifts layout (0px border/height delta) and never overwrites a
+                // keyword-hit left border.
+                let (outline, _) = crate::theme::mention(cx);
+                let overlay_key = format!("highlight-overlay-{row_key}");
+                card.child(
+                    div()
+                        .debug_selector(move || overlay_key.clone())
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(outline)
+                        .bg(outline.opacity(0.08)),
+                )
             })
             .child(
                 h_flex()
@@ -507,7 +507,8 @@ pub(super) fn transcript_row(
 /// Slack's thread summary bar (`.c-message__reply_bar`): the repliers' 24px faces and bold
 /// link reply count, 4px under the message. Hovering the enclosing message row (`row_group`)
 /// raises it into a card (`surface`, 13% foreground ring) with `"Last reply …"` and a right
-/// chevron; hovering the bar itself (`reply_group`) swaps that line for `"View thread"`.
+/// chevron, which stays while the pointer is on the bar itself (`"View thread"` only when the
+/// thread carries no last-reply time).
 /// Shared between [`MessageList`] and [`crate::unreads::UnreadsView`] so thread replies render
 /// identically everywhere.
 pub(crate) fn reply_bar(
@@ -515,7 +516,6 @@ pub(crate) fn reply_bar(
     message: &Message,
     id: impl Into<gpui_kit::gpui::ElementId>,
     row_group: SharedString,
-    reply_group: SharedString,
     on_open: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Option<gpui_kit::gpui::Stateful<Div>> {
@@ -531,9 +531,11 @@ pub(crate) fn reply_bar(
         format!("{reply_count} replies")
     };
     let clock_24h = crate::preferences::display_prefs(cx).clock_24h;
-    let last_reply = (message.latest_reply.as_ref())
+    let last_reply = message
+        .latest_reply
+        .as_ref()
         .and_then(|ts| super::time::last_reply_stamp(ts, clock_24h))
-        .map(|when| format!("Last reply {when}"));
+        .map(|when| super::time::reply_bar_meta_text(reply_count, Some(&when)));
     let theme = cx.theme();
     let (surface, edge, muted, link) = (
         theme.background,
@@ -541,42 +543,17 @@ pub(crate) fn reply_bar(
         theme.muted_foreground,
         theme.link,
     );
-    let hover_meta = match last_reply {
-        Some(last) => div()
-            .relative()
-            .min_w_0()
-            .ml_1()
-            .text_color(muted)
-            .whitespace_nowrap()
-            .opacity(0.)
-            .group_hover(row_group.clone(), |line| line.opacity(1.))
-            .child(
-                div()
-                    .group_hover(reply_group.clone(), |line| line.opacity(0.))
-                    .child(last),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .opacity(0.)
-                    .group_hover(reply_group.clone(), |line| line.opacity(1.))
-                    .child("View thread"),
-            ),
-        None => div()
-            .min_w_0()
-            .ml_1()
-            .text_color(muted)
-            .whitespace_nowrap()
-            .opacity(0.)
-            .group_hover(row_group.clone(), |line| line.opacity(1.))
-            .child("View thread"),
-    };
+    let hover_meta = div()
+        .min_w_0()
+        .ml_1()
+        .text_color(muted)
+        .whitespace_nowrap()
+        .opacity(0.)
+        .group_hover(row_group.clone(), |line| line.opacity(1.))
+        .child(last_reply.unwrap_or_else(|| super::time::reply_bar_meta_text(reply_count, None)));
     Some(
         h_flex()
             .id(id.into())
-            .group(reply_group)
             .max_w(px(600.))
             .h(px(34.))
             // 4px under the message; under reaction pills Slack pulls the bar up into
@@ -733,6 +710,47 @@ pub fn message_row_linked(
     grouped: Option<SharedString>,
     cx: &App,
 ) -> Div {
+    message_row_for_surface(
+        fixtures,
+        message,
+        handler,
+        links,
+        grouped,
+        crate::files::ImageSurface::Channel,
+        cx,
+    )
+}
+
+/// [`message_row_linked`] sized for the narrower right-hand thread panel (Slack's `medium`
+/// image height breakpoint: 154px landscape, 276px portrait, 206px square).
+pub fn message_row_in_thread(
+    fixtures: &Arc<Fixtures>,
+    message: &Message,
+    handler: Option<&actions::ActionHandler>,
+    links: Option<&LinkHandler>,
+    grouped: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    message_row_for_surface(
+        fixtures,
+        message,
+        handler,
+        links,
+        grouped,
+        crate::files::ImageSurface::Thread,
+        cx,
+    )
+}
+
+fn message_row_for_surface(
+    fixtures: &Arc<Fixtures>,
+    message: &Message,
+    handler: Option<&actions::ActionHandler>,
+    links: Option<&LinkHandler>,
+    grouped: Option<SharedString>,
+    surface: crate::files::ImageSurface,
+    cx: &App,
+) -> Div {
     let prefs = crate::preferences::display_prefs(cx);
     let author_key = author_key(message);
     let author = author_name_with(message, fixtures, prefs.display_names_only);
@@ -767,7 +785,14 @@ pub fn message_row_linked(
             ))
         })
         .child(message_body(message, &kcx, cx));
-    if let Some(files) = crate::files::attachments(fixtures, message, kcx.image_open.as_ref(), cx) {
+    if let Some(files) = crate::files::attachments_for_surface(
+        fixtures,
+        None,
+        message,
+        surface,
+        kcx.image_open.as_ref(),
+        cx,
+    ) {
         body = body.child(files);
     }
     let key = format!("row-{}", message.ts.as_str());
@@ -984,32 +1009,6 @@ fn external_app_chip(team: &slackless_core::types::Team, cx: &App) -> Div {
         .text_color(theme.muted_foreground)
         .child(crate::channel_details::org_chip(team, 11.))
         .child(team.name.clone())
-}
-
-/// External file sharing cue (`F-COLLAB-879`) rendered beneath attachments in Slack Connect
-/// channels or on files uploaded by an external organization member.
-pub(crate) fn external_file_sharing_label(
-    fixtures: &Fixtures,
-    channel: &ChannelId,
-    message: &Message,
-) -> Option<String> {
-    if message.files.is_empty() {
-        return None;
-    }
-    if let Some(team) = message
-        .user
-        .as_ref()
-        .and_then(|u| fixtures.external_team(u))
-    {
-        return Some(format!("External file · {}", team.name));
-    }
-    if fixtures
-        .conversation(channel)
-        .is_some_and(|c| c.is_ext_shared)
-    {
-        return Some("Shared with external organizations".to_owned());
-    }
-    None
 }
 
 /// Author badge classification for message headers (`F-COLLAB-494`, `F-COLLAB-495`, `F-COLLAB-632`):

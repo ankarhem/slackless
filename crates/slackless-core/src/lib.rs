@@ -76,7 +76,8 @@ pub use embeddings::{
     embedder_loaded, unload_cached_embedder,
 };
 pub use event::{
-    Event, FailedMutation, HUDDLE_MEDIA_CHANNEL_CAPACITY, HuddleEvent, HuddleMediaEvent,
+    Event, FailedMutation, HUDDLE_MEDIA_CHANNEL_CAPACITY, HistoryRangeOutcome, HuddleEvent,
+    HuddleMediaEvent,
 };
 pub use export::{
     ChannelWindow, ExportArtifact, ExportFormat, ExportOptions, ExportRequest, ExportTarget,

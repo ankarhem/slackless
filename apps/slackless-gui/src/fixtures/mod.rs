@@ -276,12 +276,7 @@ pub fn live(
     {
         1 => true,
         -1 => false,
-        _ => workspace
-            .extra
-            .get("prefs")
-            .and_then(|prefs| prefs.get(team_key))
-            .and_then(|flag| flag.as_bool().or_else(|| flag.as_i64().map(|n| n != 0)))
-            .unwrap_or(false),
+        _ => team_shows_real_names(&workspace, team_key),
     };
     let real_names = name_setting("display_real_names_override", "display_real_names");
     let real_names_in_mentions = name_setting(
@@ -299,6 +294,7 @@ pub fn live(
             self_user: session.user_id.clone(),
             users,
             usergroups: Vec::new(),
+            self_usergroups: std::collections::HashSet::new(),
             app_commands: Vec::new(),
             channels,
             dms,
@@ -362,10 +358,68 @@ pub fn placeholder(
     )
 }
 
+/// The team's default for a Slack name setting (`display_real_names`,
+/// `display_real_names_in_mentions`). Slack's client asks only an organization's internal
+/// workspaces for it, so a workspace outside an Enterprise Grid defaults to display names
+/// whatever its own pref says (read from Slack's client code; seen live on a standalone
+/// workspace whose pref is on).
+pub(crate) fn team_shows_real_names(team: &Team, team_key: &str) -> bool {
+    team.enterprise_id.is_some()
+        && (team.extra.get("prefs"))
+            .and_then(|prefs| prefs.get(team_key))
+            .and_then(|flag| flag.as_bool().or_else(|| flag.as_i64().map(|n| n != 0)))
+            .unwrap_or(false)
+}
+
+/// The `display_real_names_override` Slack stores for a names choice: 0 where the choice is
+/// the team's default, else 1 (full names) or -1 (display names).
+pub(crate) fn real_names_override(full_names: bool, team_default: bool) -> i8 {
+    match (full_names, team_default) {
+        (true, true) | (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use slackless_core::types::{FileId, Message, Ts, User, UserId};
+
+    #[test]
+    fn the_team_name_default_counts_only_inside_an_organization() {
+        let team = |enterprise: Option<&str>, pref: Value| {
+            let mut team = Team {
+                enterprise_id: enterprise.map(Into::into),
+                ..Default::default()
+            };
+            let prefs = serde_json::json!({ "display_real_names": pref });
+            team.extra.insert("prefs".into(), prefs);
+            team
+        };
+        for (enterprise, pref, expected) in [
+            (None, Value::Bool(true), false),
+            (Some("E1"), Value::Bool(true), true),
+            (Some("E1"), Value::from(1), true),
+            (Some("E1"), Value::Bool(false), false),
+        ] {
+            let team = team(enterprise, pref.clone());
+            let shown = team_shows_real_names(&team, "display_real_names");
+            assert_eq!(shown, expected, "{enterprise:?} {pref}");
+        }
+        for (full, default, stored) in [
+            (true, true, 0),
+            (false, false, 0),
+            (true, false, 1),
+            (false, true, -1),
+        ] {
+            assert_eq!(
+                real_names_override(full, default),
+                stored,
+                "{full} {default}"
+            );
+        }
+    }
 
     #[test]
     fn indexed_lookups_plain_text_and_o1_with_counts_work() {
@@ -484,6 +538,15 @@ mod tests {
                 .map(|t| t.name.as_str()),
             Some("Klarna")
         );
+        // "Owned by" names another organization only: never your own.
+        let foreign = |c: &Conversation| fixtures.foreign_channel_owner(c).map(|t| t.name.clone());
+        assert_eq!(foreign(partner).as_deref(), Some("Klarna"));
+        let own_hosted = Conversation {
+            conversation_host_id: fixtures.own_team_id().cloned(),
+            ..partner.clone()
+        };
+        assert!(fixtures.channel_owner_team(&own_hosted).is_some());
+        assert_eq!(foreign(&own_hosted), None);
         let shared_names: Vec<&str> = fixtures
             .shared_teams(partner)
             .into_iter()

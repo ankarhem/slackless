@@ -32,6 +32,7 @@ pub(crate) use cards::format_huddle_duration;
 pub(super) use inline::jumbomoji_elements;
 pub(super) use inline::{DEFAULT_FLAGS, RunFlags, RunTheme, paragraph_id, text_hash};
 pub(crate) use inline::{Preview, hex_color, memoized_preview, plain_text, render_preview};
+pub(super) use model::UNRESOLVED_MENTION_PLACEHOLDER;
 #[cfg(test)]
 pub(super) use model::{
     RunStyle, Segment, TextOpts, Tone, line_segments, mrkdwn_fences, strip_quote_prefix,

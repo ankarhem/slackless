@@ -305,7 +305,7 @@ impl App {
             NavPlace::Drafts => self.show_drafts(cx),
             NavPlace::Saved => self.show_later(cx),
             NavPlace::Directories => self.show_directory(cx),
-            NavPlace::Activity => self.show_activity(cx),
+            NavPlace::Activity => self.show_activity(window, cx),
             NavPlace::Files => self.show_files(cx),
             NavPlace::Tools => self.show_tools(cx),
         }
@@ -687,10 +687,19 @@ impl App {
         // Leaving a channel the user explicitly marked unread releases the in-view auto-mark
         // suppression so returning to it later marks it read again (while leaving it unread now).
         self.ws.explicit_unread.remove(&self.channel);
+        self.ws.unverified_history_anchor.remove(&self.channel);
+        self.ws.unverified_history_anchor.remove(&channel);
+        self.ws.attached_older_retry_after.remove(&self.channel);
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_selected(channel.clone(), cx));
         self.bridge
             .send(ChannelCommand::CloseConversation(self.channel.clone()));
+        if let Some(pending) = self.pending_remote_jump.take()
+            && pending.channel != self.channel
+        {
+            self.bridge
+                .send(ChannelCommand::CancelHistoryJump(pending.channel));
+        }
         self.bridge
             .send(ChannelCommand::OpenConversation(channel.clone()));
         if !self.fixtures.sample
@@ -738,6 +747,8 @@ impl App {
             }
         }
         self.load_history(&channel, cx);
+        self.pending_remote_jump = None;
+        self.ws.in_flight_attached_older = None;
         self.channel = channel;
         self.open_members = None;
         self.members_hover = (false, false);
@@ -988,6 +999,12 @@ impl App {
         self.save_draft(cx);
         self.bridge
             .send(ChannelCommand::CloseConversation(self.channel.clone()));
+        if let Some(pending) = self.pending_remote_jump.take()
+            && pending.channel != self.channel
+        {
+            self.bridge
+                .send(ChannelCommand::CancelHistoryJump(pending.channel));
+        }
         // Swap live bridges when target workspace has its own `CoreBridge`; otherwise replace
         // `self.bridge` with an offline bridge (parking any outgoing live bridge in its slot) and
         // clear global authenticated fetchers so neither saved local state nor cookies leak into
@@ -1724,9 +1741,9 @@ impl App {
         }
     }
 
-    pub(super) fn show_nav(&mut self, item: NavItem, cx: &mut Context<Self>) {
+    pub(super) fn show_nav(&mut self, item: NavItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
-            NavItem::Activity => self.open_activity(cx),
+            NavItem::Activity => self.open_activity(window, cx),
             NavItem::Files => self.open_files(cx),
             NavItem::Todos => self.open_later(cx),
             NavItem::Agents => self.open_tools(cx),
@@ -1776,30 +1793,45 @@ impl App {
     /// rail - the sidebar hides its list column while it is active. Slack's own feed
     /// (`activity.feed`) lands with the next [`Event::ActivityView`]; the fixture workspace
     /// serves its derived rows.
-    pub(super) fn open_activity(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.record_nav(&NavPlace::Activity, cx);
-        self.show_activity(cx);
+        self.show_activity(window, cx);
     }
 
-    pub(super) fn show_activity(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_draft(cx);
         self.close_full_column_views(cx);
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.show_nav(NavItem::Activity, cx));
         self.page = MainPage::Activity;
         let fixtures = self.fixtures.clone();
-        self.activity
-            .update(cx, |view, cx| view.set_fixtures(fixtures, cx));
+        self.activity.update(cx, |view, cx| {
+            view.dismiss_popover(cx);
+            view.set_fixtures(fixtures, cx);
+        });
+        self.activity.read(cx).focus_handle(cx).focus(window, cx);
         self.fetch_activity(cx);
         cx.notify();
     }
 
-    /// Ask the core for the Activity feed (live mode; fixture mode keeps its derived rows).
+    /// Ask the core for page one of the Activity feed (live mode; fixture mode keeps its derived rows).
     pub(super) fn fetch_activity(&mut self, cx: &mut Context<Self>) {
         if self.bridge.store().is_some() {
             self.activity.update(cx, |view, cx| view.start_loading(cx));
-            self.bridge
-                .send(MessagingCommand::FetchActivity { with_bodies: true });
+            self.bridge.send(MessagingCommand::FetchActivity {
+                with_bodies: true,
+                cursor: None,
+            });
+        }
+    }
+
+    /// Ask the core for the next older page of the Activity feed (`cursor` from the prior page).
+    pub(super) fn fetch_activity_more(&self, cursor: String) {
+        if self.bridge.store().is_some() {
+            self.bridge.send(MessagingCommand::FetchActivity {
+                with_bodies: true,
+                cursor: Some(cursor),
+            });
         }
     }
 

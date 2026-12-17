@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::conversation::Conversation;
 use crate::de::{lenient_i64, null_default};
-use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId};
+use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId, UsergroupId};
 use crate::macros::{serialize_tagged, tagged_enum};
 use crate::message::{Message, MessageSubtype};
 use crate::user::{DndStatus, Presence, User};
@@ -70,6 +70,8 @@ tagged_enum! {
         "user_huddle_changed" => UserHuddleChanged(UserChange),
         "emoji_changed" => EmojiChanged(EmojiChanged),
         "pref_change" => PrefChange(PrefChange),
+        "subteam_self_added" => SubteamSelfAdded(SubteamSelfEvent),
+        "subteam_self_removed" => SubteamSelfRemoved(SubteamSelfEvent),
         // Huddles & calls.
         "sh_room_join" => ShRoomJoin(Box<HuddleRoomEvent>),
         "sh_room_leave" => ShRoomLeave(Box<HuddleRoomEvent>),
@@ -77,6 +79,14 @@ tagged_enum! {
         "huddle_invite" => HuddleInvite(Box<HuddleInviteEvent>),
         "huddle_invite_cancel" => HuddleInviteCancel(HuddleInviteCancelEvent),
     }
+}
+
+/// `subteam_self_added` / `subteam_self_removed`: the signed-in user was added to or removed
+/// from a `@handle` usergroup (`only_self_subteams=true` in RTM `start_args`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubteamSelfEvent {
+    #[serde(default)]
+    pub subteam_id: UsergroupId,
 }
 
 /// Socket is live. `fast_reconnect` is true when resumed via a `reconnect_url`.
@@ -986,6 +996,30 @@ mod tests {
             user_huddle,
             SlackEvent::UserHuddleChanged(u) if u.user.id.as_str() == "U9"
         ));
+
+        for (raw, added) in [
+            (
+                r#"{"type": "subteam_self_added", "subteam_id": "S01ENG"}"#,
+                true,
+            ),
+            (
+                r#"{"type": "subteam_self_removed", "subteam_id": "S01ENG"}"#,
+                false,
+            ),
+        ] {
+            let parsed = parse(raw);
+            if added {
+                assert!(matches!(
+                    parsed,
+                    SlackEvent::SubteamSelfAdded(e) if e.subteam_id.as_str() == "S01ENG"
+                ));
+            } else {
+                assert!(matches!(
+                    parsed,
+                    SlackEvent::SubteamSelfRemoved(e) if e.subteam_id.as_str() == "S01ENG"
+                ));
+            }
+        }
     }
 
     #[test]

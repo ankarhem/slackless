@@ -2309,6 +2309,7 @@ fn wired_activity_toggle_read_workspace_isolation_and_drafts_cancel_routing(
             text: "ping <@U0ME>".into(),
             ..Default::default()
         }),
+        reply_users: Vec::new(),
     };
     cx.update(|_, cx| {
         c1.emit(
@@ -2317,6 +2318,7 @@ fn wired_activity_toggle_read_workspace_isolation_and_drafts_cancel_routing(
                     items: vec![item],
                     next_cursor: None,
                 })),
+                cursor: None,
             },
             cx,
         );
@@ -8694,6 +8696,7 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
         c1.emit(
             Event::ActivityView {
                 feed: Err("temporarily unavailable".into()),
+                cursor: None,
             },
             cx,
         );
@@ -9162,6 +9165,7 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
                     }],
                     next_cursor: None,
                 })),
+                cursor: None,
             },
             cx,
         );
@@ -10113,6 +10117,7 @@ fn wired_feature_view_subscriptions_route_events_to_commands_and_navigation(
             cx.emit(ActivityEvent::Open {
                 channel: ch1.clone(),
                 thread_ts: Some(ts1.clone()),
+                ts: ts1.clone(),
             });
             cx.emit(ActivityEvent::Mark {
                 entries: vec![ActivityEntry {
@@ -12132,7 +12137,7 @@ fn wired_preferences_sync_profile_editor_summary_and_header_menus_work(
         .collect();
     for expected in [
         "time24",
-        "display_real_names",
+        "display_real_names_override",
         "jumbomoji",
         "convert_emoticons",
         "emoji_only_text",
@@ -13945,6 +13950,7 @@ fn wired_emoji_picker_targets_catchup_nav_bg_events_and_preferences_sync_work(
                 1,
                 &Event::ActivityView {
                     feed: Ok(Box::new(feed)),
+                    cursor: None,
                 },
                 window,
                 cx,
@@ -14108,6 +14114,7 @@ fn wired_emoji_picker_targets_catchup_nav_bg_events_and_preferences_sync_work(
             a.on_core_event(
                 &Event::ActivityView {
                     feed: Err("activity unavailable".into()),
+                    cursor: None,
                 },
                 window,
                 cx,
@@ -15215,6 +15222,7 @@ fn wired_activity_views_persist_per_workspace_across_switches_relaunch_and_offli
                 text: "ping <@U0ME>".into(),
                 ..Default::default()
             }),
+            reply_users: Vec::new(),
         };
         vcx.update(|_, cx| {
             c1.emit(
@@ -15223,6 +15231,7 @@ fn wired_activity_views_persist_per_workspace_across_switches_relaunch_and_offli
                         items: vec![unread],
                         next_cursor: None,
                     })),
+                    cursor: None,
                 },
                 cx,
             );
@@ -15322,4 +15331,4420 @@ fn wired_activity_views_persist_per_workspace_across_switches_relaunch_and_offli
         );
     });
     drop(root_fresh);
+}
+
+#[gpui::test]
+fn wired_far_back_jump_detached_paging_outcomes_stale_answers_and_usergroup_self_mentions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::HistoryRangeOutcome;
+    use slackless_core::types::{Usergroup, UsergroupId};
+
+    let people = [user("U0ME", "me"), user("U0KETELS", "ketels")];
+    let target_ts = Ts::from("1700000100.000100");
+    let target_since = 1_700_000_100;
+
+    // 1. Remote detached jump -> loading state -> detached window -> newer paging meets tail with
+    //    ZERO holes (every message between target and tail reachable in strict order).
+    {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0JUMP",
+                "Jump Co",
+                &[("C0HOME", "home"), ("C0RANDOM", "random")],
+                &people,
+                cx,
+            )
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            for i in 10..20_i64 {
+                s.upsert_message(
+                    &TeamId::from("T0JUMP"),
+                    &ChannelId::from("C0RANDOM"),
+                    &Message {
+                        ts: Ts::from(format!("{}.000100", target_since + i * 10)),
+                        user: Some(UserId::from("U0ME")),
+                        text: format!("tail-{i}"),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert tail");
+            }
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0RANDOM"), cx);
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&target_ts, cx));
+            });
+            let _ = window.draw(cx);
+            assert!(
+                app.read(cx).messages.read(cx).is_loading_jump(cx),
+                "pending far-back jump must show the loading row"
+            );
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since, .. })
+                    if channel.as_str() == "C0RANDOM" && *since == target_since
+            )),
+            "must send FetchHistoryUntil, got: {cmds:?}"
+        );
+
+        let detached_window: Vec<Message> = (0..3_i64)
+            .map(|i| Message {
+                ts: Ts::from(format!("{}.000100", target_since + i * 10)),
+                user: Some(UserId::from("U0KETELS")),
+                text: format!("far-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0RANDOM"),
+                    since: target_since,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(detached_window),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let gen1 = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list = app.read(cx).messages.read(cx);
+            assert!(!list.is_loading_jump(cx), "loading row clears on arrival");
+            assert_eq!(list.highlighted_for_test(cx), Some(target_ts.clone()));
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0RANDOM")),
+                Some(crate::messages::DetachedSource::Remote),
+                "non-contiguous window must stay detached instead of prepending a hole"
+            );
+            list.detached_generation(&ChannelId::from("C0RANDOM"))
+                .expect("detached generation must be assigned")
+        });
+        // Rendering the short detached window emits NeedNewer -> core FetchHistoryAfter with generation.
+        let newer_cmds = core.drain_commands();
+        assert!(
+            newer_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryAfter {
+                    channel,
+                    after,
+                    generation,
+                }) if channel.as_str() == "C0RANDOM"
+                    && after.as_str() == "1700000120.000100"
+                    && *generation == gen1
+            )),
+            "scrolling/viewing detached window must request FetchHistoryAfter with generation; got: {newer_cmds:?}"
+        );
+        // Feed two intermediate newer pages: 3..7, then 7..11 (meeting tail at 10).
+        let page1: Vec<Message> = (3..7_i64)
+            .map(|i| Message {
+                ts: Ts::from(format!("{}.000100", target_since + i * 10)),
+                user: Some(UserId::from("U0KETELS")),
+                text: format!("mid-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let page2: Vec<Message> = (7..11_i64)
+            .map(|i| Message {
+                ts: Ts::from(format!("{}.000100", target_since + i * 10)),
+                user: Some(UserId::from("U0KETELS")),
+                text: format!("mid-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0RANDOM"),
+                    after: Ts::from("1700000120.000100"),
+                    generation: gen1,
+                    messages: page1,
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx)
+                    .messages
+                    .read(cx)
+                    .detached_source(&ChannelId::from("C0RANDOM")),
+                Some(crate::messages::DetachedSource::Remote),
+                "must stay detached until meeting the loaded tail"
+            );
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0RANDOM"),
+                    after: Ts::from("1700000160.000100"),
+                    generation: gen1,
+                    messages: page2,
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0RANDOM")),
+                None,
+                "meeting tail must seamlessly re-attach"
+            );
+            let actual = list.messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = (0..20_i64)
+                .map(|i| {
+                    let ts = Ts::from(format!("{}.000100", target_since + i * 10));
+                    let text = if i < 3 {
+                        format!("far-{i}")
+                    } else if i <= 10 {
+                        format!("mid-{i}")
+                    } else {
+                        format!("tail-{i}")
+                    };
+                    (ts, text)
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "every message 0..20 must be present in exact order and identity with zero holes"
+            );
+        });
+        drop(root);
+    }
+
+    // 1b. Local SQLite >20-page jump: enters Local detached window directly without bloating the
+    //     saved tail, drives newer paging through `request_newer_near_bottom` / `NeedNewer`,
+    //     caps the detached window in memory, and visits every message 0..4600 in strict order
+    //     and identity with zero holes until re-attaching the saved live tail.
+    {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0LOCAL", "Local Co", &[("C0DEEP", "deep")], &people, cx)
+        });
+        let total = 4_600_i64; // > 20 pages of 200 (4000) + initial tail (80) + >1 page gap
+        let base_sec = 1_700_000_000_i64;
+        {
+            let batch: Vec<Message> = (0..total)
+                .map(|i| Message {
+                    ts: Ts::from(format!("{}.000100", base_sec + i * 10)),
+                    user: Some(UserId::from("U0ME")),
+                    text: format!("deep-{i}"),
+                    ..Default::default()
+                })
+                .collect();
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_history_page(
+                    &TeamId::from("T0LOCAL"),
+                    &ChannelId::from("C0DEEP"),
+                    &batch,
+                    base_sec + total * 10,
+                )
+                .expect("upsert 4600 rows");
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+        let pre_jump_tail_len =
+            vcx.update(|_, cx| app.read(cx).messages.read(cx).message_count_for_test(cx));
+
+        let deep_target = Ts::from(format!("{}.000100", base_sec + 50)); // msg-5
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&deep_target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let mut seen_order: Vec<(Ts, String)> = Vec::new();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(list.highlighted_for_test(cx), Some(deep_target.clone()));
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0DEEP")),
+                Some(crate::messages::DetachedSource::Local),
+                "local >20-page jump must open a Local detached window rather than prepending a hole"
+            );
+            assert_eq!(
+                list.detached_tail_len(&ChannelId::from("C0DEEP")),
+                Some(pre_jump_tail_len),
+                "saved live tail must stay at its pre-jump length (never inflated by 20 pages)"
+            );
+            let snap = list.messages_snapshot_for_test(cx);
+            assert!(
+                snap.len() <= crate::messages::DETACHED_WINDOW_CAP,
+                "detached window must stay capped; got {}",
+                snap.len()
+            );
+            seen_order.extend(snap);
+        });
+        // Scroll near the bottom of the detached window and draw so `request_newer_near_bottom`
+        // emits `MessageListEvent::NeedNewer` through the real production path until re-attached.
+        for _ in 0..40 {
+            let done = vcx.update(|window, cx| {
+                let is_done = {
+                    let list = app.read(cx).messages.read(cx);
+                    list.detached_source(&ChannelId::from("C0DEEP")).is_none()
+                };
+                if is_done {
+                    return true;
+                }
+                let last_ix = app
+                    .read(cx)
+                    .messages
+                    .read(cx)
+                    .message_count_for_test(cx)
+                    .saturating_sub(1);
+                app.update(cx, |app, cx| {
+                    app.messages.update(cx, |list, cx| {
+                        list.scroll_to_item_for_test(last_ix, cx);
+                    });
+                });
+                let _ = window.draw(cx);
+                false
+            });
+            if done {
+                break;
+            }
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let list = app.read(cx).messages.read(cx);
+                let snap = list.messages_snapshot_for_test(cx);
+                assert!(
+                    snap.len() <= crate::messages::DETACHED_WINDOW_CAP,
+                    "capped detached window must never exceed DETACHED_WINDOW_CAP; got {}",
+                    snap.len()
+                );
+                let last_seen = seen_order.last().map(|(ts, _)| ts.clone());
+                for item in snap {
+                    if last_seen.as_ref().is_none_or(|last| item.0 > *last) {
+                        seen_order.push(item);
+                    }
+                }
+            });
+        }
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0DEEP")),
+                None,
+                "paging newer through SQLite via NeedNewer must re-attach the live tail"
+            );
+            let expected: Vec<(Ts, String)> = (0..total)
+                .map(|i| {
+                    (
+                        Ts::from(format!("{}.000100", base_sec + i * 10)),
+                        format!("deep-{i}"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                seen_order, expected,
+                "every message 0..{total} must be visited in strict order and identity with zero holes"
+            );
+        });
+        drop(root);
+    }
+
+    // 2. Outcomes table (reveal Start vs Jump::Beginning Start vs Failed):
+    //    - Reveal ending in Start toasts "Message not available" and does not highlight row 0.
+    //    - Jump::Beginning ending in Start does NOT toast and does not highlight row 0.
+    //    - Failed toasts the error and does NOT mark `history_complete`.
+    for (case, is_reveal, outcome, expect_toast, expect_not_complete) in [
+        (
+            "Reveal ending in Start toasts unavailable and does not highlight",
+            true,
+            HistoryRangeOutcome::Start,
+            true,
+            false,
+        ),
+        (
+            "Jump::Beginning ending in Start stays silent and does not highlight",
+            false,
+            HistoryRangeOutcome::Start,
+            false,
+            false,
+        ),
+        (
+            "Failed outcome toasts and does not mark history_complete",
+            true,
+            HistoryRangeOutcome::Failed {
+                message: "channel_not_found".into(),
+                network: false,
+            },
+            true,
+            true,
+        ),
+    ] {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0OUT", "Out Co", &[("C0RANDOM", "random")], &people, cx)
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            s.upsert_message(
+                &TeamId::from("T0OUT"),
+                &ChannelId::from("C0RANDOM"),
+                &Message {
+                    ts: Ts::from("1700050000.000100"),
+                    user: Some(UserId::from("U0ME")),
+                    text: "only-recent".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert");
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        let notifs_before = vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        });
+        let expected_since = if is_reveal { target_since } else { 0 };
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    if is_reveal {
+                        list.reveal(&target_ts, cx);
+                    } else {
+                        list.jump(crate::messages::Jump::Beginning, cx);
+                    }
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0RANDOM"),
+                    since: expected_since,
+                    outcome: outcome.clone(),
+                    detached: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            let app_ref = app.read(cx);
+            assert_eq!(
+                app_ref.messages.read(cx).highlighted_for_test(cx),
+                None,
+                "{case}: must not highlight row 0"
+            );
+            assert!(
+                !app_ref.messages.read(cx).is_loading_jump(cx),
+                "{case}: loading row must clear"
+            );
+            if expect_not_complete {
+                assert!(
+                    !app_ref
+                        .ws
+                        .history_complete
+                        .contains(&ChannelId::from("C0RANDOM")),
+                    "{case}: Failed must NOT mark history_complete"
+                );
+            }
+            if expect_toast {
+                assert!(
+                    window.notifications(cx).len() > notifs_before,
+                    "{case}: expected a toast notification"
+                );
+            } else {
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    notifs_before,
+                    "{case}: must NOT toast"
+                );
+            }
+        });
+        drop(root);
+    }
+
+    // 3. Stale-answer cases: start a far-back jump, then either `Jump::Recent` or switch channel,
+    //    then emit the late `HistoryRangeLoaded` and assert the transcript does not move.
+    for (case, switch_channel) in [
+        (
+            "Jump::Recent supersedes pending jump and drops late answer",
+            false,
+        ),
+        (
+            "Channel switch supersedes pending jump and drops late answer",
+            true,
+        ),
+    ] {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0STALE",
+                "Stale Co",
+                &[("C0HOME", "home"), ("C0RANDOM", "random")],
+                &people,
+                cx,
+            )
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            for (ch, base) in [
+                ("C0HOME", 1_700_060_000_i64),
+                ("C0RANDOM", 1_700_050_000_i64),
+            ] {
+                for i in 0..5_i64 {
+                    s.upsert_message(
+                        &TeamId::from("T0STALE"),
+                        &ChannelId::from(ch),
+                        &Message {
+                            ts: Ts::from(format!("{}.000100", base + i * 10)),
+                            user: Some(UserId::from("U0ME")),
+                            text: format!("{ch}-recent-{i}"),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("upsert");
+                }
+            }
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0RANDOM"), cx);
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&target_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        if switch_channel {
+            vcx.update(|_, cx| {
+                app.update(cx, |app, cx| app.select(ChannelId::from("C0HOME"), cx));
+            });
+        } else {
+            vcx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    app.messages
+                        .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+                });
+            });
+        }
+        vcx.run_until_parked();
+        let cancel_cmds = core.drain_commands();
+        if !switch_channel {
+            assert!(
+                cancel_cmds.iter().any(|c| matches!(
+                    c,
+                    Command::Channel(ChannelCommand::CancelHistoryJump(ch)) if ch.as_str() == "C0RANDOM"
+                )),
+                "{case}: Jump::Recent must cancel the in-flight core jump; got: {cancel_cmds:?}"
+            );
+        }
+
+        // Emit the late answer for the abandoned jump.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0RANDOM"),
+                    since: target_since,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(vec![Message {
+                        ts: target_ts.clone(),
+                        user: Some(UserId::from("U0KETELS")),
+                        text: "stale-detached".into(),
+                        ..Default::default()
+                    }]),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app_ref = app.read(cx);
+            let list = app_ref.messages.read(cx);
+            assert_eq!(
+                list.highlighted_for_test(cx),
+                None,
+                "{case}: stale answer must not highlight"
+            );
+            assert_eq!(
+                list.detached_source(&app_ref.channel),
+                None,
+                "{case}: stale answer must not detach the active transcript"
+            );
+            if switch_channel {
+                assert_eq!(app_ref.channel.as_str(), "C0HOME");
+                assert_eq!(
+                    list.last_message_text_for_test(cx).as_deref(),
+                    Some("C0HOME-recent-4"),
+                    "{case}: active channel transcript must stay untouched"
+                );
+            } else {
+                assert!(
+                    list.shows_latest(cx),
+                    "{case}: Jump::Recent must stay at latest tail after stale answer"
+                );
+                assert_eq!(
+                    list.last_message_text_for_test(cx).as_deref(),
+                    Some("C0RANDOM-recent-4"),
+                    "{case}: transcript must still show the live tail"
+                );
+            }
+        });
+        drop(root);
+    }
+
+    // 4. Real-path usergroup self-mention wiring (`Event::SelfUsergroups` +
+    //    `Event::SelfUsergroupChanged` -> `Fixtures::is_in_usergroup` without `extra["users"]`).
+    {
+        let (bridge, core) = cx
+            .update(|cx| make_wired_workspace("T0UG", "UG Co", &[("C0HOME", "home")], &people, cx));
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let my_ug = UsergroupId::from("S0CHECKOUT");
+        let other_ug = UsergroupId::from("S0DESIGN");
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Usergroups(vec![
+                    Usergroup {
+                        id: my_ug.clone(),
+                        handle: "checkout".into(),
+                        name: "Checkout".into(),
+                        ..Default::default()
+                    },
+                    Usergroup {
+                        id: other_ug.clone(),
+                        handle: "design".into(),
+                        name: "Design".into(),
+                        ..Default::default()
+                    },
+                ]),
+                cx,
+            );
+            core.emit(Event::SelfUsergroups(vec![my_ug.clone()]), cx);
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(60));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let fx = &app.read(cx).fixtures;
+            assert!(
+                fx.is_in_usergroup(&my_ug),
+                "boot subteams.self must mark membership"
+            );
+            assert!(!fx.is_in_usergroup(&other_ug));
+        });
+        // Live RTM membership delta: remove S0CHECKOUT, add S0DESIGN.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::SelfUsergroupChanged {
+                    usergroup: my_ug.clone(),
+                    added: false,
+                },
+                cx,
+            );
+            core.emit(
+                Event::SelfUsergroupChanged {
+                    usergroup: other_ug.clone(),
+                    added: true,
+                },
+                cx,
+            );
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(60));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let fx = &app.read(cx).fixtures;
+            assert!(
+                !fx.is_in_usergroup(&my_ug),
+                "subteam_self_removed must clear membership"
+            );
+            assert!(
+                fx.is_in_usergroup(&other_ug),
+                "subteam_self_added must add membership"
+            );
+        });
+        drop(root);
+    }
+}
+
+#[gpui::test]
+fn detached_window_stale_guards_gap_jumps_live_updates_and_error_backoff(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::HistoryRangeOutcome;
+
+    let people = [user("U0ME", "me"), user("U0OTHER", "other")];
+    let mk_msg = |sec: i64, text: &str| Message {
+        ts: Ts::from(format!("{sec}.000100")),
+        user: Some(UserId::from("U0OTHER")),
+        text: text.into(),
+        ..Default::default()
+    };
+
+    // A. Live message arrival + StoreChanged in a Local detached window (SHOULD-FIX 4):
+    //    - Editing a row in SQLite + emitting StoreChanged updates the visible Local detached row.
+    //    - A live message arriving while detached goes to the saved tail (never creating a hole),
+    //      increments the detached bar's new-message counter, and appears after Jump::Recent.
+    {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0DET1", "Det Co", &[("C0DET", "det")], &people, cx)
+        });
+        let total = 4_600_i64;
+        let base = 1_700_000_000_i64;
+        {
+            let batch: Vec<Message> = (0..total)
+                .map(|i| mk_msg(base + i * 10, &format!("m-{i}")))
+                .collect();
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_history_page(
+                    &TeamId::from("T0DET1"),
+                    &ChannelId::from("C0DET"),
+                    &batch,
+                    base + total * 10,
+                )
+                .expect("seed 4600");
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        let target = Ts::from(format!("{}.000100", base + 50)); // m-5
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| list.reveal(&target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                app.read(cx)
+                    .messages
+                    .read(cx)
+                    .detached_source(&ChannelId::from("C0DET")),
+                Some(crate::messages::DetachedSource::Local)
+            );
+        });
+
+        // Mutate m-5 in SQLite (edit + reply_count) and emit StoreChanged.
+        {
+            let mut edited = mk_msg(base + 50, "m-5-edited");
+            edited.reply_count = Some(3);
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_message(&TeamId::from("T0DET1"), &ChannelId::from("C0DET"), &edited)
+                .expect("upsert edit");
+        }
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ChannelId::from("C0DET"),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0DET")),
+                Some(crate::messages::DetachedSource::Local),
+                "StoreChanged must keep the Local detached window active"
+            );
+            let snap = list.messages_snapshot_for_test(cx);
+            assert!(
+                snap.iter()
+                    .any(|(ts, text)| ts == &target && text == "m-5-edited"),
+                "StoreChanged must refresh edited Local-window rows by ts; got {:?}",
+                snap.iter().take(10).collect::<Vec<_>>()
+            );
+        });
+
+        // Live message arrives while detached: must stay out of detached window, bump bar count,
+        // and show at bottom after Jump::Recent (`show_latest`).
+        let live_msg = mk_msg(base + total * 10, "brand-new-live");
+        {
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_message(
+                    &TeamId::from("T0DET1"),
+                    &ChannelId::from("C0DET"),
+                    &live_msg,
+                )
+                .expect("upsert live");
+        }
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ChannelId::from("C0DET"),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0DET")),
+                Some(crate::messages::DetachedSource::Local)
+            );
+            assert!(
+                list.detached_tail_new_count(&ChannelId::from("C0DET")) >= 1,
+                "detached bar must indicate new tail messages"
+            );
+            assert_ne!(
+                list.last_message_text_for_test(cx).as_deref(),
+                Some("brand-new-live"),
+                "live message must not splice onto the bottom of the detached window"
+            );
+        });
+        // Clicking "Jump to recent" (`Jump::Recent` -> `show_latest`) reattaches with the live message.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(list.detached_source(&ChannelId::from("C0DET")), None);
+            assert_eq!(
+                list.last_message_text_for_test(cx).as_deref(),
+                Some("brand-new-live"),
+                "re-attached tail must include the live message that arrived while detached"
+            );
+        });
+        drop(root);
+    }
+
+    // B. BLOCKING 1 (both scenarios) + SHOULD-FIX 5 (error backoff & toast once) + SHOULD-FIX 6
+    //    (Remote -> Local switch on `connected_to_store`):
+    {
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0ST1", "Stale Co", &[("C0REM", "rem")], &people, cx)
+        });
+        let base = 1_700_000_000_i64;
+        {
+            // Seed live tail 100..110 in SQLite.
+            let tail: Vec<Message> = (100..110_i64)
+                .map(|i| mk_msg(base + i * 10, &format!("tail-{i}")))
+                .collect();
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_history_page(
+                    &TeamId::from("T0ST1"),
+                    &ChannelId::from("C0REM"),
+                    &tail,
+                    base + 2_000,
+                )
+                .expect("seed tail");
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Jump to far-back target `10` -> Remote detached window 10..13.
+        let far_ts = Ts::from(format!("{}.000100", base + 100));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| list.reveal(&far_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        let win1: Vec<Message> = (10..13_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("win1-{i}")))
+            .collect();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    since: base + 100,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(win1),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let (gen1, win1_first, win1_last) = vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+            let list = app.read(cx).messages.read(cx);
+            (
+                list.detached_generation(&ChannelId::from("C0REM"))
+                    .expect("gen1"),
+                list.oldest_loaded(cx).expect("win1_first"),
+                list.newest_loaded(cx).expect("win1_last"),
+            )
+        });
+        let _ = core.drain_commands();
+
+        // SHOULD-FIX 5: Error on HistoryNewerLoaded toasts once and does not re-request on draw.
+        let notifs_before_err = vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        });
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    after: win1_last.clone(),
+                    generation: gen1,
+                    messages: Vec::new(),
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: Some("network_timeout".into()),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let notifs_after_err1 = vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            window.notifications(cx).len()
+        });
+        assert_eq!(
+            notifs_after_err1,
+            notifs_before_err + 1,
+            "first error in detached window must toast once"
+        );
+        let storm_cmds = core.drain_commands();
+        assert!(
+            !storm_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryAfter { .. })
+            )),
+            "backoff must prevent re-request storm on subsequent renders; got {storm_cmds:?}"
+        );
+        // Second error in same window must NOT toast again.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    after: win1_last.clone(),
+                    generation: gen1,
+                    messages: Vec::new(),
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: Some("network_timeout_2".into()),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            assert_eq!(
+                window.notifications(cx).len(),
+                notifs_after_err1,
+                "second error in same detached window must not toast again"
+            );
+        });
+
+        // BLOCKING 1 scenario B (late HistoryNewerLoaded after second jump):
+        // Trigger a second jump to `5` -> opens Remote window gen2 (`5..8`).
+        let far2_ts = Ts::from(format!("{}.000100", base + 50));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&far2_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        // BLOCKING 2: verify FetchHistoryUntil has no GUI `before` and SQLite is untouched (still 100..110).
+        let second_jump_cmds = core.drain_commands();
+        assert!(
+            second_jump_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since })
+                    if channel.as_str() == "C0REM" && *since == base + 50
+            )),
+            "second jump from Remote window must send FetchHistoryUntil; got {second_jump_cmds:?}"
+        );
+        let win2: Vec<Message> = (5..8_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("win2-{i}")))
+            .collect();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    since: base + 50,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(win2),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let (gen2, _win2_last) = vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            (
+                list.detached_generation(&ChannelId::from("C0REM"))
+                    .expect("gen2"),
+                list.newest_loaded(cx).expect("win2_last"),
+            )
+        });
+        assert_ne!(
+            gen1, gen2,
+            "second detached window must get a fresh generation"
+        );
+
+        // Emit late HistoryNewerLoaded from gen1 AND mismatched-anchor for gen2 -> both must drop!
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    after: win1_last.clone(),
+                    generation: gen1,
+                    messages: vec![mk_msg(base + 140, "stale-gen1-newer")],
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: None,
+                },
+                cx,
+            );
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    after: win1_last.clone(),
+                    generation: gen2,
+                    messages: vec![mk_msg(base + 150, "wrong-anchor-newer")],
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+                vec!["win2-5", "win2-6", "win2-7"],
+                "stale-generation and wrong-anchor HistoryNewerLoaded must be dropped"
+            );
+        });
+
+        // BLOCKING 1 scenario A (late HistoryOlderLoaded after show_latest reattach):
+        // Re-enter a Remote detached window (gen3) via reveal + HistoryRangeLoaded, reattach via
+        // `Jump::Recent` (`show_latest`), then emit late `HistoryOlderLoaded` for `gen1` and
+        // `gen3` -> both must be dropped, never spliced onto tail, and never mark `history_complete`.
+        let gen3_ts = Ts::from(format!("{}.000100", base + 50));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&gen3_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    since: base + 50,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(
+                        (5..8_i64)
+                            .map(|i| mk_msg(base + i * 10, &format!("win3-{i}")))
+                            .collect(),
+                    ),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let gen3 = vcx.update(|_, cx| {
+            app.read(cx)
+                .messages
+                .read(cx)
+                .detached_generation(&ChannelId::from("C0REM"))
+                .expect("gen3")
+        });
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    before: win1_first.clone(),
+                    generation: gen1,
+                    messages: vec![mk_msg(base + 10, "stale-old-hole")],
+                    hit_start: false,
+                    error: None,
+                    network_error: false,
+                },
+                cx,
+            );
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ChannelId::from("C0REM"),
+                    before: Ts::from(format!("{}.000100", base + 50)),
+                    generation: gen3,
+                    messages: vec![mk_msg(base + 20, "stale-old-hole-3")],
+                    hit_start: false,
+                    error: None,
+                    network_error: false,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app_ref = app.read(cx);
+            let snap = app_ref.messages.read(cx).messages_snapshot_for_test(cx);
+            let expected: Vec<String> = (100..110).map(|i| format!("tail-{i}")).collect();
+            assert_eq!(
+                snap.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                expected,
+                "late HistoryOlderLoaded after reattach must be dropped with zero gap"
+            );
+            assert!(
+                !app_ref
+                    .ws
+                    .history_complete
+                    .contains(&ChannelId::from("C0REM")),
+                "reattached channel must not be falsely marked history_complete"
+            );
+        });
+        drop(root);
+    }
+
+    // B2. SHOULD-FIX 6: `connected_to_store` on HistoryNewerLoaded switches Remote -> Local so
+    //     subsequent NeedNewer reads from SQLite with ZERO `FetchHistoryAfter` commands.
+    {
+        let base = 1_700_000_000_i64;
+        let (bridge2, core2) = cx.update(|cx| {
+            make_wired_workspace("T0CON", "Conn Co", &[("C0CON", "con")], &people, cx)
+        });
+        // Seed 510 contiguous rows (80..590) in SQLite; initial tail loads newest 80 (510..590).
+        let stored_rows: Vec<Message> = (80..590_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("s-{i}")))
+            .collect();
+        core2
+            .store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(
+                &TeamId::from("T0CON"),
+                &ChannelId::from("C0CON"),
+                &stored_rows,
+                base + 10_000,
+            )
+            .expect("seed 510 rows");
+        let fx2 = bridge2.snapshot(&HashMap::new()).expect("snapshot");
+        let (root2, app2, vcx2) = mount_wired(fx2, vec![bridge2], cx);
+        let _ = core2.drain_commands();
+
+        // Open a Remote detached window at 70..75 (below SQLite floor 80) through reveal +
+        // `Event::HistoryRangeLoaded` so the event path is exercised end-to-end.
+        let target_70 = Ts::from(format!("{}.000100", base + 700));
+        vcx2.update(|_, cx| {
+            app2.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&target_70, cx));
+            });
+        });
+        vcx2.run_until_parked();
+        let _ = core2.drain_commands();
+        vcx2.update(|_, cx| {
+            core2.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0CON"),
+                    since: base + 700,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(
+                        (70..75_i64)
+                            .map(|i| mk_msg(base + i * 10, &format!("rem-{i}")))
+                            .collect(),
+                    ),
+                },
+                cx,
+            );
+        });
+        vcx2.run_until_parked();
+        let (gen_conn, conn_after) = vcx2.update(|_, cx| {
+            let list = app2.read(cx).messages.read(cx);
+            (
+                list.detached_generation(&ChannelId::from("C0CON"))
+                    .expect("gen_conn"),
+                list.newest_loaded(cx).expect("conn_after"),
+            )
+        });
+        let _ = core2.drain_commands();
+        // Core delivers a contiguous remote newer page (75..=80) reaching SQLite's floor (80) with
+        // `connected_to_store` (no missing rows between the Remote window and SQLite).
+        let floor_ts = Ts::from(format!("{}.000100", base + 800));
+        let connecting_page: Vec<Message> = (75..=80_i64)
+            .map(|i| {
+                let label = if i < 80 {
+                    format!("rem-{i}")
+                } else {
+                    format!("s-{i}")
+                };
+                mk_msg(base + i * 10, &label)
+            })
+            .collect();
+        vcx2.update(|_, cx| {
+            core2.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0CON"),
+                    after: conn_after,
+                    generation: gen_conn,
+                    messages: connecting_page,
+                    reached_tail: false,
+                    connected_to_store: Some(floor_ts),
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx2.run_until_parked();
+        vcx2.update(|_, cx| {
+            assert_eq!(
+                app2.read(cx)
+                    .messages
+                    .read(cx)
+                    .detached_source(&ChannelId::from("C0CON")),
+                Some(crate::messages::DetachedSource::Local),
+                "reaching SQLite floor must switch detached source from Remote to Local"
+            );
+        });
+        // Scroll to the bottom until Local SQLite paging finishes meeting the saved tail.
+        for _ in 0..5 {
+            let done = vcx2.update(|window, cx| {
+                if app2
+                    .read(cx)
+                    .messages
+                    .read(cx)
+                    .detached_source(&ChannelId::from("C0CON"))
+                    .is_none()
+                {
+                    return true;
+                }
+                let last_ix = app2
+                    .read(cx)
+                    .messages
+                    .read(cx)
+                    .message_count_for_test(cx)
+                    .saturating_sub(1);
+                app2.update(cx, |app, cx| {
+                    app.messages.update(cx, |list, cx| {
+                        list.scroll_to_item_for_test(last_ix, cx);
+                    });
+                });
+                let _ = window.draw(cx);
+                false
+            });
+            if done {
+                break;
+            }
+            vcx2.run_until_parked();
+        }
+        let post_connect_cmds = core2.drain_commands();
+        assert!(
+            !post_connect_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryAfter { .. })
+            )),
+            "once connected to SQLite, newer paging must use SQLite instead of FetchHistoryAfter; got {post_connect_cmds:?}"
+        );
+        vcx2.update(|_, cx| {
+            let list = app2.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0CON")),
+                None,
+                "Local SQLite newer paging must reach and re-attach the live tail"
+            );
+            let snap = list.messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = (70..590_i64)
+                .map(|i| {
+                    let label = if i < 80 {
+                        format!("rem-{i}")
+                    } else {
+                        format!("s-{i}")
+                    };
+                    (Ts::from(format!("{}.000100", base + i * 10)), label)
+                })
+                .collect();
+            assert_eq!(
+                snap, expected,
+                "re-attached transcript must contain every contiguous row 70..590 in exact identity and order with zero gaps"
+            );
+        });
+        drop(root2);
+    }
+
+    // C. BLOCKING 3 + NIT 6: Date jumps and reveals into the gap while detached:
+    //    - Jump::Yesterday in the gap between a 2-month-old Remote window and today's tail does
+    //      NOT land on row 0, shows "Loading newer messages…", and fetches a fresh window.
+    //    - reveal(gap_ts) in the gap shows "Loading newer messages…", fetches a fresh window, and
+    //      highlights `gap_ts`.
+    //    - Jump::Yesterday when Yesterday is inside the saved live tail reattaches immediately
+    //      without emitting FetchHistoryUntil.
+    {
+        let (bridge, core) = cx
+            .update(|cx| make_wired_workspace("T0GAP", "Gap Co", &[("C0GAP", "gap")], &people, cx));
+        let now = crate::messages::now_secs();
+        let day = 86_400_i64;
+        {
+            let tail: Vec<Message> = (0..5_i64)
+                .map(|i| mk_msg(now - 300 + i * 30, &format!("today-{i}")))
+                .collect();
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_history_page(
+                    &TeamId::from("T0GAP"),
+                    &ChannelId::from("C0GAP"),
+                    &tail,
+                    now,
+                )
+                .expect("seed today tail");
+        }
+        let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Enter a 60-day-old Remote detached window (60 rows > viewport height, scrolled to item 30)
+        // via reveal + `Event::HistoryRangeLoaded`.
+        let old_base = now - 60 * day;
+        let old_win: Vec<Message> = (0..60_i64)
+            .map(|i| mk_msg(old_base + i * 60, &format!("old-{i}")))
+            .collect();
+        let old_target = Ts::from(format!("{old_base}.000100"));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&old_target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0GAP"),
+                    since: old_base,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(old_win),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.scroll_to_item_for_test(30, cx);
+                });
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // 1) Date jump (`Jump::Yesterday`) falls in the gap between `old_win` and `today`.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.jump(crate::messages::Jump::Yesterday, cx)
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.loading_jump_label_for_test(cx),
+                Some("Loading newer messages…"),
+                "forward date jump into gap must not say 'Loading older messages…'"
+            );
+            assert_ne!(
+                list.scroll_top_ix_for_test(cx),
+                0,
+                "date jump into gap must not snap to row 0 of the stale window"
+            );
+        });
+        let yest_cmds = core.drain_commands();
+        let yest_since = yest_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since })
+                    if channel.as_str() == "C0GAP" =>
+                {
+                    Some(*since)
+                }
+                _ => None,
+            })
+            .expect("Jump::Yesterday into gap must send FetchHistoryUntil");
+        let yest_win = vec![
+            mk_msg(yest_since, "yest-0"),
+            mk_msg(yest_since + 60, "yest-1"),
+        ];
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0GAP"),
+                    since: yest_since,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(yest_win),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+                vec!["yest-0", "yest-1"],
+                "fresh window for Yesterday must replace the stale 60-day-old window"
+            );
+        });
+
+        // 2) Reveal of a `ts` in the gap between `yest_win` and `today` tail.
+        let gap_sec = now - 6 * 3_600;
+        let gap_ts = Ts::from(format!("{gap_sec}.000100"));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| list.reveal(&gap_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx)
+                    .messages
+                    .read(cx)
+                    .loading_jump_label_for_test(cx),
+                Some("Loading newer messages…"),
+                "reveal into gap must show forward loading label"
+            );
+        });
+        let gap_cmds = core.drain_commands();
+        assert!(
+            gap_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since })
+                    if channel.as_str() == "C0GAP" && *since == gap_sec
+            )),
+            "reveal into gap must send FetchHistoryUntil; got {gap_cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0GAP"),
+                    since: gap_sec,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(vec![mk_msg(gap_sec, "gap-hit")]),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(list.highlighted_for_test(cx), Some(gap_ts.clone()));
+            assert_eq!(
+                list.last_message_text_for_test(cx).as_deref(),
+                Some("gap-hit")
+            );
+        });
+
+        // 3) Date jump (`Jump::Yesterday`) when the saved tail already covers Yesterday:
+        //    re-attaches immediately with zero FetchHistoryUntil commands.
+        let wide_tail: Vec<Message> = vec![
+            mk_msg(now - 2 * day, "two-days-ago"),
+            mk_msg(now - day + 60, "tail-yesterday"),
+            mk_msg(now - 60, "tail-now"),
+        ];
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+            });
+        });
+        {
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_history_page(
+                    &TeamId::from("T0GAP"),
+                    &ChannelId::from("C0GAP"),
+                    &wide_tail,
+                    now,
+                )
+                .expect("seed wide tail");
+        }
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ChannelId::from("C0GAP"),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&old_target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0GAP"),
+                    since: old_base,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(vec![mk_msg(old_base, "ancient")]),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.jump(crate::messages::Jump::Yesterday, cx)
+                });
+            });
+        });
+        vcx.run_until_parked();
+        let reattach_cmds = core.drain_commands();
+        assert!(
+            !reattach_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { .. })
+            )),
+            "date jump inside saved live tail must re-attach without fetching; got {reattach_cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(list.detached_source(&ChannelId::from("C0GAP")), None);
+            assert_eq!(
+                list.last_message_text_for_test(cx).as_deref(),
+                Some("tail-now")
+            );
+        });
+        drop(root);
+    }
+}
+
+#[gpui::test]
+fn detached_history_review_fixes_bounded_paging_floor_beginning_and_cancels(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::HistoryRangeOutcome;
+
+    let people = [user("U0ME", "me"), user("U0OTHER", "other")];
+    let mk_msg = |sec: i64, text: &str| Message {
+        ts: Ts::from(format!("{sec}.000100")),
+        user: Some(UserId::from("U0OTHER")),
+        text: text.into(),
+        ..Default::default()
+    };
+
+    // 1. Endless older/newer fetch loop regression (Item 1) + StoreChanged while detached (Item 4)
+    //    + visible-range cap on `detached_window_tss` (Item 8a) + CancelJump on switch (Item 8b).
+    {
+        let base = 1_700_000_000_i64;
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0LP1",
+                "Loop Co",
+                &[("C0LP1", "loop1"), ("C0LP2", "loop2")],
+                &people,
+                cx,
+            )
+        });
+        // Live tail far ahead at 5000..5020.
+        let tail: Vec<Message> = (5000..5020_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("tail-{i}")))
+            .collect();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(
+                &TeamId::from("T0LP1"),
+                &ChannelId::from("C0LP1"),
+                &tail,
+                base + 60_000,
+            )
+            .expect("seed tail");
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Jump to 1400 -> Remote detached window 1200..1400 (200 rows), landed near bottom.
+        let target_ts = Ts::from(format!("{}.000100", base + 1399 * 10));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&target_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        let initial_win: Vec<Message> = (1200..1400_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("m-{i}")))
+            .collect();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0LP1"),
+                    since: base + 1399 * 10,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(initial_win),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        // Draw at bottom so last row renders and `NeedNewer` fires.
+        let (det_gen, after_1399) = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list = app.read(cx).messages.read(cx);
+            (
+                list.detached_generation(&ChannelId::from("C0LP1"))
+                    .expect("det_gen"),
+                list.newest_loaded(cx).expect("after"),
+            )
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        // Deliver 200 newer rows (1400..1600) -> window is 1200..1600 (400 rows).
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0LP1"),
+                    after: after_1399,
+                    generation: det_gen,
+                    messages: (1400..1600_i64)
+                        .map(|i| mk_msg(base + i * 10, &format!("m-{i}")))
+                        .collect(),
+                    reached_tail: false,
+                    connected_to_store: None,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        // Scroll UP twice: first prepend 1000..1200 (-> 1000..1600, 600 rows), second prepend
+        // 800..1000 (-> trims 1400..1600, leaving 800..1400 = 600 rows).
+        for (start, end) in [(1000_i64, 1200_i64), (800_i64, 1000_i64)] {
+            vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.messages
+                        .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+                });
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            let cmds = core.drain_commands();
+            let before = cmds
+                .iter()
+                .find_map(|c| match c {
+                    Command::Channel(ChannelCommand::FetchHistoryBefore { before, .. }) => {
+                        Some(before.clone())
+                    }
+                    _ => None,
+                })
+                .expect("scrolling to top must emit FetchHistoryBefore");
+            vcx.update(|_, cx| {
+                core.emit(
+                    Event::HistoryOlderLoaded {
+                        channel: ChannelId::from("C0LP1"),
+                        before,
+                        generation: det_gen,
+                        messages: (start..end)
+                            .map(|i| mk_msg(base + i * 10, &format!("m-{i}")))
+                            .collect(),
+                        hit_start: false,
+                        error: None,
+                        network_error: false,
+                    },
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+        }
+        let _ = core.drain_commands();
+
+        // Draw several frames with NO further input: must emit ZERO FetchHistoryBefore /
+        // FetchHistoryAfter requests (no endless oscillation loop).
+        for _ in 0..6 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        let idle_cmds = core.drain_commands();
+        let paging_cmds = idle_cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Channel(
+                        ChannelCommand::FetchHistoryBefore { .. }
+                            | ChannelCommand::FetchHistoryAfter { .. }
+                    )
+                )
+            })
+            .count();
+        assert_eq!(
+            paging_cmds, 0,
+            "idle frames after trimming back must not oscillate NeedOlder/NeedNewer; got {idle_cmds:?}"
+        );
+
+        // Item 8a: `detached_window_tss` must be scoped to visible rows, far fewer than 600.
+        vcx.update(|_, cx| {
+            let (_, visible_tss) = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .detached_window_tss(&ChannelId::from("C0LP1"), cx)
+                .expect("detached_window_tss");
+            assert!(
+                !visible_tss.is_empty() && visible_tss.len() < 100,
+                "detached_window_tss must cover only the visible slice, got {} rows",
+                visible_tss.len()
+            );
+        });
+
+        // Item 4: Scroll to top so one `FetchHistoryBefore` is in flight, then emit `StoreChanged`
+        // (busy channel) and redraw -> must NOT re-send `FetchHistoryBefore` for the same anchor.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let first_older = core
+            .drain_commands()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Channel(ChannelCommand::FetchHistoryBefore { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            first_older, 1,
+            "initial scroll to top sends 1 FetchHistoryBefore"
+        );
+
+        vcx.update(|window, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ChannelId::from("C0LP1"),
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let dup_older = core
+            .drain_commands()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Channel(ChannelCommand::FetchHistoryBefore { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            dup_older, 0,
+            "StoreChanged while detached must not clear requested_older or re-send FetchHistoryBefore"
+        );
+
+        // Item 8b: Switching conversation while a jump is pending must emit `CancelHistoryJump`
+        // for the leaving channel.
+        let pending_ts = Ts::from(format!("{}.000100", base + 100));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&pending_ts, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0LP2"), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let switch_cmds = core.drain_commands();
+        assert!(
+            switch_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::CancelHistoryJump(ch)) if ch.as_str() == "C0LP1"
+            )),
+            "switching conversation while a jump is pending must emit CancelHistoryJump for the leaving channel; got {switch_cmds:?}"
+        );
+        drop(root);
+    }
+
+    // 2. Item 2: Trimming front after Remote->Local connect must NEVER clear `store_oldest`:
+    //    scroll down past 600 rows then back up across the floor -> must send `FetchHistoryBefore`
+    //    instead of hitting empty SQLite and setting `hit_start = true`.
+    {
+        let base = 1_700_000_000_i64;
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0FLR", "Floor Co", &[("C0FLR", "floor")], &people, cx)
+        });
+        // Seed SQLite with rows 1000..2500 (1500 rows; floor = 1000, live tail newest = 2499).
+        let stored: Vec<Message> = (1000..2500_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("s-{i}")))
+            .collect();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(
+                &TeamId::from("T0FLR"),
+                &ChannelId::from("C0FLR"),
+                &stored,
+                base + 30_000,
+            )
+            .expect("seed 1500 rows");
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Jump to 990 (below floor 1000) -> Remote detached window 990..995.
+        let target = Ts::from(format!("{}.000100", base + 990 * 10));
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| list.reveal(&target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0FLR"),
+                    since: base + 990 * 10,
+                    outcome: HistoryRangeOutcome::Reached,
+                    detached: Some(
+                        (990..995_i64)
+                            .map(|i| mk_msg(base + i * 10, &format!("rem-{i}")))
+                            .collect(),
+                    ),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let (det_gen, after_994) = vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            (
+                list.detached_generation(&ChannelId::from("C0FLR"))
+                    .expect("det_gen"),
+                list.newest_loaded(cx).expect("after"),
+            )
+        });
+        // Connect Remote -> Local at floor = 1000 with contiguous page 995..=1000.
+        let floor_ts = Ts::from(format!("{}.000100", base + 1000 * 10));
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryNewerLoaded {
+                    channel: ChannelId::from("C0FLR"),
+                    after: after_994,
+                    generation: det_gen,
+                    messages: (995..=1000_i64)
+                        .map(|i| mk_msg(base + i * 10, &format!("c-{i}")))
+                        .collect(),
+                    reached_tail: false,
+                    connected_to_store: Some(floor_ts.clone()),
+                    error: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        // Scroll down through Local SQLite until front trims PAST `floor_ts` (oldest_loaded > floor_ts).
+        for _ in 0..6 {
+            let trimmed_past_floor = vcx.update(|window, cx| {
+                let list = app.read(cx).messages.read(cx);
+                if list.oldest_loaded(cx).is_some_and(|o| o > floor_ts) {
+                    return true;
+                }
+                let last_ix = list.message_count_for_test(cx).saturating_sub(1);
+                app.update(cx, |app, cx| {
+                    app.messages.update(cx, |list, cx| {
+                        list.scroll_to_item_for_test(last_ix, cx);
+                    });
+                });
+                let _ = window.draw(cx);
+                false
+            });
+            vcx.run_until_parked();
+            if trimmed_past_floor {
+                break;
+            }
+        }
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.detached_source(&ChannelId::from("C0FLR")),
+                Some(crate::messages::DetachedSource::Local)
+            );
+            assert!(
+                list.oldest_loaded(cx).is_some_and(|o| o > floor_ts),
+                "front must have trimmed past the store floor"
+            );
+        });
+        let _ = core.drain_commands();
+
+        // Now scroll back UP until we reach `floor_ts` and ask for older than `floor_ts`.
+        let mut saw_remote_before = false;
+        for _ in 0..8 {
+            vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.messages
+                        .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+                });
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            let cmds = core.drain_commands();
+            if cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    Command::Channel(ChannelCommand::FetchHistoryBefore { channel, before, .. })
+                        if channel.as_str() == "C0FLR" && *before <= floor_ts
+                )
+            }) {
+                saw_remote_before = true;
+                break;
+            }
+        }
+        assert!(
+            saw_remote_before,
+            "scrolling back up past the floor after front-trimming must send FetchHistoryBefore"
+        );
+        vcx.update(|_, cx| {
+            assert!(
+                !app.read(cx)
+                    .messages
+                    .read(cx)
+                    .detached_hit_start_for_test(&ChannelId::from("C0FLR")),
+                "store_oldest must survive trimming so hit_start is NOT falsely set"
+            );
+        });
+        drop(root);
+    }
+
+    // 3. Item 3: Scrolling to top of local SQLite sets `history_complete`, NOT
+    //    `remote_history_start_known`, so `Jump::Beginning` still sends `FetchHistoryUntil`.
+    //    Once Slack answers `HistoryRangeOutcome::Start` (contiguous), a second `Jump::Beginning`
+    //    does NOT re-fetch.
+    {
+        let base = 1_700_000_000_i64;
+        let (bridge, core) = cx
+            .update(|cx| make_wired_workspace("T0BEG", "Beg Co", &[("C0BEG", "beg")], &people, cx));
+        // Seed 60 rows (small enough to hit local SQLite end on scroll up).
+        let stored: Vec<Message> = (0..60_i64)
+            .map(|i| mk_msg(base + i * 10, &format!("local-{i}")))
+            .collect();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(
+                &TeamId::from("T0BEG"),
+                &ChannelId::from("C0BEG"),
+                &stored,
+                base + 2_000,
+            )
+            .expect("seed local");
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Scroll to the top of local history -> attached `load_older` reaches F and asks Slack
+        // (`FetchHistoryBefore { generation: 0 }`) without marking `remote_history_start_known`.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let scroll_cmds = core.drain_commands();
+        assert!(
+            scroll_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryBefore {
+                    channel,
+                    generation: 0,
+                    ..
+                }) if channel.as_str() == "C0BEG"
+            )),
+            "scrolling to top of local floor must ask Slack via FetchHistoryBefore(gen=0); got {scroll_cmds:?}"
+        );
+        // Drive local exhaustion while offline through real connection events (N4):
+        // scrolling to the top offline must NOT set `remote_history_start_known`, so after
+        // reconnect `Jump::Beginning` still asks Slack.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(slackless_core::rtm::ConnectionState::Disconnected {
+                    reason: "offline".into(),
+                }),
+                cx,
+            );
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ChannelId::from("C0BEG"),
+                    before: stored[0].ts.clone(),
+                    generation: 0,
+                    messages: Vec::new(),
+                    hit_start: false,
+                    error: Some("http error: offline".into()),
+                    network_error: true,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                !app.read(cx)
+                    .ws
+                    .remote_history_start_known
+                    .contains(&ChannelId::from("C0BEG")),
+                "local SQLite exhaustion must NOT set remote_history_start_known"
+            );
+            core.emit(
+                Event::Connection(slackless_core::rtm::ConnectionState::Connected {
+                    fast_reconnect: true,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // Now `Jump::Beginning` MUST send `FetchHistoryUntil { since: 0 }`.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.jump(crate::messages::Jump::Beginning, cx)
+                });
+            });
+        });
+        vcx.run_until_parked();
+        let beg_cmds = core.drain_commands();
+        assert!(
+            beg_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since })
+                    if channel.as_str() == "C0BEG" && *since == 0
+            )),
+            "Jump::Beginning after local scroll-up must still ask Slack; got {beg_cmds:?}"
+        );
+
+        // Slack confirms `HistoryRangeOutcome::Start` with contiguous data (`detached: None`).
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryRangeLoaded {
+                    channel: ChannelId::from("C0BEG"),
+                    since: 0,
+                    outcome: HistoryRangeOutcome::Start,
+                    detached: None,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                app.read(cx)
+                    .ws
+                    .remote_history_start_known
+                    .contains(&ChannelId::from("C0BEG")),
+                "remote Start must record remote_history_start_known"
+            );
+        });
+        let _ = core.drain_commands();
+
+        // A second `Jump::Beginning` now knows Slack's start and sends NO `FetchHistoryUntil`.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.jump(crate::messages::Jump::Beginning, cx)
+                });
+            });
+        });
+        vcx.run_until_parked();
+        let second_beg_cmds = core.drain_commands();
+        assert!(
+            !second_beg_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { .. })
+            )),
+            "once remote start is known, Jump::Beginning must not re-fetch; got {second_beg_cmds:?}"
+        );
+        drop(root);
+    }
+
+    // 4. Item 5: Remote `load_older` and `load_newer` while `!is_live` must NOT leave
+    //    `requested_older` / `requested_newer` stuck set.
+    {
+        let base = 1_700_000_000_i64;
+        let fx = crate::fixtures::load();
+        let (root, app, vcx) = mount_wired(fx, vec![CoreBridge::offline()], cx);
+        let ch = vcx.update(|_, cx| app.read(cx).channel.clone());
+        let (det_gen, oldest, newest) = vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages.update(cx, |list, cx| {
+                    list.set_detached_history(
+                        ch.clone(),
+                        (0..5_i64)
+                            .map(|i| mk_msg(base + i * 10, &format!("off-{i}")))
+                            .collect(),
+                        crate::messages::DetachedSource::Remote,
+                        cx,
+                    );
+                    (
+                        list.detached_generation(&ch).expect("det_gen"),
+                        list.oldest_loaded(cx).expect("oldest"),
+                        list.newest_loaded(cx).expect("newest"),
+                    )
+                })
+            })
+        });
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.load_older(&ch, oldest.clone(), Some(det_gen), cx);
+                app.load_newer(
+                    &ch,
+                    newest.clone(),
+                    crate::messages::DetachedSource::Remote,
+                    det_gen,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            assert_eq!(
+                list.requested_older_for_test(),
+                None,
+                "offline remote load_older must clear requested_older (with backoff)"
+            );
+            assert_eq!(
+                list.requested_newer_for_test(),
+                None,
+                "offline remote load_newer must clear requested_newer (with backoff)"
+            );
+        });
+        drop(root);
+    }
+}
+
+#[gpui::test]
+fn contiguous_floor_prevents_crossing_islands_tombstones_and_offline_gaps_in_gui(
+    cx: &mut gpui::TestAppContext,
+) {
+    let people = [user("U0ME", "me"), user("U0OTHER", "other")];
+    let base = 1_700_000_000_i64;
+    let mk_msg = |i: i64| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        user: Some(UserId::from("U0OTHER")),
+        text: format!("m-{i}"),
+        ..Default::default()
+    };
+    let all: Vec<Message> = (0..50_i64).map(mk_msg).collect();
+
+    // Table-driven cases: each puts a row at index 0 (or 0..10) far below the live tail 40..50
+    // (F = m-40), then verifies:
+    //  a) Initial transcript shows ONLY 40..50 (never the island/tombstone/old-gap row).
+    //  b) Jumping to index 20 (between F=40 and the island) asks Slack (`FetchHistoryUntil`)
+    //     rather than treating SQLite as covering it.
+    //  c) Scrolling up from the tail stops at F=40, asks Slack (`FetchHistoryBefore { gen: 0 }`)
+    //     page by page, and reaches index 0 ONLY with every message 0..50 present and in order.
+    enum IslandSetup {
+        OldThreadRoot,
+        StrayTombstone,
+        OfflineGap,
+    }
+    let cases = [
+        (
+            "old thread root far back",
+            IslandSetup::OldThreadRoot,
+            "T0F1",
+            "C0F1",
+        ),
+        (
+            "stray tombstone below tail",
+            IslandSetup::StrayTombstone,
+            "T0F2",
+            "C0F2",
+        ),
+        (
+            "offline gap below new tail",
+            IslandSetup::OfflineGap,
+            "T0F3",
+            "C0F3",
+        ),
+    ];
+
+    for (label, setup, team_s, ch_s) in cases {
+        let team = TeamId::from(team_s);
+        let ch = ChannelId::from(ch_s);
+        let (bridge, core) =
+            cx.update(|cx| make_wired_workspace(team_s, label, &[(ch_s, "floor")], &people, cx));
+        {
+            let mut s = core.store().lock().expect("store lock");
+            match setup {
+                IslandSetup::OldThreadRoot => {
+                    let mut root = all[0].clone();
+                    root.reply_count = Some(1);
+                    let mut reply = Message {
+                        ts: Ts::from(format!("{}.000200", base + 1)),
+                        thread_ts: Some(root.ts.clone()),
+                        user: Some(UserId::from("U0OTHER")),
+                        text: "thread-reply".into(),
+                        ..Default::default()
+                    };
+                    reply.channel = Some(ch.clone());
+                    s.upsert_replies_page(&team, &ch, &[root, reply], base + 100)
+                        .expect("seed old thread root");
+                    s.upsert_history_page(&team, &ch, &all[40..50], base + 2_000)
+                        .expect("seed tail");
+                }
+                IslandSetup::StrayTombstone => {
+                    s.record_deletion(
+                        &team,
+                        &ch,
+                        &all[0].ts,
+                        Some(&Ts::from(format!("{}.000200", base + 5))),
+                        None,
+                    )
+                    .expect("seed stray tombstone");
+                    s.upsert_history_page(&team, &ch, &all[40..50], base + 2_000)
+                        .expect("seed tail");
+                }
+                IslandSetup::OfflineGap => {
+                    s.upsert_history_page(&team, &ch, &all[0..10], base + 200)
+                        .expect("seed old page");
+                    s.upsert_history_page(&team, &ch, &all[40..50], base + 2_000)
+                        .expect("seed gapped new tail");
+                }
+            }
+        }
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // (a) Initial transcript shows strictly 40..50 (never the island at 0).
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = all[40..50]
+                .iter()
+                .map(|m| (m.ts.clone(), m.text.clone()))
+                .collect();
+            assert_eq!(
+                snap, expected,
+                "{label}: initial live transcript must stop at F=40 and never include below-F rows"
+            );
+        });
+
+        // (b) Jump targeting index 20 (between F=40 and island=0) must ask Slack (`FetchHistoryUntil`).
+        let mid_target = all[20].ts.clone();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&mid_target, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let jump_cmds = core.drain_commands();
+        assert!(
+            jump_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since })
+                    if *channel == ch && *since == base + 20 * 10
+            )),
+            "{label}: jump between F and island must send FetchHistoryUntil; got {jump_cmds:?}"
+        );
+        // Cancel the pending jump cleanly by returning to Recent so we can test ordinary scroll-up.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // (c) Scroll up from the tail: reaches index 0 ONLY via Slack `FetchHistoryBefore(gen=0)`
+        //     pages (20..40, then 0..20) with every message 0..50 present and in exact order.
+        for (page_start, page_end, hit_start) in
+            [(20_usize, 40_usize, false), (0_usize, 20_usize, true)]
+        {
+            vcx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.messages
+                        .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+                });
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            let cmds = core.drain_commands();
+            let before = cmds
+                .iter()
+                .find_map(|c| match c {
+                    Command::Channel(ChannelCommand::FetchHistoryBefore {
+                        channel,
+                        before,
+                        generation: 0,
+                    }) if *channel == ch => Some(before.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: scrolling up at F={} must send FetchHistoryBefore(gen=0); got {cmds:?}",
+                        page_end
+                    )
+                });
+            assert_eq!(
+                before, all[page_end].ts,
+                "{label}: expected before=m-{page_end}"
+            );
+            // Simulate Core persisting the contiguous page and emitting `HistoryOlderLoaded(gen=0)`.
+            let page_msgs = all[page_start..page_end].to_vec();
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_contiguous_history_page(&team, &ch, &page_msgs, base + 2_500, Some(&before))
+                .expect("persist contiguous page");
+            vcx.update(|_, cx| {
+                core.emit(
+                    Event::HistoryOlderLoaded {
+                        channel: ch.clone(),
+                        before,
+                        generation: 0,
+                        messages: page_msgs,
+                        hit_start,
+                        error: None,
+                        network_error: false,
+                    },
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+        }
+
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            let snap = list.messages_snapshot_for_test(cx);
+            let mut expected: Vec<(Ts, String)> = all
+                .iter()
+                .map(|m| (m.ts.clone(), m.text.clone()))
+                .collect();
+            if matches!(setup, IslandSetup::StrayTombstone) {
+                // N2: reading the page back from SQLite preserves the tombstone row at index 0
+                // immediately instead of letting Slack's payload mask it until reload.
+                expected[0].1.clear();
+                let ghost = list.message_by_ts(&ch, &all[0].ts, cx).expect("tombstone 0");
+                assert!(
+                    crate::messages::is_deleted_ghost(&ghost),
+                    "{label}: tombstoned row 0 must render as deleted immediately"
+                );
+            }
+            assert_eq!(
+                snap, expected,
+                "{label}: scroll-up must reach index 0 through Slack pages with every message 0..50 in order"
+            );
+            assert!(
+                app.read(cx).ws.remote_history_start_known.contains(&ch),
+                "{label}: hit_start on attached FetchHistoryBefore must mark remote_history_start_known"
+            );
+        });
+        drop(root);
+    }
+}
+
+#[gpui::test]
+fn offline_floor_fallback_reconnect_verify_dedup_unknown_floor_and_tombstone_readback(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::rtm::ConnectionState;
+
+    let people = [user("U0ME", "me"), user("U0OTHER", "other")];
+    let base = 1_700_000_000_i64;
+    let mk_msg = |i: i64| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        user: Some(UserId::from("U0OTHER")),
+        text: format!("m-{i}"),
+        ..Default::default()
+    };
+    let all: Vec<Message> = (0..55_i64).map(mk_msg).collect();
+
+    // 1. S1 (offline scroll-up below F -> raw rows, no FetchHistoryBefore, no toast; reconnect ->
+    //    next older request goes to Slack and inserts missing rows in order; offline jump below F
+    //    lands on stored target).
+    {
+        let team = TeamId::from("T0S1A");
+        let ch = ChannelId::from("C0S1A");
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0S1A", "Offline Co", &[("C0S1A", "off")], &people, cx)
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            // Stored island 10..20 below an offline gap, plus proven tail 40..50 (F = 40).
+            s.upsert_history_page(&team, &ch, &all[10..20], base + 200)
+                .expect("seed old run");
+            s.upsert_history_page(&team, &ch, &all[40..50], base + 2_000)
+                .expect("seed tail");
+        }
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Go offline.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Disconnected {
+                    reason: "airplane mode".into(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let notifs_before = vcx.update(|window, cx| window.notifications(cx).len());
+
+        // Scroll up below F=40 while offline: shows 10..20 + 40..50 with NO FetchHistoryBefore and NO toast.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let offline_cmds = core.drain_commands();
+        assert!(
+            !offline_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryBefore { .. })
+            )),
+            "S1: offline scroll-up below F must NOT send FetchHistoryBefore; got {offline_cmds:?}"
+        );
+        vcx.update(|window, cx| {
+            assert_eq!(
+                window.notifications(cx).len(),
+                notifs_before,
+                "S1: offline scroll-up must NOT toast"
+            );
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = all[10..20]
+                .iter()
+                .chain(&all[40..50])
+                .map(|m| (m.ts.clone(), m.text.clone()))
+                .collect();
+            assert_eq!(
+                snap, expected,
+                "S1: offline scroll-up must show raw stored rows below F"
+            );
+        });
+
+        // Reconnect: next older-page request goes to Slack at anchor F=40 and fills 20..40 in order.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: true,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let recon_cmds = core.drain_commands();
+        let before = recon_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Channel(ChannelCommand::FetchHistoryBefore {
+                    channel,
+                    before,
+                    generation: 0,
+                }) if *channel == ch => Some(before.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "S1: after reconnect, next older request must go to Slack; got {recon_cmds:?}"
+                )
+            });
+        assert_eq!(
+            before, all[40].ts,
+            "S1: reconnect verification must ask Slack starting from unverified boundary F=40"
+        );
+        // Core persists 20..40 contiguously and emits HistoryOlderLoaded(gen=0).
+        let gap_fill = all[20..40].to_vec();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_contiguous_history_page(&team, &ch, &gap_fill, base + 2_500, Some(&before))
+            .expect("persist gap fill");
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ch.clone(),
+                    before,
+                    generation: 0,
+                    messages: gap_fill,
+                    hit_start: false,
+                    error: None,
+                    network_error: false,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = all[10..50]
+                .iter()
+                .map(|m| (m.ts.clone(), m.text.clone()))
+                .collect();
+            assert_eq!(
+                snap, expected,
+                "S1: reconnect verification must keep shown rows and insert missing 20..40 in order"
+            );
+        });
+        drop(root);
+    }
+
+    // 2. S1 (failed remote fetch with network error falls back to raw stored rows with no toast)
+    //    + S1 (offline jump to a stored target below F lands on it with no FetchHistoryUntil and no toast).
+    {
+        let team = TeamId::from("T0S1B");
+        let ch = ChannelId::from("C0S1B");
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0S1B", "NetErr Co", &[("C0S1B", "net")], &people, cx)
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            s.upsert_history_page(&team, &ch, &all[10..20], base + 200)
+                .expect("seed old run");
+            s.upsert_history_page(&team, &ch, &all[40..50], base + 2_000)
+                .expect("seed tail");
+        }
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+        let notifs_before = vcx.update(|window, cx| window.notifications(cx).len());
+
+        // Scroll up online -> sends FetchHistoryBefore(gen=0), then remote fails with network error.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::FetchHistoryBefore {
+                channel,
+                before,
+                generation: 0,
+            }) if *channel == ch && *before == all[40].ts
+        )));
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ch.clone(),
+                    before: all[40].ts.clone(),
+                    generation: 0,
+                    messages: Vec::new(),
+                    hit_start: false,
+                    error: Some("http error: connection refused".into()),
+                    network_error: true,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert_eq!(
+                window.notifications(cx).len(),
+                notifs_before,
+                "S1: failed remote fetch with raw fallback must NOT toast"
+            );
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            let expected: Vec<(Ts, String)> = all[10..20]
+                .iter()
+                .chain(&all[40..50])
+                .map(|m| (m.ts.clone(), m.text.clone()))
+                .collect();
+            assert_eq!(
+                snap, expected,
+                "S1: failed remote fetch must fall back to raw stored rows"
+            );
+        });
+        drop(root);
+
+        // Fresh mount for offline jump below F: target all[15] is in SQLite below F=40.
+        let (bridge2, core2) = cx.update(|cx| {
+            make_wired_workspace("T0S1C", "Jump Co", &[("C0S1C", "jmp")], &people, cx)
+        });
+        let team2 = TeamId::from("T0S1C");
+        let ch2 = ChannelId::from("C0S1C");
+        {
+            let mut s = core2.store().lock().expect("store lock");
+            s.upsert_history_page(&team2, &ch2, &all[10..20], base + 200)
+                .expect("seed old run");
+            s.upsert_history_page(&team2, &ch2, &all[40..50], base + 2_000)
+                .expect("seed tail");
+        }
+        let fx2 = bridge2.snapshot(&HashMap::new()).expect("snapshot");
+        let (root2, app2, vcx2) = mount_wired(fx2, vec![bridge2], cx);
+        let _ = core2.drain_commands();
+        vcx2.update(|_, cx| {
+            core2.emit(
+                Event::Connection(ConnectionState::Reconnecting {
+                    attempt: 1,
+                    delay: std::time::Duration::from_secs(2),
+                    reason: "offline".into(),
+                }),
+                cx,
+            );
+        });
+        vcx2.run_until_parked();
+        let jump_notifs = vcx2.update(|window, cx| window.notifications(cx).len());
+        vcx2.update(|_, cx| {
+            app2.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.reveal(&all[15].ts, cx));
+            });
+        });
+        vcx2.run_until_parked();
+        let jump_cmds = core2.drain_commands();
+        assert!(
+            !jump_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryUntil { .. })
+            )),
+            "S1: offline jump to stored target below F must NOT send FetchHistoryUntil; got {jump_cmds:?}"
+        );
+        vcx2.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), jump_notifs);
+            assert_eq!(
+                app2.read(cx).messages.read(cx).highlighted_for_test(cx),
+                Some(all[15].ts.clone()),
+                "S1: offline jump below F must land on and highlight the stored target"
+            );
+        });
+        drop(root2);
+    }
+
+    // 3. S5 (StoreChanged on a busy channel does NOT re-send generation-0 FetchHistoryBefore while
+    //    one is in flight; clears when its answer arrives or channel changes)
+    //    + N2 (generation-0 handler reads back tombstones from SQLite immediately).
+    {
+        let team = TeamId::from("T0S5");
+        let ch1 = ChannelId::from("C0S5A");
+        let ch2 = ChannelId::from("C0S5B");
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0S5",
+                "Busy Co",
+                &[("C0S5A", "busy"), ("C0S5B", "other")],
+                &people,
+                cx,
+            )
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            // Seed an older row at index 25 that will be tombstoned when Slack's page 20..40 omits it.
+            s.upsert_replies_page(&team, &ch1, &[all[25].clone()], base + 100)
+                .expect("seed doomed message");
+            s.upsert_history_page(&team, &ch1, &all[40..50], base + 2_000)
+                .expect("seed tail");
+            s.upsert_history_page(&team, &ch2, &all[40..45], base + 2_000)
+                .expect("seed ch2");
+        }
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        let _ = core.drain_commands();
+
+        // Scroll up to F=40 -> sends one generation-0 FetchHistoryBefore.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let initial_cmds = core.drain_commands();
+        let fetch_count = initial_cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Channel(ChannelCommand::FetchHistoryBefore {
+                        channel,
+                        before,
+                        generation: 0,
+                    }) if *channel == ch1 && *before == all[40].ts
+                )
+            })
+            .count();
+        assert_eq!(fetch_count, 1, "S5: initial scroll-up sends one fetch");
+
+        // Busy channel receives new live messages + StoreChanged + redraws while fetch is in flight.
+        for msg in &all[50..53] {
+            core.store()
+                .lock()
+                .expect("store lock")
+                .upsert_message(&team, &ch1, msg)
+                .expect("live append");
+            vcx.update(|window, cx| {
+                core.emit(
+                    Event::StoreChanged {
+                        channel: ch1.clone(),
+                    },
+                    cx,
+                );
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        let busy_cmds = core.drain_commands();
+        assert!(
+            !busy_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryBefore { .. })
+            )),
+            "S5: StoreChanged on a busy channel must NOT re-send FetchHistoryBefore while in flight; got {busy_cmds:?}"
+        );
+
+        // N2: Core persists Slack's page 20..40 omitting index 25 (which tombstones index 25 in
+        // SQLite) and emits HistoryOlderLoaded(gen=0) without index 25.
+        let slack_page: Vec<Message> = all[20..40]
+            .iter()
+            .filter(|m| m.ts != all[25].ts)
+            .cloned()
+            .collect();
+        let tombstoned = core
+            .store()
+            .lock()
+            .expect("store lock")
+            .upsert_contiguous_history_page(
+                &team,
+                &ch1,
+                &slack_page,
+                slackless_core::types::time::now_epoch_secs() + 60,
+                Some(&all[40].ts),
+            )
+            .expect("persist page and tombstone 25");
+        assert_eq!(tombstoned, 1, "N2: index 25 must be tombstoned in store");
+
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ch1.clone(),
+                    before: all[40].ts.clone(),
+                    generation: 0,
+                    messages: slack_page,
+                    hit_start: false,
+                    error: None,
+                    network_error: false,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let list = app.read(cx).messages.read(cx);
+            let ghost = list
+                .message_by_ts(&ch1, &all[25].ts, cx)
+                .expect("N2: tombstoned message 25 must appear immediately after gen-0 load");
+            assert!(
+                crate::messages::is_deleted_ghost(&ghost),
+                "N2: message 25 must carry deleted tombstone marker without requiring a reload"
+            );
+            assert!(
+                app.read(cx).ws.in_flight_attached_older.is_none(),
+                "S5: answer clears in-flight attached older request"
+            );
+        });
+
+        // Switch away and back clears in-flight state as well.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|_, cx| {
+            assert!(app.read(cx).ws.in_flight_attached_older.is_some());
+            app.update(cx, |app, cx| app.select(ch2.clone(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                app.read(cx).ws.in_flight_attached_older.is_none(),
+                "S5: switching channels must clear in-flight attached older request"
+            );
+        });
+        drop(root);
+    }
+
+    // 4. N1: channel whose stored rows came ONLY from replies pages (no floor row) is treated as
+    //    "floor unknown": online shows nothing as proven and asks Slack (`FetchLatestHistory`),
+    //    while offline falls back to raw rows per S1.
+    {
+        let team = TeamId::from("T0N1");
+        let ch = ChannelId::from("C0N1");
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace("T0N1", "Replies Co", &[("C0N1", "rep")], &people, cx)
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            let mut root_msg = all[5].clone();
+            root_msg.reply_count = Some(1);
+            let mut reply = Message {
+                ts: Ts::from(format!("{}.000200", base + 55)),
+                thread_ts: Some(root_msg.ts.clone()),
+                user: Some(UserId::from("U0OTHER")),
+                text: "reply".into(),
+                ..Default::default()
+            };
+            reply.channel = Some(ch.clone());
+            s.upsert_replies_page(&team, &ch, &[root_msg, reply], base + 100)
+                .expect("seed replies-only channel");
+            assert_eq!(s.history_floor(&team, &ch).unwrap(), None);
+        }
+        let mut initial_counts = HashMap::new();
+        initial_counts.insert(
+            ch.clone(),
+            slackless_core::api::ConversationCounts {
+                id: ch.clone(),
+                latest: Some(all[10].ts.clone()),
+                has_unreads: true,
+                mention_count: 1,
+                ..Default::default()
+            },
+        );
+        let fx = bridge.snapshot(&initial_counts).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        vcx.run_until_parked();
+
+        // Online: transcript shows nothing as proven, asks Slack for the first page, and MUST NOT
+        // mark the channel read up to `counts.latest` while nothing is shown.
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert!(
+                snap.is_empty(),
+                "N1: channel with no floor row must show nothing as proven online; got {snap:?}"
+            );
+        });
+        let online_cmds = core.drain_commands();
+        assert!(
+            online_cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchLatestHistory(c_id)) if *c_id == ch
+            )),
+            "N1: channel with no floor row online must ask Slack via FetchLatestHistory; got {online_cmds:?}"
+        );
+        assert!(
+            !online_cmds
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+            "empty floor-unknown paint must NOT mark the channel read before anything is shown; got {online_cmds:?}"
+        );
+
+        // Offline: going offline through Event::Connection(Disconnected) alone (without calling
+        // `app.load_history` directly) reloads raw stored rows per S1 with no FetchLatestHistory.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Disconnected {
+                    reason: "offline".into(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let offline_cmds = core.drain_commands();
+        assert!(
+            !offline_cmds
+                .iter()
+                .any(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(_)))),
+            "N1: offline fallback must not send FetchLatestHistory"
+        );
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                vec![(all[5].ts.clone(), all[5].text.clone())],
+                "N1: offline fallback via Connection(Disconnected) event must show raw stored rows when floor is unknown"
+            );
+        });
+        drop(root);
+    }
+}
+
+#[gpui::test]
+fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::{ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace("T0PG1", "Workspace One", &[("C0PG1", "alpha")], &people, cx),
+            make_wired_workspace("T0PG2", "Workspace Two", &[("C0PG2", "beta")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    fx.set_rail_workspaces(vec![
+        b1.team_summary().expect("ws1 team"),
+        b2.team_summary().expect("ws2 team"),
+    ]);
+    let (root, app, vcx) = mount_wired(fx, vec![b1, b2], cx);
+
+    let mk = |key: &str, ch: &str, ts: &str, unread: bool| ActivityItem {
+        kind: ActivityKind::Mention,
+        unread,
+        feed_ts: Ts::from(ts),
+        key: key.into(),
+        channel: ChannelId::from(ch),
+        thread_ts: None,
+        ts: Ts::from(ts),
+        actor: Some(UserId::from("U0ALICE")),
+        reaction: None,
+        count: u32::from(unread),
+        message: Some(Message {
+            ts: Ts::from(ts),
+            user: Some(UserId::from("U0ALICE")),
+            text: format!("msg {key}"),
+            ..Default::default()
+        }),
+        reply_users: Vec::new(),
+    };
+
+    // 1. Core event routing (`app/events/core.rs`): swapping cursor None vs Some branches for Ok
+    //    or Err fails these assertions.
+    //    Page one lands with 1 unread row and next_cursor "c2".
+    vcx.update(|_, cx| {
+        c1.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![mk("p1-a", "C0PG1", "1700000200.000100", true)],
+                    next_cursor: Some("c2".into()),
+                })),
+                cursor: None,
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let act = app.read(cx).activity.read(cx);
+        assert_eq!(act.paging_state_for_test(), (1, Some("c2"), false, false));
+        assert_eq!(act.unread_count(), 1);
+    });
+
+    // Request c2 (in_flight_cursor = Some("c2")), then deliver continuation Ok("c2") with 2 unread
+    // older rows -> appended (total 3), but unread_count stays 1 (page-one only — Item B)!
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx)
+                .activity
+                .clone()
+                .update(cx, |v, cx| v.request_next_page_for_test(cx))
+        );
+        c1.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![
+                        mk("p2-a", "C0PG1", "1700000150.000100", true),
+                        mk("p2-b", "C0PG1", "1700000140.000100", true),
+                    ],
+                    next_cursor: Some("c3".into()),
+                })),
+                cursor: Some("c2".into()),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let act = app.read(cx).activity.read(cx);
+        assert_eq!(
+            act.paging_state_for_test(),
+            (3, Some("c3"), false, false),
+            "continuation Ok must append rather than replace page one"
+        );
+        assert_eq!(
+            act.unread_count(),
+            1,
+            "rail unread badge must count only page-one rows, never continuation rows"
+        );
+    });
+
+    // Continuation Err("c3") vs page-one Err(None): continuation sets more_load Failed without
+    // setting page-one Load::Failed; page-one Err sets Load::Failed without touching more_load.
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx)
+                .activity
+                .clone()
+                .update(cx, |v, cx| v.request_next_page_for_test(cx))
+        );
+        c1.emit(
+            Event::ActivityView {
+                feed: Err("page3_failed".into()),
+                cursor: Some("c3".into()),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).activity.read(cx).paging_state_for_test(),
+            (3, Some("c3"), false, true),
+            "continuation Err must set more_load Failed, not page-one Load::Failed"
+        );
+    });
+    vcx.update(|_, cx| {
+        c1.emit(
+            Event::ActivityView {
+                feed: Err("page1_failed".into()),
+                cursor: None,
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).activity.read(cx).paging_state_for_test(),
+            (3, Some("c3"), true, true),
+            "page-one Err must set Load::Failed"
+        );
+    });
+
+    // 2. Background workspace guard (`app/events/workspace.rs`): page-one updates slots[1],
+    //    continuation is ignored and must not overwrite slots[1].activity_unread.
+    vcx.update(|_, cx| {
+        c2.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![
+                        mk("bg-p1-1", "C0PG2", "1700000300.000100", true),
+                        mk("bg-p1-2", "C0PG2", "1700000290.000100", true),
+                    ],
+                    next_cursor: Some("bg-c2".into()),
+                })),
+                cursor: None,
+            },
+            cx,
+        );
+        c2.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![mk("bg-p2-1", "C0PG2", "1700000100.000100", false)],
+                    next_cursor: None,
+                })),
+                cursor: Some("bg-c2".into()),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).slots[1].activity_unread,
+            2,
+            "background continuation page must not overwrite background workspace's page-one unread badge"
+        );
+    });
+
+    // 3. Workspace A -> B -> A within one round trip (Item A + Item B):
+    //    Start a fresh page-one + in-flight continuation on A, switch A -> B (verifying slot 0
+    //    parks only page-one's unread count = 1, not continuation rows), switch B -> A, then
+    // 4. Workspace-switch clear-on-return (Item A) + page-one-only badge park (Item B):
+    //    workspace A loads page one (1 unread, cursor "a-c2"), delivers continuation "a-c2" with
+    //    2 MORE unread rows (3 unread rows total in items, still 1 page-one unread) and cursor
+    //    "a-c3", requests "a-c3", switches to B (parking only page-one's 1 unread — fails without
+    //    `from_page_one`), switches back to A (which clears the Activity feed), and then delivers
+    //    A's late "a-c3" continuation. It must be ignored: cleared list stays empty and A's rail
+    //    badge stays unchanged.
+    vcx.update(|_, cx| {
+        c1.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![mk("a-p1", "C0PG1", "1700000400.000100", true)],
+                    next_cursor: Some("a-c2".into()),
+                })),
+                cursor: None,
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx)
+                .activity
+                .clone()
+                .update(cx, |v, cx| v.request_next_page_for_test(cx))
+        );
+    });
+    vcx.run_until_parked();
+    // Deliver continuation a-c2 with two UNREAD rows so items holds 3 unread rows total (1 page-1
+    // + 2 page-2), then request a-c3 before switching away.
+    vcx.update(|_, cx| {
+        c1.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![
+                        mk("a-p2a", "C0PG1", "1700000300.000100", true),
+                        mk("a-p2b", "C0PG1", "1700000250.000100", true),
+                    ],
+                    next_cursor: Some("a-c3".into()),
+                })),
+                cursor: Some("a-c2".into()),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let act = app.read(cx).activity.read(cx);
+        assert_eq!(
+            act.paging_state_for_test().0,
+            3,
+            "precondition: page-1 + two unread continuation rows must all be loaded"
+        );
+        assert_eq!(
+            act.unread_count(),
+            1,
+            "continuation unreads must not inflate active unread_count"
+        );
+        assert!(
+            app.read(cx)
+                .activity
+                .clone()
+                .update(cx, |v, cx| v.request_next_page_for_test(cx))
+        );
+    });
+    // Switch A (0) -> B (1), then B (1) -> A (0).
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.switch_workspace(1, window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).slots[0].activity_unread,
+            1,
+            "leaving workspace A with 3 unread rows loaded (1 page-one + 2 continuation) must park only page-one's unread count"
+        );
+    });
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| app.switch_workspace(0, window, cx));
+    });
+    vcx.run_until_parked();
+    // Now A's late a-c3 continuation lands after clear_for_workspace wiped the list.
+    vcx.update(|_, cx| {
+        c1.emit(
+            Event::ActivityView {
+                feed: Ok(Box::new(SlackFeed {
+                    items: vec![mk("a-late", "C0PG1", "1700000100.000100", true)],
+                    next_cursor: Some("a-c4".into()),
+                })),
+                cursor: Some("a-c3".into()),
+            },
+            cx,
+        );
+        c1.emit(
+            Event::ActivityView {
+                feed: Err("late_err".into()),
+                cursor: Some("a-c3".into()),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let a = app.read(cx);
+        let act = a.activity.read(cx);
+        assert_eq!(
+            act.paging_state_for_test(),
+            (0, None, false, false),
+            "late continuation after A -> B -> A must not append into cleared list or set error"
+        );
+        assert_eq!(
+            act.unread_count(),
+            0,
+            "late continuation after A -> B -> A must not mutate A's active unread count"
+        );
+        assert_eq!(
+            a.slots[0].activity_unread, 1,
+            "late continuation after A -> B -> A must not mutate A's parked rail badge"
+        );
+    });
+
+    drop(root);
+}
+
+#[gpui::test]
+fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Focusable as _;
+    use slackless_core::api::{ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+
+    let ch = ChannelId::from("C0ACT");
+    let ts_old = Ts::from("1700000100.000100");
+    let ts_root = Ts::from("1700000200.000100");
+    let ts_reply = Ts::from("1700000250.000100");
+    let ts_latest = Ts::from("1700000300.000100");
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx
+        .update(|cx| make_wired_workspace("T0ACT", "ActCo", &[("C0ACT", "general")], &people, cx));
+    {
+        let mut s = core.store().lock().expect("store lock");
+        for (ts, text) in [
+            (&ts_old, "older mention"),
+            (&ts_root, "thread root"),
+            (&ts_latest, "newest msg"),
+        ] {
+            s.upsert_message(
+                &TeamId::from("T0ACT"),
+                &ch,
+                &Message {
+                    ts: ts.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: text.into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert msg");
+        }
+        // Populate an overflowing thread under `ts_root` ending at `ts_reply` (with a code block
+        // so its rendered debug bounds prove `ThreadPanel::reveal(ts_reply)` scrolled it in).
+        for i in 1..=30_u32 {
+            s.upsert_message(
+                &TeamId::from("T0ACT"),
+                &ch,
+                &Message {
+                    ts: Ts::from(format!("17000002{i:02}.000100")),
+                    thread_ts: Some(ts_root.clone()),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: format!("filler reply {i}"),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert filler reply");
+        }
+        s.upsert_message(
+            &TeamId::from("T0ACT"),
+            &ch,
+            &Message {
+                ts: ts_reply.clone(),
+                thread_ts: Some(ts_root.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "```\ntarget reply\n```".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert target reply");
+    }
+    let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    // 1. With the composer focused before opening Activity, `show_activity` moves focus to
+    //    Activity; opening the Filter by popover with a real click on the filter button,
+    //    clicking a checkbox inside it, and pressing Escape closes the popover without firing
+    //    MarkConversationRead. Pressing Escape again with the popover closed preserves HEAD
+    //    e8b712b's behaviour and reaches MarkConversationRead.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+        });
+        let _ = window.draw(cx);
+        app.update(cx, |a, cx| {
+            a.composer.update(cx, |c, cx| c.focus_input(window, cx));
+        });
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx)
+                .activity
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "precondition: composer holds focus before opening Activity"
+        );
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx)
+                .activity
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx),
+            "show_activity must move focus from the composer into ActivityFeed"
+        );
+    });
+    vcx.run_until_parked();
+    let _ = core.drain_commands();
+
+    let filter_btn = vcx
+        .debug_bounds("activity-filter-btn")
+        .expect("activity-filter-btn bounds");
+    vcx.simulate_click(filter_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "clicking activity-filter-btn must open the Filter by popover"
+        );
+    });
+
+    let dms_cb = vcx
+        .debug_bounds("activity-filter-dms")
+        .expect("activity-filter-dms checkbox bounds");
+    vcx.simulate_click(dms_cb.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "clicking a Filter by checkbox keeps the popover open"
+        );
+    });
+    let _ = core.drain_commands();
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            !app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "Escape after clicking a Filter by checkbox must close the popover"
+        );
+    });
+    let cmds_after_first = core.drain_commands();
+    assert!(
+        !cmds_after_first
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "closing the Activity popover with Escape must not trigger MarkRead: {cmds_after_first:?}"
+    );
+
+    // Also verify Escape works right after opening Activity from a focused composer and clicking
+    // the filter button without clicking a checkbox.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.composer.update(cx, |c, cx| c.focus_input(window, cx));
+            a.show_activity(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let filter_btn = vcx
+        .debug_bounds("activity-filter-btn")
+        .expect("activity-filter-btn bounds after composer");
+    vcx.simulate_click(filter_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let _ = core.drain_commands();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            !app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "Escape must close popover after show_activity refocused from composer"
+        );
+    });
+    let cmds_after_composer = core.drain_commands();
+    assert!(
+        !cmds_after_composer
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "closing popover after composer focus must not trigger MarkRead: {cmds_after_composer:?}"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let cmds_after_second = core.drain_commands();
+    assert!(
+        !cmds_after_second
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "Escape on Activity must not mark the hidden conversation read: {cmds_after_second:?}"
+    );
+
+    // 2. Focus gate: when the search input holds focus while Activity's popover is open, Escape
+    //    must NOT be swallowed by the Activity intercept.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.activity
+                .update(cx, |f, cx| f.set_filter_popover_open_for_test(true, cx));
+            a.search.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "Activity Escape intercept must not swallow Escape when search input is focused"
+        );
+    });
+
+    // 3. Navigating away and returning via show_activity dismisses any lingering popover.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.select(ch.clone(), cx);
+            a.show_activity(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            !app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "show_activity must dismiss any popover that survived navigating away"
+        );
+    });
+
+    // 4. Activity observer skips App notify when unread_count is unchanged (e.g. scroll/hover),
+    //    and updates sidebar + notifies App once unread_count changes.
+    let app_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = app_notifies.clone();
+    let _obs = vcx.update(|_, cx| {
+        cx.observe(&app, move |_, _| {
+            counter.set(counter.get() + 1);
+        })
+    });
+    vcx.update(|_, cx| {
+        app.read(cx)
+            .activity
+            .clone()
+            .update(cx, |_, cx| cx.notify());
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        app_notifies.get(),
+        0,
+        "Activity notify with unchanged unread count must not trigger App notify"
+    );
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |f, cx| {
+            f.show_remote(
+                SlackFeed {
+                    items: vec![ActivityItem {
+                        kind: ActivityKind::Mention,
+                        unread: true,
+                        feed_ts: ts_old.clone(),
+                        key: "m-1".into(),
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        ts: ts_old.clone(),
+                        actor: Some(UserId::from("U0ALICE")),
+                        message: Some(Message {
+                            ts: ts_old.clone(),
+                            user: Some(UserId::from("U0ALICE")),
+                            text: "older mention".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    next_cursor: None,
+                },
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        app_notifies.get() > 0,
+        "Activity unread count change must notify App and sync sidebar"
+    );
+    vcx.update(|_, cx| {
+        assert_eq!(app.read(cx).sidebar.read(cx).activity_unread(), 1);
+    });
+
+    // 5. Opening an Activity row jumps to and highlights the target message `ts` (for non-thread
+    //    rows) and opens + reveals the target reply `ts_reply` in the thread panel (for thread rows).
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: ch.clone(),
+                thread_ts: None,
+                ts: ts_old.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            Some(ts_old.clone()),
+            "opening a non-thread Activity row must jump to and highlight its target message ts"
+        );
+    });
+
+    let target_selector = "copy-code-1700000250.000100-t0-0";
+    // Baseline without reply reveal: target reply sits below the thread viewport.
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: ch.clone(),
+                thread_ts: Some(ts_root.clone()),
+                ts: Ts::from(""),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let viewport_h = vcx.update(|window, _| window.viewport_size().height);
+    let baseline_bounds = vcx
+        .debug_bounds(target_selector)
+        .expect("baseline target reply code block bounds");
+    assert!(
+        baseline_bounds.origin.y > viewport_h,
+        "precondition: without reveal, ts_reply must start below the viewport (y={:?}, h={viewport_h:?})",
+        baseline_bounds.origin.y
+    );
+
+    // Close thread and reopen via ActivityEvent::Open with ts_reply: panel.reveal(ts_reply) must
+    // scroll ts_reply into the visible viewport.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.close_thread(cx));
+        let _ = window.draw(cx);
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: ch.clone(),
+                thread_ts: Some(ts_root.clone()),
+                ts: ts_reply.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            Some(ts_root.clone()),
+            "opening a thread Activity row must reveal the thread root in the channel"
+        );
+        assert_eq!(
+            app.read(cx).thread.read(cx).open_thread(),
+            Some((ch.clone(), ts_root.clone())),
+            "opening a thread Activity row must open its thread panel"
+        );
+    });
+    let revealed_bounds = vcx
+        .debug_bounds(target_selector)
+        .expect("revealed target reply code block bounds");
+    assert!(
+        revealed_bounds.origin.y < baseline_bounds.origin.y
+            && revealed_bounds.origin.y < viewport_h,
+        "ActivityEvent::Open must call panel.reveal(ts_reply) and scroll it into view (before={:?}, after={:?}, viewport_h={viewport_h:?})",
+        baseline_bounds.origin.y,
+        revealed_bounds.origin.y
+    );
+
+    // 6. Popped-out Activity window keeps Activity snapshots live even while the main window is
+    //    on a channel page (store.rs treats an open Activity popout as visible instead of
+    //    deferring), notifies popout observers, and resumes deferring once the popout closes.
+    vcx.update(|_, cx| {
+        app.read(cx)
+            .activity
+            .clone()
+            .update(cx, |f, cx| f.set_filters(Default::default(), cx));
+    });
+    let before_wins: Vec<_> = vcx.update(|_, cx| cx.windows());
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.pop_out_activity(window, cx);
+            // Leave Activity in the main window.
+            a.select(ch.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    let popout_win = vcx.update(|_, cx| {
+        cx.windows()
+            .into_iter()
+            .find(|w| !before_wins.contains(w))
+            .expect("Activity popout window must open")
+    });
+    vcx.update(|_, cx| {
+        assert_eq!(app.read(cx).page, MainPage::Channel);
+        assert!(
+            app.read(cx).activity.read(cx).has_open_popout(),
+            "ActivityFeed must track open Activity popout"
+        );
+        let initial_rows = app.read(cx).activity.read(cx).snapshot_for_popout(cx);
+        assert_eq!(initial_rows.len(), 1);
+        assert_eq!(initial_rows[0].title, "alice");
+    });
+
+    // Observe Activity notifications to prove popout observers wake up on snapshot updates.
+    let popout_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let popout_counter = popout_notifies.clone();
+    let _popout_obs = vcx.update(|_, cx| {
+        let act = app.read(cx).activity.clone();
+        cx.observe(&act, move |_, _| {
+            popout_counter.set(popout_counter.get() + 1);
+        })
+    });
+
+    // Push a workspace snapshot renaming U0ALICE while main window is on MainPage::Channel.
+    {
+        let mut s = core.store().lock().expect("store lock");
+        let mut alice = user("U0ALICE", "alice");
+        alice.profile.display_name = Some("Alice Popout".into());
+        s.upsert_users(&TeamId::from("T0ACT"), &[alice])
+            .expect("upsert renamed alice");
+    }
+    vcx.update(|_, cx| {
+        let renamed = Arc::new(
+            app.read(cx)
+                .bridge
+                .snapshot(&HashMap::new())
+                .expect("snapshot"),
+        );
+        app.update(cx, |a, cx| a.sync_all_views_fixtures(renamed, cx));
+    });
+    vcx.run_until_parked();
+    assert!(
+        popout_notifies.get() > 0,
+        "snapshot update while Activity popout is open must notify observers"
+    );
+    vcx.update(|_, cx| {
+        let rows = app.read(cx).activity.read(cx).snapshot_for_popout(cx);
+        assert_eq!(
+            rows[0].title, "Alice Popout",
+            "open Activity popout must refresh immediately when main window is away from Activity"
+        );
+    });
+
+    // Close the Activity popout: has_open_popout drops to false and subsequent snapshots defer.
+    vcx.update(|_, cx| {
+        let _ = popout_win.update(cx, |_, window, _| window.remove_window());
+    });
+    vcx.run_until_parked();
+    popout_notifies.set(0);
+    vcx.update(|_, cx| {
+        assert!(
+            !app.read(cx).activity.read(cx).has_open_popout(),
+            "closing Activity popout must release ActivityPopoutGuard"
+        );
+    });
+    {
+        let mut s = core.store().lock().expect("store lock");
+        let mut alice = user("U0ALICE", "alice");
+        alice.profile.display_name = Some("Alice Deferred".into());
+        s.upsert_users(&TeamId::from("T0ACT"), &[alice])
+            .expect("upsert deferred alice");
+    }
+    vcx.update(|_, cx| {
+        let deferred_fx = Arc::new(
+            app.read(cx)
+                .bridge
+                .snapshot(&HashMap::new())
+                .expect("snapshot"),
+        );
+        app.update(cx, |a, cx| a.sync_all_views_fixtures(deferred_fx, cx));
+        let rows = app.read(cx).activity.read(cx).snapshot_for_popout(cx);
+        assert_eq!(
+            rows[0].title, "Alice Popout",
+            "once Activity popout closes and main window is away, snapshots must defer again"
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        popout_notifies.get(),
+        0,
+        "deferred snapshot after Activity popout closes must not notify observers"
+    );
+
+    drop(root);
+}
+
+/// Floor round 3 wired verification through real GPUI events:
+/// 1. BLOCKING 2: gap page raising `F` drops cached pre-gap rows from the transcript and anchors
+///    the next older request at `F` so the hole fills in order (and moves an existing unverified
+///    anchor to `F` instead of dropping).
+/// 2. SHOULD-FIX 3: opening a channel with `tail_verified = false` sends ONE `FetchLatestHistory`
+///    per connection (deduped across reloads/re-opens, re-armed after reconnect).
+/// 3. SHOULD-FIX 6 + NIT 6: persistent online network error backs off without re-sending from the
+///    anchor and keeps paging raw rows below `oldest_loaded`; reconnect clears backoff; switching
+///    channels clears `unverified_history_anchor`.
+/// 4. NIT 7: end-to-end V14 -> V16 upgrade through `Store::open` into the GUI (online: Coverage
+///    channel paints full span with no one-row flash and sends one `FetchLatestHistory`; offline:
+///    shows stored history including below `F` without sending `FetchLatestHistory`).
+#[gpui::test]
+fn floor_round3_gap_drop_unverified_open_backoff_and_v14_upgrade_wired(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::rtm::ConnectionState;
+
+    let people = [user("U0ME", "me"), user("U0OTHER", "other")];
+    let base: i64 = 1_700_000_000;
+    let mk_msg = |ch: &ChannelId, i: i64| Message {
+        ts: Ts::from(format!("{}.000100", base + i * 10)),
+        channel: Some(ch.clone()),
+        user: Some(UserId::from("U0OTHER")),
+        text: format!("msg-{i}"),
+        ..Default::default()
+    };
+
+    // 1. BLOCKING 2: open channel with [10..=15], deliver a gap page [23..=26] raising F=23 ->
+    //    pre-gap rows [10..=15] vanish from the transcript, and scrolling up anchors at F=23 and
+    //    fills [16..23] (and merges prev_run [10..=15]) in order.
+    {
+        let team = TeamId::from("T0B2");
+        let ch = ChannelId::from("C0B2");
+        let (bridge, core) =
+            cx.update(|cx| make_wired_workspace("T0B2", "Gap Co", &[("C0B2", "gap")], &people, cx));
+        let all: Vec<Message> = (0..30_i64).map(|i| mk_msg(&ch, i)).collect();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(&team, &ch, &all[10..=15], base + 500)
+            .expect("seed pre-gap page");
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                all[10..=15]
+                    .iter()
+                    .map(|m| (m.ts.clone(), m.text.clone()))
+                    .collect::<Vec<_>>(),
+                "initial open shows pre-gap rows 10..=15"
+            );
+        });
+
+        // Gap page [23..=26] lands in SQLite (raising F = 23) and emits StoreChanged.
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_history_page(&team, &ch, &all[23..=26], base + 1_500)
+            .expect("persist gap page raising F=23");
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ch.clone(),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                all[23..=26]
+                    .iter()
+                    .map(|m| (m.ts.clone(), m.text.clone()))
+                    .collect::<Vec<_>>(),
+                "BLOCKING 2: pre-gap cached rows (< F=23) must be dropped from transcript"
+            );
+        });
+
+        // Scrolling to top must anchor at F=23 and fill the hole [16..23] in order.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        let before = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Channel(ChannelCommand::FetchHistoryBefore {
+                    channel,
+                    before,
+                    generation: 0,
+                }) if *channel == ch => Some(before.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("BLOCKING 2: scroll-up after raised F must fetch before F; got {cmds:?}")
+            });
+        assert_eq!(
+            before, all[23].ts,
+            "BLOCKING 2: older request must anchor at F=23"
+        );
+
+        // Core persists [15..23] contiguously (touching prev_tail=15 so floor drops to 10) and
+        // emits HistoryOlderLoaded(gen=0).
+        let hole_fill = all[15..23].to_vec();
+        core.store()
+            .lock()
+            .expect("store lock")
+            .upsert_contiguous_history_page(&team, &ch, &hole_fill, base + 2_000, Some(&before))
+            .expect("persist hole fill");
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ch.clone(),
+                    before,
+                    generation: 0,
+                    messages: hole_fill,
+                    hit_start: false,
+                    error: None,
+                    network_error: false,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                all[10..=26]
+                    .iter()
+                    .map(|m| (m.ts.clone(), m.text.clone()))
+                    .collect::<Vec<_>>(),
+                "BLOCKING 2: hole must fill in order with prev_run [10..=15] rejoined"
+            );
+        });
+        drop(root);
+    }
+
+    // 2. SHOULD-FIX 3: opening a channel with `tail_verified = false` sends ONE FetchLatestHistory
+    //    per connection (deduped across StoreChanged / re-open on the same connection; re-sent
+    //    once after reconnect).
+    {
+        let team = TeamId::from("T0S3");
+        let ch1 = ChannelId::from("C0S3A");
+        let ch2 = ChannelId::from("C0S3B");
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0S3",
+                "Verify Co",
+                &[("C0S3A", "one"), ("C0S3B", "two")],
+                &people,
+                cx,
+            )
+        });
+        let m1: Vec<Message> = (10..=15_i64).map(|i| mk_msg(&ch1, i)).collect();
+        let m2: Vec<Message> = (10..=15_i64).map(|i| mk_msg(&ch2, i)).collect();
+        {
+            let mut s = core.store().lock().expect("store lock");
+            s.upsert_history_page(&team, &ch1, &m1, base + 500).unwrap();
+            s.upsert_history_page(&team, &ch2, &m2, base + 500).unwrap();
+            s.mark_history_tails_unverified(&team).unwrap();
+            // Live row above unverified tail on ch2 (outside top-25 prefetch).
+            s.upsert_message(&team, &ch2, &mk_msg(&ch2, 26)).unwrap();
+            assert!(
+                !s.history_floor_state(&team, &ch2)
+                    .unwrap()
+                    .unwrap()
+                    .tail_verified
+            );
+        }
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        vcx.run_until_parked();
+        let boot_cmds = core.drain_commands();
+        assert_eq!(
+            boot_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(c_id)) if *c_id == ch1))
+                .count(),
+            1,
+            "SHOULD-FIX 3: initial unverified channel must send ONE FetchLatestHistory; got {boot_cmds:?}"
+        );
+
+        // Open ch2 (unverified, with live row 26 above old tail 15): sends ONE FetchLatestHistory.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.select(ch2.clone(), cx));
+        });
+        vcx.run_until_parked();
+        let open_cmds = core.drain_commands();
+        assert_eq!(
+            open_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(c_id)) if *c_id == ch2))
+                .count(),
+            1,
+            "SHOULD-FIX 3: opening unverified channel must send ONE FetchLatestHistory; got {open_cmds:?}"
+        );
+
+        // Another StoreChanged before verification completes + switch away and back on same
+        // connection must NOT send a second FetchLatestHistory.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::StoreChanged {
+                    channel: ch2.clone(),
+                },
+                cx,
+            );
+            app.update(cx, |app, cx| app.select(ch1.clone(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.select(ch2.clone(), cx));
+        });
+        vcx.run_until_parked();
+        let dup_cmds = core.drain_commands();
+        assert_eq!(
+            dup_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(c_id)) if *c_id == ch2))
+                .count(),
+            0,
+            "SHOULD-FIX 3: must dedupe FetchLatestHistory per connection; got {dup_cmds:?}"
+        );
+
+        // Reconnect clears per-connection dedupe -> sends ONE FetchLatestHistory for open unverified ch2.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Disconnected {
+                    reason: "drop".into(),
+                }),
+                cx,
+            );
+            core.emit(
+                Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: true,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let recon_cmds = core.drain_commands();
+        assert_eq!(
+            recon_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(c_id)) if *c_id == ch2))
+                .count(),
+            1,
+            "SHOULD-FIX 3: reconnect must allow one fresh FetchLatestHistory for open unverified channel; got {recon_cmds:?}"
+        );
+        drop(root);
+    }
+
+    // 3. SHOULD-FIX 6 + NIT 6: persistent online network error backs off without re-sending from
+    //    the anchor, pages raw rows below `oldest_loaded`, reconnect clears backoff, and switching
+    //    channels clears `unverified_history_anchor`.
+    {
+        let team = TeamId::from("T0S6");
+        let ch1 = ChannelId::from("C0S6A");
+        let ch2 = ChannelId::from("C0S6B");
+        let all: Vec<Message> = (0..310_i64).map(|i| mk_msg(&ch1, i)).collect();
+        // Seed explicit gap: older raw run [0..250] (two raw pages: [50..250] = 200 rows,
+        // [0..50] = 50 rows) and contiguous tail [300..310] (F = 300).
+        let (bridge, core) = cx.update(|cx| {
+            make_wired_workspace(
+                "T0S6",
+                "Backoff Co",
+                &[("C0S6A", "alpha"), ("C0S6B", "beta")],
+                &people,
+                cx,
+            )
+        });
+        {
+            let mut s = core.store().lock().expect("store lock");
+            s.upsert_history_page(&team, &ch1, &all[0..250], base + 500)
+                .unwrap();
+            s.upsert_history_page(&team, &ch1, &all[300..310], base + 2_000)
+                .unwrap();
+            assert_eq!(
+                s.history_floor(&team, &ch1).unwrap(),
+                Some(all[300].ts.clone())
+            );
+        }
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: false,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // Scroll up at F=300 -> sends FetchHistoryBefore(300).
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cmds1 = core.drain_commands();
+        assert!(cmds1.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::FetchHistoryBefore { channel, before, generation: 0 })
+                if *channel == ch1 && *before == all[300].ts
+        )));
+
+        // Slack fails with a network error -> sets backoff, reads raw page 1 ([50..250]), anchor = 300.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::HistoryOlderLoaded {
+                    channel: ch1.clone(),
+                    before: all[300].ts.clone(),
+                    generation: 0,
+                    messages: Vec::new(),
+                    hit_start: false,
+                    error: Some("unexpected http status 503: unavailable".into()),
+                    network_error: true,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let oldest = app.read(cx).messages.read(cx).oldest_loaded(cx);
+            assert_eq!(
+                oldest,
+                Some(all[50].ts.clone()),
+                "SHOULD-FIX 6: first raw fallback must load 200 rows [50..250]"
+            );
+        });
+
+        // Second scroll-up while online + backed off: MUST NOT re-send FetchHistoryBefore(300),
+        // and MUST read raw rows below oldest_loaded (50) -> [0..50]!
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cmds2 = core.drain_commands();
+        assert!(
+            !cmds2.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryBefore { .. })
+            )),
+            "SHOULD-FIX 6: backed-off scroll-up must NOT re-send FetchHistoryBefore; got {cmds2:?}"
+        );
+        vcx.update(|_, cx| {
+            let oldest = app.read(cx).messages.read(cx).oldest_loaded(cx);
+            assert_eq!(
+                oldest,
+                Some(all[0].ts.clone()),
+                "SHOULD-FIX 6: backed-off scroll-up must page raw rows below oldest_loaded ([0..50])"
+            );
+            assert_eq!(
+                app.read(cx).ws.unverified_history_anchor.get(&ch1),
+                Some(&Some(all[300].ts.clone())),
+                "unverified anchor stays at F=300"
+            );
+        });
+
+        // Reconnect clears backoff -> next scroll-up re-sends FetchHistoryBefore(300).
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Disconnected {
+                    reason: "drop".into(),
+                }),
+                cx,
+            );
+            core.emit(
+                Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: true,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cmds3 = core.drain_commands();
+        assert!(
+            cmds3.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchHistoryBefore { channel, before, generation: 0 })
+                    if *channel == ch1 && *before == all[300].ts
+            )),
+            "SHOULD-FIX 6: reconnect must clear backoff and re-send from anchor F=300; got {cmds3:?}"
+        );
+
+        // NIT 6: switching channels clears `unverified_history_anchor`.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.select(ch2.clone(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                !app.read(cx).ws.unverified_history_anchor.contains_key(&ch1),
+                "NIT 6: switching channels must clear unverified_history_anchor"
+            );
+        });
+        drop(root);
+    }
+
+    // 4. NIT 7: end-to-end V14 -> V16 upgrade through `Store::open` into the GUI (online & offline).
+    {
+        let dir =
+            std::env::temp_dir().join(format!("slackless-v14-e2e-upgrade-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("v14_archive.sqlite");
+        let _ = std::fs::remove_file(&db_path);
+
+        let team = TeamId::from("T0UPG");
+        let ch_cov = ChannelId::from("C0UPG1");
+        let ch_nocov = ChannelId::from("C0UPG2");
+        let cov_msgs: Vec<Message> = [10_i64, 50, 51, 52, 53, 54, 200]
+            .into_iter()
+            .map(|i| mk_msg(&ch_cov, i))
+            .collect();
+        let nocov_msgs: Vec<Message> = [10_i64, 20, 100, 101]
+            .into_iter()
+            .map(|i| mk_msg(&ch_nocov, i))
+            .collect();
+
+        // Build a genuine V14 SQLite database on disk (no `channel_history_floor`, user_version=14).
+        {
+            let mut s = slackless_core::store::Store::open(&db_path).expect("create temp db");
+            s.upsert_team(
+                &team,
+                &slackless_core::types::Team {
+                    id: team.clone(),
+                    name: "Upgrade Co".into(),
+                    domain: "upgrade".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s.upsert_users(&team, &people).unwrap();
+            s.upsert_conversations(
+                &team,
+                &[
+                    Conversation {
+                        id: ch_cov.clone(),
+                        name: Some("covered".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                    Conversation {
+                        id: ch_nocov.clone(),
+                        name: Some("uncovered".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+            s.upsert_messages(&team, &ch_cov, &cov_msgs).unwrap();
+            s.upsert_messages(&team, &ch_nocov, &nocov_msgs).unwrap();
+            let synced_spans = serde_json::json!({
+                "C0UPG1": {
+                    "history": [
+                        { "oldest": cov_msgs[1].ts.as_str(), "newest": cov_msgs[5].ts.as_str(), "complete": false }
+                    ]
+                }
+            })
+            .to_string();
+            s.set_local(&team, "backfill_synced_spans", &synced_spans)
+                .unwrap();
+            s.downgrade_to_v14_for_migration_test().unwrap();
+            assert_eq!(s.schema_version().unwrap(), 14);
+        }
+
+        // Re-open through `Store::open`: runs real V14 -> V15 -> V16 migration.
+        let migrated = slackless_core::store::Store::open(&db_path).expect("migrate V14 -> V16");
+        assert_eq!(
+            migrated.schema_version().unwrap(),
+            slackless_core::store::SCHEMA_VERSION
+        );
+        let cov_state = migrated
+            .history_floor_state(&team, &ch_cov)
+            .unwrap()
+            .expect("C_COV floor seeded");
+        assert_eq!(cov_state.floor, cov_msgs[1].ts);
+        assert_eq!(cov_state.tail, cov_msgs[5].ts);
+        assert!(!cov_state.tail_verified);
+
+        let shared_store: slackless_core::SharedStore =
+            std::sync::Arc::new(std::sync::Mutex::new(migrated));
+        let session = slackless_core::auth::Session {
+            team_id: team.clone(),
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://upgrade.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, core) = cx.update(|cx| {
+            crate::bridge::CoreBridge::test_harness(
+                session,
+                std::sync::Arc::clone(&shared_store),
+                cx,
+            )
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+        vcx.run_until_parked();
+
+        // Online: C_COV paints full [50..=54, 200] (no one-row flash, older island 10 hidden) and
+        // sends ONE FetchLatestHistory because migrated tail_verified == 0.
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                cov_msgs[1..]
+                    .iter()
+                    .map(|m| (m.ts.clone(), m.text.clone()))
+                    .collect::<Vec<_>>(),
+                "NIT 7: upgraded Coverage channel must paint full [span.oldest..newest] with no one-row flash and hide island 10"
+            );
+        });
+        let online_cmds = core.drain_commands();
+        assert_eq!(
+            online_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(id)) if *id == ch_cov))
+                .count(),
+            1,
+            "NIT 7: upgraded unverified channel must send ONE FetchLatestHistory online; got {online_cmds:?}"
+        );
+
+        // Online: C_NO_COV paints conservative newest row (101) only, not older islands.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.select(ch_nocov.clone(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                vec![(nocov_msgs[3].ts.clone(), nocov_msgs[3].text.clone())],
+                "NIT 7: upgraded channel without Coverage paints conservative newest row online"
+            );
+        });
+        let _ = core.drain_commands();
+
+        // Offline: disconnect and scroll up on C_NO_COV -> shows stored raw history [10, 20, 100, 101]
+        // without sending FetchLatestHistory; switch back to C_COV and scroll up -> includes island 10.
+        vcx.update(|_, cx| {
+            core.emit(
+                Event::Connection(ConnectionState::Disconnected {
+                    reason: "offline".into(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let snap = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .messages_snapshot_for_test(cx);
+            assert_eq!(
+                snap,
+                nocov_msgs
+                    .iter()
+                    .map(|m| (m.ts.clone(), m.text.clone()))
+                    .collect::<Vec<_>>(),
+                "NIT 7: offline scroll-up on upgraded channel without Coverage shows all stored history"
+            );
+        });
+        let offline_cmds = core.drain_commands();
+        assert!(
+            !offline_cmds
+                .iter()
+                .any(|c| matches!(c, Command::Channel(ChannelCommand::FetchLatestHistory(_)))),
+            "NIT 7: offline mode must not send FetchLatestHistory"
+        );
+
+        drop(root);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

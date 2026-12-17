@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::de::{lenient_bool, lenient_u32, lenient_vec, or_default};
-use crate::types::{BotId, ChannelId, Conversation, Team, TeamId, Ts, User, UserId};
+use crate::types::{BotId, ChannelId, Conversation, Team, TeamId, Ts, User, UserId, UsergroupId};
 
 /// `auth.test`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -30,6 +30,13 @@ pub struct AuthTest {
     pub extra: Map<String, Value>,
 }
 
+/// `client.userBoot` `subteams`: usergroup memberships for the signed-in user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct UserBootSubteams {
+    #[serde(rename = "self", default, deserialize_with = "lenient_vec")]
+    pub self_ids: Vec<UsergroupId>,
+}
+
 /// `client.userBoot`: the startup hydrate payload.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct UserBoot {
@@ -49,6 +56,8 @@ pub struct UserBoot {
     /// Channel id -> 0..1 relevance score for sidebar ordering.
     #[serde(default, deserialize_with = "or_default")]
     pub channels_priority: HashMap<String, f64>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub subteams: Option<UserBootSubteams>,
     #[serde(default)]
     pub prefs: Option<Value>,
     #[serde(default)]

@@ -206,6 +206,14 @@ impl MessagingBackend for SlackApi {
     ) -> api::Result<Page<Message>> {
         helpers::history_page(self, channel, latest, cursor).await
     }
+    async fn history_page_after(
+        &self,
+        channel: ChannelId,
+        oldest: Ts,
+        cursor: Option<String>,
+    ) -> api::Result<Page<Message>> {
+        helpers::history_page_after(self, channel, oldest, cursor).await
+    }
     async fn replies_page(
         &self,
         channel: ChannelId,
@@ -341,8 +349,8 @@ impl MessagingBackend for SlackApi {
     async fn threads_view(&self) -> api::Result<ThreadsView> {
         self.subscriptions_thread_get_view(THREADS_PAGE_LIMIT).await
     }
-    async fn activity_feed(&self) -> api::Result<ActivityFeed> {
-        SlackApi::activity_feed(self, ACTIVITY_PAGE_LIMIT).await
+    async fn activity_feed(&self, cursor: Option<String>) -> api::Result<ActivityFeed> {
+        SlackApi::activity_feed(self, ACTIVITY_PAGE_LIMIT, cursor).await
     }
     async fn messages_list(
         &self,

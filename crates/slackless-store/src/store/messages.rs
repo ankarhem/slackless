@@ -4,6 +4,18 @@ use std::cmp::Ordering;
 
 use super::*;
 
+/// Persisted contiguous history bounds for one channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryFloorState {
+    /// Oldest `ts` of the proven contiguous interval `[floor, tail]`.
+    pub floor: Ts,
+    /// Newest `ts` of the proven contiguous interval `[floor, tail]`.
+    pub tail: Ts,
+    /// Whether `tail` has been confirmed on the current connection (false after upgrade,
+    /// cold launch, or reconnect until a `conversations.history` page or `client.counts` confirms it).
+    pub tail_verified: bool,
+}
+
 /// Parameters shared by [`insert_revision`] and [`write_current`].
 struct MessageWrite<'a> {
     workspace: &'a TeamId,
@@ -12,6 +24,13 @@ struct MessageWrite<'a> {
     edit_ts: &'a str,
     deleted: bool,
     json: &'a SqlValue,
+}
+
+/// What one stored `conversations.history` page does beyond storing its rows.
+struct PageOptions<'a> {
+    reconcile_deletions: bool,
+    contiguous_anchor: Option<&'a Ts>,
+    may_verify_tail: bool,
 }
 
 impl Store {
@@ -50,8 +69,53 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let channel_bounds = channel_level_ts_bounds(messages);
+        let prev_floor = if channel_bounds.is_some() {
+            read_history_floor_in_tx(&tx, workspace, channel)?
+        } else {
+            None
+        };
+        let prev_newest = if channel_bounds.is_some() && prev_floor.is_none() {
+            newest_channel_message_in_tx(&tx, workspace, channel)?
+        } else {
+            None
+        };
         for message in messages {
             upsert_message_in_tx(&tx, workspace, channel, message, SameRevision::Replace)?;
+        }
+        if let Some((min_ts, max_ts)) = channel_bounds {
+            match prev_floor {
+                None => {
+                    if prev_newest.as_ref().is_none_or(|pn| min_ts >= pn) {
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: min_ts.clone(),
+                                tail: max_ts.clone(),
+                                prev: None,
+                                tail_verified: true,
+                            },
+                        )?;
+                    }
+                }
+                Some(cur) => {
+                    if cur.tail_verified && max_ts > &cur.tail {
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: cur.floor,
+                                tail: max_ts.clone(),
+                                prev: cur.prev,
+                                tail_verified: true,
+                            },
+                        )?;
+                    }
+                }
+            }
         }
         tx.commit()?;
         self.bump_message_revision();
@@ -80,13 +144,128 @@ impl Store {
         messages: &[Message],
         fetched_at: i64,
     ) -> Result<usize> {
-        self.upsert_page(workspace, channel, messages, fetched_at, true)
+        self.upsert_history_page_with_verification(workspace, channel, messages, fetched_at, true)
+    }
+
+    /// Like [`Self::upsert_history_page`], for a request that began before the current websocket
+    /// connection when `may_verify_tail` is `false`: the page still stores its rows and moves the
+    /// contiguous bounds, but it never marks the tail verified, because its snapshot may predate
+    /// messages the connect revealed.
+    pub fn upsert_history_page_with_verification(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        messages: &[Message],
+        fetched_at: i64,
+        may_verify_tail: bool,
+    ) -> Result<usize> {
+        self.upsert_page(
+            workspace,
+            channel,
+            messages,
+            fetched_at,
+            PageOptions {
+                reconcile_deletions: true,
+                contiguous_anchor: None,
+                may_verify_tail,
+            },
+        )
+    }
+
+    /// Like [`Self::upsert_history_page`], for a `conversations.history` page fetched strictly
+    /// older than `contiguous_anchor` (e.g. `latest = F` or a cursor continuing from `F`). When
+    /// `contiguous_anchor >= current_floor`, Slack guarantees no channel-level messages exist
+    /// between the page's newest row and `current_floor`, so the contiguous floor lowers to the
+    /// page's oldest row atomically in the same transaction.
+    pub fn upsert_contiguous_history_page(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        messages: &[Message],
+        fetched_at: i64,
+        contiguous_anchor: Option<&Ts>,
+    ) -> Result<usize> {
+        self.upsert_page(
+            workspace,
+            channel,
+            messages,
+            fetched_at,
+            PageOptions {
+                reconcile_deletions: true,
+                contiguous_anchor,
+                may_verify_tail: true,
+            },
+        )
+    }
+
+    /// Extends `channel`'s contiguous history floor downward when an archive backfill `Coverage`
+    /// span `[span_oldest, span_newest]` overlaps or adjoins the current contiguous interval
+    /// `[floor, tail]`. Disjoint spans strictly below `floor` are ignored.
+    pub fn extend_history_floor_with_span(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        span_oldest: &Ts,
+        span_newest: &Ts,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match read_history_floor_in_tx(&tx, workspace, channel)? {
+            Some(cur) => {
+                if span_newest >= &cur.floor && span_oldest <= &cur.tail {
+                    let raw_floor = if span_oldest < &cur.floor {
+                        span_oldest.clone()
+                    } else {
+                        cur.floor.clone()
+                    };
+                    let (next_floor, next_prev) = merge_prev_run(raw_floor, cur.prev.clone());
+                    let next_tail = if span_newest > &cur.tail {
+                        span_newest.clone()
+                    } else {
+                        cur.tail.clone()
+                    };
+                    if next_floor != cur.floor || next_tail != cur.tail || next_prev != cur.prev {
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: next_floor,
+                                tail: next_tail,
+                                prev: next_prev,
+                                tail_verified: cur.tail_verified,
+                            },
+                        )?;
+                    }
+                }
+            }
+            None => {
+                let prev_newest = newest_channel_message_in_tx(&tx, workspace, channel)?;
+                if prev_newest.as_ref().is_none_or(|pn| span_newest >= pn) {
+                    write_history_floor_in_tx(
+                        &tx,
+                        workspace,
+                        channel,
+                        &HistoryFloorRow {
+                            floor: span_oldest.clone(),
+                            tail: span_newest.clone(),
+                            prev: None,
+                            tail_verified: true,
+                        },
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records a `conversations.replies` page requested at `fetched_at` (unix seconds) with the
     /// live-event protection of [`Self::upsert_history_page`] but without deletion
     /// reconciliation: the page covers one thread, so absence from it says nothing about the rest
-    /// of the channel.
+    /// of the channel. Never modifies `channel_history_floor`.
     pub fn upsert_replies_page(
         &mut self,
         workspace: &TeamId,
@@ -94,8 +273,18 @@ impl Store {
         messages: &[Message],
         fetched_at: i64,
     ) -> Result<()> {
-        self.upsert_page(workspace, channel, messages, fetched_at, false)
-            .map(|_| ())
+        self.upsert_page(
+            workspace,
+            channel,
+            messages,
+            fetched_at,
+            PageOptions {
+                reconcile_deletions: false,
+                contiguous_anchor: None,
+                may_verify_tail: false,
+            },
+        )
+        .map(|_| ())
     }
 
     fn upsert_page(
@@ -104,8 +293,13 @@ impl Store {
         channel: &ChannelId,
         messages: &[Message],
         fetched_at: i64,
-        reconcile_deletions: bool,
+        opts: PageOptions<'_>,
     ) -> Result<usize> {
+        let PageOptions {
+            reconcile_deletions,
+            contiguous_anchor,
+            may_verify_tail,
+        } = opts;
         self.ensure_writable()?;
         if messages.is_empty() {
             return Ok(0);
@@ -116,6 +310,11 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev_floor = if reconcile_deletions {
+            read_history_floor_in_tx(&tx, workspace, channel)?
+        } else {
+            None
+        };
         let same = SameRevision::SkipIfUpdatedSince(fetched_at);
         for message in messages {
             upsert_message_in_tx(&tx, workspace, channel, message, same)?;
@@ -125,6 +324,104 @@ impl Store {
         } else {
             0
         };
+        if reconcile_deletions && let Some((page_min, page_max)) = channel_level_ts_bounds(messages)
+        {
+            match prev_floor {
+                None => {
+                    write_history_floor_in_tx(
+                        &tx,
+                        workspace,
+                        channel,
+                        &HistoryFloorRow {
+                            floor: page_min.clone(),
+                            tail: page_max.clone(),
+                            prev: None,
+                            tail_verified: may_verify_tail,
+                        },
+                    )?;
+                }
+                Some(cur) => {
+                    if contiguous_anchor.is_some_and(|anchor| {
+                        anchor >= &cur.floor && (page_min <= &cur.tail || anchor <= &cur.tail)
+                    }) {
+                        let raw_floor = if page_min < &cur.floor {
+                            page_min.clone()
+                        } else {
+                            cur.floor.clone()
+                        };
+                        let (next_floor, next_prev) = merge_prev_run(raw_floor, cur.prev);
+                        let next_tail = if page_max > &cur.tail {
+                            page_max.clone()
+                        } else {
+                            cur.tail.clone()
+                        };
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: next_floor,
+                                tail: next_tail,
+                                prev: next_prev,
+                                tail_verified: cur.tail_verified,
+                            },
+                        )?;
+                    } else if page_min > &cur.tail {
+                        // Offline gap: the newest page's oldest row is strictly newer than the
+                        // previously known contiguous tail, so older stored rows fall below the
+                        // floor and will not be crossed silently. Remember the previous proven run
+                        // `[cur.floor, cur.tail]` so paging back to `cur.tail` drops `floor` to
+                        // `cur.floor` in one step.
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: page_min.clone(),
+                                tail: page_max.clone(),
+                                prev: Some((cur.floor, cur.tail)),
+                                tail_verified: may_verify_tail,
+                            },
+                        )?;
+                    } else if page_max >= &cur.floor {
+                        // Overlaps `[cur.floor, cur.tail]`: union is contiguous (and verifies the
+                        // tail when fetched as an unanchored recent history page).
+                        let raw_floor = if page_min < &cur.floor {
+                            page_min.clone()
+                        } else {
+                            cur.floor.clone()
+                        };
+                        let (next_floor, next_prev) = merge_prev_run(raw_floor, cur.prev.clone());
+                        let next_tail = if page_max > &cur.tail {
+                            page_max.clone()
+                        } else {
+                            cur.tail.clone()
+                        };
+                        let next_verified =
+                            cur.tail_verified || (contiguous_anchor.is_none() && may_verify_tail);
+                        if next_floor != cur.floor
+                            || next_tail != cur.tail
+                            || next_prev != cur.prev
+                            || next_verified != cur.tail_verified
+                        {
+                            write_history_floor_in_tx(
+                                &tx,
+                                workspace,
+                                channel,
+                                &HistoryFloorRow {
+                                    floor: next_floor,
+                                    tail: next_tail,
+                                    prev: next_prev,
+                                    tail_verified: next_verified,
+                                },
+                            )?;
+                        }
+                    }
+                    // Otherwise (`page_max < cur.floor` without a contiguous anchor): disjoint
+                    // older page; keep `[cur.floor, cur.tail]` unchanged.
+                }
+            }
+        }
         tx.commit()?;
         self.bump_message_revision();
         Ok(tombstoned)
@@ -201,6 +498,377 @@ impl Store {
             raw_row,
         )?;
         collect(rows)
+    }
+
+    /// Up to `limit` channel-level messages (roots, plain messages, thread broadcasts) strictly
+    /// newer than `after`, oldest first. Deleted messages are included.
+    pub fn channel_history_after(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        after: &Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let after_key = ts_key(after);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT channel_id, json, deleted FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2 AND ts_key > ?3
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?4)
+             ORDER BY ts_key ASC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                after_key,
+                MessageSubtype::ThreadBroadcast.as_str(),
+                super::sql_limit(limit),
+            ],
+            raw_row,
+        )?;
+        collect(rows)
+    }
+
+    /// The oldest stored channel-level message `ts` in `channel` (roots, plain messages, thread
+    /// broadcasts; deleted rows included so deletion tombstones stay part of the contiguous span).
+    pub fn oldest_channel_message(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+    ) -> Result<Option<Ts>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ts FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+             ORDER BY ts_key ASC LIMIT 1",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(
+                params![
+                    workspace.as_str(),
+                    channel.as_str(),
+                    MessageSubtype::ThreadBroadcast.as_str(),
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(Ts::from))
+    }
+
+    /// The newest stored channel-level message `ts` in `channel` (roots, plain messages, thread
+    /// broadcasts; deleted rows included).
+    pub fn newest_channel_message(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+    ) -> Result<Option<Ts>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ts FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+             ORDER BY ts_key DESC LIMIT 1",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(
+                params![
+                    workspace.as_str(),
+                    channel.as_str(),
+                    MessageSubtype::ThreadBroadcast.as_str(),
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(Ts::from))
+    }
+
+    /// The persisted contiguous history floor `F` of `channel`, if known: every channel-level
+    /// message Slack has with `ts >= F` (up to the verified tail) is stored. `None` when no
+    /// contiguous history page has been written (e.g. only stray thread roots or tombstones exist).
+    pub fn history_floor(&self, workspace: &TeamId, channel: &ChannelId) -> Result<Option<Ts>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT floor_ts FROM channel_history_floor
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(params![workspace.as_str(), channel.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(row.map(Ts::from))
+    }
+
+    /// The persisted verified contiguous tail `ts` of `channel`, if known.
+    pub fn history_tail(&self, workspace: &TeamId, channel: &ChannelId) -> Result<Option<Ts>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT tail_ts FROM channel_history_floor
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        let row: Option<String> = stmt
+            .query_row(params![workspace.as_str(), channel.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(row.map(Ts::from))
+    }
+
+    /// The persisted contiguous history bounds (`floor`, `tail`, `tail_verified`) of `channel`,
+    /// if known. `None` when no contiguous history page has been written.
+    pub fn history_floor_state(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+    ) -> Result<Option<HistoryFloorState>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT floor_ts, tail_ts, tail_verified FROM channel_history_floor
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![workspace.as_str(), channel.as_str()], |r| {
+                let floor: String = r.get(0)?;
+                let tail: String = r.get(1)?;
+                let verified: i64 = r.get(2)?;
+                Ok(HistoryFloorState {
+                    floor: Ts::from(floor),
+                    tail: Ts::from(tail),
+                    tail_verified: verified != 0,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Marks every verified channel in `workspace` as having an unverified tail (called on every
+    /// RTM `Connected`): until a `conversations.history` page (or `client.counts` confirmation)
+    /// verifies a channel, live [`Self::upsert_messages`] calls will not advance its `tail_ts`
+    /// across a disconnect/restart gap.
+    pub fn mark_history_tails_unverified(&mut self, workspace: &TeamId) -> Result<()> {
+        self.ensure_writable()?;
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE channel_history_floor SET tail_verified = 0
+             WHERE workspace_id = ?1 AND tail_verified = 1",
+        )?;
+        stmt.execute(params![workspace.as_str()])?;
+        Ok(())
+    }
+
+    /// Marks `channel`'s persisted `tail_ts` as verified (e.g. `client.counts` confirmed no
+    /// messages newer than `tail_ts` arrived while disconnected).
+    pub fn mark_history_tail_verified(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE channel_history_floor SET tail_verified = 1
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        stmt.execute(params![workspace.as_str(), channel.as_str()])?;
+        Ok(())
+    }
+
+    /// Like [`Self::channel_history`], bounded below by the channel's contiguous floor `F` so
+    /// live-transcript paging stops at `F` and never silently crosses gaps into stray thread
+    /// roots, tombstones, or older backfill spans. Returns empty when no floor is known.
+    pub fn contiguous_channel_history(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        before: Option<&Ts>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let Some(floor_key) = self.history_floor_key(workspace, channel)? else {
+            return Ok(Vec::new());
+        };
+        let before_key = before.map_or(i64::MAX, ts_key);
+        if before_key <= floor_key {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT channel_id, json, deleted FROM (
+                 SELECT channel_id, json, deleted, ts_key FROM message_current
+                 WHERE workspace_id = ?1 AND channel_id = ?2
+                   AND ts_key >= ?3 AND ts_key < ?4
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
+                 ORDER BY ts_key DESC LIMIT ?6)
+             ORDER BY ts_key ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                floor_key,
+                before_key,
+                MessageSubtype::ThreadBroadcast.as_str(),
+                super::sql_limit(limit),
+            ],
+            raw_row,
+        )?;
+        collect(rows)
+    }
+
+    /// Like [`Self::channel_history_after`], bounded below by the channel's contiguous floor `F`
+    /// so detached local forward paging never reads stored islands below `F`.
+    pub fn contiguous_channel_history_after(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        after: &Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let Some(floor_key) = self.history_floor_key(workspace, channel)? else {
+            return Ok(Vec::new());
+        };
+        let after_key = ts_key(after);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT channel_id, json, deleted FROM message_current
+             WHERE workspace_id = ?1 AND channel_id = ?2
+               AND ts_key >= ?3 AND ts_key > ?4
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
+             ORDER BY ts_key ASC LIMIT ?6",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                floor_key,
+                after_key,
+                MessageSubtype::ThreadBroadcast.as_str(),
+                super::sql_limit(limit),
+            ],
+            raw_row,
+        )?;
+        collect(rows)
+    }
+
+    /// Like [`Self::count_channel_messages_in_range`], counting only channel-level rows at or
+    /// above the channel's contiguous floor `F`. Returns `0` when no floor is known.
+    pub fn count_contiguous_channel_messages_in_range(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        min_ts: &Ts,
+        before: Option<&Ts>,
+        limit: usize,
+    ) -> Result<usize> {
+        let Some(floor_key) = self.history_floor_key(workspace, channel)? else {
+            return Ok(0);
+        };
+        let min_key = ts_key(min_ts).max(floor_key);
+        let before_key = before.map_or(i64::MAX, ts_key);
+        if before_key <= min_key {
+            return Ok(0);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM message_current
+                 WHERE workspace_id = ?1 AND channel_id = ?2
+                   AND ts_key >= ?3 AND ts_key < ?4
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
+                 LIMIT ?6
+             )",
+        )?;
+        let count: i64 = stmt.query_row(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                min_key,
+                before_key,
+                MessageSubtype::ThreadBroadcast.as_str(),
+                super::sql_limit(limit),
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    fn history_floor_key(&self, workspace: &TeamId, channel: &ChannelId) -> Result<Option<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT floor_key FROM channel_history_floor
+             WHERE workspace_id = ?1 AND channel_id = ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![workspace.as_str(), channel.as_str()], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Count stored channel-level messages with `min_ts <= ts < before`, capped at `limit`,
+    /// without decoding JSON payloads.
+    pub fn count_channel_messages_in_range(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        min_ts: &Ts,
+        before: Option<&Ts>,
+        limit: usize,
+    ) -> Result<usize> {
+        let min_key = ts_key(min_ts);
+        let before_key = before.map_or(i64::MAX, ts_key);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM message_current
+                 WHERE workspace_id = ?1 AND channel_id = ?2
+                   AND ts_key >= ?3 AND ts_key < ?4
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
+                 LIMIT ?6
+             )",
+        )?;
+        let count: i64 = stmt.query_row(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                min_key,
+                before_key,
+                MessageSubtype::ThreadBroadcast.as_str(),
+                super::sql_limit(limit),
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Read the current stored rows for `tss` in `channel` (deleted tombstones included),
+    /// used to refresh visible rows of a detached local window on `StoreChanged`.
+    pub fn messages_by_ts(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        tss: &[Ts],
+    ) -> Result<Vec<StoredMessage>> {
+        if tss.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(tss.len());
+        self.with_read_tx(|tx| {
+            for chunk in tss.chunks(500) {
+                let mut sql = String::from(
+                    "SELECT channel_id, json, deleted FROM message_current
+                     WHERE workspace_id = ?1 AND channel_id = ?2 AND ts IN (",
+                );
+                for (i, _) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(sql, "?{}", i + 3);
+                }
+                sql.push(')');
+                let mut stmt = tx.prepare(&sql)?;
+                let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+                let ws_s = workspace.as_str();
+                let ch_s = channel.as_str();
+                values.push(&ws_s);
+                values.push(&ch_s);
+                let ts_strs: Vec<&str> = chunk.iter().map(Ts::as_str).collect();
+                for ts_s in &ts_strs {
+                    values.push(ts_s);
+                }
+                let rows = stmt.query_map(rusqlite::params_from_iter(values), raw_row)?;
+                for row in rows {
+                    if let Some(msg) = decode_or_skip(row?) {
+                        out.push(msg);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Each of `channels`' newest undeleted channel-level message (roots, plain messages and
@@ -904,7 +1572,7 @@ fn decode_revision_or_skip(raw: RawRevisionRow) -> Option<Revision> {
 /// Strictly parses a Slack timestamp (`"<secs>[.<frac>]"`) into a microsecond sort key, returning
 /// `None` when the seconds component is empty or non-numeric (avoiding combining an invalid
 /// seconds prefix with a numeric fraction). A malformed fractional part falls back to `0` micros.
-pub(super) fn parse_ts_key(ts: &Ts) -> Option<i64> {
+pub(crate) fn parse_ts_key(ts: &Ts) -> Option<i64> {
     let raw = ts.as_str();
     let (secs_str, frac) = raw.split_once('.').unwrap_or((raw, ""));
     if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -930,9 +1598,142 @@ pub(super) fn parse_ts_key(ts: &Ts) -> Option<i64> {
     Some(secs.saturating_mul(1_000_000).saturating_add(micros))
 }
 
+/// Whether `m` appears in the channel-level transcript (plain message, thread root, or thread
+/// broadcast).
+fn is_channel_level(m: &Message) -> bool {
+    m.thread_ts.as_ref().is_none_or(|t| t == &m.ts)
+        || m.subtype == Some(MessageSubtype::ThreadBroadcast)
+}
+
+struct HistoryFloorRow {
+    floor: Ts,
+    tail: Ts,
+    prev: Option<(Ts, Ts)>,
+    tail_verified: bool,
+}
+
+/// If lowering `floor` reached or crossed a remembered pre-gap proven run
+/// `[prev_floor, prev_tail]`, merge the two runs at once so `floor` drops straight to
+/// `min(floor, prev_floor)`.
+fn merge_prev_run(floor: Ts, prev: Option<(Ts, Ts)>) -> (Ts, Option<(Ts, Ts)>) {
+    match prev {
+        Some((prev_floor, prev_tail)) if floor <= prev_tail => (floor.min(prev_floor), None),
+        other => (floor, other),
+    }
+}
+
+fn channel_level_ts_bounds(messages: &[Message]) -> Option<(&Ts, &Ts)> {
+    let mut min_ts: Option<&Ts> = None;
+    let mut max_ts: Option<&Ts> = None;
+    for m in messages {
+        if !is_channel_level(m) {
+            continue;
+        }
+        min_ts = Some(match min_ts {
+            Some(cur) if cur <= &m.ts => cur,
+            _ => &m.ts,
+        });
+        max_ts = Some(match max_ts {
+            Some(cur) if cur >= &m.ts => cur,
+            _ => &m.ts,
+        });
+    }
+    min_ts.zip(max_ts)
+}
+
+fn read_history_floor_in_tx(
+    conn: &Connection,
+    workspace: &TeamId,
+    channel: &ChannelId,
+) -> Result<Option<HistoryFloorRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT floor_ts, tail_ts, prev_floor_ts, prev_tail_ts, tail_verified
+         FROM channel_history_floor
+         WHERE workspace_id = ?1 AND channel_id = ?2",
+    )?;
+    let row = stmt
+        .query_row(params![workspace.as_str(), channel.as_str()], |r| {
+            let floor: String = r.get(0)?;
+            let tail: String = r.get(1)?;
+            let prev_floor: Option<String> = r.get(2)?;
+            let prev_tail: Option<String> = r.get(3)?;
+            let verified: i64 = r.get(4)?;
+            Ok(HistoryFloorRow {
+                floor: Ts::from(floor),
+                tail: Ts::from(tail),
+                prev: prev_floor
+                    .zip(prev_tail)
+                    .map(|(pf, pt)| (Ts::from(pf), Ts::from(pt))),
+                tail_verified: verified != 0,
+            })
+        })
+        .optional()?;
+    Ok(row)
+}
+
+fn write_history_floor_in_tx(
+    conn: &Connection,
+    workspace: &TeamId,
+    channel: &ChannelId,
+    row: &HistoryFloorRow,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO channel_history_floor
+             (workspace_id, channel_id, floor_ts, floor_key, tail_ts,
+              prev_floor_ts, prev_tail_ts, tail_verified)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (workspace_id, channel_id) DO UPDATE SET
+             floor_ts = excluded.floor_ts,
+             floor_key = excluded.floor_key,
+             tail_ts = excluded.tail_ts,
+             prev_floor_ts = excluded.prev_floor_ts,
+             prev_tail_ts = excluded.prev_tail_ts,
+             tail_verified = excluded.tail_verified",
+    )?;
+    let (prev_floor, prev_tail) = match &row.prev {
+        Some((pf, pt)) => (Some(pf.as_str()), Some(pt.as_str())),
+        None => (None, None),
+    };
+    stmt.execute(params![
+        workspace.as_str(),
+        channel.as_str(),
+        row.floor.as_str(),
+        ts_key(&row.floor),
+        row.tail.as_str(),
+        prev_floor,
+        prev_tail,
+        i64::from(row.tail_verified),
+    ])?;
+    Ok(())
+}
+
+fn newest_channel_message_in_tx(
+    conn: &Connection,
+    workspace: &TeamId,
+    channel: &ChannelId,
+) -> Result<Option<Ts>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ts FROM message_current
+         WHERE workspace_id = ?1 AND channel_id = ?2
+           AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+         ORDER BY ts_key DESC LIMIT 1",
+    )?;
+    let row: Option<String> = stmt
+        .query_row(
+            params![
+                workspace.as_str(),
+                channel.as_str(),
+                MessageSubtype::ThreadBroadcast.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.map(Ts::from))
+}
+
 /// Numeric sort key: microseconds since the epoch (`"1700000000.000100"` -> 1700000000000100).
 /// Unparseable timestamps sort at epoch `0`.
-pub(super) fn ts_key(ts: &Ts) -> i64 {
+pub(crate) fn ts_key(ts: &Ts) -> i64 {
     parse_ts_key(ts).unwrap_or(0)
 }
 

@@ -221,7 +221,9 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
             }
         }
         MessageEvent::Changed(mut c) => {
-            preserve_stored_message_metadata(store, ws, &channel, &mut c.message, false)?;
+            if !preserve_stored_message_metadata(store, ws, &channel, &mut c.message, false)? {
+                return Ok(None);
+            }
             store.upsert_message(ws, &channel, &c.message)?;
         }
         MessageEvent::Deleted(d) => store.record_deletion(
@@ -233,7 +235,9 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
         )?,
         MessageEvent::Replied(r) => match r.message {
             Some(mut root) => {
-                preserve_stored_message_metadata(store, ws, &channel, &mut root, true)?;
+                if !preserve_stored_message_metadata(store, ws, &channel, &mut root, true)? {
+                    return Ok(None);
+                }
                 store.upsert_message(ws, &channel, &root)?;
             }
             None => return Ok(None),
@@ -247,19 +251,28 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
 /// `reply_users`, `latest_reply`, `subscribed`, `last_read`) even when the stored message already
 /// carries them. `message_replied` also omits the root's `files`, `attachments`, and `blocks`.
 /// Preserve those fields when absent on the incoming partial payload.
+///
+/// Returns `Ok(false)` when the target message does not exist in `store` and lies below the
+/// channel's newest stored channel-level row: updates for older messages outside the stored
+/// contiguous span are dropped rather than inserted as disconnected islands (the next history
+/// fetch carries them). Updates at or above the newest stored channel-level row (e.g. a bot
+/// `chat.update` or unfurl whose initial `message` event was missed in a reconnect gap) are
+/// allowed through as tail inserts.
 fn preserve_stored_message_metadata(
     store: &Store,
     ws: &TeamId,
     channel: &ChannelId,
     incoming: &mut Message,
     preserve_content: bool,
-) -> store::Result<()> {
-    let Some(existing) = store
-        .message(ws, channel, &incoming.ts)?
-        .filter(|m| !m.deleted)
-    else {
-        return Ok(());
+) -> store::Result<bool> {
+    let Some(existing) = store.message(ws, channel, &incoming.ts)? else {
+        return Ok(store
+            .newest_channel_message(ws, channel)?
+            .is_some_and(|newest| incoming.ts >= newest));
     };
+    if existing.deleted {
+        return Ok(true);
+    }
     if preserve_content {
         if incoming.files.is_empty() && !existing.message.files.is_empty() {
             incoming.files = existing.message.files;
@@ -301,7 +314,7 @@ fn preserve_stored_message_metadata(
     if incoming.edited.is_none() {
         incoming.edited = existing.message.edited;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Pins live on the stored message's `pinned_to` list. Pins for files or messages not yet in the
@@ -603,7 +616,43 @@ mod tests {
         );
         assert_eq!(orphan, None);
 
-        // `message_replied` with `message` upserts the thread root.
+        // `message_replied` and `message_changed` on a message NOT in the store must NOT insert
+        // a disconnected far-back island row; they return `None`.
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(
+                    r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                        "message":{"user":"U1","text":"old root","ts":"10.0","reply_count":2}}"#,
+                ),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_event(
+                &mut store,
+                &ws(),
+                event(
+                    r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                        "message":{"user":"U1","text":"old edit","ts":"10.0"}}"#,
+                ),
+            ),
+            None
+        );
+        assert!(
+            history(&store).is_empty(),
+            "updates for absent messages must never insert disconnected rows"
+        );
+
+        // Once the root IS in the store, `message_replied` updates it in place.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","channel":"C1","user":"U1","text":"thread root","ts":"10.0"}"#,
+            ),
+        );
         let replied = apply_event(
             &mut store,
             &ws(),
@@ -623,6 +672,58 @@ mod tests {
             event(r#"{"type":"message","subtype":"message_replied","channel":"C1"}"#),
         );
         assert_eq!(empty_replied, None);
+
+        // Tail vs below-tail inserts when the target message was missed in a reconnect gap:
+        // newest stored channel-level row is `10.0`.
+        // - Below `10.0` (`5.0`): dropped for both `message_changed` and `message_replied`.
+        // - At or above `10.0` (`15.0`, `16.0`): inserted for both `message_changed` and
+        //   `message_replied`.
+        let cases = [
+            (
+                "changed below tail dropped",
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "message":{"user":"U1","text":"old edit","ts":"5.0"}}"#,
+                "5.0",
+                false,
+            ),
+            (
+                "replied below tail dropped",
+                r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                    "message":{"user":"U1","text":"old root","ts":"6.0","reply_count":1}}"#,
+                "6.0",
+                false,
+            ),
+            (
+                "changed at/above tail inserted",
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "message":{"user":"U1","text":"bot update","ts":"15.0"}}"#,
+                "15.0",
+                true,
+            ),
+            (
+                "replied at/above tail inserted",
+                r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                    "message":{"user":"U1","text":"fresh root","ts":"16.0","reply_count":1}}"#,
+                "16.0",
+                true,
+            ),
+        ];
+        for (label, payload, ts, should_insert) in cases {
+            let out = apply_event(&mut store, &ws(), event(payload));
+            assert_eq!(
+                out.is_some(),
+                should_insert,
+                "{label}: unexpected event emission"
+            );
+            assert_eq!(
+                store
+                    .message(&ws(), &c1(), &Ts::from(ts))
+                    .unwrap()
+                    .is_some(),
+                should_insert,
+                "{label}: unexpected store presence"
+            );
+        }
     }
 
     #[test]

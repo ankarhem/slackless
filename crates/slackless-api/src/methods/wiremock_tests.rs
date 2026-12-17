@@ -1136,7 +1136,7 @@ async fn reads_return_slacks_answer_parsed() {
         }),
     )
     .await;
-    let feed = api.activity_feed(20).await.expect("activity.feed");
+    let feed = api.activity_feed(20, None).await.expect("activity.feed");
     assert_eq!(feed.next_cursor.as_deref(), Some("older"));
     let rows: Vec<(ActivityKind, &str)> =
         feed.items.iter().map(|i| (i.kind, i.ts.as_str())).collect();
@@ -1934,4 +1934,93 @@ async fn drafts_create_and_update_post_structured_rich_text_blocks() {
             .any(|el| el["type"] == "emoji" && el["name"] == "tada"),
         "expected emoji element on update: {update_raw}"
     );
+}
+
+#[tokio::test]
+async fn activity_feed_sends_cursor_and_returns_next_cursor() {
+    struct Case {
+        name: &'static str,
+        req_cursor: Option<&'static str>,
+        expected_form_cursor: Option<&'static str>,
+        item_ts: &'static str,
+        resp_next_cursor: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "page one omits cursor and returns next_cursor",
+            req_cursor: None,
+            expected_form_cursor: None,
+            item_ts: "1700000003.000100",
+            resp_next_cursor: Some("cursor_p2"),
+        },
+        Case {
+            name: "empty cursor is omitted like page one",
+            req_cursor: Some(""),
+            expected_form_cursor: None,
+            item_ts: "1700000003.000100",
+            resp_next_cursor: Some("cursor_p2"),
+        },
+        Case {
+            name: "continuation sends cursor and returns next_cursor",
+            req_cursor: Some("cursor_p2"),
+            expected_form_cursor: Some("cursor_p2"),
+            item_ts: "1700000002.000100",
+            resp_next_cursor: Some("cursor_p3"),
+        },
+        Case {
+            name: "last page sends cursor and returns None on empty next_cursor",
+            req_cursor: Some("cursor_p3"),
+            expected_form_cursor: Some("cursor_p3"),
+            item_ts: "1700000001.000100",
+            resp_next_cursor: None,
+        },
+    ];
+
+    for case in &cases {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::ACTIVITY_FEED,
+            json!({
+                "ok": true,
+                "items": [{
+                    "is_unread": false,
+                    "feed_ts": case.item_ts,
+                    "key": format!("at_user-C1-{}", case.item_ts),
+                    "item": {
+                        "type": "at_user",
+                        "message": { "channel": "C1", "ts": case.item_ts, "author_user_id": "U2" }
+                    }
+                }],
+                "response_metadata": { "next_cursor": case.resp_next_cursor.unwrap_or("") }
+            }),
+        )
+        .await;
+
+        let feed = api
+            .activity_feed(50, case.req_cursor.map(str::to_owned))
+            .await
+            .expect("activity.feed");
+        let form = last_form(&server, method::ACTIVITY_FEED).await;
+        assert_eq!(
+            form.get("cursor").map(String::as_str),
+            case.expected_form_cursor,
+            "case: {}",
+            case.name
+        );
+        assert_eq!(form.get("limit").map(String::as_str), Some("50"));
+        assert_eq!(
+            feed.next_cursor.as_deref(),
+            case.resp_next_cursor,
+            "case: {}",
+            case.name
+        );
+        assert_eq!(feed.items.len(), 1, "case: {}", case.name);
+        assert_eq!(
+            feed.items[0].ts.as_str(),
+            case.item_ts,
+            "case: {}",
+            case.name
+        );
+    }
 }

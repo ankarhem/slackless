@@ -254,26 +254,89 @@ pub(super) fn card_stamp(ts: &Ts, clock_24h: bool) -> String {
     card_stamp_at(&time, &now, clock_24h)
 }
 
-/// Pure "Last reply …" day against an explicit `now`: `today at 7:21 PM`, `yesterday at …`,
-/// `None` before that.
-pub(super) fn last_reply_at(time: &CivilTime, now: &CivilTime, clock_24h: bool) -> Option<String> {
-    let day = match now.day_index - time.day_index {
-        0 => "today",
-        1 => "yesterday",
-        _ => return None,
-    };
-    Some(format!("{day} at {}", format_clock_civil(time, clock_24h)))
+/// Relative past-time wording (`< 1 minute ago`, `1 minute ago`, `N minutes ago`, `1 hour ago`,
+/// `N hours ago`, `1 day ago`, `N days ago`, `1 month ago`, `N months ago`, `1 year ago`,
+/// `N years ago`) using half-up rounding at bucket boundaries.
+pub(super) fn slack_time_ago(elapsed_secs: i64) -> String {
+    fn js_round(v: f64) -> i64 {
+        (v + 0.5).floor() as i64
+    }
+    let secs = elapsed_secs.max(0) as f64;
+    let mins = secs / 60.0;
+    let hours = mins / 60.0;
+    let days = hours / 24.0;
+    let months = days / (365.0 / 12.0);
+    let years = days / 365.0;
+    if secs < 45.0 {
+        "< 1 minute ago".to_owned()
+    } else if secs < 90.0 {
+        "1 minute ago".to_owned()
+    } else if mins < 45.0 {
+        format!("{} minutes ago", js_round(mins))
+    } else if mins < 90.0 {
+        "1 hour ago".to_owned()
+    } else if hours < 24.0 {
+        format!("{} hours ago", js_round(hours))
+    } else if days < 2.0 {
+        "1 day ago".to_owned()
+    } else if days < 30.0 {
+        format!("{} days ago", js_round(days))
+    } else if days < 365.0 {
+        if months < 1.5 {
+            "1 month ago".to_owned()
+        } else {
+            format!("{} months ago", js_round(months))
+        }
+    } else if years < 1.5 {
+        "1 year ago".to_owned()
+    } else {
+        format!("{} years ago", js_round(years))
+    }
 }
 
-/// When a thread's last reply landed, as Slack's reply bar says it after "Last reply": `today
-/// at 7:21 PM`, `yesterday at …`, then how long ago (`3 days ago`).
+/// Pure "Last reply …" time phrase against an explicit `now`: same-day replies read
+/// `"today at 7:21 PM"`, every earlier day (including yesterday) reads via [`slack_time_ago`]
+/// (`"10 hours ago"`, `"1 day ago"`, `"5 days ago"`, `"2 months ago"`, `"1 year ago"`).
+pub(super) fn last_reply_at(
+    elapsed_secs: i64,
+    time: &CivilTime,
+    now: &CivilTime,
+    clock_24h: bool,
+) -> String {
+    if time.day_index == now.day_index {
+        format!("today at {}", format_clock_civil(time, clock_24h))
+    } else {
+        slack_time_ago(elapsed_secs)
+    }
+}
+
+/// Reply-bar metadata text:
+/// - `reply_count == 1`: `"Today at {time}"` or `"{time_ago}"` (omits `"Last reply "`),
+/// - `reply_count > 1`: `"Last reply today at {time}"` or `"Last reply {time_ago}"`,
+/// - `latest_reply == None`: `"View thread"`.
+pub(super) fn reply_bar_meta_text(reply_count: u32, latest_reply: Option<&str>) -> String {
+    let Some(when) = latest_reply else {
+        return "View thread".to_owned();
+    };
+    if reply_count == 1 {
+        if let Some(rest) = when.strip_prefix("today at ") {
+            format!("Today at {rest}")
+        } else {
+            when.to_owned()
+        }
+    } else {
+        format!("Last reply {when}")
+    }
+}
+
+/// When a thread's last reply landed, as Slack's reply bar says it: `"today at 7:21 PM"` for
+/// same-day replies, else relative (`"10 hours ago"`, `"3 days ago"`, etc.).
 pub(super) fn last_reply_stamp(ts: &Ts, clock_24h: bool) -> Option<String> {
     let secs = ts.secs()?;
     let time = CivilTime::from_unix(secs);
-    Some(
-        last_reply_at(&time, &CivilTime::now(), clock_24h)
-            .unwrap_or_else(|| crate::image_viewer::relative_stamp(secs)),
-    )
+    let now_unix = now_secs();
+    let now = CivilTime::from_unix(now_unix);
+    Some(last_reply_at(now_unix - secs, &time, &now, clock_24h))
 }
 
 /// The weekday of a day counted from the Unix epoch, which began on a Thursday.
@@ -742,14 +805,17 @@ mod time_tests {
         assert_eq!(file_day_at(&future_next_year, &now), "on January 2nd, 2027");
 
         assert_eq!(
-            last_reply_at(&today, &now, false).as_deref(),
-            Some("today at 9:05 AM")
+            last_reply_at(6 * 3_600 + 25 * 60, &today, &now, false),
+            "today at 9:05 AM"
         );
         assert_eq!(
-            last_reply_at(&yesterday, &now, true).as_deref(),
-            Some("yesterday at 21:15")
+            last_reply_at(18 * 3_600 + 15 * 60, &yesterday, &now, true),
+            "18 hours ago"
         );
-        assert_eq!(last_reply_at(&two_days_ago, &now, false), None);
+        assert_eq!(
+            last_reply_at(49 * 3_600 + 30 * 60, &two_days_ago, &now, false),
+            "2 days ago"
+        );
 
         // card_stamp_at: Slack's search and thread stamps, honoring clock_24h in every branch.
         for (time, twelve, twenty_four) in [
@@ -784,6 +850,115 @@ mod time_tests {
         assert_eq!(short_date_at(&future_next_year, &now), "Jan 2nd, 2027");
         assert_eq!(date_label_absolute(&today), "Nov 25");
         assert_eq!(date_label_absolute(&future_next_year), "Jan 2");
+    }
+
+    #[test]
+    fn reply_bar_wording_by_age_and_count() {
+        let now_day = core_time::days_from_civil(2026, 12, 16);
+        let now = civil(now_day, 2, 15);
+        let today = civil(now_day, 1, 5);
+        let earlier = civil(now_day - 1, 16, 15);
+
+        // (case, elapsed_secs, time, clock_24h, expected `last_reply_at`)
+        let age_cases = [
+            ("same day 12h", 4_200, &today, false, "today at 1:05 AM"),
+            ("same day 24h", 4_200, &today, true, "today at 01:05"),
+            (
+                "under 45s across midnight",
+                30,
+                &earlier,
+                false,
+                "< 1 minute ago",
+            ),
+            ("1 minute", 60, &earlier, false, "1 minute ago"),
+            ("25 minutes", 25 * 60, &earlier, false, "25 minutes ago"),
+            (
+                "44.5 minutes rounds to 45",
+                44 * 60 + 30,
+                &earlier,
+                false,
+                "45 minutes ago",
+            ),
+            ("1 hour", 60 * 60, &earlier, false, "1 hour ago"),
+            (
+                "10 hours across midnight",
+                10 * 3_600,
+                &earlier,
+                false,
+                "10 hours ago",
+            ),
+            (
+                "23.5 hours rounds to 24 hours ago (Slack toTimeAgo)",
+                23 * 3_600 + 1_800,
+                &earlier,
+                false,
+                "24 hours ago",
+            ),
+            ("1 day", 30 * 3_600, &earlier, false, "1 day ago"),
+            ("5 days", 5 * 86_400, &earlier, false, "5 days ago"),
+            (
+                "29.5 days rounds to 30 days ago (Slack toTimeAgo)",
+                29 * 86_400 + 43_200,
+                &earlier,
+                false,
+                "30 days ago",
+            ),
+            ("1 month", 35 * 86_400, &earlier, false, "1 month ago"),
+            ("3 months", 95 * 86_400, &earlier, false, "3 months ago"),
+            (
+                "350 days rounds to 12 months ago (Slack toTimeAgo)",
+                350 * 86_400,
+                &earlier,
+                false,
+                "12 months ago",
+            ),
+            (
+                "364 days stays 12 months ago (Slack toTimeAgo)",
+                364 * 86_400,
+                &earlier,
+                false,
+                "12 months ago",
+            ),
+            ("1 year", 400 * 86_400, &earlier, false, "1 year ago"),
+            ("2 years", 800 * 86_400, &earlier, false, "2 years ago"),
+        ];
+        for (case, elapsed, time, clock_24h, expected) in age_cases {
+            assert_eq!(
+                last_reply_at(elapsed, time, &now, clock_24h),
+                expected,
+                "{case}"
+            );
+        }
+
+        for (case, reply_count, latest, expected) in [
+            (
+                "single reply today",
+                1,
+                Some("today at 7:21 PM"),
+                "Today at 7:21 PM",
+            ),
+            (
+                "single reply relative",
+                1,
+                Some("10 hours ago"),
+                "10 hours ago",
+            ),
+            (
+                "multiple replies today",
+                4,
+                Some("today at 7:21 PM"),
+                "Last reply today at 7:21 PM",
+            ),
+            (
+                "11 replies 10h ago",
+                11,
+                Some("10 hours ago"),
+                "Last reply 10 hours ago",
+            ),
+            ("missing latest_reply", 3, None, "View thread"),
+        ] {
+            assert_eq!(reply_bar_meta_text(reply_count, latest), expected, "{case}");
+        }
     }
 
     /// Restores the automatic system zone when dropped.

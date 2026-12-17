@@ -41,7 +41,6 @@ use crate::fixtures::Fixtures;
 use playback::Playback;
 use transcript::ViewerTranscript;
 
-pub(crate) use item::relative_stamp;
 pub use item::{
     ImageClick, ImageOrigin, ViewerImage, ViewerMedia, ViewerVideo, collect_viewer_images,
 };

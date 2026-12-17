@@ -193,6 +193,12 @@ fn restore_initial_preferences(
         }
         restored_settings = Some(base);
     }
+    // The Names choice is Slack's: show what its settings resolve to for this workspace.
+    if !fixtures.sample
+        && let Some(settings) = restored_settings.as_mut()
+    {
+        settings.names = usize::from(!fixtures.real_names);
+    }
     if let Some(settings) = restored_settings.clone() {
         crate::preferences::set_display_prefs(&settings, cx);
         crate::composer::set_outgoing_guard_prefs(
@@ -272,6 +278,7 @@ fn wire_window_and_input_subscriptions(
     let viewer_keys = cx.weak_entity();
     let menu_keys = cx.weak_entity();
     let card_keys = cx.weak_entity();
+    let activity_keys = cx.weak_entity();
     let unreads_keys = cx.weak_entity();
     vec![
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -366,6 +373,29 @@ fn wire_window_and_input_subscriptions(
                 if app.profile_hover.card.is_some() || app.link_hover.card.is_some() {
                     app.close_hover_card(cx);
                     app.close_link_hover_card(cx);
+                    cx.stop_propagation();
+                }
+            });
+        }),
+        // While an Activity popover ("Filter by" or "+" add-view menu) is open and no text field
+        // or dialog holds focus, Escape closes it (matching Slack's Activity toolbar popovers)
+        // without swallowing Escape for a focused search input.
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.input_preference == InputPreference::CharacterInput
+                || event.keystroke.key.as_str() != "escape"
+            {
+                return;
+            }
+            let _ = activity_keys.update(cx, |app, cx| {
+                let activity_focus = app.activity.read(cx).focus_handle(cx);
+                let focus_in_activity = activity_focus.contains_focused(window, cx)
+                    || window
+                        .focused(cx)
+                        .is_none_or(|focused| focused == app.focus);
+                if app.page == MainPage::Activity
+                    && focus_in_activity
+                    && app.activity.update(cx, |feed, cx| feed.dismiss_popover(cx))
+                {
                     cx.stop_propagation();
                 }
             });
@@ -992,10 +1022,22 @@ fn wire_feature_view_subscriptions(
             &views.activity,
             window,
             |this: &mut App, _, event: &ActivityEvent, window, cx| match event {
-                ActivityEvent::Open { channel, thread_ts } => {
+                ActivityEvent::Open {
+                    channel,
+                    thread_ts,
+                    ts,
+                } => {
                     this.select(channel.clone(), cx);
                     if let Some(thread_ts) = thread_ts {
+                        this.messages
+                            .update(cx, |list, cx| list.reveal(thread_ts, cx));
                         this.open_thread(channel.clone(), thread_ts.clone(), cx);
+                        if !ts.as_str().is_empty() {
+                            this.thread
+                                .update(cx, |panel, cx| panel.reveal(ts.clone(), cx));
+                        }
+                    } else if !ts.as_str().is_empty() {
+                        this.messages.update(cx, |list, cx| list.reveal(ts, cx));
                     }
                 }
                 ActivityEvent::Mark { entries, read } => {
@@ -1005,6 +1047,9 @@ fn wire_feature_view_subscriptions(
                     });
                 }
                 ActivityEvent::Retry => this.fetch_activity(cx),
+                ActivityEvent::LoadMore { cursor } => {
+                    this.fetch_activity_more(cursor.clone());
+                }
                 ActivityEvent::PopOut => this.pop_out_activity(window, cx),
                 ActivityEvent::ViewsChanged => {
                     let views = this.activity.read(cx).added_views().to_vec();
@@ -1015,8 +1060,12 @@ fn wire_feature_view_subscriptions(
             },
         ),
         cx.observe(&views.activity, |this: &mut App, _, cx| {
-            // The rail tile and the dock badge follow the feed's unread rows.
+            // The rail tile and the dock badge follow the feed's unread rows; skip redraws and
+            // badge sync on scroll/hover/popover notifications when the count did not change.
             let unread = this.activity.read(cx).unread_count();
+            if this.sidebar.read(cx).activity_unread() == unread {
+                return;
+            }
             this.sidebar
                 .update(cx, |sidebar, cx| sidebar.set_activity_unread(unread, cx));
             this.sync_badge(cx);
@@ -1721,7 +1770,7 @@ fn hydrate_initial_channel(app: &Entity<App>, window: &mut Window, cx: &mut gpui
         // Cold-launch frame-0 preload: read the initial channel's newest viewport page
         // synchronously (80 msgs on the read-only WAL connection, <1ms) so frame 0 renders
         // immediately without a redundant second SQLite read right after.
-        let initial_history = app.bridge.history_sync(&channel);
+        let (initial_history, floor_state) = app.bridge.history_sync_with_floor(&channel);
         if !initial_history.is_empty() {
             app.resolve_named_users(&initial_history);
             let newest = initial_history.last().map(|m| m.ts.clone());
@@ -1729,9 +1778,10 @@ fn hydrate_initial_channel(app: &Entity<App>, window: &mut Window, cx: &mut gpui
                 let settings = app.preferences.read(cx).settings();
                 (settings.mark_read, settings.no_bg_mark_read)
             };
+            let drop_below = floor_state.as_ref().map(|s| &s.floor);
             app.messages.update(cx, |list, cx| {
                 list.set_conversation(channel.clone(), cx);
-                list.set_history(channel.clone(), initial_history, cx);
+                list.set_history_with_floor(channel.clone(), initial_history, drop_below, cx);
                 if mark_read_mode == 0 {
                     list.scroll_to_unread_once(cx);
                 }
@@ -1739,6 +1789,15 @@ fn hydrate_initial_channel(app: &Entity<App>, window: &mut Window, cx: &mut gpui
             let allow_mark = mark_read_mode != 2 && (!no_bg_mark_read || app.window_active);
             if allow_mark && let Some(newest) = newest {
                 app.mark_read(&channel, newest, cx);
+            }
+            if let Some(state) = floor_state
+                && !state.tail_verified
+                && !app.is_connection_offline()
+                && app.bridge.is_live()
+                && app.ws.initial_history_requested.insert(channel.clone())
+            {
+                app.bridge
+                    .send(ChannelCommand::FetchLatestHistory(channel.clone()));
             }
         } else {
             app.load_history(&channel, cx);
@@ -2158,8 +2217,10 @@ impl App {
                 recent_notified_tags: Vec::new(),
                 window_handle: window.window_handle(),
                 window_title: String::new(),
+                window_title_page: MainPage::Channel,
                 window_state_save: gpui::Task::ready(()),
                 history_generation: 0,
+                pending_remote_jump: None,
                 thread_generation: 0,
                 reload_generation: 0,
                 reload_task: gpui::Task::ready(()),

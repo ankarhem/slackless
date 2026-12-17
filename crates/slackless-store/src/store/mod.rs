@@ -21,6 +21,7 @@ pub use file_transcripts::{
     extract_inline_file_transcript,
 };
 pub use maintenance::{IntegrityMode, IntegrityReport, StoreFileInfo};
+pub use messages::HistoryFloorState;
 pub use outbox::{NewOutboxItem, OutboxItem, OutboxKind, OutboxStatus};
 pub use search::WorkspaceStoredMessage;
 #[cfg(test)]
@@ -310,6 +311,18 @@ impl Store {
     /// The applied schema version (`PRAGMA user_version`).
     pub fn schema_version(&self) -> Result<u32> {
         schema::schema_version(&self.conn)
+    }
+
+    /// Test helper: strip the V15/V16 `channel_history_floor` table and rewind `user_version` to
+    /// 14 so cross-crate upgrade tests can reopen the file through [`Store::open`] and exercise
+    /// the real V14 -> V15 -> V16 migration path end to end.
+    #[doc(hidden)]
+    pub fn downgrade_to_v14_for_migration_test(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS channel_history_floor; PRAGMA user_version = 14;",
+        )?;
+        Ok(())
     }
 
     /// The database file this store reads and writes; `None` for an in-memory store.
@@ -890,6 +903,7 @@ const NEWEST_FILE_CARRIER_JOIN: &str = "LEFT JOIN message_current carrier ON car
         LIMIT 1)";
 
 use self::messages::*;
+pub(crate) use self::messages::{parse_ts_key, ts_key};
 
 fn read_local(conn: &Connection, workspace: &TeamId, key: &str) -> Result<Option<String>> {
     Ok(conn

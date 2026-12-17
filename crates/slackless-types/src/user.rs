@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::de::{lenient_i64, null_default};
+use crate::de::{lenient_i64, null_default, ok_or_none};
 use crate::ids::{BotId, TeamId, UserId, UsergroupId};
 use crate::macros::string_enum;
 
@@ -50,6 +50,13 @@ pub struct User {
     /// Unix seconds of the last change; used for cache invalidation.
     #[serde(default, deserialize_with = "lenient_i64")]
     pub updated: Option<i64>,
+    /// Slack agent classification (`"consistently_an_agent"`, `"not_an_agent"`, `"check_required"`).
+    #[serde(
+        default,
+        deserialize_with = "ok_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_status: Option<String>,
     /// Fields this crate does not model, preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -89,6 +96,12 @@ impl User {
             || self
                 .effective_team_id()
                 .is_some_and(|team| team != own_team)
+    }
+
+    /// True when Slack marks this bot/app user as an AI agent (`agent_status ==
+    /// "consistently_an_agent"`), which renders the `"AGENT"` badge in Activity and messages.
+    pub fn is_agent(&self) -> bool {
+        self.agent_status.as_deref() == Some("consistently_an_agent")
     }
 }
 
@@ -360,5 +373,32 @@ mod tests {
         .unwrap();
         assert_eq!(team.enterprise_name.as_deref(), Some("Klarna Group"));
         assert!(team.is_verified);
+
+        let agent_cases = [
+            (
+                r#"{"id":"U1","is_bot":true,"agent_status":"consistently_an_agent"}"#,
+                true,
+            ),
+            (
+                r#"{"id":"U2","is_bot":true,"agent_status":"not_an_agent"}"#,
+                false,
+            ),
+            (
+                r#"{"id":"U3","is_bot":true,"agent_status":"check_required"}"#,
+                false,
+            ),
+            (r#"{"id":"U4"}"#, false),
+            (r#"{"id":"U5","is_bot":true,"agent_status":null}"#, false),
+            (r#"{"id":"U6","is_bot":true,"agent_status":42}"#, false),
+            (r#"{"id":"U7","is_bot":true,"agent_status":true}"#, false),
+            (
+                r#"{"id":"U8","is_bot":true,"agent_status":{"kind":"agent"}}"#,
+                false,
+            ),
+        ];
+        for (raw, expected) in agent_cases {
+            let user: User = serde_json::from_str(raw).unwrap();
+            assert_eq!(user.is_agent(), expected, "raw: {raw}");
+        }
     }
 }

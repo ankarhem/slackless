@@ -22,7 +22,7 @@ use gpui_kit::open_window;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
 use slackless_core::{Command, SharedStore};
 
-use crate::activity::ActivityFeed;
+use crate::activity::{ActivityFeed, ActivityPopoutGuard};
 use crate::composer::{self, Composer, ComposerEvent};
 use crate::emoji::{EmojiPicker, EmojiPickerEvent};
 use crate::fixtures::Fixtures;
@@ -255,6 +255,7 @@ pub struct PopoutWindow {
     messages: Vec<Message>,
     saved: HashSet<Ts>,
     activity_rows: Vec<PopoutActivityRow>,
+    _activity_popout_guard: Option<ActivityPopoutGuard>,
     later_items: Vec<LaterItem>,
     files_items: Vec<(String, String, Option<String>)>,
     /// The huddle's channel and explicit thread root as its [`HuddleState`] observer last saw
@@ -416,6 +417,7 @@ impl PopoutWindow {
             }));
         }
         let mut activity_rows = Vec::new();
+        let mut activity_popout_guard = None;
         let mut later_items = Vec::new();
         let mut files_items = Vec::new();
         let mut huddle_session_key = None;
@@ -425,6 +427,8 @@ impl PopoutWindow {
             PopoutKind::Conversation { .. } | PopoutKind::Thread { .. } => {}
             PopoutKind::Activity { source, .. } => {
                 if let Some(feed) = source.upgrade() {
+                    activity_popout_guard =
+                        Some(feed.update(cx, |feed, cx| feed.register_popout(cx)));
                     activity_rows = feed.read(cx).snapshot_for_popout(cx);
                     subscriptions.push(cx.observe(&feed, |this, feed, cx| {
                         this.activity_rows = feed.read(cx).snapshot_for_popout(cx);
@@ -537,6 +541,7 @@ impl PopoutWindow {
             messages: initial,
             saved,
             activity_rows,
+            _activity_popout_guard: activity_popout_guard,
             later_items,
             files_items,
             huddle_session_key,

@@ -796,6 +796,7 @@ pub fn load() -> Fixtures {
             self_user: "U0ME".into(),
             users,
             usergroups,
+            self_usergroups: HashSet::new(),
             app_commands: Vec::new(),
             channels,
             dms,

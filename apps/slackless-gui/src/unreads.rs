@@ -1121,13 +1121,11 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
             let ch = group.channel.clone();
             let ts = message.ts.clone();
             let view_for_thread = view.clone();
-            let reply_group = SharedString::from(format!("unreads-{ix}-reply-{m_ix}"));
             let reply_bar_el = reply_bar(
                 fixtures,
                 message,
                 ("unreads-thread-chip", ix * 1000 + m_ix),
                 msg_group.clone(),
-                reply_group,
                 move |_, cx| {
                     view_for_thread.update(cx, |_, cx| {
                         cx.emit(UnreadsEvent::OpenThread {
