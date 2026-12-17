@@ -2,7 +2,8 @@
 //! (`activity.feed`, hydrated through `messages.list`), rendered full-width beside the rail
 //! like the official app - a title, the All / DMs / Mentions / Threads tabs plus any
 //! user-added views (Unreads, Reactions, sidebar sections, Starred) and a "+" menu, the
-//! Unreads toggle and "Filter by" popover (DMs, Mentions, Threads, Reactions, Apps, VIP),
+//! Unreads toggle and "Filter by" popover (Notifications from, DMs, Mentions + sub-filters,
+//! Threads, Channels, Reactions, Invitations, Apps, Reminders, VIP),
 //! and rows with rose unread pills and a hover action bar, newest first.
 //!
 //! Data: live mode asks the core for Slack's feed ([`slackless_core::Command::FetchActivity`],
@@ -260,24 +261,100 @@ enum BulkSelectAction {
     Custom,
 }
 
-/// Checked kinds and VIP filter from the toolbar's "Filter by" popover.
+/// Who notifications may originate from in the "Filter by" popover's "Notifications from" dropdown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NotificationsFrom {
+    #[default]
+    Everyone,
+    PeopleOnly,
+    AppsOnly,
+}
+
+impl NotificationsFrom {
+    const ALL: [Self; 3] = [Self::Everyone, Self::PeopleOnly, Self::AppsOnly];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Everyone => "People, apps, and agents",
+            Self::PeopleOnly => "People only",
+            Self::AppsOnly => "Apps and agents only",
+        }
+    }
+
+    fn option_id(self) -> &'static str {
+        match self {
+            Self::Everyone => "activity-filter-notifications-from-everyone",
+            Self::PeopleOnly => "activity-filter-notifications-from-people",
+            Self::AppsOnly => "activity-filter-notifications-from-apps",
+        }
+    }
+}
+
+/// Checked kinds, mention sub-filters, sender-origin filter, and VIP filter from the toolbar's
+/// "Filter by" popover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FilterBy {
     pub dms: bool,
-    pub mentions: bool,
+    pub at_user: bool,
+    pub at_channel: bool,
+    pub at_user_group: bool,
+    pub keyword: bool,
     pub threads: bool,
+    pub channels: bool,
     pub reactions: bool,
+    pub invitations: bool,
     pub apps: bool,
+    pub reminders: bool,
     pub vip: bool,
+    pub notifications_from: NotificationsFrom,
 }
 
 impl FilterBy {
+    #[cfg(test)]
+    fn with_all_mentions(mut self) -> Self {
+        self.set_mentions(true);
+        self
+    }
+
+    fn set_mentions(&mut self, checked: bool) {
+        self.at_user = checked;
+        self.at_channel = checked;
+        self.at_user_group = checked;
+        self.keyword = checked;
+    }
+
+    fn all_mentions(self) -> bool {
+        self.at_user && self.at_channel && self.at_user_group && self.keyword
+    }
+
+    fn any_mentions(self) -> bool {
+        self.at_user || self.at_channel || self.at_user_group || self.keyword
+    }
+
+    fn partial_mentions(self) -> bool {
+        self.any_mentions() && !self.all_mentions()
+    }
+
+    fn mention_count(self) -> usize {
+        usize::from(self.at_user)
+            + usize::from(self.at_channel)
+            + usize::from(self.at_user_group)
+            + usize::from(self.keyword)
+    }
+
     fn has_kind_filter(self) -> bool {
-        self.dms || self.mentions || self.threads || self.reactions || self.apps
+        self.dms
+            || self.any_mentions()
+            || self.threads
+            || self.channels
+            || self.reactions
+            || self.invitations
+            || self.apps
+            || self.reminders
     }
 
     fn is_active(self) -> bool {
-        self.has_kind_filter() || self.vip
+        self.has_kind_filter() || self.vip || self.notifications_from != NotificationsFrom::Everyone
     }
 
     fn admits_kind(self, kind: ActivityKind) -> bool {
@@ -286,24 +363,64 @@ impl FilterBy {
         }
         match kind {
             ActivityKind::Dm => self.dms,
-            ActivityKind::Mention => self.mentions,
+            ActivityKind::Mention => self.any_mentions(),
             ActivityKind::Thread => self.threads,
+            ActivityKind::Channel => self.channels,
             ActivityKind::Reaction => self.reactions,
             ActivityKind::App => self.apps,
-            ActivityKind::Channel | ActivityKind::Unknown => false,
+            ActivityKind::Unknown => false,
         }
+    }
+
+    /// Whether a `Mention` row with `entry_kind` (from `item.entry.as_ref().map(|e| e.kind.as_str())`)
+    /// is admitted by the mention sub-filters. Rows without an entry (`None`) count as `at_user`.
+    /// When all four sub-filters are checked (parent Mentions checked), every mention is admitted.
+    fn admits_mention_subtype(self, entry_kind: Option<&str>) -> bool {
+        if !self.has_kind_filter() || self.all_mentions() {
+            return true;
+        }
+        match entry_kind {
+            None | Some("at_user" | "unjoined_channel_mention") => self.at_user,
+            Some("at_channel" | "at_everyone") => self.at_channel,
+            Some("at_user_group") => self.at_user_group,
+            Some("keyword") => self.keyword,
+            Some(_) => false,
+        }
+    }
+
+    fn admits_notifications_from(self, item: &Item) -> bool {
+        let is_app_or_agent = item.kind == ActivityKind::App || item.is_app_author;
+        match self.notifications_from {
+            NotificationsFrom::Everyone => true,
+            NotificationsFrom::PeopleOnly => !is_app_or_agent,
+            NotificationsFrom::AppsOnly => is_app_or_agent,
+        }
+    }
+
+    fn admits_item(self, item: &Item) -> bool {
+        if !self.admits_kind(item.kind) {
+            return false;
+        }
+        if item.kind == ActivityKind::Mention
+            && !self.admits_mention_subtype(item.entry.as_ref().map(|e| e.kind.as_str()))
+        {
+            return false;
+        }
+        self.admits_notifications_from(item)
     }
 }
 
 /// Number of active filter criteria shown as `(N)` on Slack's "Filter by" button (`ActivityFilterByMenu`
 /// `eE` + `+QVm` `z` / `ActivityFilterBar` `ey` in Slack's web client):
 /// - `Mentions` expands to Slack's 4 mention sub-filters (`at_user`, `at_channel`, `at_user_group`,
-///   `keyword`), yielding `(4)` on the Mentions tab;
+///   `keyword`), yielding `(4)` on the Mentions tab (or the count of checked sub-filters when
+///   narrowed to a subset);
 /// - `Threads` is 1 filter (`(1)`); `DMs` covers DMs + Apps (`(2)`); `Reactions` is 1 (`(1)`);
 /// - `All`, `Unreads` (top-level toggle), `Starred`, and sidebar sections contribute 0 base
 ///   filters;
-/// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, `mentions`, `threads`,
-///   `reactions`, `apps`, `vip`) union with the active tab's built-in filters.
+/// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, mention sub-filters,
+///   `threads`, `channels`, `reactions`, `invitations`, `apps`, `reminders`, `vip`) union with
+///   the active tab's built-in filters, and `notifications_from != Everyone` adds 1.
 fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
     let mut eff = filters;
     match tab {
@@ -317,7 +434,9 @@ fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
             }
         }
         ActivityTab::Fixed(FixedTab::Mentions) => {
-            eff.mentions = true;
+            if !filters.any_mentions() {
+                eff.set_mentions(true);
+            }
         }
         ActivityTab::Fixed(FixedTab::Threads) => {
             eff.threads = true;
@@ -327,11 +446,29 @@ fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
         }
     }
     usize::from(eff.dms)
-        + if eff.mentions { 4 } else { 0 }
+        + eff.mention_count()
         + usize::from(eff.threads)
+        + usize::from(eff.channels)
         + usize::from(eff.reactions)
+        + usize::from(eff.invitations)
         + usize::from(eff.apps)
+        + usize::from(eff.reminders)
         + usize::from(eff.vip)
+        + usize::from(eff.notifications_from != NotificationsFrom::Everyone)
+}
+
+/// Precomputed `"@<display name>"` label for the `at_user` mention sub-filter.
+fn self_mention_label(fixtures: &Fixtures) -> SharedString {
+    let name = fixtures
+        .user(&fixtures.self_user)
+        .map(User::display_name)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let fallback = fixtures.user_name(&fixtures.self_user);
+            (!fallback.is_empty()).then_some(fallback)
+        })
+        .unwrap_or("you");
+    SharedString::from(format!("@{name}"))
 }
 
 /// Precomputed sidebar-section lookup derived when the workspace snapshot changes, so rendering
@@ -479,6 +616,9 @@ struct Item {
     /// True when the named author is an AI-agent app (`User::is_agent`) and no `"+N"` rollup hides
     /// the badge (Slack's `ToggledAppBadge` / `ThreadAppBadge` / `ReactionAppBadge`).
     is_agent: bool,
+    /// True when the row's actor profile is an agent, bot, or app user (independent of `"+N"`
+    /// rollup badge visibility), used by the "Notifications from" sender-origin filter.
+    is_app_author: bool,
     /// Thread root's hydrated `reply_users` (kept on `Item` so snapshot refreshes can recompute
     /// `extra_actors` without refetching).
     reply_users: Vec<UserId>,
@@ -688,12 +828,11 @@ impl Item {
         } else {
             SharedString::from(format!("Select {}", self.author_line))
         };
+        let actor_profile = self.actor_user().and_then(|id| fixtures.user(id));
+        self.is_app_author =
+            actor_profile.is_some_and(|u| u.is_agent() || u.is_bot || u.is_app_user);
         // Slack's `ThreadAppBadge` / `ReactionAppBadge` hides the AGENT badge when "+N" is shown.
-        self.is_agent = self.extra_actors == 0
-            && self
-                .actor_user()
-                .and_then(|id| fixtures.user(id))
-                .is_some_and(User::is_agent);
+        self.is_agent = self.extra_actors == 0 && actor_profile.is_some_and(User::is_agent);
         self.base_author = base;
     }
 
@@ -852,6 +991,10 @@ pub struct ActivityFeed {
     unreads_only: bool,
     filters: FilterBy,
     filter_popover_open: bool,
+    notifications_from_menu_open: bool,
+    mentions_subfilters_open: bool,
+    /// Precomputed `"@<display name>"` label for the `at_user` mention sub-filter.
+    self_mention_label: SharedString,
     add_menu_open: bool,
     select_menu_open: bool,
     /// Whether bulk-select mode is active (row checkboxes, bulk toolbar actions, selection banner).
@@ -914,6 +1057,7 @@ impl ActivityFeed {
         cx.new(|cx| {
             let focus = cx.focus_handle();
             let sections = SectionIndex::from_sections(&fixtures.sections);
+            let self_mention = self_mention_label(&fixtures);
             let items = if fixtures.sample {
                 fixture_items(&fixtures)
             } else {
@@ -957,6 +1101,9 @@ impl ActivityFeed {
                 unreads_only: false,
                 filters: FilterBy::default(),
                 filter_popover_open: false,
+                notifications_from_menu_open: false,
+                mentions_subfilters_open: false,
+                self_mention_label: self_mention,
                 add_menu_open: false,
                 select_menu_open: false,
                 bulk_mode: false,
@@ -1062,9 +1209,15 @@ impl ActivityFeed {
         cx.notify();
     }
 
-    /// Close any open toolbar/tab popover ("Filter by", "+" add-view menu, or "Select options").
-    /// Returns `true` when a popover was open and dismissed (used by Escape handling).
+    /// Close the innermost open toolbar/tab popover (first the nested "Notifications from"
+    /// dropdown, then "Filter by", "+" add-view menu, or "Select options"). Returns `true` when
+    /// a popover was open and dismissed (used by Escape handling).
     pub fn dismiss_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.notifications_from_menu_open {
+            self.notifications_from_menu_open = false;
+            cx.notify();
+            return true;
+        }
         if !self.filter_popover_open && !self.add_menu_open && !self.select_menu_open {
             return false;
         }
@@ -1073,6 +1226,23 @@ impl ActivityFeed {
         self.select_menu_open = false;
         cx.notify();
         true
+    }
+
+    /// Close every open toolbar/tab popover at once (used by the close X button, outer scrim,
+    /// and re-entering Activity from navigation).
+    pub(crate) fn close_all_popovers(&mut self, cx: &mut Context<Self>) {
+        if !self.notifications_from_menu_open
+            && !self.filter_popover_open
+            && !self.add_menu_open
+            && !self.select_menu_open
+        {
+            return;
+        }
+        self.notifications_from_menu_open = false;
+        self.filter_popover_open = false;
+        self.add_menu_open = false;
+        self.select_menu_open = false;
+        cx.notify();
     }
 
     fn is_search_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1139,6 +1309,7 @@ impl ActivityFeed {
     fn apply_bulk_select(&mut self, action: BulkSelectAction, cx: &mut Context<Self>) {
         self.select_menu_open = false;
         self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
         self.add_menu_open = false;
         self.bulk_mode = true;
         self.select_all_in_view = false;
@@ -1300,6 +1471,7 @@ impl ActivityFeed {
     /// Open the toolbar's inline search filter field and focus it.
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
         self.add_menu_open = false;
         self.select_menu_open = false;
         self.search_open = true;
@@ -1372,6 +1544,7 @@ impl ActivityFeed {
     /// Replace the "Filter by" popover state and refresh visible rows.
     pub(crate) fn set_filters(&mut self, filters: FilterBy, cx: &mut Context<Self>) {
         self.filters = filters;
+        self.notifications_from_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
@@ -1639,6 +1812,7 @@ impl ActivityFeed {
     fn apply_fixtures_refresh(&mut self, cx: &mut Context<Self>) {
         self.fixtures_dirty = false;
         self.sections = SectionIndex::from_sections(&self.fixtures.sections);
+        self.self_mention_label = self_mention_label(&self.fixtures);
         let views_changed = self.reconcile_section_views();
         if self.fixtures.sample {
             self.items = fixture_items(&self.fixtures);
@@ -1667,6 +1841,9 @@ impl ActivityFeed {
         self.unreads_only = false;
         self.filters = FilterBy::default();
         self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
+        self.mentions_subfilters_open = false;
+        self.self_mention_label = self_mention_label(&self.fixtures);
         self.add_menu_open = false;
         self.clear_bulk_selection();
         self.search_open = false;
@@ -1987,12 +2164,18 @@ impl ActivityFeed {
     #[cfg(test)]
     pub(crate) fn set_filter_popover_open_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
         self.filter_popover_open = open;
+        if !open {
+            self.notifications_from_menu_open = false;
+        }
         cx.notify();
     }
 
     #[cfg(test)]
     pub(crate) fn is_popover_open_for_test(&self) -> bool {
-        self.filter_popover_open || self.add_menu_open || self.select_menu_open
+        self.filter_popover_open
+            || self.notifications_from_menu_open
+            || self.add_menu_open
+            || self.select_menu_open
     }
 
     #[cfg(test)]
@@ -2420,6 +2603,7 @@ impl ActivityFeed {
                     .child(Icon::new(add_view_button_icon(add_open)).size(px(14.)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.filter_popover_open = false;
+                        this.notifications_from_menu_open = false;
                         this.select_menu_open = false;
                         this.add_menu_open = !this.add_menu_open;
                         if this.add_menu_open {
@@ -2629,11 +2813,12 @@ impl ActivityFeed {
     /// the middle, and Search button / inline filter field on the right.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (fg, dim, border, accent) = (
+        let (fg, dim, border, accent, link) = (
             theme.foreground,
             theme.muted_foreground,
             theme.border,
             theme.accent,
+            theme.link,
         );
         let unreads_on = self.unreads_only;
         let filter_on = self.filters.is_active();
@@ -2675,6 +2860,7 @@ impl ActivityFeed {
                             .tooltip("Select options")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.filter_popover_open = false;
+                                this.notifications_from_menu_open = false;
                                 this.add_menu_open = false;
                                 this.select_menu_open = !this.select_menu_open;
                                 if this.select_menu_open {
@@ -2778,6 +2964,7 @@ impl ActivityFeed {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_menu_open = false;
                                     this.select_menu_open = false;
+                                    this.notifications_from_menu_open = false;
                                     this.filter_popover_open = !this.filter_popover_open;
                                     if this.filter_popover_open {
                                         this.focus.focus(window, cx);
@@ -2796,6 +2983,22 @@ impl ActivityFeed {
                             )
                         })),
                 )
+                .when(filter_on, |bar| {
+                    bar.child(
+                        div()
+                            .id("activity-filter-reset")
+                            .debug_selector(|| "activity-filter-reset".to_owned())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(link)
+                            .cursor_pointer()
+                            .hover(|el| el.underline())
+                            .child("Reset")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_filters(FilterBy::default(), cx);
+                            })),
+                    )
+                })
                 .into_any_element()
         };
 
@@ -2977,72 +3180,300 @@ impl ActivityFeed {
             })
     }
 
-    /// Slack's "Filter by" popover: kind checkboxes (DMs, Mentions, Threads, Reactions, Apps)
-    /// and an "Additional Filters" section with VIP.
+    /// Slack's "Filter by" popover: "Notifications from" dropdown, kind checkboxes with leading
+    /// icons (including expandable Mentions sub-filters), and an "Additional Filters" section with
+    /// VIP.
     fn filter_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (fg, dim, border, popover_bg, hover, link) = (
+        let (fg, dim, border, popover_bg, hover) = (
             theme.foreground,
             theme.muted_foreground,
             theme.border,
             theme.popover,
             theme.accent,
-            theme.link,
         );
         let filters = self.filters;
+        let notif_open = self.notifications_from_menu_open;
+        let mentions_open = self.mentions_subfilters_open;
+        let self_mention_label = self.self_mention_label.clone();
         type Flag = fn(&mut FilterBy) -> &mut bool;
-        let kind_rows: [(&'static str, &'static str, bool, Flag); 5] = [
-            ("activity-filter-dms", "DMs", filters.dms, |f| &mut f.dms),
-            (
-                "activity-filter-mentions",
-                "Mentions",
-                filters.mentions,
-                |f| &mut f.mentions,
-            ),
-            ("activity-filter-threads", "Threads", filters.threads, |f| {
-                &mut f.threads
-            }),
-            (
-                "activity-filter-reactions",
-                "Reactions",
-                filters.reactions,
-                |f| &mut f.reactions,
-            ),
-            ("activity-filter-apps", "Apps", filters.apps, |f| {
-                &mut f.apps
-            }),
-        ];
+
+        let toggle_flag =
+            |feed: &WeakEntity<Self>, field: Flag, explicit: Option<bool>, cx: &mut App| {
+                if let Some(feed) = feed.upgrade() {
+                    feed.update(cx, |this, cx| {
+                        let mut next_filters = this.filters;
+                        let slot = field(&mut next_filters);
+                        *slot = explicit.unwrap_or(!*slot);
+                        this.set_filters(next_filters, cx);
+                    });
+                }
+            };
+
         let checkbox_row = |id: &'static str,
-                            label: &'static str,
+                            label: SharedString,
+                            icon: Option<IconName>,
+                            sub: bool,
                             checked: bool,
                             field: Flag,
                             cx: &mut Context<Self>| {
-            let this = cx.entity().downgrade();
+            let this_cb = cx.entity().downgrade();
+            let this_row = cx.entity().downgrade();
+            let row_id = SharedString::from(format!("{id}-row"));
+            let row_selector = row_id.clone();
             h_flex()
-                .px_1p5()
-                .py_1()
+                .id(row_id)
+                .debug_selector(move || row_selector.to_string())
+                .items_center()
+                .gap_2()
+                .when(sub, |row| row.pl_7().pr_1p5().py_0p5())
+                .when(!sub, |row| row.px_1p5().py_1())
                 .rounded_md()
+                .cursor_pointer()
                 .hover(move |row| row.bg(hover))
                 .child(
                     Checkbox::new(id)
                         .debug_selector(move || id.to_owned())
-                        .label(label)
+                        .accessibility_label(label.clone())
                         .checked(checked)
                         .on_click(move |next, _, cx| {
-                            if let Some(feed) = this.upgrade() {
-                                feed.update(cx, |this, cx| {
-                                    let mut next_filters = this.filters;
-                                    *field(&mut next_filters) = *next;
-                                    this.set_filters(next_filters, cx);
-                                });
-                            }
+                            cx.stop_propagation();
+                            toggle_flag(&this_cb, field, Some(*next), cx);
                         }),
                 )
+                .children(
+                    icon.map(|icon| Icon::new(icon).flex_none().size(px(14.)).text_color(dim)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(sub, |el| el.truncate())
+                        .text_sm()
+                        .text_color(fg)
+                        .child(label),
+                )
+                .on_click(move |_, _, cx| {
+                    toggle_flag(&this_row, field, None, cx);
+                })
         };
+
+        let notif_menu = notif_open.then(|| {
+            let mut menu = v_flex()
+                .id("activity-filter-notifications-from-menu")
+                .debug_selector(|| "activity-filter-notifications-from-menu".to_owned())
+                .w(px(252.))
+                .p_1()
+                .gap_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(popover_bg)
+                .shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation());
+            for opt in NotificationsFrom::ALL {
+                let selected = filters.notifications_from == opt;
+                let id = opt.option_id();
+                menu = menu.child(
+                    h_flex()
+                        .id(id)
+                        .debug_selector(move || id.to_owned())
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_sm()
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover))
+                        .child(div().flex_1().min_w_0().truncate().child(opt.label()))
+                        .when(selected, |row| {
+                            row.child(
+                                Icon::new(IconName::Check)
+                                    .flex_none()
+                                    .size(px(13.))
+                                    .text_color(fg),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = this.filters;
+                            next.notifications_from = opt;
+                            this.set_filters(next, cx);
+                        })),
+                );
+            }
+            menu
+        });
+
+        let notifications_from_section = v_flex()
+            .px_1p5()
+            .pb_1p5()
+            .gap_1()
+            .child(div().text_xs().text_color(dim).child("Notifications from"))
+            .child(
+                div()
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("activity-filter-notifications-from")
+                            .debug_selector(|| "activity-filter-notifications-from".to_owned())
+                            .outline()
+                            .with_size(Size::Small)
+                            .w_full()
+                            .justify_between()
+                            .label(filters.notifications_from.label())
+                            .dropdown_caret(true)
+                            .accessibility_label(format!(
+                                "Notifications from: {}",
+                                filters.notifications_from.label()
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notifications_from_menu_open =
+                                    !this.notifications_from_menu_open;
+                                cx.notify();
+                            })),
+                    )
+                    .children(notif_menu.map(|menu| {
+                        div().absolute().top(relative(1.)).left_0().mt_1().child(
+                            deferred(
+                                anchored()
+                                    .snap_to_window_with_margin(Edges::all(px(8.)))
+                                    .child(menu),
+                            )
+                            .with_priority(2),
+                        )
+                    })),
+            );
+
+        let toggle_mentions = |feed: &WeakEntity<Self>, cx: &mut App| {
+            if let Some(feed) = feed.upgrade() {
+                feed.update(cx, |this, cx| {
+                    let mut next = this.filters;
+                    let enable = !next.all_mentions();
+                    next.set_mentions(enable);
+                    this.set_filters(next, cx);
+                });
+            }
+        };
+        let this_mentions_cb = cx.entity().downgrade();
+        let this_mentions_row = cx.entity().downgrade();
+        let mentions_row = h_flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .px_1p5()
+            .py_1()
+            .rounded_md()
+            .hover(move |row| row.bg(hover))
+            .child(
+                h_flex()
+                    .id("activity-filter-mentions-row")
+                    .debug_selector(|| "activity-filter-mentions-row".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        Checkbox::new("activity-filter-mentions")
+                            .debug_selector(|| "activity-filter-mentions".to_owned())
+                            .accessibility_label("Mentions")
+                            .checked(filters.all_mentions())
+                            .indeterminate(filters.partial_mentions())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                toggle_mentions(&this_mentions_cb, cx);
+                            }),
+                    )
+                    .child(
+                        Icon::new(IconName::AtSign)
+                            .flex_none()
+                            .size(px(14.))
+                            .text_color(dim),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(fg)
+                            .child("Mentions"),
+                    )
+                    .on_click(move |_, _, cx| {
+                        toggle_mentions(&this_mentions_row, cx);
+                    }),
+            )
+            .child(
+                Button::new("activity-filter-mentions-toggle")
+                    .debug_selector(|| "activity-filter-mentions-toggle".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(if mentions_open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .accessibility_label("Toggle mention sub-filters")
+                    .tooltip("Toggle mention sub-filters")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mentions_subfilters_open = !this.mentions_subfilters_open;
+                        cx.notify();
+                    })),
+            );
+
+        let after_mentions_rows: [(&'static str, &'static str, IconName, bool, Flag); 6] = [
+            (
+                "activity-filter-threads",
+                "Threads",
+                IconName::MessageSquareText,
+                filters.threads,
+                |f| &mut f.threads,
+            ),
+            (
+                "activity-filter-channels",
+                "Channels set to \"all new posts\"",
+                IconName::Hash,
+                filters.channels,
+                |f| &mut f.channels,
+            ),
+            (
+                "activity-filter-reactions",
+                "Reactions",
+                IconName::FaceSlightlySmiling,
+                filters.reactions,
+                |f| &mut f.reactions,
+            ),
+            (
+                "activity-filter-invitations",
+                "Invitations",
+                IconName::UserPlus,
+                filters.invitations,
+                |f| &mut f.invitations,
+            ),
+            (
+                "activity-filter-apps",
+                "Apps",
+                IconName::LayoutGrid,
+                filters.apps,
+                |f| &mut f.apps,
+            ),
+            (
+                "activity-filter-reminders",
+                "Reminders",
+                IconName::AlarmClock,
+                filters.reminders,
+                |f| &mut f.reminders,
+            ),
+        ];
 
         let mut panel = v_flex()
             .id("activity-filter-popover")
-            .w(px(220.))
+            .debug_selector(|| "activity-filter-popover".to_owned())
+            .w(px(280.))
             .p_2()
             .gap_0p5()
             .rounded_lg()
@@ -3051,7 +3482,16 @@ impl ActivityFeed {
             .bg(popover_bg)
             .shadow_md()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.notifications_from_menu_open {
+                        this.notifications_from_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
@@ -3066,24 +3506,75 @@ impl ActivityFeed {
                             .text_color(fg)
                             .child("Filter by"),
                     )
-                    .when(filters.is_active(), |hdr| {
-                        hdr.child(
-                            div()
-                                .id("activity-filter-clear")
-                                .text_xs()
-                                .text_color(link)
-                                .cursor_pointer()
-                                .hover(|el| el.underline())
-                                .child("Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_filters(FilterBy::default(), cx);
-                                })),
-                        )
-                    }),
-            );
-        for (id, label, checked, field) in kind_rows {
-            panel = panel.child(checkbox_row(id, label, checked, field, cx));
+                    .child(
+                        Button::new("activity-filter-close")
+                            .debug_selector(|| "activity-filter-close".to_owned())
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(IconName::X)
+                            .accessibility_label("Close")
+                            .tooltip("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_all_popovers(cx);
+                            })),
+                    ),
+            )
+            .child(notifications_from_section)
+            .child(checkbox_row(
+                "activity-filter-dms",
+                SharedString::from("DMs"),
+                Some(IconName::MessageCircle),
+                false,
+                filters.dms,
+                |f| &mut f.dms,
+                cx,
+            ))
+            .child(mentions_row);
+
+        if mentions_open {
+            let sub_rows: [(&'static str, SharedString, bool, Flag); 4] = [
+                (
+                    "activity-filter-mention-at-user",
+                    self_mention_label,
+                    filters.at_user,
+                    |f| &mut f.at_user,
+                ),
+                (
+                    "activity-filter-mention-at-channel",
+                    SharedString::from("@channel"),
+                    filters.at_channel,
+                    |f| &mut f.at_channel,
+                ),
+                (
+                    "activity-filter-mention-at-user-group",
+                    SharedString::from("@user-group"),
+                    filters.at_user_group,
+                    |f| &mut f.at_user_group,
+                ),
+                (
+                    "activity-filter-mention-keyword",
+                    SharedString::from("keyword"),
+                    filters.keyword,
+                    |f| &mut f.keyword,
+                ),
+            ];
+            for (id, label, checked, field) in sub_rows {
+                panel = panel.child(checkbox_row(id, label, None, true, checked, field, cx));
+            }
         }
+
+        for (id, label, icon, checked, field) in after_mentions_rows {
+            panel = panel.child(checkbox_row(
+                id,
+                SharedString::from(label),
+                Some(icon),
+                false,
+                checked,
+                field,
+                cx,
+            ));
+        }
+
         panel
             .child(div().my_1().h(px(1.)).bg(border))
             .child(
@@ -3097,7 +3588,9 @@ impl ActivityFeed {
             )
             .child(checkbox_row(
                 "activity-filter-vip",
-                "VIP",
+                SharedString::from("VIP"),
+                Some(IconName::Star),
+                false,
                 filters.vip,
                 |f| &mut f.vip,
                 cx,
@@ -3308,7 +3801,7 @@ impl Render for ActivityFeed {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.dismiss_popover(cx);
+                                    this.close_all_popovers(cx);
                                 }),
                             ),
                     )
@@ -4111,7 +4604,7 @@ fn visible_into(
         if unreads_only && !item.unread {
             continue;
         }
-        if !filters.admits_kind(item.kind) {
+        if !filters.admits_item(item) {
             continue;
         }
         if filters.vip
@@ -4216,6 +4709,7 @@ fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> 
         select_label: SharedString::default(),
         extra_actors: 0,
         is_agent: false,
+        is_app_author: false,
         reply_users: item.reply_users,
         reaction,
         reaction_body: None,
@@ -4282,6 +4776,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     select_label: SharedString::default(),
                     extra_actors: 0,
                     is_agent: false,
+                    is_app_author: false,
                     reply_users: Vec::new(),
                     reaction: None,
                     reaction_body: None,
@@ -4343,6 +4838,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     select_label: SharedString::default(),
                     extra_actors: 0,
                     is_agent: false,
+                    is_app_author: false,
                     reply_users: Vec::new(),
                     reaction: Some(newest.to_owned()),
                     reaction_body: None,
@@ -4405,6 +4901,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             select_label: SharedString::default(),
             extra_actors: 0,
             is_agent: false,
+            is_app_author: false,
             reply_users: Vec::new(),
             reaction: None,
             reaction_body: None,
@@ -4453,6 +4950,7 @@ mod tests {
             select_label: SharedString::default(),
             extra_actors: 0,
             is_agent: false,
+            is_app_author: false,
             reply_users: Vec::new(),
             reaction: None,
             reaction_body: None,
@@ -4802,10 +5300,7 @@ mod tests {
                 "Mentions kind on DMs tab yields empty intersection",
                 ActivityTab::Fixed(FixedTab::Dms),
                 false,
-                FilterBy {
-                    mentions: true,
-                    ..Default::default()
-                },
+                FilterBy::default().with_all_mentions(),
                 &[],
             ),
             (
@@ -4813,10 +5308,10 @@ mod tests {
                 ActivityTab::Fixed(FixedTab::All),
                 false,
                 FilterBy {
-                    mentions: true,
                     reactions: true,
                     ..Default::default()
-                },
+                }
+                .with_all_mentions(),
                 &[2, 4, 5],
             ),
             (
@@ -4828,6 +5323,58 @@ mod tests {
                     ..Default::default()
                 },
                 &[3],
+            ),
+            (
+                "Channels kind narrows All to Channel only",
+                ActivityTab::Fixed(FixedTab::All),
+                false,
+                FilterBy {
+                    channels: true,
+                    ..Default::default()
+                },
+                &[6],
+            ),
+            (
+                "Invitations alone admits nothing",
+                ActivityTab::Fixed(FixedTab::All),
+                false,
+                FilterBy {
+                    invitations: true,
+                    ..Default::default()
+                },
+                &[],
+            ),
+            (
+                "Reminders alone admits nothing",
+                ActivityTab::Fixed(FixedTab::All),
+                false,
+                FilterBy {
+                    reminders: true,
+                    ..Default::default()
+                },
+                &[],
+            ),
+            (
+                "Invitations + DMs admits DMs",
+                ActivityTab::Fixed(FixedTab::All),
+                false,
+                FilterBy {
+                    dms: true,
+                    invitations: true,
+                    ..Default::default()
+                },
+                &[0],
+            ),
+            (
+                "Reminders + Channels admits Channels",
+                ActivityTab::Fixed(FixedTab::All),
+                false,
+                FilterBy {
+                    channels: true,
+                    reminders: true,
+                    ..Default::default()
+                },
+                &[6],
             ),
             (
                 "VIP alone keeps VIP actors (and evaluates reactions by reactor)",
@@ -4855,10 +5402,10 @@ mod tests {
                 eng_tab,
                 true,
                 FilterBy {
-                    mentions: true,
                     vip: true,
                     ..Default::default()
-                },
+                }
+                .with_all_mentions(),
                 &[2],
             ),
         ];
@@ -4878,6 +5425,395 @@ mod tests {
             );
             assert_eq!(out.as_slice(), *expected, "case: {case}");
         }
+
+        // Invitations or Reminders alone must make `admits_kind` return false for every ActivityKind.
+        for only_unmodeled in [
+            FilterBy {
+                invitations: true,
+                ..Default::default()
+            },
+            FilterBy {
+                reminders: true,
+                ..Default::default()
+            },
+        ] {
+            for kind in [
+                ActivityKind::Unknown,
+                ActivityKind::Mention,
+                ActivityKind::Thread,
+                ActivityKind::Reaction,
+                ActivityKind::Dm,
+                ActivityKind::App,
+                ActivityKind::Channel,
+            ] {
+                assert!(
+                    !only_unmodeled.admits_kind(kind),
+                    "{only_unmodeled:?} must not admit {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_mentions_subfilters_and_notifications_from() {
+        let fixtures = crate::fixtures::load();
+        let sections = SectionIndex::default();
+        let vips = Vips::default();
+
+        let make_mention = |entry_kind: Option<&str>, is_app_author: bool| {
+            let mut row = item(ActivityKind::Mention, DAY_ONE, true);
+            row.entry = entry_kind.map(|kind| ActivityEntry {
+                kind: kind.to_owned(),
+                key: format!("{kind}-C1-1"),
+                feed_ts: Ts::from(DAY_ONE),
+            });
+            row.is_app_author = is_app_author;
+            row
+        };
+        let mut app_row = item(ActivityKind::App, DAY_ONE, false);
+        app_row.is_app_author = false;
+        let mut human_thread = item(ActivityKind::Thread, DAY_ONE, false);
+        human_thread.is_app_author = false;
+        let mut agent_thread = item(ActivityKind::Thread, DAY_ONE, false);
+        agent_thread.is_app_author = true;
+
+        let items = vec![
+            make_mention(None, false),            // 0: fixture mention (at_user)
+            make_mention(Some("at_user"), false), // 1: at_user
+            make_mention(Some("unjoined_channel_mention"), false), // 2: maps to at_user
+            make_mention(Some("at_channel"), false), // 3: at_channel
+            make_mention(Some("at_everyone"), false), // 4: maps to at_channel
+            make_mention(Some("at_user_group"), false), // 5: at_user_group
+            make_mention(Some("keyword"), false), // 6: keyword
+            make_mention(Some("other_mention"), false), // 7: unknown mention subtype
+            make_mention(Some("at_user"), true),  // 8: agent at_user mention
+            app_row,                              // 9: App kind
+            human_thread,                         // 10: human Thread
+            agent_thread,                         // 11: agent Thread
+        ];
+
+        // Parent toggle <-> sub-filter state invariants.
+        let mut toggle = FilterBy::default();
+        assert!(!toggle.any_mentions());
+        assert!(!toggle.all_mentions());
+        assert!(!toggle.partial_mentions());
+        toggle.at_channel = true;
+        assert!(toggle.any_mentions());
+        assert!(!toggle.all_mentions());
+        assert!(toggle.partial_mentions());
+        toggle.set_mentions(true);
+        assert!(toggle.all_mentions());
+        assert!(!toggle.partial_mentions());
+        assert_eq!(toggle.mention_count(), 4);
+        toggle.keyword = false;
+        assert!(toggle.partial_mentions());
+        assert_eq!(toggle.mention_count(), 3);
+        toggle.set_mentions(false);
+        assert!(!toggle.any_mentions());
+        assert_eq!(toggle.mention_count(), 0);
+
+        // Dropdown labels match Slack.
+        assert_eq!(
+            NotificationsFrom::Everyone.label(),
+            "People, apps, and agents"
+        );
+        assert_eq!(NotificationsFrom::PeopleOnly.label(), "People only");
+        assert_eq!(NotificationsFrom::AppsOnly.label(), "Apps and agents only");
+
+        // Self mention label formats as "@<display name>".
+        let expected_self = format!(
+            "@{}",
+            fixtures
+                .user(&fixtures.self_user)
+                .map(User::display_name)
+                .unwrap_or("you")
+        );
+        assert_eq!(self_mention_label(&fixtures).as_ref(), expected_self);
+
+        let cases: &[(&str, ActivityTab, FilterBy, &[usize])] = &[
+            (
+                "at_user admits fixture mention, at_user, unjoined_channel_mention (incl. agent)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_user: true,
+                    ..Default::default()
+                },
+                &[0, 1, 2, 8],
+            ),
+            (
+                "at_channel admits at_channel and at_everyone",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_channel: true,
+                    ..Default::default()
+                },
+                &[3, 4],
+            ),
+            (
+                "at_user_group admits at_user_group only",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_user_group: true,
+                    ..Default::default()
+                },
+                &[5],
+            ),
+            (
+                "keyword admits keyword only",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    keyword: true,
+                    ..Default::default()
+                },
+                &[6],
+            ),
+            (
+                "partial sub-filters union selected subtypes",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_channel: true,
+                    keyword: true,
+                    ..Default::default()
+                },
+                &[3, 4, 6],
+            ),
+            (
+                "parent Mentions (all 4 sub-filters) admits every mention including unknown subtype",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy::default().with_all_mentions(),
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (
+                "Mentions tab with default FilterBy admits all mentions",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy::default(),
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (
+                "Mentions tab narrowed by partial sub-filter (at_channel)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    at_channel: true,
+                    ..Default::default()
+                },
+                &[3, 4],
+            ),
+            (
+                "NotificationsFrom::PeopleOnly hides App kind and is_app_author rows",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    notifications_from: NotificationsFrom::PeopleOnly,
+                    ..Default::default()
+                },
+                &[0, 1, 2, 3, 4, 5, 6, 7, 10],
+            ),
+            (
+                "NotificationsFrom::AppsOnly shows only App kind and is_app_author rows",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    notifications_from: NotificationsFrom::AppsOnly,
+                    ..Default::default()
+                },
+                &[8, 9, 11],
+            ),
+            (
+                "NotificationsFrom::AppsOnly narrows Threads tab to agent thread only",
+                ActivityTab::Fixed(FixedTab::Threads),
+                FilterBy {
+                    notifications_from: NotificationsFrom::AppsOnly,
+                    ..Default::default()
+                },
+                &[11],
+            ),
+            (
+                "NotificationsFrom::PeopleOnly combines with at_user sub-filter",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_user: true,
+                    notifications_from: NotificationsFrom::PeopleOnly,
+                    ..Default::default()
+                },
+                &[0, 1, 2],
+            ),
+        ];
+
+        let mut out = Vec::new();
+        for (case, tab, filters, expected) in cases {
+            visible_into(
+                &items, tab, false, *filters, "", &sections, &vips, &fixtures, &mut out,
+            );
+            assert_eq!(out.as_slice(), *expected, "case: {case}");
+        }
+
+        // B1 regression: `is_app_author` must not depend on the "+N" AGENT-badge gate and must
+        // cover `is_bot` and `is_app_user` profiles in addition to `User::is_agent()`.
+        let mut fx = crate::fixtures::load();
+        let agent_id = UserId::from("U_B1_AGENT");
+        let bot_id = UserId::from("U_B1_BOT");
+        let app_user_id = UserId::from("U_B1_APPUSER");
+        let other_id = UserId::from("U_B1_OTHER");
+        fx.users_mut().push(User {
+            id: agent_id.clone(),
+            name: "agent-bot".into(),
+            agent_status: Some("consistently_an_agent".into()),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: bot_id.clone(),
+            name: "ci-bot".into(),
+            is_bot: true,
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: app_user_id.clone(),
+            name: "deploy-app".into(),
+            is_app_user: true,
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: other_id.clone(),
+            name: "other-human".into(),
+            ..Default::default()
+        });
+        let ch = ChannelId::from("C_B1");
+        let agent_multi_thread = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Thread,
+                unread: true,
+                feed_ts: Ts::from(DAY_ONE),
+                key: "thread_v2-b1-1".into(),
+                channel: ch.clone(),
+                thread_ts: Some(Ts::from(DAY_ONE)),
+                ts: Ts::from(DAY_ONE),
+                actor: Some(agent_id.clone()),
+                reply_users: vec![agent_id.clone(), other_id.clone()],
+                message: Some(Message {
+                    ts: Ts::from(DAY_ONE),
+                    user: Some(agent_id.clone()),
+                    text: "agent thread reply".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert!(
+            agent_multi_thread.extra_actors > 0 && !agent_multi_thread.is_agent,
+            "multi-participant agent thread hides the AGENT badge"
+        );
+        assert!(
+            agent_multi_thread.is_app_author,
+            "multi-participant agent thread must still count as app/agent-originated"
+        );
+        let bot_mention = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Mention,
+                unread: true,
+                feed_ts: Ts::from(DAY_ONE),
+                key: "at_user-b1-bot".into(),
+                channel: ch.clone(),
+                ts: Ts::from(DAY_ONE),
+                actor: Some(bot_id.clone()),
+                message: Some(Message {
+                    ts: Ts::from(DAY_ONE),
+                    user: Some(bot_id.clone()),
+                    text: "bot ping".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert!(!bot_mention.is_agent && bot_mention.is_app_author);
+        let app_user_mention = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Mention,
+                unread: true,
+                feed_ts: Ts::from(DAY_ONE),
+                key: "at_user-b1-app".into(),
+                channel: ch.clone(),
+                ts: Ts::from(DAY_ONE),
+                actor: Some(app_user_id.clone()),
+                message: Some(Message {
+                    ts: Ts::from(DAY_ONE),
+                    user: Some(app_user_id.clone()),
+                    text: "app user ping".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert!(!app_user_mention.is_agent && app_user_mention.is_app_author);
+        let human_mention = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Mention,
+                unread: true,
+                feed_ts: Ts::from(DAY_ONE),
+                key: "at_user-b1-human".into(),
+                channel: ch,
+                ts: Ts::from(DAY_ONE),
+                actor: Some(other_id.clone()),
+                message: Some(Message {
+                    ts: Ts::from(DAY_ONE),
+                    user: Some(other_id),
+                    text: "human ping".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert!(!human_mention.is_app_author);
+
+        let b1_items = vec![
+            agent_multi_thread,
+            bot_mention,
+            app_user_mention,
+            human_mention,
+        ];
+        visible_into(
+            &b1_items,
+            &ActivityTab::Fixed(FixedTab::All),
+            false,
+            FilterBy {
+                notifications_from: NotificationsFrom::AppsOnly,
+                ..Default::default()
+            },
+            "",
+            &sections,
+            &vips,
+            &fx,
+            &mut out,
+        );
+        assert_eq!(
+            out.as_slice(),
+            &[0, 1, 2],
+            "AppsOnly must include multi-participant agent threads, bot mentions, and app-user mentions"
+        );
+        visible_into(
+            &b1_items,
+            &ActivityTab::Fixed(FixedTab::All),
+            false,
+            FilterBy {
+                notifications_from: NotificationsFrom::PeopleOnly,
+                ..Default::default()
+            },
+            "",
+            &sections,
+            &vips,
+            &fx,
+            &mut out,
+        );
+        assert_eq!(
+            out.as_slice(),
+            &[3],
+            "PeopleOnly must exclude multi-participant agent threads, bot mentions, and app-user mentions"
+        );
     }
 
     /// A reaction with a workspace emoji draws that emoji's image where a glyph would be, followed
@@ -6461,6 +7397,99 @@ mod tests {
                 FilterBy::default(),
                 0,
             ),
+            (
+                "Channels, Invitations, Reminders each count 1",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    channels: true,
+                    invitations: true,
+                    reminders: true,
+                    ..Default::default()
+                },
+                3,
+            ),
+            (
+                "Single mention sub-filter (@channel) on All tab -> (1)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_channel: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "Two mention sub-filters on All tab -> (2)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    at_user: true,
+                    keyword: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "All four mention sub-filters on All tab -> (4)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy::default().with_all_mentions(),
+                4,
+            ),
+            (
+                "Mentions tab narrowed to single sub-filter (@channel) -> (1)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    at_channel: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "Mentions tab narrowed to @channel + VIP -> (2)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    at_channel: true,
+                    vip: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "NotificationsFrom::PeopleOnly alone on All tab -> (1)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    notifications_from: NotificationsFrom::PeopleOnly,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "NotificationsFrom::AppsOnly + Channels + Reminders -> (3)",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    channels: true,
+                    reminders: true,
+                    notifications_from: NotificationsFrom::AppsOnly,
+                    ..Default::default()
+                },
+                3,
+            ),
+            (
+                "Mentions tab + NotificationsFrom::PeopleOnly -> (5)",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    notifications_from: NotificationsFrom::PeopleOnly,
+                    ..Default::default()
+                },
+                5,
+            ),
+            (
+                "Threads tab + NotificationsFrom::AppsOnly -> (2)",
+                ActivityTab::Fixed(FixedTab::Threads),
+                FilterBy {
+                    notifications_from: NotificationsFrom::AppsOnly,
+                    ..Default::default()
+                },
+                2,
+            ),
         ];
         for (case, tab, filters, expected) in count_cases {
             assert_eq!(
@@ -6470,15 +7499,24 @@ mod tests {
             );
         }
 
-        // Escape dismisses open Filter by popover and "+" add-view popover, and returns false when
-        // neither is open.
+        // Escape dismisses nested popovers innermost-first (Notifications from dropdown before the
+        // enclosing Filter by popover), then "+" add-view popover, and returns false when none is
+        // open.
         let fx = Arc::new(crate::fixtures::load());
         let feed = cx.update(|cx| ActivityFeed::new(fx, cx));
         feed.update(cx, |f, cx| {
             assert!(!f.dismiss_popover(cx));
             f.filter_popover_open = true;
+            f.notifications_from_menu_open = true;
+            assert!(f.dismiss_popover(cx));
+            assert!(!f.notifications_from_menu_open);
+            assert!(
+                f.filter_popover_open,
+                "first Escape must close only the nested Notifications from menu"
+            );
             assert!(f.dismiss_popover(cx));
             assert!(!f.filter_popover_open);
+            assert!(!f.dismiss_popover(cx));
             f.add_menu_open = true;
             assert!(f.dismiss_popover(cx));
             assert!(!f.add_menu_open);
@@ -8273,6 +9311,379 @@ mod tests {
             let f = feed.read(cx);
             assert!(!f.bulk_mode, "Escape in bulk mode must exit bulk mode");
             assert!(f.bulk_selected.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn filter_popover_controls_subfilters_dropdown_reset_and_close(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U98_ALICE");
+        let agent = UserId::from("U98_AGENT");
+        let c_eng = ChannelId::from("C98_ENG");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: agent.clone(),
+            name: "helper-agent".into(),
+            agent_status: Some("consistently_an_agent".into()),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let mk = |kind, key: &str, actor: &UserId, ts: &str| ActivityItem {
+            kind,
+            unread: true,
+            feed_ts: Ts::from(ts),
+            key: key.into(),
+            channel: c_eng.clone(),
+            thread_ts: (kind == ActivityKind::Thread).then(|| Ts::from(ts)),
+            ts: Ts::from(ts),
+            actor: Some(actor.clone()),
+            message: Some(Message {
+                ts: Ts::from(ts),
+                user: Some(actor.clone()),
+                text: key.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk(ActivityKind::Dm, "dm-1", &alice, "1795200080.000100"), // 0: DM
+                            mk(
+                                ActivityKind::App,
+                                "bot_dm_bundle-1",
+                                &alice,
+                                "1795200070.000100",
+                            ), // 1: App
+                            mk(
+                                ActivityKind::Channel,
+                                "channel-1",
+                                &alice,
+                                "1795200060.000100",
+                            ), // 2: Channel
+                            mk(
+                                ActivityKind::Mention,
+                                "at_user-1",
+                                &alice,
+                                "1795200050.000100",
+                            ), // 3: at_user
+                            mk(
+                                ActivityKind::Mention,
+                                "at_channel-1",
+                                &alice,
+                                "1795200040.000100",
+                            ), // 4: at_channel
+                            mk(
+                                ActivityKind::Mention,
+                                "at_everyone-1",
+                                &alice,
+                                "1795200030.000100",
+                            ), // 5: at_everyone
+                            mk(
+                                ActivityKind::Mention,
+                                "at_user_group-1",
+                                &alice,
+                                "1795200020.000100",
+                            ), // 6: at_user_group
+                            mk(
+                                ActivityKind::Mention,
+                                "keyword-1",
+                                &alice,
+                                "1795200010.000100",
+                            ), // 7: keyword
+                            mk(
+                                ActivityKind::Thread,
+                                "thread_v2-agent",
+                                &agent,
+                                "1795200005.000100",
+                            ), // 8: agent thread
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let click_id = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+            let pt = vcx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected debug_bounds for {id}"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        // Initially no Reset link in toolbar.
+        assert!(vcx.debug_bounds("activity-filter-reset").is_none());
+
+        // 1. Open Filter by popover: close X button and Notifications from dropdown are present.
+        click_id(&mut vcx, "activity-filter-btn");
+        assert!(vcx.debug_bounds("activity-filter-popover").is_some());
+        assert!(vcx.debug_bounds("activity-filter-close").is_some());
+        assert!(
+            vcx.debug_bounds("activity-filter-notifications-from")
+                .is_some()
+        );
+
+        // 1b. Clicking the row label area (outside the checkbox square) toggles the filter flag.
+        click_id(&mut vcx, "activity-filter-dms-row");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(
+                f.filters.dms,
+                "clicking the DMs row must toggle filters.dms on"
+            );
+            assert_eq!(f.visible_cache, vec![0]);
+        });
+        click_id(&mut vcx, "activity-filter-dms-row");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(
+                !f.filters.dms,
+                "clicking the DMs row again must toggle filters.dms off"
+            );
+            assert_eq!(f.visible_cache, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        });
+
+        // 2. Channels checkbox filters to Channel row only and shows Reset in toolbar.
+        click_id(&mut vcx, "activity-filter-channels");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.channels);
+            assert_eq!(f.visible_cache, vec![2]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+        assert!(vcx.debug_bounds("activity-filter-reset").is_some());
+
+        // 3. Uncheck Channels, check Invitations -> empty list; switch to Reminders -> empty list.
+        click_id(&mut vcx, "activity-filter-channels");
+        click_id(&mut vcx, "activity-filter-invitations");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.invitations);
+            assert!(f.visible_cache.is_empty());
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+        click_id(&mut vcx, "activity-filter-invitations");
+        click_id(&mut vcx, "activity-filter-reminders");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.reminders);
+            assert!(f.visible_cache.is_empty());
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+        click_id(&mut vcx, "activity-filter-reminders");
+
+        // 4. Mentions chevron expands/collapses the 4 sub-filters.
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-at-user")
+                .is_none()
+        );
+        click_id(&mut vcx, "activity-filter-mentions-toggle");
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-at-user")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-at-channel")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-at-user-group")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-keyword")
+                .is_some()
+        );
+
+        // Check @channel sub-filter alone -> partial state, admits at_channel + at_everyone, count 1.
+        click_id(&mut vcx, "activity-filter-mention-at-channel");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.partial_mentions());
+            assert!(!f.filters.all_mentions());
+            assert_eq!(f.visible_cache, vec![4, 5]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+
+        // Clicking parent Mentions while partial checks all 4 sub-filters (count 4, all mentions).
+        click_id(&mut vcx, "activity-filter-mentions");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.all_mentions());
+            assert!(!f.filters.partial_mentions());
+            assert_eq!(f.visible_cache, vec![3, 4, 5, 6, 7]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 4);
+        });
+
+        // Clicking parent Mentions again clears all 4 sub-filters.
+        click_id(&mut vcx, "activity-filter-mentions");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.filters.any_mentions());
+            assert_eq!(f.visible_cache, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        });
+
+        // Collapse mention sub-filters again.
+        click_id(&mut vcx, "activity-filter-mentions-toggle");
+        assert!(
+            vcx.debug_bounds("activity-filter-mention-at-user")
+                .is_none()
+        );
+
+        // 5. "Notifications from" dropdown: 3 options, current value updates, filters App & agent.
+        click_id(&mut vcx, "activity-filter-notifications-from");
+        assert!(
+            vcx.debug_bounds("activity-filter-notifications-from-menu")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-notifications-from-everyone")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-notifications-from-people")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-filter-notifications-from-apps")
+                .is_some()
+        );
+
+        click_id(&mut vcx, "activity-filter-notifications-from-people");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.notifications_from_menu_open);
+            assert_eq!(f.filters.notifications_from, NotificationsFrom::PeopleOnly);
+            assert_eq!(f.filters.notifications_from.label(), "People only");
+            // Excludes App (1) and agent Thread (8).
+            assert_eq!(f.visible_cache, vec![0, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+
+        click_id(&mut vcx, "activity-filter-notifications-from");
+        click_id(&mut vcx, "activity-filter-notifications-from-apps");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.filters.notifications_from, NotificationsFrom::AppsOnly);
+            assert_eq!(f.filters.notifications_from.label(), "Apps and agents only");
+            // Only App (1) and agent Thread (8).
+            assert_eq!(f.visible_cache, vec![1, 8]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+        });
+
+        // 6. Close X button closes the popover while keeping active filters intact.
+        click_id(&mut vcx, "activity-filter-close");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.filter_popover_open);
+            assert_eq!(f.filters.notifications_from, NotificationsFrom::AppsOnly);
+            assert_eq!(f.visible_cache, vec![1, 8]);
+        });
+        assert!(vcx.debug_bounds("activity-filter-popover").is_none());
+        assert!(vcx.debug_bounds("activity-filter-reset").is_some());
+
+        // 7. Toolbar "Reset" link clears all filters back to FilterBy::default() and hides Reset.
+        click_id(&mut vcx, "activity-filter-reset");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.filters, FilterBy::default());
+            assert_eq!(
+                f.filters.notifications_from.label(),
+                "People, apps, and agents"
+            );
+            assert_eq!(f.visible_cache, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+        });
+        assert!(vcx.debug_bounds("activity-filter-reset").is_none());
+
+        // 8. Nested Escape closes the innermost popover first: first Escape closes only the
+        //    Notifications from dropdown while keeping Filter by open; second Escape closes Filter by.
+        click_id(&mut vcx, "activity-filter-btn");
+        click_id(&mut vcx, "activity-filter-notifications-from");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filter_popover_open);
+            assert!(f.notifications_from_menu_open);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.notifications_from_menu_open,
+                "first Escape must close the nested Notifications from dropdown"
+            );
+            assert!(
+                f.filter_popover_open,
+                "first Escape must keep the outer Filter by popover open"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.filter_popover_open,
+                "second Escape must close the Filter by popover"
+            );
+            assert!(!f.notifications_from_menu_open);
+        });
+
+        // 9. Close X button closes both the nested dropdown and the Filter by popover at once.
+        click_id(&mut vcx, "activity-filter-btn");
+        click_id(&mut vcx, "activity-filter-notifications-from");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filter_popover_open && f.notifications_from_menu_open);
+        });
+        click_id(&mut vcx, "activity-filter-close");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(
+                !f.filter_popover_open && !f.notifications_from_menu_open,
+                "close X must dismiss both the popover and its open dropdown"
+            );
         });
     }
 }

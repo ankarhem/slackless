@@ -1827,7 +1827,7 @@ impl App {
         self.page = MainPage::Activity;
         let fixtures = self.fixtures.clone();
         self.activity.update(cx, |view, cx| {
-            view.dismiss_popover(cx);
+            view.close_all_popovers(cx);
             view.set_fixtures(fixtures, cx);
         });
         self.activity.read(cx).focus_handle(cx).focus(window, cx);

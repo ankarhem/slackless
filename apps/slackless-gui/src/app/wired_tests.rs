@@ -18811,6 +18811,37 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
         "Escape on Activity must not mark the hidden conversation read: {cmds_after_second:?}"
     );
 
+    // Re-entering Activity via `show_activity` with the nested "Notifications from" dropdown open
+    // must close both the dropdown and the enclosing "Filter by" popover.
+    let filter_btn = vcx
+        .debug_bounds("activity-filter-btn")
+        .expect("activity-filter-btn bounds before show_activity");
+    vcx.simulate_click(filter_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let notif_btn = vcx
+        .debug_bounds("activity-filter-notifications-from")
+        .expect("activity-filter-notifications-from bounds before show_activity");
+    vcx.simulate_click(notif_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "popover and nested dropdown should be open before re-entering Activity"
+        );
+        app.update(cx, |a, cx| a.show_activity(window, cx));
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx).activity.read(cx).is_popover_open_for_test(),
+            "show_activity must close both the nested Notifications from dropdown and Filter by popover"
+        );
+    });
+    vcx.run_until_parked();
+    let _ = core.drain_commands();
+
     // 2. Focus gate: when the search input holds focus while Activity's popover is open, Escape
     //    must NOT be swallowed by the Activity intercept.
     vcx.update(|window, cx| {
