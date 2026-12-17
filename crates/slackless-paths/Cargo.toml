@@ -8,7 +8,8 @@ license.workspace = true
 dirs = "7"
 
 [features]
-# `pin_data_dir`, for test builds that must never touch the person's real data folder.
+# Every data, config and cache folder resolves to a scratch directory: for test builds, which
+# must never touch the person's real folders. Refuses to compile into an optimized binary.
 test-support = []
 
 [lints]

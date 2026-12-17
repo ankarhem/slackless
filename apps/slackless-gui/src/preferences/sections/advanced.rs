@@ -384,23 +384,20 @@ impl Preferences {
 
     fn semantic_search_card(&mut self, cx: &mut Context<Self>) -> Div {
         let model = slackless_core::embeddings::EmbeddingModel::default();
-        let (setup_ready, disk_bytes, download_hint, model_path_label, idx_stats) =
-            match &self.semantic_snapshot {
-                Some(snap) => (
-                    snap.setup.model_ready,
-                    snap.setup.disk_bytes,
-                    snap.setup.download_size_hint.clone(),
-                    snap.setup.model_path.display().to_string(),
-                    snap.stats.clone(),
-                ),
-                None => (
-                    false,
-                    0,
-                    model.download_size_hint().to_owned(),
-                    "app data models directory".to_owned(),
-                    slackless_core::store::SemanticIndexStats::default(),
-                ),
-            };
+        let (setup_ready, disk_bytes, download_hint, idx_stats) = match &self.semantic_snapshot {
+            Some(snap) => (
+                snap.setup.model_ready,
+                snap.setup.disk_bytes,
+                snap.setup.download_size_hint.clone(),
+                snap.stats.clone(),
+            ),
+            None => (
+                false,
+                0,
+                model.download_size_hint().to_owned(),
+                slackless_core::store::SemanticIndexStats::default(),
+            ),
+        };
         let downloading = self.semantic_downloading || crate::search::semantic_download_in_flight();
         let indexing = self.semantic_indexing || crate::search::semantic_index_in_flight();
         let (link_color, success_color, warn_color) = {
@@ -448,10 +445,12 @@ impl Preferences {
             (
                 format!("Local semantic model ({download_hint})"),
                 Some("Opt-in"),
+                // No filesystem path in this sentence: its length differs per machine, and
+                // the height of this card must not.
                 self.semantic_status_note.clone().unwrap_or_else(|| {
-                    format!(
-                        "0 MB on disk until downloaded. Powers local Hybrid & Semantic search in {model_path_label}."
-                    )
+                    "0 MB on disk until downloaded. Powers local Hybrid & Semantic search, \
+                     stored in the app data models directory."
+                        .to_owned()
                 }),
             )
         };

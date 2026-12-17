@@ -44,7 +44,7 @@ slackless-api = { workspace = true, features = ["test-support"] }
 [features]
 # Helpers that only tests call (the deterministic hash embedder, unpaced indexing, canvas and
 # mrkdwn round-trip helpers), for this crate's `tests/` and the GUI's and CLI's test builds.
-test-support = []
+test-support = ["slackless-paths/test-support", "slackless-auth/test-support"]
 
 [lints]
 workspace = true

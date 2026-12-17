@@ -47,23 +47,21 @@ mod tests {
         let data = app_data_dir().expect("data dir");
         let cache = app_cache_dir().expect("cache dir");
 
-        assert_eq!(data.file_name().and_then(|s| s.to_str()), Some("slackless"));
+        // The data directory of a test build is a scratch folder, never the person's own.
+        #[cfg(target_os = "macos")]
+        assert!(
+            !data.ends_with("Library/Application Support/slackless"),
+            "a test build resolved the real data dir: {data:?}"
+        );
         assert_eq!(
             cache.file_name().and_then(|s| s.to_str()),
             Some("slackless")
         );
-
         #[cfg(target_os = "macos")]
-        {
-            assert!(
-                data.ends_with("Library/Application Support/slackless"),
-                "unexpected macOS data dir: {data:?}"
-            );
-            assert!(
-                cache.ends_with("Library/Caches/slackless"),
-                "unexpected macOS cache dir: {cache:?}"
-            );
-        }
+        assert!(
+            !cache.ends_with("Library/Caches/slackless"),
+            "a test build resolved the real cache dir: {cache:?}"
+        );
 
         let archive = archive_store_path("T0123ABC").expect("archive path");
         assert_eq!(archive, data.join("T0123ABC.sqlite"));

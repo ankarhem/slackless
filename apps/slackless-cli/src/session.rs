@@ -41,18 +41,6 @@ pub(crate) fn validate_workspace_id(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Points this test binary's archives at a throwaway directory: a test's session must never
-/// create archives in the person's real data folder.
-#[cfg(test)]
-fn isolate_test_data_dir() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("slackless-cli-tests-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("test data dir");
-        slackless_paths::pin_data_dir(dir);
-    });
-}
-
 /// One invocation's output mode, validated `--workspace`, and stored sessions. The sessions are
 /// read at most once, and only by commands that need them: every read spawns
 /// `/usr/bin/security` for each session whose secrets live in the Keychain.
@@ -66,8 +54,6 @@ pub(crate) struct Ctx {
 impl Ctx {
     /// `flag` is the `--workspace` value, already validated.
     pub(crate) fn new(json: bool, flag: Option<String>) -> Self {
-        #[cfg(test)]
-        isolate_test_data_dir();
         Self {
             json,
             flag,
@@ -82,7 +68,6 @@ impl Ctx {
     /// Test constructor seeding in-memory sessions so live commands never read the user's Keychain.
     #[cfg(test)]
     pub(crate) fn with_sessions(json: bool, flag: Option<String>, sessions: Vec<Session>) -> Self {
-        isolate_test_data_dir();
         Self {
             sessions: OnceLock::from(sessions),
             ..Self::new(json, flag)

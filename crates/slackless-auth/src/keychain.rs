@@ -38,23 +38,44 @@ pub(crate) trait KeychainBackend: fmt::Debug + Send + Sync {
 }
 
 /// The login Keychain through `/usr/bin/security` on macOS (a no-op elsewhere).
+///
+/// A test build never uses it: its items are shared by every config directory, so a test could
+/// read, overwrite or delete the secrets of the person running it. There the backend reports
+/// itself unavailable (stores fall back to their files) and refuses every access.
 #[derive(Debug, Default)]
 pub(crate) struct SecurityKeychain;
 
+/// Whether this is a test build, which the login Keychain is off limits to (see
+/// [`SecurityKeychain`]).
+const TEST_BUILD: bool = cfg!(any(test, feature = "test-support"));
+
+fn off_limits() -> AuthError {
+    AuthError::Keychain("the login Keychain is off limits to a test build".to_owned())
+}
+
 impl KeychainBackend for SecurityKeychain {
     fn is_available(&self) -> bool {
-        cfg!(target_os = "macos")
+        cfg!(target_os = "macos") && !TEST_BUILD
     }
 
     fn set(&self, account: &str, blob: &str) -> Result<()> {
+        if TEST_BUILD {
+            return Err(off_limits());
+        }
         keychain_set(account, blob)
     }
 
     fn get(&self, account: &str) -> Result<Option<String>> {
+        if TEST_BUILD {
+            return Err(off_limits());
+        }
         keychain_get(account)
     }
 
     fn delete(&self, account: &str) -> Result<()> {
+        if TEST_BUILD {
+            return Err(off_limits());
+        }
         keychain_delete(account)
     }
 }

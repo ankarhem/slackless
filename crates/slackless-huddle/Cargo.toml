@@ -66,6 +66,8 @@ protox = "0.10"
 cc = "1.1"
 
 [dev-dependencies]
+# A `-p` test run never resolves the real data folder either.
+slackless-paths = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["net", "test-util"] }
 
 [lints]

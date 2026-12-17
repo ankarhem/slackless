@@ -139,23 +139,20 @@ impl Drop for TempArchiveDir {
 
 fn cli(dir: &TempArchiveDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_slackless"));
-    // `HOME` (and on Linux `XDG_CONFIG_HOME`) locates the stored sessions: no test reads those
-    // of the machine running it.
+    // `SLACKLESS_CONFIG_DIR` locates the stored sessions; `HOME` and `TMPDIR` are the temp dir
+    // too, so no test reads the sessions or prunes the temp media of the machine running it.
     cmd.env("SLACKLESS_DATA_DIR", dir.data())
+        .env("SLACKLESS_CONFIG_DIR", dir.path.join("config"))
         .env("HOME", &dir.path)
+        .env("TMPDIR", &dir.path)
         .env_remove("XDG_CONFIG_HOME");
     cmd
 }
 
-/// Signs the isolated `HOME` in to `team_id` with fake credentials whose API base is `server`,
+/// Signs the isolated config directory in to `team_id` with fake credentials whose API base is `server`,
 /// so live commands run their real code paths without reaching Slack.
 fn sign_in(dir: &TempArchiveDir, team_id: &str, server: &MockServer) {
-    let config = if cfg!(target_os = "macos") {
-        dir.path.join("Library/Application Support")
-    } else {
-        dir.path.join(".config")
-    };
-    SessionStore::with_path(config.join("slackless/sessions.json"))
+    SessionStore::with_path(dir.path.join("config").join("sessions.json"))
         .save(&[Session::new(
             server.uri(),
             team_id,

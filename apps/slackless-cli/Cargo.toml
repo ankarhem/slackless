@@ -21,7 +21,7 @@ schemars = "1"
 
 [dev-dependencies]
 wiremock = "0.6"
-# `pin_data_dir`, so unit tests isolate archives without mutating process env vars.
+# The unit tests assert where archives resolve to.
 slackless-paths = { workspace = true, features = ["test-support"] }
 # The deterministic hash embedder the semantic-search test indexes with.
 slackless-core = { workspace = true, features = ["test-support"] }

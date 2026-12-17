@@ -28,6 +28,8 @@ wry = { version = "0.58.2", optional = true }
 tao = { version = "0.38.0", optional = true }
 
 [dev-dependencies]
+# A `-p` test run never resolves the real config folder either.
+slackless-paths = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
 wiremock = "0.6"
 tempfile = "3"
@@ -45,8 +47,8 @@ webview = [
     "dep:block2",
 ]
 # `SessionStore::with_path`, so another crate's tests can seed a file-only session store for a
-# process they launch. Never enabled outside test builds.
-test-support = []
+# process they launch, and no access to the login Keychain. Never enabled outside test builds.
+test-support = ["slackless-paths/test-support"]
 
 [lints]
 workspace = true
