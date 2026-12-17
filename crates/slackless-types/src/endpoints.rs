@@ -28,6 +28,7 @@ pub fn workspace_api_base(domain: &str) -> String {
 
 /// Active Slack method names referenced across the workspace.
 pub mod method {
+    pub const ACTIVITY_ARCHIVE: &str = "activity.archive";
     pub const ACTIVITY_FEED: &str = "activity.feed";
     pub const ACTIVITY_MARK_READ: &str = "activity.markRead";
     pub const ACTIVITY_MARK_UNREAD: &str = "activity.markUnread";

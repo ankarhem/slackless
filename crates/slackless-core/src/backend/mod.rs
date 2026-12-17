@@ -257,6 +257,11 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         &self,
         entries: Vec<ActivityEntry>,
     ) -> impl Future<Output = api::Result<()>> + Send;
+    /// `activity.archive`: clears feed entries (Slack's Activity "Clear").
+    fn activity_archive(
+        &self,
+        entries: Vec<ActivityEntry>,
+    ) -> impl Future<Output = api::Result<()>> + Send;
     fn mark_read(&self, channel: ChannelId, ts: Ts)
     -> impl Future<Output = api::Result<()>> + Send;
     /// Move the read cursor of a thread (`subscriptions.thread.mark`).

@@ -181,6 +181,8 @@ struct FakeState {
     activity_bodies: HashMap<ChannelId, Vec<Message>>,
     /// `activity.markRead`/`markUnread` asks: (read?, entries).
     activity_marks: Vec<(bool, Vec<api::ActivityEntry>)>,
+    /// `activity.archive` asks, in order.
+    activity_archives: Vec<Vec<api::ActivityEntry>>,
     /// `users.channelSections.set` asks: (section id, name, emoji).
     section_renames: Vec<(String, String, String)>,
     /// `users.channelSections.delete` asks, in order.
@@ -388,6 +390,11 @@ impl FakeBackend {
     /// `activity.markRead`/`markUnread` asks so far: (read?, entries).
     pub fn activity_marks(&self) -> Vec<(bool, Vec<api::ActivityEntry>)> {
         self.state.lock().unwrap().activity_marks.clone()
+    }
+
+    /// `activity.archive` asks so far.
+    pub fn activity_archives(&self) -> Vec<Vec<api::ActivityEntry>> {
+        self.state.lock().unwrap().activity_archives.clone()
     }
 
     pub fn push_history(&self, range: RangeInclusive<u32>) {
@@ -1167,6 +1174,11 @@ impl crate::backend::MessagingBackend for FakeBackend {
             .unwrap()
             .activity_marks
             .push((false, entries));
+        Ok(())
+    }
+
+    async fn activity_archive(&self, entries: Vec<api::ActivityEntry>) -> api::Result<()> {
+        self.state.lock().unwrap().activity_archives.push(entries);
         Ok(())
     }
 
@@ -4423,6 +4435,27 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     assert_eq!(marks.len(), 1);
     assert!(marks[0].0);
     assert_eq!(marks[0].1[0].kind, "at_user");
+
+    core.handle(Command::Messaging(MessagingCommand::ArchiveActivity {
+        entries: vec![feed.items[0].entry()],
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+        with_bodies: false,
+        cursor: None,
+    }))
+    .await;
+    assert!(matches!(
+        next(&mut rx).await,
+        Event::ActivityView {
+            feed: Ok(_),
+            cursor: None,
+        }
+    ));
+    let archived = core.backend.activity_archives();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0][0].kind, "at_user");
+    assert_eq!(archived[0][0].key, "at_user-C1-9.1");
 }
 
 #[tokio::test]

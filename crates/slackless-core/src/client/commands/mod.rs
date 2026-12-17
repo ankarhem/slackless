@@ -131,6 +131,7 @@ impl<B: Backend> Core<B> {
                 cursor,
             } => self.fetch_activity(with_bodies, cursor),
             MessagingCommand::MarkActivity { entries, read } => self.mark_activity(entries, read),
+            MessagingCommand::ArchiveActivity { entries } => self.archive_activity(entries),
             MessagingCommand::LoadSaved => self.fetch_saved(),
             MessagingCommand::SaveItem {
                 channel,

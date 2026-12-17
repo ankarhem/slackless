@@ -364,6 +364,9 @@ impl MessagingBackend for SlackApi {
     async fn activity_mark_unread(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
         SlackApi::activity_mark_unread(self, &entries).await
     }
+    async fn activity_archive(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+        SlackApi::activity_archive(self, &entries).await
+    }
     async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
         self.conversations_mark(&channel, &ts).await
     }

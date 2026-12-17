@@ -192,6 +192,10 @@ pub enum MessagingCommand {
         entries: Vec<api::ActivityEntry>,
         read: bool,
     },
+    /// Clear feed entries (`activity.archive`, Slack's Activity "Clear").
+    ArchiveActivity {
+        entries: Vec<api::ActivityEntry>,
+    },
     /// Fetch all Later / Saved items (`saved.list`) and hydrate their message bodies.
     LoadSaved,
     /// Save a message for Later (`saved.add`), optionally with a reminder due time (`date_due`).

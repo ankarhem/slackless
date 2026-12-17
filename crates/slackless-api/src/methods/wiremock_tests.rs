@@ -831,6 +831,11 @@ async fn writes_post_their_method_with_the_fields_naming_their_target() {
             api.activity_mark_unread(&entries).boxed_local(),
         ),
         (
+            method::ACTIVITY_ARCHIVE,
+            &[("entries", ENTRIES)],
+            api.activity_archive(&entries).boxed_local(),
+        ),
+        (
             method::SAVED_ADD,
             &[
                 ("item_type", "message"),

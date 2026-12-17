@@ -470,17 +470,24 @@ impl SlackApi {
     /// `activity.markRead`: marks feed entries read (each item's handles, see
     /// [`ActivityItem::entry`]).
     pub async fn activity_mark_read(&self, entries: &[ActivityEntry]) -> Result<()> {
-        self.activity_mark(method::ACTIVITY_MARK_READ, entries)
+        self.activity_entries(method::ACTIVITY_MARK_READ, entries)
             .await
     }
 
     /// `activity.markUnread`: marks feed entries unread.
     pub async fn activity_mark_unread(&self, entries: &[ActivityEntry]) -> Result<()> {
-        self.activity_mark(method::ACTIVITY_MARK_UNREAD, entries)
+        self.activity_entries(method::ACTIVITY_MARK_UNREAD, entries)
             .await
     }
 
-    async fn activity_mark(&self, method: &str, entries: &[ActivityEntry]) -> Result<()> {
+    /// `activity.archive`: clears feed entries — Slack's Activity "Clear" — with the same
+    /// per-item handles as `activity.markRead`.
+    pub async fn activity_archive(&self, entries: &[ActivityEntry]) -> Result<()> {
+        self.activity_entries(method::ACTIVITY_ARCHIVE, entries)
+            .await
+    }
+
+    async fn activity_entries(&self, method: &str, entries: &[ActivityEntry]) -> Result<()> {
         let params = vec![
             ("entries", serde_json::to_string(entries)?),
             ("_x_mode", MODE_ONLINE.to_owned()),

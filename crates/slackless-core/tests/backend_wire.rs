@@ -814,6 +814,7 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
         ),
         ("activity.markRead", &["k1"], ok.clone()),
         ("activity.markUnread", &["k1"], ok.clone()),
+        ("activity.archive", &["k1"], ok.clone()),
         (
             "conversations.mark",
             &["channel=C1", "ts=1700000001.000100"],
@@ -1491,7 +1492,10 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
     MessagingBackend::activity_mark_read(&api, vec![entry.clone()])
         .await
         .unwrap();
-    MessagingBackend::activity_mark_unread(&api, vec![entry])
+    MessagingBackend::activity_mark_unread(&api, vec![entry.clone()])
+        .await
+        .unwrap();
+    MessagingBackend::activity_archive(&api, vec![entry])
         .await
         .unwrap();
     MessagingBackend::mark_read(&api, ch.clone(), ts.clone())

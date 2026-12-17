@@ -345,6 +345,14 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    pub(super) fn archive_activity(&self, entries: Vec<ActivityEntry>) {
+        let ctx = self.ctx();
+        self.spawn("activity.archive", async move {
+            ctx.backend.activity_archive(entries).await?;
+            Ok(())
+        });
+    }
+
     pub(super) fn send_typing(&self, channel: ChannelId, thread_ts: Option<Ts>) {
         if self.stealth_mode.load(Ordering::Relaxed) {
             return;
