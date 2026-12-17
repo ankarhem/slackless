@@ -175,26 +175,21 @@ fn slot_width(slot: &Slot) -> f32 {
     }
 }
 
-/// Computes `(visible_slot_count, show_md_inline)` for a formatting toolbar inside a composer
-/// box of `avail_width` logical pixels. When not all controls fit, trailing slots collapse
-/// behind a `⋯` `"More options"` menu and any dangling trailing divider is omitted.
-pub(super) fn visible_toolbar_layout(avail_width: f32) -> (usize, bool) {
+/// Computes the number of formatting-toolbar slots that fit inside a composer box of
+/// `avail_width` logical pixels. When not all controls fit, trailing slots collapse behind a
+/// `⋯` `"More options"` menu and any dangling trailing divider is omitted.
+pub(super) fn visible_toolbar_layout(avail_width: f32) -> usize {
     const GAP: f32 = 2.0;
     const OVERHEAD: f32 = 14.0; // 2px border + 12px horizontal padding (px_1p5)
-    const MD_RESERVE: f32 = 38.0; // MD pill (~32px) + breathing gap (6px)
     const MORE_RESERVE: f32 = 28.0; // 26px ellipsis button + 2px gap
 
     let full_slots_width: f32 = TOOLBAR.iter().map(slot_width).sum::<f32>()
         + GAP * (TOOLBAR.len().saturating_sub(1) as f32);
-    if OVERHEAD + full_slots_width + MD_RESERVE <= avail_width {
-        return (TOOLBAR.len(), true);
+    if OVERHEAD + full_slots_width <= avail_width {
+        return TOOLBAR.len();
     }
 
-    // Keep the MD pill inline while there's comfortable width; on narrow drawers move it into
-    // the "More options" menu so more primary formatting buttons stay directly clickable.
-    let show_md = avail_width >= 340.0;
-    let budget =
-        (avail_width - OVERHEAD - MORE_RESERVE - if show_md { MD_RESERVE } else { 0.0 }).max(0.0);
+    let budget = (avail_width - OVERHEAD - MORE_RESERVE).max(0.0);
 
     let mut used = 0.0_f32;
     let mut visible = 0usize;
@@ -216,7 +211,7 @@ pub(super) fn visible_toolbar_layout(avail_width: f32) -> (usize, bool) {
         visible -= 1;
     }
 
-    (visible, show_md)
+    visible
 }
 
 /// Returns `true` when the bottom action row does not have room for the clip & shortcut tail
@@ -264,29 +259,14 @@ impl Composer {
         band: Hsla,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (visible, show_md) = self
+        let visible = self
             .box_width
             .map(visible_toolbar_layout)
-            .unwrap_or((TOOLBAR.len(), true));
-        let has_overflow = visible < TOOLBAR.len() || !show_md;
-
-        let markup_active = !self.format_markup;
-        let theme = cx.theme();
-        let md_fg = if markup_active {
-            theme.primary
-        } else {
-            theme.muted_foreground.opacity(0.32)
-        };
-        let md_bg = if markup_active {
-            theme.primary.opacity(0.14)
-        } else {
-            theme.secondary.opacity(0.)
-        };
-        let md_hover = theme.secondary_hover;
+            .unwrap_or(TOOLBAR.len());
+        let has_overflow = visible < TOOLBAR.len();
 
         h_flex()
             .items_center()
-            .justify_between()
             .min_w_0()
             .px_1p5()
             // Slack's band: 4px around 28px buttons.
@@ -304,45 +284,15 @@ impl Composer {
                             .map(|slot| self.tool_button(slot, focused, cx)),
                     )
                     .when(has_overflow, |row| {
-                        row.child(self.formatting_more_button(visible, show_md, focused, cx))
+                        row.child(self.formatting_more_button(visible, focused, cx))
                     }),
             )
-            .when(show_md, |bar| {
-                bar.child(
-                    div()
-                        .id("fmt-markup-mode")
-                        .debug_selector(|| "fmt-markup-mode".to_owned())
-                        .flex_none()
-                        .cursor_pointer()
-                        .h(px(22.))
-                        .px_1p5()
-                        .rounded(px(4.))
-                        .bg(md_bg)
-                        .hover(move |el| el.bg(md_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(md_fg)
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Toggle raw markup mode (show formatting characters)")
-                                .build(window, cx)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_format_markup(!this.format_markup, cx);
-                        }))
-                        .child("MD"),
-                )
-            })
     }
 
     /// The `⋯` `"More options"` overflow dropdown on the top formatting toolbar.
     fn formatting_more_button(
         &self,
         visible: usize,
-        show_md: bool,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -352,7 +302,6 @@ impl Composer {
             Some(LineKind::Heading(level)) => level,
             _ => 0,
         };
-        let markup_active = !self.format_markup;
 
         let mut entries = Vec::new();
         for slot in &TOOLBAR[visible..] {
@@ -510,44 +459,6 @@ impl Composer {
                             had_items = true;
                         }
                     }
-                }
-                if !show_md {
-                    if had_items {
-                        menu = menu.separator();
-                    }
-                    let this = this.clone();
-                    menu = menu.item(
-                        PopupMenuItem::element(move |_, cx| {
-                            let theme = cx.theme();
-                            let fg = if markup_active {
-                                theme.link
-                            } else {
-                                theme.popover_foreground
-                            };
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .children(markup_active.then(|| {
-                                            Icon::new(IconName::Check).size(px(14.)).text_color(fg)
-                                        })),
-                                )
-                                .child(div().text_color(fg).child("Raw markup mode (MD)"))
-                        })
-                        .on_click(move |_, _, cx| {
-                            if let Some(this) = this.upgrade() {
-                                this.update(cx, |composer, cx| {
-                                    composer.set_format_markup(!composer.format_markup, cx);
-                                });
-                            }
-                        }),
-                    );
                 }
                 menu
             });
@@ -1548,24 +1459,22 @@ mod tests {
 
     #[test]
     fn toolbar_truncates_cleanly_without_dangling_dividers() {
-        // Wide composer fits every slot plus the inline MD toggle with no overflow.
-        assert_eq!(visible_toolbar_layout(600.0), (TOOLBAR.len(), true));
+        // Wide composer fits every slot with no overflow.
+        assert_eq!(visible_toolbar_layout(600.0), TOOLBAR.len());
 
-        // Medium composer (~360px) keeps MD inline and collapses trailing slots behind `⋯`.
-        let (mid_count, mid_md) = visible_toolbar_layout(360.0);
-        assert!(mid_md);
+        // Medium composer (~360px) collapses trailing slots behind `⋯`.
+        let mid_count = visible_toolbar_layout(360.0);
         assert!(mid_count > 5 && mid_count < TOOLBAR.len());
         assert!(!matches!(TOOLBAR[mid_count - 1], Slot::Divider));
 
-        // Narrow drawer composer (~284px) moves MD into the overflow menu and keeps ~7-8 tools.
-        let (narrow_count, narrow_md) = visible_toolbar_layout(284.0);
-        assert!(!narrow_md);
+        // Narrow drawer composer (~284px) keeps ~7-9 tools behind `⋯`.
+        let narrow_count = visible_toolbar_layout(284.0);
         assert!((7..=9).contains(&narrow_count));
         assert!(!matches!(TOOLBAR[narrow_count - 1], Slot::Divider));
 
         // Sweep widths to guarantee we never leave a trailing divider before `⋯`.
         for width in (100..=500).step_by(5) {
-            let (count, _) = visible_toolbar_layout(width as f32);
+            let count = visible_toolbar_layout(width as f32);
             if count > 0 && count < TOOLBAR.len() {
                 assert!(
                     !matches!(TOOLBAR[count - 1], Slot::Divider),

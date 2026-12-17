@@ -957,13 +957,8 @@ impl Sidebar {
         } else {
             Vec::new()
         };
-        let owner_team = if shared {
-            self.fixtures.foreign_channel_owner(conversation)
-        } else {
-            None
-        };
         let tip = (shared && self.org_tip.as_ref() == Some(&id))
-            .then(|| org_tooltip(&shared_teams, owner_team, cx))
+            .then(|| org_tooltip(&shared_teams, cx))
             .flatten();
         // Public rows carry `# name` from the label itself, like the reference list.
         let (leading, label) = match kind {

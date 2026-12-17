@@ -15,11 +15,30 @@ impl App {
             "Start huddle"
         };
         let calling_apps = self.calling_apps();
+        let is_live = self
+            .ws
+            .active_huddles
+            .get(&self.channel)
+            .is_some_and(|users| !users.is_empty());
+        let chevron_color = if is_live {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground
+        };
         Button::new("hdr-huddle-menu")
             .debug_selector(|| "hdr-huddle-menu".to_owned())
             .ghost()
             .with_size(Size::XSmall)
-            .icon(IconName::ChevronDown)
+            .h(px(26.))
+            .w(px(20.))
+            .p_0()
+            .rounded_none()
+            .rounded_r_sm()
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .text_color(chevron_color)
+                    .size(px(12.)),
+            )
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let this_huddle = this.clone();
                 let link = link.clone();

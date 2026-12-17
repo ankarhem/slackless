@@ -9399,6 +9399,29 @@ fn wired_header_menus_join_card_app_home_and_dialogs_work_end_to_end(
         });
         let _ = window.draw(cx);
     });
+    // Pin channel header right-hand control cluster: joined huddle (headphones + attached chevron),
+    // bell, search, more — with no standalone Sparkles ("Summarize channel") icon.
+    assert!(
+        cx.debug_bounds("hdr-summarize").is_none(),
+        "standalone hdr-summarize Sparkles button must not render in header"
+    );
+    let huddle = cx.debug_bounds("hdr-huddle").expect("hdr-huddle");
+    let huddle_menu = cx.debug_bounds("hdr-huddle-menu").expect("hdr-huddle-menu");
+    let bell = cx.debug_bounds("hdr-bell").expect("hdr-bell");
+    let search = cx.debug_bounds("hdr-search").expect("hdr-search");
+    let more = cx.debug_bounds("hdr-more").expect("hdr-more");
+    assert!(
+        (huddle_menu.left() - huddle.right()).abs() <= gpui::px(1.),
+        "hdr-huddle and hdr-huddle-menu must be joined with no gap: huddle={huddle:?} menu={huddle_menu:?}"
+    );
+    assert!(
+        huddle.left() < huddle_menu.left()
+            && huddle_menu.left() < bell.left()
+            && bell.left() < search.left()
+            && search.left() < more.left(),
+        "header controls must appear in order [huddle, chevron, bell, search, more]: huddle={huddle:?} menu={huddle_menu:?} bell={bell:?} search={search:?} more={more:?}"
+    );
+
     for sel in ["hdr-huddle-menu", "hdr-bell", "hdr-more", "tab-add"] {
         let pt = cx
             .debug_bounds(sel)
@@ -13287,9 +13310,19 @@ fn wired_live_canvas_list_header_tabs_and_thread_actions_work(cx: &mut gpui::Tes
         });
         let _ = window.draw(cx);
     });
+    let live_huddle = cx
+        .debug_bounds("hdr-huddle")
+        .expect("active huddle badge must render in header");
+    let live_huddle_menu = cx
+        .debug_bounds("hdr-huddle-menu")
+        .expect("hdr-huddle-menu must stay attached to active huddle pill");
     assert!(
-        cx.debug_bounds("hdr-huddle").is_some(),
-        "active huddle badge must render in header"
+        (live_huddle_menu.left() - live_huddle.right()).abs() <= gpui::px(1.),
+        "active huddle pill and chevron must stay joined with no gap: pill={live_huddle:?} menu={live_huddle_menu:?}"
+    );
+    assert!(
+        cx.debug_bounds("hdr-summarize").is_none(),
+        "hdr-summarize must remain absent during active huddle"
     );
     let add_pt = cx.debug_bounds("tab-add").expect("tab-add").center();
     cx.simulate_click(add_pt, Modifiers::default());

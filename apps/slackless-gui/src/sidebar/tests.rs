@@ -1633,12 +1633,57 @@ fn sidebar_unreads_pill_scroll_reveal_and_shared_org_hover_tooltip(cx: &mut gpui
     );
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("sidebar-org-tooltip").is_some(),
+        "hovering shared row must render the Slack Connect sidebar tooltip"
+    );
+    vcx.update(|window, cx| {
         sidebar.update(cx, |s, cx| s.hover_shared_row(&ext_id, false, cx));
+        let _ = window.draw(cx);
     });
     assert!(
         vcx.read(|cx| sidebar.read(cx).org_tip.is_none()),
         "leaving shared row must clear org_tip"
     );
+    assert!(
+        vcx.debug_bounds("sidebar-org-tooltip").is_none(),
+        "leaving shared row must hide the Slack Connect sidebar tooltip"
+    );
+}
+
+#[gpui::test]
+fn org_tooltip_uses_dark_surface_in_dark_and_light_themes(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        let (dark_surface, dark_ink, dark_edge, _) = super::helpers::org_tooltip_colors(cx);
+        assert!(
+            dark_surface.l < 0.25,
+            "dark-mode org tooltip must stay dark, got l={}",
+            dark_surface.l
+        );
+        assert!(
+            dark_ink.l > 0.9,
+            "dark-mode org tooltip text must be light, got l={}",
+            dark_ink.l
+        );
+        assert!(dark_edge.is_some());
+
+        crate::theme::activate(crate::theme::SlackTheme::Light, cx);
+        let (light_surface, light_ink, light_edge, _) = super::helpers::org_tooltip_colors(cx);
+        assert!(
+            light_surface.l < 0.25,
+            "light-mode org tooltip must be dark inverse, got l={}",
+            light_surface.l
+        );
+        assert!(
+            light_ink.l > 0.9,
+            "light-mode org tooltip text must be light, got l={}",
+            light_ink.l
+        );
+        assert!(light_edge.is_none());
+    });
 }
 
 #[gpui::test]

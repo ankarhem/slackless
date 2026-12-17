@@ -17,6 +17,7 @@ impl App {
         let muted_foreground = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
         let background = cx.theme().background;
+        let border = cx.theme().border;
         let success = cx.theme().success;
         let huddle_here = self.huddle_here();
 
@@ -442,82 +443,103 @@ impl App {
                             _ if huddle_here => "Open huddle window".into(),
                             _ => "Start a huddle".into(),
                         };
-                        actions
-                            .child(if live_count > 0 {
-                                h_flex()
-                                    .id("hdr-huddle")
-                                    .debug_selector(|| "hdr-huddle".to_owned())
-                                    .h(px(28.))
-                                    .px_2()
-                                    .gap_1()
-                                    .rounded_sm()
-                                    .items_center()
-                                    .bg(success.opacity(0.16))
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(success.opacity(0.24)))
-                                    .tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(
-                                            tooltip_text.clone(),
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .child(
-                                        Icon::new(IconName::Headphones)
-                                            .text_color(success)
-                                            .size(px(14.)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(success)
-                                            .child(live_count.to_string()),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_huddle(window, cx)
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                chrome_icon(
-                                    "hdr-huddle",
-                                    IconName::Headphones,
-                                    if huddle_here {
-                                        success
-                                    } else {
-                                        muted_foreground
-                                    },
-                                    accent,
-                                )
+                        let is_live = live_count > 0;
+                        let divider_color = if is_live {
+                            success.opacity(0.28)
+                        } else {
+                            border
+                        };
+                        let huddle_button = if is_live {
+                            h_flex()
+                                .id("hdr-huddle")
+                                .debug_selector(|| "hdr-huddle".to_owned())
+                                .h_full()
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .border_r_1()
+                                .border_color(divider_color)
+                                .cursor_pointer()
+                                .hover(|el| el.bg(success.opacity(0.24)))
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone())
                                         .build(window, cx)
                                 })
+                                .child(
+                                    Icon::new(IconName::Headphones)
+                                        .text_color(success)
+                                        .size(px(14.)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(success)
+                                        .child(live_count.to_string()),
+                                )
                                 .on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.start_huddle(window, cx)
                                     }),
                                 )
                                 .into_any_element()
-                            })
-                            .child(self.huddle_menu(cx))
+                        } else {
+                            let icon_color = if huddle_here {
+                                success
+                            } else {
+                                muted_foreground
+                            };
+                            div()
+                                .id("hdr-huddle")
+                                .debug_selector(|| "hdr-huddle".to_owned())
+                                .flex_none()
+                                .h_full()
+                                .w(px(28.))
+                                .border_r_1()
+                                .border_color(divider_color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(icon_color)
+                                .hover(|el| el.bg(accent))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone())
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    Icon::new(IconName::Headphones)
+                                        .text_color(icon_color)
+                                        .size(px(16.)),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.start_huddle(window, cx)
+                                    }),
+                                )
+                                .into_any_element()
+                        };
+                        actions.child(
+                            h_flex()
+                                .id("hdr-huddle-group")
+                                .debug_selector(|| "hdr-huddle-group".to_owned())
+                                .flex_none()
+                                .h(px(28.))
+                                .items_center()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(if is_live {
+                                    success.opacity(0.35)
+                                } else {
+                                    border
+                                })
+                                .when(is_live, |group| group.bg(success.opacity(0.16)))
+                                .child(huddle_button)
+                                .child(self.huddle_menu(cx)),
+                        )
                     })
                     .child(self.notify_menu(conversation, cx))
-                    .child(
-                        chrome_icon(
-                            "hdr-summarize",
-                            IconName::Sparkles,
-                            muted_foreground,
-                            accent,
-                        )
-                        .debug_selector(|| "hdr-summarize".to_owned())
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Summarize channel")
-                                .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_summary_for_channel(window, cx);
-                        })),
-                    )
                     .child(
                         chrome_icon("hdr-search", IconName::Search, muted_foreground, accent)
                             .debug_selector(|| "hdr-search".to_owned())

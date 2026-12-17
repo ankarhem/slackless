@@ -1794,18 +1794,20 @@ fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
         let _ = window.draw(cx);
     });
 
-    // 1. Wide layout shows MD toggle and hides overflow buttons; clicking MD toggles format_markup.
+    // 1. Wide layout hides overflow buttons and renders no "MD" badge; Preferences still drives format_markup.
     assert!(vcx.debug_bounds("fmt-more").is_none());
     assert!(vcx.debug_bounds("act-more").is_none());
-    let md_pt = vcx
-        .debug_bounds("fmt-markup-mode")
-        .expect("MD toggle button")
-        .center();
-    vcx.simulate_click(md_pt, Modifiers::default());
-    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("fmt-markup-mode").is_none(),
+        "formatting toolbar must not render an MD badge"
+    );
+    assert!(vcx.debug_bounds("fmt-styles").is_some());
+    vcx.update(|_, cx| {
+        composer.update(cx, |c, cx| c.set_format_markup(false, cx));
+    });
     assert!(!vcx.read(|cx| composer.read(cx).format_markup));
 
-    // 2. Clicking Aa (`act-format`) hides formatting toolbar (MD toggle disappears) and clicking again restores it.
+    // 2. Clicking Aa (`act-format`) hides formatting toolbar and clicking again restores it.
     let aa_pt = vcx
         .debug_bounds("act-format")
         .expect("Aa format toggle")
@@ -1815,7 +1817,7 @@ fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    assert!(vcx.debug_bounds("fmt-markup-mode").is_none());
+    assert!(vcx.debug_bounds("fmt-styles").is_none());
     let aa_pt2 = vcx
         .debug_bounds("act-format")
         .expect("Aa format toggle after hide")
@@ -1825,7 +1827,8 @@ fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    assert!(vcx.debug_bounds("fmt-markup-mode").is_some());
+    assert!(vcx.debug_bounds("fmt-styles").is_some());
+    assert!(vcx.debug_bounds("fmt-markup-mode").is_none());
 
     // 3. Clicking emoji button emits OpenEmojiPicker; clicking mention inserts `@` and opens mention menu.
     let em_pt = vcx

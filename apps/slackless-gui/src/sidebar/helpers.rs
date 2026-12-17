@@ -7,9 +7,9 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, Div, Entity, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder,
-    Pixels, ScrollHandle, SharedString, Styled as _, Subscription, canvas, div, point, px,
-    relative,
+    AnyElement, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathBuilder, Pixels, ScrollHandle, SharedString, Styled as _, Subscription,
+    canvas, div, point, px, relative,
 };
 use slackless_core::types::rich_text::{Block, RichTextContainer, RichTextElement};
 use slackless_core::types::{ChannelId, ChannelSection, Message, SectionKind, Team, UserId};
@@ -71,16 +71,10 @@ pub(super) fn accepts_dms(section: Option<&ChannelSection>, key: &SharedString) 
 
 pub(super) const SCROLL_ANIM: Duration = Duration::from_millis(300);
 
-/// Slack's tooltip over a Slack Connect row, centered above the name with its arrow pointing
-/// down at it: the other organizations' icons in framed tiles (three, then a "+N" tile) over
-/// "A, B, C, and N other external organizations are in this channel" plus the channel owner when
-/// known (`F-COLLAB-798`, `828`), in Slack's inverse tooltip colors and caption type.
-pub(super) fn org_tooltip(
-    teams: &[&Team],
-    owner: Option<&Team>,
-    cx: &gpui_kit::gpui::App,
-) -> Option<Div> {
-    let text = match teams {
+/// Text line for Slack's sidebar tooltip over a Slack Connect row: only the external
+/// organizations sentence (Slack shows the channel owner in channel details, not here).
+pub(super) fn org_tooltip_text(teams: &[&Team]) -> Option<String> {
+    Some(match teams {
         [] => return None,
         [a] => format!("{} is in this channel", a.name),
         [a, b] => format!("{} and {} are in this channel", a.name, b.name),
@@ -93,9 +87,38 @@ pub(super) fn org_tooltip(
             rest.len(),
             if rest.len() == 1 { "" } else { "s" }
         ),
-    };
+    })
+}
+
+/// Colors for Slack's dark sidebar tooltip `(surface, ink, optional border, "+N" tile fill)`:
+/// always a dark bubble with crisp white text in both Dark and Light themes (never inverted to a
+/// light bubble in Dark mode).
+pub(super) fn org_tooltip_colors(cx: &gpui_kit::gpui::App) -> (Hsla, Hsla, Option<Hsla>, Hsla) {
     let theme = cx.theme();
-    let (surface, ink, plus) = (theme.foreground, theme.background, theme.muted_foreground);
+    if theme.mode.is_dark() {
+        (
+            theme.popover,
+            theme.accent_foreground,
+            Some(theme.foreground.opacity(0.2)),
+            theme.secondary,
+        )
+    } else {
+        (
+            theme.foreground,
+            theme.background,
+            None,
+            theme.muted_foreground,
+        )
+    }
+}
+
+/// Slack's tooltip over a Slack Connect row, centered above the name with its arrow pointing
+/// down at it: the other organizations' icons in framed tiles (three, then a "+N" tile) over
+/// "A, B, C, and N other external organizations are in this channel" (`F-COLLAB-798`), in Slack's
+/// dark tooltip colors and caption type.
+pub(super) fn org_tooltip(teams: &[&Team], cx: &gpui_kit::gpui::App) -> Option<Div> {
+    let text = org_tooltip_text(teams)?;
+    let (surface, ink, edge, plus) = org_tooltip_colors(cx);
     let frame = |tile: Div| div().p(px(2.)).rounded(px(10.)).bg(ink).child(tile);
     let more = teams.len().saturating_sub(3);
     let tiles = h_flex()
@@ -125,7 +148,23 @@ pub(super) fn org_tooltip(
                     }),
             ))
         });
-    let owner_line = owner.map(|host| format!("Owned by {}", host.name));
+    let arrow = if let Some(edge) = edge {
+        // Keep the 1px dark-mode border unbroken along the downward arrow.
+        div()
+            .relative()
+            .mt(px(-1.))
+            .child(tooltip_arrow(edge, false))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-1.5))
+                    .left_0()
+                    .child(tooltip_arrow(surface, false)),
+            )
+            .into_any_element()
+    } else {
+        tooltip_arrow(surface, false).into_any_element()
+    };
     Some(
         div()
             .absolute()
@@ -140,10 +179,12 @@ pub(super) fn org_tooltip(
                     .items_center()
                     .child(
                         v_flex()
+                            .debug_selector(|| "sidebar-org-tooltip".to_owned())
                             .max_w(px(220.))
                             .px_3()
                             .py_2()
                             .rounded(px(8.))
+                            .when_some(edge, |box_el, edge| box_el.border_1().border_color(edge))
                             .bg(surface)
                             .text_color(ink)
                             .text_size(px(13.))
@@ -151,19 +192,9 @@ pub(super) fn org_tooltip(
                             .font_weight(FontWeight::BOLD)
                             .text_center()
                             .child(tiles)
-                            .child(text)
-                            .when_some(owner_line, |box_el, line| {
-                                box_el.child(
-                                    div()
-                                        .mt_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(ink.opacity(0.8))
-                                        .child(line),
-                                )
-                            }),
+                            .child(text),
                     )
-                    .child(tooltip_arrow(surface, false)),
+                    .child(arrow),
             ),
     )
 }
@@ -384,4 +415,55 @@ pub(super) fn container_mentions_user(container: &RichTextContainer, user: &User
 
 pub(super) fn element_mentions_user(element: &RichTextElement, user: &UserId) -> bool {
     matches!(element, RichTextElement::User(mention) if mention.user_id == *user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team(id: &str, name: &str) -> Team {
+        Team {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn org_tooltip_text_omits_owner_and_formats_external_orgs() {
+        assert_eq!(org_tooltip_text(&[]), None);
+
+        let p = team("T1", "Partnersense");
+        let single = org_tooltip_text(&[&p]).expect("single org text");
+        assert_eq!(single, "Partnersense is in this channel");
+        assert!(!single.contains("Owned by"));
+
+        let b = team("T2", "Beta");
+        assert_eq!(
+            org_tooltip_text(&[&p, &b]).as_deref(),
+            Some("Partnersense and Beta are in this channel")
+        );
+
+        let c = team("T3", "Gamma");
+        assert_eq!(
+            org_tooltip_text(&[&p, &b, &c]).as_deref(),
+            Some("Partnersense, Beta, and Gamma are in this channel")
+        );
+
+        let d = team("T4", "Delta");
+        assert_eq!(
+            org_tooltip_text(&[&p, &b, &c, &d]).as_deref(),
+            Some(
+                "Partnersense, Beta, Gamma, and 1 other external organization are in this channel"
+            )
+        );
+
+        let e = team("T5", "Epsilon");
+        assert_eq!(
+            org_tooltip_text(&[&p, &b, &c, &d, &e]).as_deref(),
+            Some(
+                "Partnersense, Beta, Gamma, and 2 other external organizations are in this channel"
+            )
+        );
+    }
 }
