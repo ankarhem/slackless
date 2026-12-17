@@ -13807,6 +13807,19 @@ async fn reconnect_unverified_tail_prevents_hole_inside_floor_interval_through_c
             .unwrap();
         s.upsert_history_page(&ws, &ch_join, &pre_join, base + 500)
             .unwrap();
+        // Known channels: a message from an unknown channel makes the live handler spawn a
+        // `conversations.info` hydration whose `Conversations` event would race these exact
+        // event-order assertions.
+        for ch in [&ch_gap, &ch_join] {
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
     }
 
     let mut core = Core::new(
