@@ -3911,10 +3911,18 @@ fn wired_primary_keyboard_shortcuts_dispatch_all_shell_actions(cx: &mut gpui::Te
     );
     cx.update(|_, cx| app.update(cx, |a, cx| a.open_home(cx)));
     cx.run_until_parked();
-    while cx.read(|cx| app.read(cx).sidebar.read(cx).active_nav()) != NavItem::Activity {
+    for _ in 0..7 {
+        if cx.read(|cx| app.read(cx).sidebar.read(cx).active_nav()) == NavItem::Activity {
+            break;
+        }
         sb.update(cx, |s, cx| s.cycle_nav(true, cx));
         cx.run_until_parked();
     }
+    assert_eq!(
+        cx.update(|_, cx| app.read(cx).sidebar.read(cx).active_nav()),
+        NavItem::Activity,
+        "Ctrl+Tab must reach Activity"
+    );
     assert_eq!(
         app.read_with(cx, |a, _| a.page),
         MainPage::Activity,

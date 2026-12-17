@@ -2334,3 +2334,57 @@ fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback
         ]
     );
 }
+
+#[gpui::test]
+fn leaving_pages_clears_the_activity_rail_without_announcing_it(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let ch0 = fx.channels[0].id.clone();
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_sel = ch0.clone();
+    let fx_in = fx.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx_in, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    let left = std::rc::Rc::new(std::cell::RefCell::new(0u32));
+    let counter = left.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, ev, _| {
+            if matches!(ev, SidebarEvent::LeftActivity) {
+                *counter.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+    vcx.update(|_, cx| {
+        sidebar.update(cx, |s, cx| s.show_nav(NavItem::Activity, cx));
+        sidebar.update(cx, |s, cx| s.leave_pages(cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(sidebar.read(cx).active_nav(), NavItem::Home);
+        assert_eq!(
+            *left.borrow(),
+            0,
+            "leave_pages must not announce LeftActivity"
+        );
+        sidebar.update(cx, |s, cx| s.show_nav(NavItem::Activity, cx));
+        sidebar.update(cx, |s, cx| s.show_nav(NavItem::Home, cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        *left.borrow(),
+        1,
+        "show_nav away from Activity still emits LeftActivity"
+    );
+}

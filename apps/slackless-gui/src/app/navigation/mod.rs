@@ -1169,6 +1169,10 @@ impl App {
         self.sync_connect_orgs(cx);
         self.load_join_people(cx);
         self.page = MainPage::Channel;
+        // The incoming sidebar keeps the rail highlight it was parked with; its page does not
+        // survive the switch, so clear a full-column highlight (Activity, Files) with the page.
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.leave_pages(cx));
         self.unreads_fetched.clear();
         self.back.clear();
         self.forward.clear();
