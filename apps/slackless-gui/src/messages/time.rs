@@ -161,6 +161,56 @@ pub(crate) fn list_stamp(ts: &Ts) -> String {
     }
 }
 
+/// Pure Activity-page stamp, by Slack's own rule from the time elapsed: "Just now", "1 min" /
+/// "N mins" within the hour, the clock time within 8 hours, "Yesterday" for the day before,
+/// the clock time within a day, the weekday within a week (and a week back to the day), else
+/// "Dec 9th", with the year once it is a year old.
+pub(super) fn activity_stamp_at(
+    elapsed_secs: i64,
+    time: &CivilTime,
+    now: &CivilTime,
+    clock_24h: bool,
+) -> String {
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 24 * HOUR;
+    let days_back = now.day_index - time.day_index;
+    match elapsed_secs {
+        ..60 => "Just now".to_owned(),
+        60..HOUR => match (elapsed_secs + 30) / 60 {
+            1 => "1 min".to_owned(),
+            mins => format!("{mins} mins"),
+        },
+        _ if elapsed_secs < 8 * HOUR => format_clock_civil(time, clock_24h),
+        _ if days_back == 1 => "Yesterday".to_owned(),
+        HOUR..DAY => format_clock_civil(time, clock_24h),
+        _ if elapsed_secs < 7 * DAY || (elapsed_secs < 8 * DAY && days_back % 7 == 0) => {
+            weekday_name(time.day_index).to_owned()
+        }
+        _ => {
+            let day = format!(
+                "{} {}{}",
+                MONTHS[(time.month - 1) as usize],
+                time.day,
+                ordinal_suffix(time.day)
+            );
+            if elapsed_secs < 365 * DAY {
+                day
+            } else {
+                format!("{day}, {}", time.year)
+            }
+        }
+    }
+}
+
+/// The Activity page's stamp for `ts` (see [`activity_stamp_at`]).
+pub(crate) fn activity_stamp(ts: &Ts, clock_24h: bool) -> String {
+    let Some(secs) = ts.secs() else {
+        return ts.as_str().to_owned();
+    };
+    let (time, now) = (CivilTime::from_unix(secs), CivilTime::now());
+    activity_stamp_at(now_secs() - secs, &time, &now, clock_24h)
+}
+
 /// Pure file creation day string against an explicit `now`.
 pub(super) fn file_day_at(time: &CivilTime, now: &CivilTime) -> String {
     let label = date_label(time, now);
@@ -565,6 +615,50 @@ mod time_tests {
         assert_eq!(weekday_name(11_016), "Tuesday"); // 2000-02-29
         assert_eq!(weekday_name(19_782), "Thursday"); // 2024-02-29
         assert_eq!(weekday_name(20_454), "Thursday"); // 2026-01-01
+    }
+
+    /// Slack's Activity stamps, at each boundary of its rule.
+    #[test]
+    fn activity_stamps_read_like_slacks_activity_page() {
+        // Wednesday, November 25th, 2026, 15:30 (as in the test below).
+        let now = civil(20_782, 15, 30);
+        let minutes = |t: &CivilTime| {
+            (now.day_index - t.day_index) * 1_440 + i64::from(now.hour * 60 + now.minute)
+                - i64::from(t.hour * 60 + t.minute)
+        };
+        for (time, extra_secs, expected) in [
+            (civil(20_782, 15, 30), 59, "Just now"),
+            (civil(20_782, 15, 29), 29, "1 min"),
+            (civil(20_782, 15, 29), 30, "2 mins"),
+            (civil(20_782, 15, 11), 0, "19 mins"),
+            (civil(20_782, 14, 31), 59, "60 mins"),
+            (civil(20_782, 14, 30), 0, "2:30 PM"),
+            (civil(20_782, 7, 31), 0, "7:31 AM"),
+            (civil(20_781, 21, 15), 0, "Yesterday"),
+            (civil(20_782, 0, 30), 0, "12:30 AM"),
+            (civil(20_780, 14, 0), 0, "Monday"),
+            (civil(20_775, 18, 45), 0, "Wednesday"),
+            (civil(20_775, 8, 0), 0, "Wednesday"),
+            (civil(20_774, 20, 0), 0, "Nov 17th"),
+            (civil(20_430, 9, 0), 0, "Dec 8th"),
+            (civil(20_400, 13, 20), 0, "Nov 8th, 2025"),
+        ] {
+            let elapsed = minutes(&time) * 60 + extra_secs;
+            assert_eq!(
+                activity_stamp_at(elapsed, &time, &now, false),
+                expected,
+                "{elapsed}s ago"
+            );
+        }
+        // A minute in the future (clock skew) is still "Just now".
+        assert_eq!(activity_stamp_at(-60, &now, &now, false), "Just now");
+        // Across midnight within 8 hours stays a clock time, in the reader's clock.
+        let after_midnight = civil(20_783, 1, 0);
+        let late = civil(20_782, 23, 0);
+        assert_eq!(
+            activity_stamp_at(7_200, &late, &after_midnight, true),
+            "23:00"
+        );
     }
 
     #[test]

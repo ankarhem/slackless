@@ -14,7 +14,7 @@ impl PopoutWindow {
         match &self.kind {
             PopoutKind::Activity { source, .. } => {
                 if let Some(feed) = source.upgrade() {
-                    self.activity_rows = feed.read(cx).snapshot_for_popout();
+                    self.activity_rows = feed.read(cx).snapshot_for_popout(cx);
                     cx.notify();
                 }
                 return;

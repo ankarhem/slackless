@@ -425,9 +425,9 @@ impl PopoutWindow {
             PopoutKind::Conversation { .. } | PopoutKind::Thread { .. } => {}
             PopoutKind::Activity { source, .. } => {
                 if let Some(feed) = source.upgrade() {
-                    activity_rows = feed.read(cx).snapshot_for_popout();
+                    activity_rows = feed.read(cx).snapshot_for_popout(cx);
                     subscriptions.push(cx.observe(&feed, |this, feed, cx| {
-                        this.activity_rows = feed.read(cx).snapshot_for_popout();
+                        this.activity_rows = feed.read(cx).snapshot_for_popout(cx);
                         cx.notify();
                     }));
                 }

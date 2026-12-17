@@ -14887,3 +14887,205 @@ fn wired_a_star_answered_in_the_background_settles_its_workspace(cx: &mut gpui::
         );
     }
 }
+
+/// Activity views persist per workspace through save (`bootstrap.rs`), workspace switch restore
+/// (`navigation/mod.rs`), fresh launch restore (`bootstrap.rs`), and stay isolated from a
+/// bridgeless/offline workspace slot so switching to it neither inherits nor overwrites the
+/// outgoing workspace's saved views, last conversation, or recent places.
+#[gpui::test]
+fn wired_activity_views_persist_per_workspace_across_switches_relaunch_and_offline_slots(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::activity::AddedView;
+
+    let people = [user("U0ME", "me")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace(
+                "T0ACT1",
+                "Workspace One",
+                &[("C0ONE_A", "alpha"), ("C0ONE_B", "beta")],
+                &people,
+                cx,
+            ),
+            make_wired_workspace("T0ACT2", "Workspace Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let offline_team = Team {
+        id: TeamId::from("T0OFF3"),
+        name: "Offline Three".into(),
+        domain: "offline-three".into(),
+        ..Default::default()
+    };
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![
+        b1.team_summary().unwrap(),
+        b2.team_summary().unwrap(),
+        offline_team,
+    ]);
+    let store1 = c1.store().clone();
+    let store2 = c2.store().clone();
+    let read_local = |store: &SharedStore, team: &str| -> HashMap<String, String> {
+        store
+            .lock()
+            .expect("store lock")
+            .all_local(&TeamId::from(team))
+            .expect("all_local")
+    };
+
+    {
+        // Slot 0 = live T0ACT1, slot 1 = live T0ACT2, slot 2 = bridgeless T0OFF3.
+        let (root, app, vcx) = mount_wired(fx, vec![b1, b2], cx);
+        let _ = (c1.drain_commands(), c2.drain_commands());
+
+        // 1. Adding a view in workspace 0 persists `ACTIVITY_VIEWS` for T0ACT1 only; also
+        //    record LAST_CONVERSATION and RECENT_PLACES on T0ACT1 to guard against offline leakage.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0ONE_B"), cx);
+                app.activity
+                    .update(cx, |view, cx| view.add_view(AddedView::Reactions, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            ACTIVITY_VIEWS.read(&read_local(&store1, "T0ACT1")),
+            Some(vec![AddedView::Reactions]),
+            "adding a view must persist ACTIVITY_VIEWS in workspace 0's store"
+        );
+        assert_eq!(
+            ACTIVITY_VIEWS.read(&read_local(&store2, "T0ACT2")),
+            None,
+            "workspace 1's store must remain untouched"
+        );
+        let initial_last = LAST_CONVERSATION.read(&read_local(&store1, "T0ACT1"));
+        let initial_recent = RECENT_PLACES.read(&read_local(&store1, "T0ACT1"));
+        assert_eq!(initial_last, Some(ChannelId::from("C0ONE_B")));
+        assert_eq!(initial_recent, Some(vec![ChannelId::from("C0ONE_A")]));
+
+        // Workspace 0 has unread Activity when it is left: its rail badge keeps that count.
+        let unread = slackless_core::api::ActivityItem {
+            kind: slackless_core::api::ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from("1700000100.000100"),
+            key: "act-rail".into(),
+            channel: ChannelId::from("C0ONE_A"),
+            thread_ts: None,
+            ts: Ts::from("1700000100.000100"),
+            actor: Some(UserId::from("U0ALICE")),
+            reaction: None,
+            count: 1,
+            message: Some(Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(UserId::from("U0ALICE")),
+                text: "ping <@U0ME>".into(),
+                ..Default::default()
+            }),
+        };
+        vcx.update(|_, cx| {
+            c1.emit(
+                Event::ActivityView {
+                    feed: Ok(Box::new(slackless_core::api::ActivityFeed {
+                        items: vec![unread],
+                        next_cursor: None,
+                    })),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(app.read(cx).activity.read(cx).unread_count(), 1));
+
+        // 2. Table of workspace switches: live empty slot 1, return to slot 0, bridgeless slot 2
+        //    (mutating views + conversation there must not clobber slot 0's store), return to 0.
+        let switch_cases: &[(&str, usize, &[AddedView], bool)] = &[
+            ("live workspace 1 starts with no saved views", 1, &[], false),
+            (
+                "switching back to workspace 0 restores its saved views",
+                0,
+                &[AddedView::Reactions],
+                false,
+            ),
+            (
+                "bridgeless slot 2 inherits no views and isolates saves from workspace 0",
+                2,
+                &[],
+                true,
+            ),
+            (
+                "switching back from bridgeless slot 2 restores workspace 0's bridge and views",
+                0,
+                &[AddedView::Reactions],
+                false,
+            ),
+        ];
+        for (case, target_slot, expected_views, mutate_offline) in switch_cases {
+            vcx.update(|window, cx| {
+                app.update(cx, |app, cx| app.switch_workspace(*target_slot, window, cx));
+            });
+            vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                assert_eq!(
+                    app.read(cx).activity.read(cx).added_views(),
+                    *expected_views,
+                    "switch case: {case}"
+                );
+                if *target_slot == 1 {
+                    assert_eq!(
+                        app.read(cx).slots[0].activity_unread,
+                        1,
+                        "the left workspace's rail badge keeps its Activity unread count"
+                    );
+                }
+            });
+            if *mutate_offline {
+                vcx.update(|_, cx| {
+                    app.update(cx, |app, cx| {
+                        app.activity
+                            .update(cx, |view, cx| view.add_view(AddedView::Unreads, cx));
+                        app.select(ChannelId::from("C1IDEAS"), cx);
+                    });
+                });
+                vcx.run_until_parked();
+                let local1 = read_local(&store1, "T0ACT1");
+                assert_eq!(
+                    ACTIVITY_VIEWS.read(&local1),
+                    Some(vec![AddedView::Reactions]),
+                    "offline slot view save must not overwrite outgoing workspace's ACTIVITY_VIEWS"
+                );
+                assert_eq!(
+                    LAST_CONVERSATION.read(&local1),
+                    initial_last,
+                    "offline slot navigation must not overwrite outgoing workspace's LAST_CONVERSATION"
+                );
+                assert_eq!(
+                    RECENT_PLACES.read(&local1),
+                    initial_recent,
+                    "offline slot navigation must not overwrite outgoing workspace's RECENT_PLACES"
+                );
+            }
+        }
+        drop(root);
+    }
+
+    // 3. Fresh mount from workspace 0's store restores `ACTIVITY_VIEWS` at launch (bootstrap.rs).
+    let fresh_session = Session {
+        team_id: TeamId::from("T0ACT1"),
+        user_id: UserId::from("U0ME"),
+        workspace_url: "https://t0act1.slack.com".into(),
+        xoxc_token: "xoxc-wired-test".into(),
+        d_cookie: "xoxd-wired-test".into(),
+    };
+    let (b1_fresh, _c1_fresh) = cx.update(|cx| CoreBridge::test_harness(fresh_session, store1, cx));
+    let fx_fresh = b1_fresh.snapshot(&HashMap::new()).expect("fresh snapshot");
+    let (root_fresh, app_fresh, vcx_fresh) = mount_wired(fx_fresh, vec![b1_fresh], cx);
+    vcx_fresh.update(|_, cx| {
+        assert_eq!(
+            app_fresh.read(cx).activity.read(cx).added_views(),
+            &[AddedView::Reactions],
+            "fresh mount from workspace 0's store must restore ACTIVITY_VIEWS at launch"
+        );
+    });
+    drop(root_fresh);
+}

@@ -301,6 +301,13 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
         },
         ActivityPayloadWire::Thread { bundle_info } => {
             let entry = bundle_info.payload.thread_entry?;
+            // The row shows the reply at `feed_ts`, the newest from someone else, as Slack's does
+            // (`latest_ts` can be your own reply after it).
+            let ts = if feed_ts.as_str().is_empty() {
+                entry.latest_ts.clone()
+            } else {
+                feed_ts.clone()
+            };
             ActivityItem {
                 kind: ActivityKind::Thread,
                 unread,
@@ -308,7 +315,7 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
                 key,
                 channel: entry.channel.clone(),
                 thread_ts: Some(entry.thread_ts.clone()),
-                ts: entry.latest_ts.clone(),
+                ts,
                 actor: None,
                 reaction: None,
                 count: bundle_info.unread_count.max(entry.unread_msg_count),
@@ -337,7 +344,22 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
                 .dm_entry
                 .and_then(|entry| entry.latest_message);
             let count = bundle_info.unread_count;
-            message_row(ActivityKind::Dm, unread, feed_ts, key, latest, count)?
+            let mut item = message_row(
+                ActivityKind::Dm,
+                unread,
+                feed_ts.clone(),
+                key,
+                latest,
+                count,
+            )?;
+            // Like a thread row, a DM row shows the message at `feed_ts`, the newest the other
+            // side sent; `latest_message` can be your own reply after it.
+            if !feed_ts.as_str().is_empty() && feed_ts != item.ts {
+                item.ts = feed_ts;
+                item.actor = None;
+                item.message = None;
+            }
+            item
         }
         ActivityPayloadWire::App { bundle_info } => {
             let count = bundle_info.unread_count;

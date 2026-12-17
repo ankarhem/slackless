@@ -4564,6 +4564,7 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                     ActivityEvent::Mark { .. } => "mark",
                     ActivityEvent::Retry => "retry",
                     ActivityEvent::PopOut => "popout",
+                    ActivityEvent::ViewsChanged => "views",
                 };
                 a_sub.borrow_mut().push(tag);
             })

@@ -990,11 +990,22 @@ impl App {
         self.save_draft(cx);
         self.bridge
             .send(ChannelCommand::CloseConversation(self.channel.clone()));
-        // Swap live bridges when target workspace has its own `CoreBridge`; otherwise clear
-        // global authenticated fetchers so outgoing cookies never leak into an offline/sample slot.
-        if let Some(incoming_bridge) = self.slots[index].bridge.take() {
-            let outgoing_bridge = mem::replace(&mut self.bridge, incoming_bridge);
+        // Swap live bridges when target workspace has its own `CoreBridge`; otherwise replace
+        // `self.bridge` with an offline bridge (parking any outgoing live bridge in its slot) and
+        // clear global authenticated fetchers so neither saved local state nor cookies leak into
+        // an offline/sample slot.
+        let incoming_bridge = self.slots[index].bridge.take();
+        let incoming_is_live = incoming_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.store().is_some());
+        let outgoing_bridge = mem::replace(
+            &mut self.bridge,
+            incoming_bridge.unwrap_or_else(CoreBridge::offline),
+        );
+        if outgoing_bridge.store().is_some() {
             self.slots[self.workspace].bridge = Some(outgoing_bridge);
+        }
+        if incoming_is_live {
             self.bridge.activate_media(cx);
             crate::media::retry_failed_images(cx, true);
         } else {
@@ -1087,6 +1098,8 @@ impl App {
         // Clear the outgoing workspace's right pane BEFORE swapping views so its parked
         // `MessageList` drops any active `open_thread` highlight before being stored away.
         self.set_right_pane(RightPane::None, cx);
+        // The rail badge of the workspace being left shows its Activity unread count.
+        let left_activity_unread = self.activity.read(cx).unread_count();
         let outgoing = Parked {
             fixtures: mem::replace(&mut self.fixtures, incoming.fixtures),
             channel: mem::replace(&mut self.channel, incoming.channel),
@@ -1097,6 +1110,7 @@ impl App {
         let left = &mut self.slots[self.workspace];
         left.parked = Some(outgoing);
         left.state = outgoing_state;
+        left.activity_unread = left_activity_unread;
         self.workspace = index;
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.history_generation = self.history_generation.wrapping_add(1);
@@ -1138,8 +1152,12 @@ impl App {
         self.threads.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), cx)
         });
+        let saved_activity_views = self.bridge.activity_views();
         self.activity.update(cx, |view, cx| {
-            view.clear_for_workspace(fixtures.clone(), cx)
+            view.clear_for_workspace(fixtures.clone(), cx);
+            if let Some(views) = saved_activity_views {
+                view.restore_added_views(views, cx);
+            }
         });
         self.unreads.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), cx)

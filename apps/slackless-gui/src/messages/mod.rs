@@ -61,9 +61,10 @@ use render::{
     BodyCache, CivilTime, card_stamp, date_label, day_index, message_body, message_body_cached,
 };
 pub(crate) use render::{
-    Preview, clock, day_and_time, day_label, file_day, format_clock_with, hex_color, iso_date,
-    list_stamp, local_offset_now, memoized_preview, mrkdwn, mrkdwn_with_verbatim, now_secs,
-    plain_text, render_block, render_preview, selectable_code, selectable_text, short_date,
+    Preview, activity_stamp, clock, day_and_time, day_label, file_day, format_clock_with,
+    hex_color, iso_date, list_stamp, local_offset_now, memoized_preview, mrkdwn,
+    mrkdwn_with_verbatim, now_secs, plain_text, render_block, render_preview, selectable_code,
+    selectable_text, short_date,
 };
 use rows::transcript_row;
 #[cfg(test)]

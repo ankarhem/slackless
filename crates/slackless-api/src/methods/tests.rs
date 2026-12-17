@@ -21,7 +21,7 @@ const FEED: &str = r#"{
                         "thread_entry": {
                             "channel_id": "C0ENG",
                             "thread_ts": "1784891984.803759",
-                            "latest_ts": "1784892900.000100",
+                            "latest_ts": "1784893000.000100",
                             "unread_msg_count": 2
                         }
                     }
@@ -83,7 +83,7 @@ const FEED: &str = r#"{
                     "payload": {
                         "dm_entry": {
                             "latest_message": {
-                                "ts": "1784888000.000500",
+                                "ts": "1784888500.000500",
                                 "channel": "D0PEER"
                             }
                         }
@@ -144,7 +144,9 @@ fn parses_activity_feed_and_skips_unknown_types() {
         thread.thread_ts.as_ref().map(|ts| ts.as_str()),
         Some("1784891984.803759")
     );
-    assert_eq!(thread.ts.as_str(), "1784892900.000100");
+    // Rows show the message at `feed_ts`: the newest from someone else, which your own later
+    // reply (`latest_ts`, `latest_message`) does not replace.
+    assert_eq!(thread.ts.as_str(), "1784892914.789649");
     assert_eq!(
         thread.count, 3,
         "the bundle's unread count wins over the entry's"
@@ -182,6 +184,10 @@ fn parses_activity_feed_and_skips_unknown_types() {
     assert_eq!(dm.kind, ActivityKind::Dm);
     assert_eq!(dm.channel.as_str(), "D0PEER", "the ref carries the channel");
     assert_eq!(dm.ts.as_str(), "1784888000.000500");
+    assert!(
+        dm.actor.is_none(),
+        "the author comes with the hydrated message"
+    );
     assert_eq!(dm.count, 2, "the bundle's unread count becomes the pill");
     assert!(dm.message.is_none(), "a bare ref hydrates separately");
 

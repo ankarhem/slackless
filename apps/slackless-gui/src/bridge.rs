@@ -192,6 +192,16 @@ pub(crate) const SECTION_PREFS: LocalKey<SectionPrefs, SectionPrefs> = LocalKey:
     json_encode,
     json_decode,
 );
+/// User-added tabs on the Activity page, persisted per workspace.
+pub(crate) const ACTIVITY_VIEWS: LocalKey<
+    [crate::activity::AddedView],
+    Vec<crate::activity::AddedView>,
+> = LocalKey::new(
+    "activity_views",
+    "activity views",
+    json_encode,
+    crate::activity::decode_added_views,
+);
 /// The window's frame (AppKit restorable state, hex-encoded).
 pub(crate) const WINDOW_STATE: LocalKey<[u8], Vec<u8>> =
     LocalKey::new("window_state", "window frame", hex_encode, hex_decode);
@@ -923,6 +933,11 @@ impl CoreBridge {
     /// Saved per-section sidebar filter and sort choices; `None` offline or unset.
     pub fn section_prefs(&self) -> Option<SectionPrefs> {
         self.read_local(&SECTION_PREFS)
+    }
+
+    /// Saved user-added Activity page views for this workspace; `None` offline or unset.
+    pub(crate) fn activity_views(&self) -> Option<Vec<crate::activity::AddedView>> {
+        self.read_local(&ACTIVITY_VIEWS)
     }
 
     /// Saved workspace switcher order (`TeamId` strings); `None` offline or unset.

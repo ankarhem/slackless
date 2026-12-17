@@ -1006,6 +1006,12 @@ fn wire_feature_view_subscriptions(
                 }
                 ActivityEvent::Retry => this.fetch_activity(cx),
                 ActivityEvent::PopOut => this.pop_out_activity(window, cx),
+                ActivityEvent::ViewsChanged => {
+                    let views = this.activity.read(cx).added_views().to_vec();
+                    if let Some(write) = this.bridge.remember(&ACTIVITY_VIEWS, &views) {
+                        cx.background_executor().spawn(write).detach();
+                    }
+                }
             },
         ),
         cx.observe(&views.activity, |this: &mut App, _, cx| {
@@ -1896,6 +1902,9 @@ impl App {
             let unreads = UnreadsView::new(fixtures.clone(), cx);
             let catchup = CatchUpView::new(cx);
             let activity = ActivityFeed::new(fixtures.clone(), cx);
+            if let Some(saved_views) = ACTIVITY_VIEWS.read(&local) {
+                activity.update(cx, |view, cx| view.restore_added_views(saved_views, cx));
+            }
             let files_page = FilesPage::new(fixtures.clone(), window, cx);
             let huddles = HuddlesView::new(fixtures.clone(), cx);
             let directory = DirectoryView::new(fixtures.clone(), window, cx);
