@@ -234,20 +234,17 @@ pub(crate) fn file_day(secs: i64) -> String {
 
 /// Pure message-card stamp against an explicit `now` honoring `clock_24h`.
 pub(super) fn card_stamp_at(time: &CivilTime, now: &CivilTime, clock_24h: bool) -> String {
-    match now.day_index - time.day_index {
-        0 => format_clock_civil(time, clock_24h),
-        2..=6 => format!(
-            "{} at {}",
-            weekday_name(time.day_index),
-            format_clock_civil(time, clock_24h)
-        ),
-        _ => day_and_time_at(time, now, clock_24h),
-    }
+    let day = match now.day_index - time.day_index {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => short_date_at(time, now),
+    };
+    format!("{day} at {}", format_clock_civil(time, clock_24h))
 }
 
-/// The stamp on a message card outside the day-divided transcript (threads, search, pins):
-/// like Slack, the time for today's messages, "Yesterday at …", the weekday within the past
-/// week ("Tuesday at 9:01 AM"), the full date before that.
+/// The stamp on a message card outside the day-divided transcript (threads, search, pins),
+/// as Slack's: "Today at 2:56 PM", "Yesterday at …", "Dec 14th at …", and "Dec 8th, 2025 at
+/// …" outside the current year.
 pub(super) fn card_stamp(ts: &Ts, clock_24h: bool) -> String {
     let Some(secs) = ts.secs() else {
         return ts.as_str().to_owned();
@@ -255,6 +252,28 @@ pub(super) fn card_stamp(ts: &Ts, clock_24h: bool) -> String {
     let time = CivilTime::from_unix(secs);
     let now = CivilTime::now();
     card_stamp_at(&time, &now, clock_24h)
+}
+
+/// Pure "Last reply …" day against an explicit `now`: `today at 7:21 PM`, `yesterday at …`,
+/// `None` before that.
+pub(super) fn last_reply_at(time: &CivilTime, now: &CivilTime, clock_24h: bool) -> Option<String> {
+    let day = match now.day_index - time.day_index {
+        0 => "today",
+        1 => "yesterday",
+        _ => return None,
+    };
+    Some(format!("{day} at {}", format_clock_civil(time, clock_24h)))
+}
+
+/// When a thread's last reply landed, as Slack's reply bar says it after "Last reply": `today
+/// at 7:21 PM`, `yesterday at …`, then how long ago (`3 days ago`).
+pub(super) fn last_reply_stamp(ts: &Ts, clock_24h: bool) -> Option<String> {
+    let secs = ts.secs()?;
+    let time = CivilTime::from_unix(secs);
+    Some(
+        last_reply_at(&time, &CivilTime::now(), clock_24h)
+            .unwrap_or_else(|| crate::image_viewer::relative_stamp(secs)),
+    )
 }
 
 /// The weekday of a day counted from the Unix epoch, which began on a Thursday.
@@ -722,51 +741,37 @@ mod time_tests {
         assert_eq!(file_day_at(&future_same_year, &now), "on November 27th");
         assert_eq!(file_day_at(&future_next_year, &now), "on January 2nd, 2027");
 
-        // card_stamp_at: honors clock_24h across ALL branches (today, yesterday, 2..=6, >=7, prior year, future)
-        assert_eq!(card_stamp_at(&today, &now, false), "9:05 AM");
-        assert_eq!(card_stamp_at(&today, &now, true), "09:05");
         assert_eq!(
-            card_stamp_at(&yesterday, &now, false),
-            "Yesterday at 9:15 PM"
-        );
-        assert_eq!(card_stamp_at(&yesterday, &now, true), "Yesterday at 21:15");
-        assert_eq!(
-            card_stamp_at(&two_days_ago, &now, false),
-            "Monday at 2:00 PM"
-        );
-        assert_eq!(card_stamp_at(&two_days_ago, &now, true), "Monday at 14:00");
-        assert_eq!(
-            card_stamp_at(&six_days_ago, &now, false),
-            "Thursday at 8:30 AM"
+            last_reply_at(&today, &now, false).as_deref(),
+            Some("today at 9:05 AM")
         );
         assert_eq!(
-            card_stamp_at(&six_days_ago, &now, true),
-            "Thursday at 08:30"
+            last_reply_at(&yesterday, &now, true).as_deref(),
+            Some("yesterday at 21:15")
         );
-        assert_eq!(
-            card_stamp_at(&seven_days_ago, &now, false),
-            "Wednesday, November 18th at 6:45 PM"
-        );
-        assert_eq!(
-            card_stamp_at(&seven_days_ago, &now, true),
-            "Wednesday, November 18th at 18:45"
-        );
-        assert_eq!(
-            card_stamp_at(&prior_year, &now, false),
-            "November 8th, 2025 at 1:20 PM"
-        );
-        assert_eq!(
-            card_stamp_at(&prior_year, &now, true),
-            "November 8th, 2025 at 13:20"
-        );
-        assert_eq!(
-            card_stamp_at(&future_same_year, &now, false),
-            "Friday, November 27th at 4:00 PM"
-        );
-        assert_eq!(
-            card_stamp_at(&future_same_year, &now, true),
-            "Friday, November 27th at 16:00"
-        );
+        assert_eq!(last_reply_at(&two_days_ago, &now, false), None);
+
+        // card_stamp_at: Slack's search and thread stamps, honoring clock_24h in every branch.
+        for (time, twelve, twenty_four) in [
+            (&today, "Today at 9:05 AM", "Today at 09:05"),
+            (&yesterday, "Yesterday at 9:15 PM", "Yesterday at 21:15"),
+            (&two_days_ago, "Nov 23rd at 2:00 PM", "Nov 23rd at 14:00"),
+            (&six_days_ago, "Nov 19th at 8:30 AM", "Nov 19th at 08:30"),
+            (&seven_days_ago, "Nov 18th at 6:45 PM", "Nov 18th at 18:45"),
+            (
+                &prior_year,
+                "Nov 8th, 2025 at 1:20 PM",
+                "Nov 8th, 2025 at 13:20",
+            ),
+            (
+                &future_same_year,
+                "Nov 27th at 4:00 PM",
+                "Nov 27th at 16:00",
+            ),
+        ] {
+            assert_eq!(card_stamp_at(time, &now, false), twelve);
+            assert_eq!(card_stamp_at(time, &now, true), twenty_four);
+        }
 
         // day_and_time_at
         assert_eq!(day_and_time_at(&today, &now, false), "Today at 9:05 AM");

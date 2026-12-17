@@ -483,7 +483,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub debug_logging: bool,
     pub open_links: usize,
-    /// Opt-in: automatically query Slack's remote search alongside instant local FTS5.
+    /// Search Slack's servers first, as Slack does (default); off, search starts on the
+    /// instant local FTS5 archive.
     pub remote_search_auto: bool,
     /// Whether `Cmd+F` scopes search to the open conversation (`true`) or searches all of Slack (`false`).
     pub search_in_channel: bool,
@@ -676,7 +677,7 @@ impl Default for Settings {
             close_to_tray: cfg!(target_os = "macos"),
             debug_logging: false,
             open_links: 0,
-            remote_search_auto: false,
+            remote_search_auto: true,
             search_in_channel: true,
             excluded_channels: String::new(),
             show_workspace_rail: true,

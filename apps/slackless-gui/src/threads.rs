@@ -1520,9 +1520,10 @@ impl Render for ThreadPanel {
                             .into_any_element(),
                     );
                 }
-                let mut previous: Option<&Message> = None;
-                for message in &self.replies {
-                    let divider = self.unread_after.as_ref() == Some(&message.ts);
+                let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+                let shown =
+                    visible_replies(&self.replies, self.unread_after.as_ref(), show_deleted);
+                for (message, divider, grouped) in shown {
                     if divider {
                         rows.push(
                             div()
@@ -1531,8 +1532,6 @@ impl Render for ThreadPanel {
                                 .into_any_element(),
                         );
                     }
-                    let grouped =
-                        !divider && previous.is_some_and(|prev| same_group(prev, message));
                     if self.reveal.as_ref() == Some(&message.ts) {
                         revealed = Some(rows.len());
                     }
@@ -1540,7 +1539,6 @@ impl Render for ThreadPanel {
                         self.thread_message_row(message, false, grouped, cx)
                             .into_any_element(),
                     );
-                    previous = Some(message);
                 }
             }
             None => rows.push(self.empty_state(cx).into_any_element()),
@@ -1630,8 +1628,78 @@ impl Render for ThreadPanel {
     }
 }
 
+/// The replies a thread shows, in order, each with whether the "new" divider sits above it and
+/// whether it groups under the reply before it. A hidden deleted reply leaves no trace: the next
+/// shown reply takes its divider and groups against the reply before the deleted one.
+fn visible_replies<'a>(
+    replies: &'a [Message],
+    unread_after: Option<&Ts>,
+    show_deleted: bool,
+) -> Vec<(&'a Message, bool, bool)> {
+    let mut shown = Vec::with_capacity(replies.len());
+    let mut previous: Option<&Message> = None;
+    let mut divider = false;
+    for message in replies {
+        divider |= unread_after == Some(&message.ts);
+        if !show_deleted && crate::messages::is_deleted_ghost(message) {
+            continue;
+        }
+        let grouped = !divider && previous.is_some_and(|prev| same_group(prev, message));
+        shown.push((message, std::mem::take(&mut divider), grouped));
+        previous = Some(message);
+    }
+    shown
+}
+
 #[cfg(test)]
 mod tests {
+    /// A hidden deleted reply neither splits the replies around it nor swallows the "new"
+    /// divider; shown, it stands on its own like any deleted message.
+    #[test]
+    fn a_hidden_deleted_reply_leaves_no_trace_in_grouping_or_the_new_divider() {
+        use super::{Message, Ts, UserId, visible_replies};
+        let reply = |ts: &str, user: &str| Message {
+            ts: Ts::from(ts),
+            thread_ts: Some(Ts::from("1700000000.000100")),
+            user: Some(UserId::from(user)),
+            text: "hi".into(),
+            ..Default::default()
+        };
+        let mut ghost = reply("1700000010.000100", "U0BOB");
+        ghost.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        let replies = [
+            reply("1700000005.000100", "U0ALICE"),
+            ghost.clone(),
+            reply("1700000020.000100", "U0ALICE"),
+        ];
+        let shape = |unread_after: Option<&Ts>, show_deleted| {
+            visible_replies(&replies, unread_after, show_deleted)
+                .into_iter()
+                .map(|(message, divider, grouped)| (message.ts.as_str(), divider, grouped))
+                .collect::<Vec<_>>()
+        };
+        let (first, last) = ("1700000005.000100", "1700000020.000100");
+        assert_eq!(
+            shape(None, false),
+            [(first, false, false), (last, false, true)]
+        );
+        assert_eq!(
+            shape(Some(&ghost.ts), false),
+            [(first, false, false), (last, true, false)]
+        );
+        assert_eq!(
+            shape(None, true),
+            [
+                (first, false, false),
+                (ghost.ts.as_str(), false, false),
+                (last, false, false),
+            ]
+        );
+    }
+
     use std::cell::RefCell;
 
     use super::*;

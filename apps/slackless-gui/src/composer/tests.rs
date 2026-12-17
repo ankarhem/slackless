@@ -1219,6 +1219,63 @@ fn composer_edit_mode_blank_rejection_attachments_and_draft_roundtrip(cx: &mut T
     drop(root);
 }
 
+/// Like Slack's client, the composer tells Slack you're typing at most once per
+/// [`super::TYPING_EVERY`], however fast you type.
+#[gpui::test]
+fn typing_is_announced_at_most_once_per_interval(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    struct Host {
+        composer: Entity<Composer>,
+        _sub: Subscription,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.composer.clone())
+        }
+    }
+    let announced = Rc::new(RefCell::new(0));
+    let slot = Rc::new(RefCell::new(None));
+    let (slot_c, announced_c) = (slot.clone(), announced.clone());
+    let (_root, cx) = cx.add_window_view(move |window, cx| {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let composer = Composer::new("Message".into(), fixtures, window, cx);
+        *slot_c.borrow_mut() = Some(composer.clone());
+        let view = cx.new(|cx| {
+            let sub = cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| {
+                if matches!(ev, ComposerEvent::Typing) {
+                    *announced_c.borrow_mut() += 1;
+                }
+            });
+            Host {
+                composer,
+                _sub: sub,
+            }
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let composer = slot.borrow_mut().take().unwrap();
+    for _ in 0..3 {
+        cx.update(|_, cx| composer.update(cx, |c, cx| c.note_typing(cx)));
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        *announced.borrow(),
+        1,
+        "one announcement within the interval"
+    );
+    cx.executor().advance_clock(super::TYPING_EVERY);
+    cx.update(|_, cx| composer.update(cx, |c, cx| c.note_typing(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        *announced.borrow(),
+        2,
+        "the next keystroke after it announces again"
+    );
+}
+
 #[gpui::test]
 fn composer_schedule_gif_staging_also_send_and_emoji_insertion(cx: &mut TestAppContext) {
     cx.update(|cx| {

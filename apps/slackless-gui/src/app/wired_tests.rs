@@ -10883,6 +10883,34 @@ fn wired_workspace_subscriptions_and_popout_tabs_dispatch_commands_and_open_wind
     drop(root);
 }
 
+/// The Threads badge stays while Slack reports unread thread replies and clears once it
+/// reports none.
+#[gpui::test]
+fn wired_the_threads_badge_clears_when_slack_reports_no_unread_replies(
+    cx: &mut gpui::TestAppContext,
+) {
+    let people = [user("U0ME", "me")];
+    let (b1, c1) =
+        cx.update(|cx| make_wired_workspace("T0TH", "One", &[("C0ONE", "one")], &people, cx));
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, app, cx) = mount_wired(fx, vec![b1], cx);
+    for (unread, badge) in [(3, true), (0, false)] {
+        cx.update(|_, cx| {
+            let sidebar = app.read(cx).sidebar.clone();
+            sidebar.update(cx, |s, cx| s.set_thread_counts(true, 1, cx));
+            let view = slackless_core::api::ThreadsView {
+                threads: Vec::new(),
+                has_more: false,
+                total_unread_replies: unread,
+            };
+            c1.emit(Event::ThreadsView(Box::new(view)), cx);
+        });
+        cx.run_until_parked();
+        let shown = cx.read(|cx| app.read(cx).sidebar.read(cx).has_thread_unreads());
+        assert_eq!(shown, badge, "{unread} unread replies");
+    }
+}
+
 /// A huddle whose background was chosen elsewhere (before you joined, or by someone else) asks
 /// Slack for its catalogue once, so the image can show.
 #[gpui::test]
@@ -10914,6 +10942,119 @@ fn wired_a_huddle_background_asks_for_slacks_catalogue_once(cx: &mut gpui::TestA
         })
         .count();
     assert_eq!(asked, 1);
+}
+
+/// A thread reply with "Also send to #channel" ticked reaches Slack as a broadcast; unticked,
+/// it stays in the thread.
+#[gpui::test]
+fn wired_thread_replies_broadcast_only_when_also_send_is_ticked(cx: &mut gpui::TestAppContext) {
+    use crate::threads::ThreadPanelEvent;
+
+    let people = [user("U0ME", "me")];
+    let (b1, c1) =
+        cx.update(|cx| make_wired_workspace("T0BC", "One", &[("C0ONE", "one")], &people, cx));
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, app, cx) = mount_wired(fx, vec![b1], cx);
+    for broadcast in [true, false] {
+        let _ = c1.drain_commands();
+        cx.update(|_, cx| {
+            let thread = app.read(cx).thread.clone();
+            thread.update(cx, |_, cx| {
+                cx.emit(ThreadPanelEvent::Reply {
+                    channel: ChannelId::from("C0ONE"),
+                    thread_ts: Ts::from("1700000100.000100"),
+                    content: slackless_core::api::MessageContent::plain("reply"),
+                    broadcast,
+                });
+            });
+        });
+        cx.run_until_parked();
+        let sent: Vec<bool> = (c1.drain_commands().into_iter())
+            .filter_map(|command| match command {
+                Command::Messaging(
+                    MessagingCommand::SendMessage {
+                        thread_ts: Some(_),
+                        broadcast,
+                        ..
+                    }
+                    | MessagingCommand::ReplyThread { broadcast, .. },
+                ) => Some(broadcast),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [broadcast], "one reply, broadcast {broadcast}");
+    }
+}
+
+/// A legacy dialog an app opened in a background workspace opens, closes on that workspace's
+/// result, and sends its requests through that workspace's connection, not the shown one's.
+#[gpui::test]
+fn wired_background_workspace_legacy_dialogs_answer_to_their_workspace(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+
+    let people = [user("U0ME", "me")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace("T0LD1", "One", &[("C0ONE", "one")], &people, cx),
+            make_wired_workspace("T0LD2", "Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (_root, _app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    let _ = (c1.drain_commands(), c2.drain_commands());
+    let opened = |id: &str| Event::LegacyDialogOpened {
+        dialog_id: id.into(),
+        dialog: Box::new(slackless_core::types::LegacyDialog {
+            title: "Report".into(),
+            notify_on_cancel: true,
+            ..Default::default()
+        }),
+    };
+
+    cx.update(|_, cx| c2.emit(opened("D0BG1"), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "a background workspace's dialog opens"
+        );
+    });
+    // Dismissed the way a person does (a programmatic close skips the dialog's on_close).
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let cancel = |c: &Command| matches!(c, Command::Collab(CollabCommand::CancelLegacyDialog { dialog_id }) if dialog_id == "D0BG1");
+    assert!(
+        c2.drain_commands().iter().any(cancel),
+        "cancel goes to its workspace"
+    );
+    assert!(
+        !c1.drain_commands().iter().any(cancel),
+        "not to the shown one"
+    );
+
+    cx.update(|_, cx| c2.emit(opened("D0BG2"), cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        c2.emit(
+            Event::LegacyDialogSubmitResult {
+                dialog_id: "D0BG2".into(),
+                outcome: Ok(slackless_core::api::DialogSubmitResponse::Accepted),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "its workspace's result closes it"
+        );
+    });
 }
 
 #[gpui::test]
@@ -14821,6 +14962,99 @@ fn a_reload_during_an_older_history_read_lets_the_list_ask_again(cx: &mut gpui::
     assert!(
         asked_again,
         "the top of the list asks for the older page again"
+    );
+}
+
+/// Slack's strips above the composer: a Slack Connect channel names its owner only when another
+/// organization hosts it, and a DM shows the paused-notifications notice only while its peer has
+/// do-not-disturb on.
+#[gpui::test]
+fn the_composer_strips_name_a_foreign_host_and_a_paused_dm_peer(cx: &mut gpui::TestAppContext) {
+    let alice = User {
+        id: UserId::from("U0ALICE"),
+        name: "alice".into(),
+        ..Default::default()
+    };
+    let (bridge, core) =
+        cx.update(|cx| make_wired_workspace("T0ONE", "One", &[("C0GEN", "general")], &[alice], cx));
+    let shared = |id: &str, host: &str| Conversation {
+        id: ChannelId::from(id),
+        name: Some(id.to_lowercase()),
+        is_channel: true,
+        is_member: true,
+        is_shared: true,
+        is_ext_shared: true,
+        conversation_host_id: Some(TeamId::from(host)),
+        shared_team_ids: vec![TeamId::from("T0ONE"), TeamId::from("T0EXT")],
+        ..Default::default()
+    };
+    core.store()
+        .lock()
+        .expect("store lock")
+        .upsert_conversations(
+            &TeamId::from("T0ONE"),
+            &[
+                shared("C0OURS", "T0ONE"),
+                shared("C0THEIRS", "T0EXT"),
+                Conversation {
+                    id: ChannelId::from("D0ALICE"),
+                    is_im: true,
+                    is_member: true,
+                    is_open: true,
+                    user: Some(UserId::from("U0ALICE")),
+                    ..Default::default()
+                },
+            ],
+        )
+        .expect("upsert conversations");
+    let mut fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    fx.teams.push(Team {
+        id: TeamId::from("T0EXT"),
+        name: "Partner Inc".into(),
+        domain: "partner".into(),
+        ..Default::default()
+    });
+    let (_root, app, cx) = mount_wired(fx, vec![bridge], cx);
+
+    let connect_line = |id: &str, cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| app.select(ChannelId::from(id), cx));
+            let line = app.read(cx).connect_line();
+            line.map(|(_, _, rest)| rest)
+                .expect("a Slack Connect channel has a Connect line")
+        })
+    };
+    let ours = connect_line("C0OURS", cx);
+    assert!(!ours.contains("Owned by"), "{ours}");
+    let theirs = connect_line("C0THEIRS", cx);
+    assert!(theirs.ends_with(" \u{b7} Owned by Partner Inc"), "{theirs}");
+
+    let paused_notice = |id: &str, cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                let channel = ChannelId::from(id);
+                app.select(channel.clone(), cx);
+                let open = app.fixtures.conversation(&channel);
+                app.dnd_banner(open, cx).is_some()
+            })
+        })
+    };
+    assert!(
+        !paused_notice("D0ALICE", cx),
+        "no notice while the peer is reachable"
+    );
+    cx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            app.ws.peer_dnd_paused.insert(UserId::from("U0ALICE"), true);
+        });
+    });
+    assert!(
+        paused_notice("D0ALICE", cx),
+        "the DM shows its peer's paused notifications"
+    );
+    assert!(
+        !paused_notice("C0GEN", cx),
+        "a channel never shows a DM peer's notice"
     );
 }
 

@@ -332,6 +332,197 @@ fn team_initials_mentions_user_and_hidden_unreads_pure_helpers() {
     assert!(below.is_none() && above.is_none());
 }
 
+/// Slack's DMs tab lists conversations newest first.
+#[gpui::test]
+fn the_dms_tab_lists_the_newest_conversation_first(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = Arc::new(crate::fixtures::load());
+    let selected = fx.channels[0].id.clone();
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, cx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx.clone(), selected.clone(), window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().unwrap();
+    let (older, newer) = ("1700000100.000000", "1700000200.000000");
+    for (alice, bob) in [(newer, older), (older, newer)] {
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.active_nav = NavItem::Dms;
+                for (id, ts) in [("D0ALICE", alice), ("D0BOB", bob)] {
+                    let latest = Message {
+                        ts: slackless_core::types::Ts::from(ts),
+                        user: Some(UserId::from("U0CARA")),
+                        text: "hi".into(),
+                        ..Default::default()
+                    };
+                    s.fresh_latest.insert(ChannelId::from(id), Some(latest));
+                }
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        let alice_y = cx.debug_bounds("dm-D0ALICE").expect("Alice's row").origin.y;
+        let bob_y = cx.debug_bounds("dm-D0BOB").expect("Bob's row").origin.y;
+        assert_eq!(
+            alice_y < bob_y,
+            alice > bob,
+            "newest first: Alice {alice}, Bob {bob}"
+        );
+    }
+}
+
+/// Home sections order rows as Slack does: Recency by latest activity; Priority by mentions,
+/// then unreads, then latest activity.
+#[gpui::test]
+fn section_rows_sort_by_recency_and_priority(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::Ts;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.counts.clear();
+    let picked: Vec<Conversation> = fx.channels[..3].to_vec();
+    let selected = fx.channels[3].id.clone();
+    for (conversation, latest, has_unreads, mention_count) in [
+        (&picked[0], "1700000100.000000", false, 0),
+        (&picked[1], "1700000300.000000", true, 0),
+        (&picked[2], "1700000200.000000", true, 2),
+    ] {
+        fx.counts.insert(
+            conversation.id.clone(),
+            ConversationCounts {
+                id: conversation.id.clone(),
+                latest: Some(Ts::from(latest)),
+                has_unreads,
+                mention_count,
+                ..Default::default()
+            },
+        );
+    }
+    let fx = Arc::new(fx);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, cx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx.clone(), selected.clone(), window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().unwrap();
+    let key = SharedString::from("channels");
+    let id = |ix: usize| picked[ix].id.clone();
+    for (sort, expected) in [
+        (SectionSort::Recency, [id(1), id(2), id(0)]),
+        (SectionSort::Priority, [id(2), id(1), id(0)]),
+    ] {
+        let order: Vec<ChannelId> = sidebar.update(cx, |s, cx| {
+            s.set_section_sort(key.clone(), sort, cx);
+            let mut rows: Vec<&Conversation> = picked.iter().collect();
+            s.sort_section_rows(&key, false, &mut rows, None);
+            rows.iter().map(|c| c.id.clone()).collect()
+        });
+        assert_eq!(order, expected, "{sort:?}");
+    }
+}
+
+/// What the sidebar lists, as Slack does: open DMs only, A-Z with your own DM last; a
+/// conversation flagged dormant is active again after a message in the last 30 days, and
+/// #general goes dormant like any other channel.
+#[gpui::test]
+fn sidebar_lists_open_dms_a_to_z_and_trusts_recent_activity_over_a_dormant_flag(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::{ConversationProperties, Ts};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.counts.clear();
+    let me = fx.self_user.clone();
+    let mut flagged = ConversationProperties::default();
+    flagged.extra.insert(
+        "is_dormant".into(),
+        crate::blockkit::serde_json::json!(true),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let channel = |id: &str, is_general: bool| Conversation {
+        id: ChannelId::from(id),
+        is_channel: true,
+        is_general,
+        properties: Some(flagged.clone()),
+        ..Default::default()
+    };
+    let (revived, quiet, general) = (
+        channel("C_REVIVED", false),
+        channel("C_QUIET", false),
+        channel("C_GENERAL", true),
+    );
+    for (conversation, days_ago) in [(&revived, 1), (&quiet, 40)] {
+        fx.counts.insert(
+            conversation.id.clone(),
+            ConversationCounts {
+                id: conversation.id.clone(),
+                latest: Some(Ts::from(format!("{}.000000", now - days_ago * 86_400))),
+                ..Default::default()
+            },
+        );
+    }
+    let dm = |id: &str, user: &UserId, is_open: bool| Conversation {
+        id: ChannelId::from(id),
+        is_im: true,
+        is_open,
+        user: Some(user.clone()),
+        ..Default::default()
+    };
+    let own = dm("D_OWN", &me, true);
+    let other = dm("D_OTHER", &UserId::from("U0ZZZ"), true);
+    let closed = dm("D_CLOSED", &UserId::from("U0ALICE"), false);
+    let counted = dm("D_COUNTED", &UserId::from("U0BOB"), false);
+    fx.counts.insert(
+        counted.id.clone(),
+        ConversationCounts {
+            id: counted.id.clone(),
+            ..Default::default()
+        },
+    );
+    let selected = fx.channels[0].id.clone();
+    let fx = Arc::new(fx);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, cx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx.clone(), selected.clone(), window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().unwrap();
+    sidebar.read_with(cx, |s, _| {
+        assert!(!s.is_dormant(&revived), "a message this month revives it");
+        assert!(s.is_dormant(&quiet));
+        assert!(s.is_dormant(&general), "#general goes dormant too");
+        assert!(s.dm_open(&own) && s.dm_open(&counted));
+        assert!(!s.dm_open(&closed), "a closed DM leaves the sidebar");
+        let mut rows: Vec<&Conversation> = vec![&own, &other];
+        s.sort_section_rows(&SharedString::from("dms"), true, &mut rows, None);
+        let order: Vec<&str> = rows.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(order, ["D_OTHER", "D_OWN"], "your own DM sorts last");
+    });
+}
+
 #[gpui::test]
 fn sidebar_section_prefs_round_trip_and_hidden_conversations_classify_filters(
     cx: &mut gpui::TestAppContext,
@@ -542,6 +733,8 @@ fn sidebar_custom_sections_starring_notify_and_nav_cycling(cx: &mut gpui::TestAp
         crate::blockkit::serde_json::json!(true),
     );
     fx.channels[0].properties = Some(general_props);
+    // Dormant means no message in 30 days; the sample history's newest is recent.
+    fx.latest.remove(&ch0);
     fx.counts.insert(
         ch1.clone(),
         ConversationCounts {
@@ -576,9 +769,9 @@ fn sidebar_custom_sections_starring_notify_and_nav_cycling(cx: &mut gpui::TestAp
             .link;
         assert_eq!(link, format!("https://acme.slack.com/archives/{ch0}"));
 
-        // #general is never considered dormant even with `is_dormant: true`.
+        // A dormant #general is dormant like any channel (Slack hides it under Active only).
         let general = s.fixtures.conversation(&ch0).unwrap();
-        assert!(!s.is_dormant(general));
+        assert!(s.is_dormant(general));
 
         // Custom section CRUD: create, create-with-channel, rename, move, delete.
         s.add_section("Alpha".into(), cx);
@@ -609,7 +802,7 @@ fn sidebar_custom_sections_starring_notify_and_nav_cycling(cx: &mut gpui::TestAp
         s.toggle_star(ch2.clone(), cx);
         assert!(!s.is_starred(&ch2));
 
-        // Section sort defaults: Recency for DMs, Alpha for channels.
+        // Section sort defaults: A-Z, or Recency when the Home sort preference asks for it.
         let ch_key = SharedString::from("channels");
         let dm_key = SharedString::from("dms");
         assert_eq!(s.section_sort(&ch_key, false), SectionSort::Alpha);

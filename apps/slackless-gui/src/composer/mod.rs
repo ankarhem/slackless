@@ -762,7 +762,7 @@ impl Composer {
 
     /// The user typed: emit [`ComposerEvent::Typing`], at most every [`TYPING_EVERY`].
     fn note_typing(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         if self
             .typing_sent
             .is_some_and(|sent| now - sent < TYPING_EVERY)

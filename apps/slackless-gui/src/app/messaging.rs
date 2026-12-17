@@ -1811,6 +1811,10 @@ impl App {
             self.messages
                 .update(cx, |list, cx| list.append(channel.clone(), message, cx));
         }
+        if channel == self.channel {
+            // Like Slack, sending brings the conversation back to its newest message.
+            self.messages.update(cx, |list, cx| list.show_latest(cx));
+        }
         let sent_text = if content.text.is_empty() {
             content
                 .attachments
@@ -1916,6 +1920,7 @@ impl App {
             ..
         } = msg;
         let content = (content != MessageContent::default()).then_some(content);
+        let shown = thread_ts.is_none() && channel == self.channel;
         if self.bridge.store().is_some() {
             let uploads = files
                 .into_iter()
@@ -1951,6 +1956,9 @@ impl App {
                 .collect();
             self.messages
                 .update(cx, |list, cx| list.append(channel, message, cx));
+        }
+        if shown {
+            self.messages.update(cx, |list, cx| list.show_latest(cx));
         }
     }
 

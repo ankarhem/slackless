@@ -2007,6 +2007,119 @@ fn the_header_star_toggles_the_open_conversation(cx: &mut gpui::TestAppContext) 
     }
 }
 
+/// `Cmd+J`, like Slack's, lands on the oldest unread message of the open conversation and never
+/// opens another one, even when nothing in it is unread.
+#[gpui::test]
+fn jump_to_unread_never_leaves_the_open_conversation(cx: &mut gpui::TestAppContext) {
+    let fx = fixtures::load();
+    let ids: Vec<ChannelId> = (fx.channels.iter().chain(&fx.dms))
+        .map(|c| c.id.clone())
+        .collect();
+    let (_root, app, cx) = mount_test_app(fx, cx);
+    for id in ids {
+        let (opened, after) = cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.select(id.clone(), cx);
+                let opened = app.channel.clone();
+                app.jump_to_unread(cx);
+                (opened, app.channel.clone())
+            })
+        });
+        assert_eq!(after, opened, "Cmd+J in {id} opened another conversation");
+    }
+}
+
+/// Sending a message brings the conversation back to its newest message, as in Slack, even
+/// when the reader had scrolled up through history.
+#[gpui::test]
+fn sending_brings_the_conversation_back_to_its_newest_message(cx: &mut gpui::TestAppContext) {
+    use slackless_core::types::{Message, Ts, UserId};
+
+    let (_root, app, cx) = mount_test_app(fixtures::load(), cx);
+    let eng = ChannelId::from("C0ENG");
+    let first = Ts::from("1700100000.000100");
+    let list = cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.select(eng.clone(), cx));
+        let list = app.read(cx).messages.clone();
+        list.update(cx, |list, cx| {
+            for i in 0..60 {
+                let message = Message {
+                    ts: Ts::from(format!("{}.000100", 1_700_100_000 + i)),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: format!("filler {i}"),
+                    ..Default::default()
+                };
+                list.append(eng.clone(), message, cx);
+            }
+        });
+        let _ = window.draw(cx);
+        list.update(cx, |list, cx| list.reveal(&first, cx));
+        let _ = window.draw(cx);
+        list
+    });
+    let shows_latest = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            list.read(cx).shows_latest(cx)
+        })
+    };
+    assert!(!shows_latest(cx), "scrolled up to the first filler");
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.submit(
+                messaging::OutgoingMessage {
+                    channel: eng.clone(),
+                    thread_ts: None,
+                    broadcast: false,
+                    content: slackless_core::api::MessageContent::plain("hello"),
+                    files: None,
+                    origin: messaging::OutgoingOrigin::MainComposer,
+                },
+                window,
+                cx,
+            )
+        });
+    });
+    assert!(shows_latest(cx), "sending shows the newest message");
+}
+
+/// Someone's typing indicator lasts [`TYPING_TTL`] after their last announcement, as in Slack:
+/// a fresh announcement extends it, silence ends it.
+#[gpui::test]
+fn a_typing_indicator_lasts_until_the_last_announcement_runs_out(cx: &mut gpui::TestAppContext) {
+    let mut fx = fixtures::load();
+    fx.sample = false;
+    let peer = (fx.people())
+        .find(|u| u.id != fx.self_user && !u.is_bot)
+        .unwrap()
+        .id
+        .clone();
+    let eng = ChannelId::from("C0ENG");
+    let key = (eng.clone(), None);
+    let (_root, app, cx) = mount_test_app(fx, cx);
+    let almost = TYPING_TTL - std::time::Duration::from_millis(1);
+    let announce = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| app.update(cx, |app, cx| app.someone_typing(&eng, &peer, None, cx)));
+    };
+    let typing = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|_, cx| app.read(cx).typing.contains_key(&key))
+    };
+
+    announce(cx);
+    cx.executor().advance_clock(almost);
+    assert!(
+        typing(cx),
+        "still typing just before the announcement runs out"
+    );
+    announce(cx);
+    cx.executor().advance_clock(almost);
+    assert!(typing(cx), "a fresh announcement extends it");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(2));
+    assert!(!typing(cx), "silence ends it");
+}
+
 #[gpui::test]
 fn message_posted_typing_cleanup_thread_reply_rules_and_multi_workspace_sync_badge(
     cx: &mut gpui::TestAppContext,

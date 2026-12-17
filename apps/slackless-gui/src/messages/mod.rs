@@ -306,9 +306,11 @@ struct MessageData {
 impl MessageData {
     fn recompute_first_unread(&mut self) {
         self.first_unread_ix = self.last_read.as_ref().and_then(|read| {
-            self.messages
-                .iter()
-                .position(|m| &m.ts > read && m.user.as_ref() != Some(&self.fixtures.self_user))
+            self.messages.iter().position(|m| {
+                &m.ts > read
+                    && m.user.as_ref() != Some(&self.fixtures.self_user)
+                    && !is_deleted_ghost(m)
+            })
         });
     }
 }
@@ -721,6 +723,18 @@ impl MessageList {
             });
         }
         cx.notify();
+    }
+
+    /// Bring the newest message into view, as Slack does after you send one.
+    pub fn show_latest(&mut self, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    /// Whether the newest message is in view (new ones keep it so).
+    #[cfg(test)]
+    pub fn shows_latest(&self, cx: &App) -> bool {
+        self.scroller.read(cx).is_following_tail()
     }
 
     /// Replace `channel`'s history (live mode: re-read from the store after it changed). An
@@ -1374,8 +1388,7 @@ impl MessageList {
             });
         let since = match jump {
             Jump::Recent => {
-                self.scroller
-                    .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+                self.show_latest(cx);
                 return;
             }
             Jump::Yesterday => now - DAY,
@@ -1399,12 +1412,16 @@ impl MessageList {
         self.scroll_to_time(since, cx);
     }
 
-    /// Jump to the first unread message in the open conversation (`Cmd+J`). Returns `true`
-    /// when an unread message was found and scrolled into view.
-    pub fn jump_to_unread(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Jump to the first unread message in the open conversation (`Cmd+J`); nothing moves when
+    /// nothing is unread.
+    pub fn jump_to_unread(&mut self, cx: &mut Context<Self>) {
         self.pending_initial_unread_jump = false;
+        // Nothing unread: leave a "Jump to date" that is still loading where it is.
+        if self.data.read(cx).first_unread_ix.is_none() {
+            return;
+        }
         self.start_jump();
-        self.scroll_to_first_unread(true, cx)
+        self.scroll_to_first_unread(true, cx);
     }
 
     /// One-time unread scroll when opening a conversation (`mark_read == 0`): scrolls cleanly
@@ -1420,16 +1437,10 @@ impl MessageList {
     }
 
     fn scroll_to_first_unread(&mut self, highlight: bool, cx: &mut Context<Self>) -> bool {
+        // The row the "New" divider sits on: never your own message or a hidden deleted one.
         let target = {
             let data = self.data.read(cx);
-            let Some(last_read) = data.last_read.as_ref() else {
-                return false;
-            };
-            data.messages
-                .iter()
-                .enumerate()
-                .find(|(_, m)| m.ts > *last_read)
-                .map(|(ix, m)| (ix, m.ts.clone()))
+            (data.first_unread_ix).map(|ix| (ix, data.messages[ix].ts.clone()))
         };
         if let Some((ix, ts)) = target {
             self.scroller

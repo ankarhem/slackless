@@ -179,7 +179,8 @@ impl SearchView {
             tab: SearchTab::Messages,
             source: SearchSource::Local,
             mode: SearchMode::Keyword,
-            sort: SearchSort::Recent,
+            // Slack's results open on "Most relevant".
+            sort: SearchSort::Relevant,
             remote_auto: false,
             local_results: Vec::new(),
             local_error: None,

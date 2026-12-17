@@ -165,13 +165,11 @@ impl App {
         cx.notify();
     }
 
-    /// Jump to the oldest unread message in the current conversation, or step to the next
-    /// unread conversation if there are none here (`Cmd+J`).
+    /// Jump to the oldest unread message in the current conversation (`Cmd+J`). Like Slack's,
+    /// it stays put when nothing here is unread; the next unread conversation is
+    /// `Option+Shift+Down`.
     pub(super) fn jump_to_unread(&mut self, cx: &mut Context<Self>) {
-        let jumped = self.messages.update(cx, |list, cx| list.jump_to_unread(cx));
-        if !jumped {
-            self.step_conversation(true, true, cx);
-        }
+        self.messages.update(cx, |list, cx| list.jump_to_unread(cx));
     }
 
     /// Return to the Home navigation tab and current conversation (`Cmd+Shift+H`).

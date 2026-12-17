@@ -188,7 +188,7 @@ pub fn live(
     });
     let dms: Vec<Conversation> = dms
         .into_iter()
-        .filter(|c| c.kind() == ConversationKind::Mpim || c.is_open)
+        .filter(|c| c.kind() == ConversationKind::Mpim || c.is_open || counts.contains_key(&c.id))
         .collect();
     // Each DM's latest top-level message in one query: the DM list's previews, stamps and
     // order without loading any history.

@@ -452,11 +452,8 @@ impl Sidebar {
                 unmuted.push(id.clone());
             }
         }
-        let dm = section
-            .as_ref()
-            .map(|section| section.kind == SectionKind::DirectMessages)
-            .unwrap_or_else(|| key.as_ref() == "dms");
-        let (filter, sort) = (self.section_filter(&key), self.section_sort(&key, dm));
+        let recent = self.home_prefs.sort == 1;
+        let (filter, sort) = (self.section_filter(&key), self.section_sort(&key, recent));
         let hidden = self.hidden_conversations(&key, ids);
         SectionMenuInput {
             key,
@@ -585,16 +582,38 @@ impl Sidebar {
         !self.is_dormant(conversation)
     }
 
-    /// Whether Slack marks the conversation dormant ("No messages in at least 30 days");
-    /// the workspace's #general never counts as inactive.
+    /// Whether Slack marks the conversation dormant ("No messages in at least 30 days"),
+    /// #general included. The archive keeps the flag Slack last reported until it refreshes the
+    /// conversation, so one with a message inside those 30 days since is active again, as
+    /// Slack's next report has it.
     pub(super) fn is_dormant(&self, conversation: &Conversation) -> bool {
-        !conversation.is_general
-            && conversation
-                .properties
-                .as_ref()
-                .and_then(|properties| properties.extra.get("is_dormant"))
-                .and_then(|dormant| dormant.as_bool())
-                .unwrap_or(false)
+        const DORMANT_AFTER_SECS: i64 = 30 * 86_400;
+        let flagged = (conversation.properties.as_ref())
+            .and_then(|properties| properties.extra.get("is_dormant"))
+            .and_then(|dormant| dormant.as_bool())
+            .unwrap_or(false);
+        if !flagged {
+            return false;
+        }
+        let latest = (self.fixtures.counts.get(&conversation.id))
+            .and_then(|counts| counts.latest.as_ref())
+            .or_else(|| self.fixtures.latest.get(&conversation.id).map(|m| &m.ts))
+            .and_then(|ts| ts.secs());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        latest.is_none_or(|secs| now - secs >= DORMANT_AFTER_SECS)
+    }
+
+    /// Whether a DM belongs in the sidebar: Slack lists it while it is open (`client.counts`
+    /// lists exactly those, and `im_open` / `mpim_open` since mark it); a closed one stays in
+    /// the DMs tab only. Until counts arrive (startup, offline) every DM is listed, as
+    /// channels are.
+    pub(super) fn dm_open(&self, dm: &Conversation) -> bool {
+        let counts = &self.fixtures.counts;
+        dm.is_open || counts.is_empty() || counts.contains_key(&dm.id)
     }
 
     /// The gear menu's "Create a channel section": the dialog over a fresh name field.

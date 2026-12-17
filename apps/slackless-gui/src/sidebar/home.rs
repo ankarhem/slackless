@@ -561,7 +561,7 @@ impl Sidebar {
                 .fixtures
                 .dms
                 .iter()
-                .filter(|c| !self.local_starred.contains(&c.id) && home_keep(c))
+                .filter(|c| !self.local_starred.contains(&c.id) && self.dm_open(c) && home_keep(c))
                 .collect();
             if self.home_prefs.separate_private {
                 let (mut private, mut public): (Vec<&Conversation>, Vec<&Conversation>) =
@@ -653,7 +653,7 @@ impl Sidebar {
                     .fixtures
                     .dms
                     .iter()
-                    .filter(|c| !claimed.contains_key(&c.id))
+                    .filter(|c| !claimed.contains_key(&c.id) && self.dm_open(c))
                     .collect(),
                 _ => section
                     .channel_ids
@@ -709,14 +709,14 @@ impl Sidebar {
 
     /// Sort one sidebar section's conversation rows using its per-section override, or else the
     /// global Home sort preference (`0 = Alpha`, `1 = Recency`, `2 = Priority`).
-    fn sort_section_rows(
+    pub(super) fn sort_section_rows(
         &self,
         section_key: &SharedString,
         is_dm_section: bool,
         rows: &mut [&Conversation],
         watermark: Option<&Ts>,
     ) {
-        let default_recent = is_dm_section || self.home_prefs.sort == 1;
+        let default_recent = self.home_prefs.sort == 1;
         let sort = if self.home_prefs.sort == 2 && !self.section_sorts.contains_key(section_key) {
             SectionSort::Priority
         } else {
@@ -733,7 +733,11 @@ impl Sidebar {
                 rows.sort_by_key(|c| std::cmp::Reverse(latest(c)));
             }
             SectionSort::Alpha => {
-                rows.sort_by_cached_key(|c| alpha_key(&self.fixtures, c));
+                // Slack lists your own DM last.
+                let own = |c: &Conversation| {
+                    is_dm_section && c.user.as_ref() == Some(&self.fixtures.self_user)
+                };
+                rows.sort_by_cached_key(|c| (own(c), alpha_key(&self.fixtures, c)));
             }
             SectionSort::Priority => {
                 rows.sort_by_key(|c| {

@@ -147,6 +147,12 @@ fn search_view_local_fts_exclusions_remote_query_pagination_and_channel_dedup(
         );
 
         // 3. set_remote_messages: stale query/sort rejected; page 1 replaces; page 2 appends; Err sets error.
+        // Slack's results open on "Most relevant"; the pages below are asked for newest first.
+        assert!(matches!(
+            v.sort,
+            slackless_core::store::SearchSort::Relevant
+        ));
+        v.sort = slackless_core::store::SearchSort::Recent;
         v.run("deploy".into(), cx);
         let make_hit = |ts: &str| RemoteMessageHit {
             channel: ChannelId::from("C0ENG"),
@@ -761,6 +767,7 @@ fn search_view_tracks_local_loading_and_rejects_duplicate_remote_pages(cx: &mut 
             store: shared_a.clone(),
         }]);
         v.set_scope(SearchScope::AllWorkspaces, cx);
+        v.sort = slackless_core::store::SearchSort::Recent;
         v.run("canary".into(), cx);
         assert!(
             v.is_local_loading_for_test(),
@@ -1099,6 +1106,7 @@ fn search_view_renders_tabs_remote_results_and_semantic_banners_and_emits_events
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.source = SearchSource::Remote;
+            v.sort = slackless_core::store::SearchSort::Recent;
             v.remote_messages_loading = true;
             cx.notify();
         });

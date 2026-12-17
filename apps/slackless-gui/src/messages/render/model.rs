@@ -27,6 +27,8 @@ pub(in crate::messages) enum Tone {
     Link,
     Reference,
     Mention,
+    /// A mention addressed to you (your `@name`, `@here` / `@channel`): Slack's yellow.
+    SelfMention,
     App,
     Muted,
 }
@@ -368,11 +370,12 @@ fn push_span(
                 (known, Some(label)) if known == id.as_str() && !label.is_empty() => label,
                 (known, _) => known,
             };
-            builder.push_link(
-                &format!("@{name}"),
-                LinkTarget::Profile(id.clone()),
-                mention_style(true),
-            );
+            let style = if *id == fixtures.self_user {
+                self_mention_style()
+            } else {
+                mention_style(true)
+            };
+            builder.push_link(&format!("@{name}"), LinkTarget::Profile(id.clone()), style);
         }
         MrkdwnSpan::ChannelMention { id, name, .. } => {
             let label = name
@@ -402,7 +405,7 @@ fn push_span(
             );
         }
         MrkdwnSpan::Broadcast { range, .. } => {
-            builder.push_text(&format!("@{}", range.as_str()), mention_style(true));
+            builder.push_text(&format!("@{}", range.as_str()), self_mention_style());
         }
         MrkdwnSpan::Emoji { shortcode, style } => {
             push_emoji(builder, shortcode, fixtures, opts, flags_of(*style));
@@ -421,6 +424,14 @@ pub(super) fn mention_style(washed: bool) -> RunStyle {
         } else {
             Tone::Reference
         },
+    }
+}
+
+/// The look of a mention addressed to you: Slack's yellow highlight in place of the wash.
+fn self_mention_style() -> RunStyle {
+    RunStyle {
+        flags: mention_flags(),
+        tone: Tone::SelfMention,
     }
 }
 

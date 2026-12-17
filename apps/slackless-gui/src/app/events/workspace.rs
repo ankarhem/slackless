@@ -26,6 +26,44 @@ impl App {
             self.on_huddle_core_event(ws_index, huddle, window, cx);
             return;
         }
+        // A legacy dialog answers to the workspace whose app opened it, whichever one is shown.
+        if ws_index != self.workspace {
+            match event {
+                Event::LegacyDialogOpened { dialog_id, dialog } => {
+                    let team = (self.workspace_bridge(ws_index))
+                        .and_then(CoreBridge::team_id)
+                        .cloned();
+                    let (dialog_id, dialog) = (dialog_id.clone(), (**dialog).clone());
+                    // Its pickers list that workspace's people and channels.
+                    let fixtures = (self.workspace_fixtures(ws_index))
+                        .unwrap_or_else(|| self.fixtures.clone());
+                    self.open_workspace_legacy_dialog(
+                        team, fixtures, dialog_id, dialog, window, cx,
+                    );
+                    return;
+                }
+                Event::LegacyDialogSubmitResult { dialog_id, outcome } => {
+                    self.handle_legacy_dialog_submit_result(dialog_id, outcome.clone(), window, cx);
+                    return;
+                }
+                // The huddle's workspace answers the theme picker, whichever one is shown.
+                Event::HuddleBackgrounds(backgrounds) => {
+                    cx.set_global(crate::huddle_state::HuddleBackgrounds(
+                        backgrounds.clone().into(),
+                    ));
+                    return;
+                }
+                Event::BlockSuggestions { key, options }
+                    if key.starts_with(
+                        super::dialogs::legacy_dialog::LEGACY_DIALOG_SUGGEST_PREFIX,
+                    ) =>
+                {
+                    self.handle_legacy_dialog_suggestions(key, options.clone(), cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if ws_index == self.workspace {
             match event {
                 Event::UsergroupUsersLoaded { usergroup, users } => {

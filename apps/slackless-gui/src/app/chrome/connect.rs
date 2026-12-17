@@ -104,7 +104,9 @@ impl App {
                 format!("{} from {from}", if people == 1 { "is" } else { "are" }),
             )
         };
+        // Like Slack, the line names the host only when another organization owns the channel.
         let owner_suffix = channel_details::host_team(conversation)
+            .filter(|host_id| self.fixtures.own_team_id() != Some(host_id))
             .and_then(|host_id| {
                 self.fixtures
                     .workspace_by_id(&host_id)

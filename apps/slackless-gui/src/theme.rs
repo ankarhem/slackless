@@ -561,6 +561,17 @@ pub fn danger_text(cx: &App) -> Hsla {
     }
 }
 
+/// Slack's highlight for a mention addressed to you (your `@name`, `@here` / `@channel`): its
+/// `hgl-3` yellow as text and wash. The dark wash is measured off Slack's own render (about
+/// 10% yellow over the transcript); light uses Slack's token (18%).
+pub fn self_mention(cx: &App) -> (Hsla, Hsla) {
+    if cx.theme().mode.is_dark() {
+        (color(0xDE_A7_00), color(0xFF_C6_00).opacity(0.1))
+    } else {
+        (color(0x6B_50_00), color(0xA0_73_00).opacity(0.18))
+    }
+}
+
 /// Slack's mention badge (mention counts, the "Unread mentions" chip) as (background,
 /// foreground): the danger red with white text on light themes, a light rose with dark text
 /// on dark ones (measured on Slack 4.53).

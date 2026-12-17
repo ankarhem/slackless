@@ -161,8 +161,13 @@ impl App {
             .or_else(|| mpim.map(|c| (c.id.clone(), channel_details::DetailsTab::Members)));
         // Slack Connect / Enterprise Grid external-org & channel-owner header badges
         // (`F-COLLAB-800`, `806`, `828`).
+        // Like Slack, a channel your own organization hosts carries no badge.
+        let own_hosted = |c: &Conversation| {
+            (self.fixtures.channel_owner_team(c))
+                .is_some_and(|host| self.fixtures.own_team_id() == Some(&host.id))
+        };
         let connect_badge: Option<AnyElement> = if let Some(c) = channel {
-            if c.is_external_connect() {
+            if c.is_external_connect() && !own_hosted(c) {
                 let ext_teams = self.fixtures.shared_teams(c);
                 let owner = self.fixtures.channel_owner_team(c);
                 let org_summary = match ext_teams.as_slice() {

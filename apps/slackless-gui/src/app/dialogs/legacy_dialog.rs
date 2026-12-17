@@ -25,6 +25,9 @@ pub(in crate::app) const LEGACY_DIALOG_SUGGEST_PREFIX: &str = "legacy-dialog-";
 
 struct LegacyDialogView {
     app: WeakEntity<App>,
+    /// The workspace whose app opened this dialog (`None`: the shown one); its connection carries
+    /// every request, whichever workspace is shown when the person acts.
+    team: Option<slackless_core::types::TeamId>,
     fixtures: Arc<Fixtures>,
     dialog_id: String,
     dialog: LegacyDialog,
@@ -139,6 +142,7 @@ impl LegacyDialogView {
 
         Self {
             app,
+            team: None,
             fixtures,
             dialog_id,
             dialog,
@@ -215,19 +219,30 @@ impl LegacyDialogView {
         }
     }
 
+    /// Send `command` through the connection of the workspace this dialog came from; once that
+    /// workspace signed out, say so instead of waiting for an answer that cannot come.
+    fn send(&mut self, command: CollabCommand, cx: &mut Context<Self>) {
+        let team = self.team.clone();
+        let sent = self.app.update(cx, |app, _| {
+            app.legacy_dialog_bridge(team.as_ref())
+                .map(|bridge| bridge.send(command))
+                .is_some()
+        });
+        if !matches!(sent, Ok(true)) {
+            self.submitting = false;
+            self.submit_error = Some("This workspace is no longer signed in.".to_owned());
+            cx.notify();
+        }
+    }
+
     fn notify_cancel_if_needed(&mut self, cx: &mut Context<Self>) {
         if self.completed || self.submitting {
             return;
         }
         self.completed = true;
-        if self.dialog.notify_on_cancel {
+        if self.dialog.notify_on_cancel && !self.fixtures.sample {
             let dialog_id = self.dialog_id.clone();
-            let _ = self.app.update(cx, |app, _| {
-                if !app.fixtures.sample {
-                    app.bridge
-                        .send(CollabCommand::CancelLegacyDialog { dialog_id });
-                }
-            });
+            self.send(CollabCommand::CancelLegacyDialog { dialog_id }, cx);
         }
     }
 
@@ -305,12 +320,13 @@ impl LegacyDialogView {
                     window.close_dialog(cx);
                     notify("Dialog submitted", self.dialog.title.clone(), window, cx);
                 } else {
-                    let _ = self.app.update(cx, |app, _| {
-                        app.bridge.send(CollabCommand::SubmitLegacyDialog {
+                    self.send(
+                        CollabCommand::SubmitLegacyDialog {
                             dialog_id,
                             submission,
-                        });
-                    });
+                        },
+                        cx,
+                    );
                     cx.notify();
                 }
             }
@@ -527,14 +543,15 @@ impl LegacyDialogView {
                                                 this.external_loading.insert(field_name.clone());
                                                 let dialog_id = this.dialog_id.clone();
                                                 let name = field_name.clone();
-                                                let _ = this.app.update(cx, |app, _| {
-                                                    app.bridge.send(CollabCommand::LegacyDialogSuggestions {
+                                                this.send(
+                                                    CollabCommand::LegacyDialogSuggestions {
                                                         key,
                                                         dialog_id,
                                                         name,
                                                         value: query,
-                                                    });
-                                                });
+                                                    },
+                                                    cx,
+                                                );
                                                 cx.notify();
                                             }
                                         })),
@@ -665,9 +682,39 @@ impl Render for LegacyDialogView {
 }
 
 impl App {
-    /// Open a legacy Slack interactive dialog delivered via `dialog_opened` -> `dialog.get`.
+    /// Open a legacy Slack interactive dialog delivered via `dialog_opened` -> `dialog.get` in
+    /// the shown workspace.
     pub(in crate::app) fn open_legacy_dialog(
         &mut self,
+        dialog_id: String,
+        dialog: LegacyDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let team = self.bridge.team_id().cloned();
+        let fixtures = self.fixtures.clone();
+        self.open_workspace_legacy_dialog(team, fixtures, dialog_id, dialog, window, cx);
+    }
+
+    /// The connection of workspace `team` (the shown one for `None`), while it is signed in.
+    fn legacy_dialog_bridge(
+        &self,
+        team: Option<&slackless_core::types::TeamId>,
+    ) -> Option<&CoreBridge> {
+        let Some(team) = team else {
+            return Some(&self.bridge);
+        };
+        (0..self.slots.len().max(self.workspace + 1))
+            .filter_map(|ix| self.workspace_bridge(ix))
+            .find(|bridge| bridge.team_id() == Some(team))
+    }
+
+    /// Open a legacy dialog that `team`'s app opened (the shown workspace for `None`); its
+    /// pickers list `fixtures`, that workspace's people and channels.
+    pub(in crate::app) fn open_workspace_legacy_dialog(
+        &mut self,
+        team: Option<slackless_core::types::TeamId>,
+        fixtures: Arc<Fixtures>,
         dialog_id: String,
         dialog: LegacyDialog,
         window: &mut Window,
@@ -679,11 +726,12 @@ impl App {
             dialog.title.clone()
         };
         let app_weak = cx.weak_entity();
-        let fixtures = self.fixtures.clone();
         let id_key = dialog_id.clone();
         let id_close = dialog_id.clone();
-        let view =
-            cx.new(|cx| LegacyDialogView::new(app_weak, fixtures, dialog_id, dialog, window, cx));
+        let view = cx.new(|cx| LegacyDialogView {
+            team,
+            ..LegacyDialogView::new(app_weak, fixtures, dialog_id, dialog, window, cx)
+        });
         let weak_close = view.downgrade();
         let mut active = cx
             .try_global::<ActiveLegacyDialogs>()

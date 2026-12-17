@@ -435,6 +435,7 @@ mod tests {
             border: fg,
             link: fg,
             mention_bg: fg,
+            self_mention: (fg, fg),
             link_wash: fg,
             code_bg: fg,
             code_fg: fg,

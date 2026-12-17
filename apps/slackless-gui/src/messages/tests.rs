@@ -917,6 +917,185 @@ fn initial_unread_scroll_fires_once_and_ignores_backfill_refreshes(cx: &mut Test
     });
 }
 
+/// The "New" divider sits above the first message past the read cursor that someone else wrote
+/// (posting marks a conversation read in Slack, so your own messages are never new); nothing
+/// unread shows none, and marking a message unread puts it above that message.
+#[gpui::test]
+fn new_divider_marks_the_first_unread_message_from_someone_else(cx: &mut TestAppContext) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        let list = cx.update(|_, cx| harness.read(cx).list.clone());
+        let ts: Vec<Ts> = cx.update(|_, cx| {
+            (list.read(cx).data.read(cx).messages.iter())
+                .map(|m| m.ts.clone())
+                .collect()
+        });
+        assert_eq!(ts.len(), 3, "Alice, you, Alice");
+        let first_unread = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                list.read(cx).data.read(cx).first_unread_ix
+            })
+        };
+
+        cx.update(|_, cx| list.update(cx, |l, cx| l.set_last_read(Some(ts[0].clone()), cx)));
+        assert_eq!(first_unread(cx), Some(2), "your own reply is never new");
+        assert!(cx.debug_bounds("new-divider").is_some());
+
+        cx.update(|_, cx| list.update(cx, |l, cx| l.set_last_read(Some(ts[2].clone()), cx)));
+        assert_eq!(first_unread(cx), None);
+        assert!(
+            cx.debug_bounds("new-divider").is_none(),
+            "nothing unread, no divider"
+        );
+
+        cx.update(|_, cx| list.update(cx, |l, cx| l.mark_unread(&ts[0], cx)));
+        assert_eq!(
+            first_unread(cx),
+            Some(0),
+            "the marked message is the first new one"
+        );
+        assert!(cx.debug_bounds("new-divider").is_some());
+    });
+}
+
+/// `Cmd+J` with nothing unread changes nothing, so a "Jump to date" still loading keeps its
+/// place; with an unread message it starts a jump to it.
+#[gpui::test]
+fn jump_to_unread_with_nothing_unread_leaves_a_running_jump_alone(cx: &mut TestAppContext) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        let list = cx.update(|_, cx| harness.read(cx).list.clone());
+        let ts: Vec<Ts> = cx.update(|_, cx| {
+            (list.read(cx).data.read(cx).messages.iter())
+                .map(|m| m.ts.clone())
+                .collect()
+        });
+        for (read_up_to, jumps) in [(&ts[2], false), (&ts[0], true)] {
+            let moved = cx.update(|window, cx| {
+                list.update(cx, |l, cx| l.set_last_read(Some(read_up_to.clone()), cx));
+                let _ = window.draw(cx);
+                list.update(cx, |l, cx| {
+                    let running = l.jump_id;
+                    l.jump_to_unread(cx);
+                    !l.is_current_jump(running)
+                })
+            });
+            assert_eq!(moved, jumps, "read up to {read_up_to:?}");
+        }
+    });
+}
+
+/// A message with replies shows Slack's reply bar and clicking it opens the thread; a message
+/// without replies shows none.
+#[gpui::test]
+fn the_reply_bar_shows_under_messages_with_replies_and_opens_the_thread(cx: &mut TestAppContext) {
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let eng = ChannelId::from("C0ENG");
+        cx.update(|window, cx| {
+            let list = harness.read(cx).list.clone();
+            list.update(cx, |l, cx| {
+                for (ts, reply_count) in [
+                    ("1700009950.000100", Some(3)),
+                    ("1700009951.000100", Some(0)),
+                ] {
+                    let message = Message {
+                        ts: Ts::from(ts),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "topic".into(),
+                        reply_count,
+                        ..Default::default()
+                    };
+                    l.append(eng.clone(), message, cx);
+                }
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("replies-1700009951.000100").is_none(),
+            "no replies, no bar"
+        );
+        let bar = cx
+            .debug_bounds("replies-1700009950.000100")
+            .expect("the reply bar renders")
+            .center();
+        cx.simulate_click(bar, Modifiers::default());
+        cx.run_until_parked();
+        assert!(harness.update(cx, |harness, _| {
+            harness.events.borrow().contains(&"open-thread")
+        }));
+    });
+}
+
+/// Like Slack, a deleted message leaves no row unless Preferences show deleted messages.
+#[gpui::test]
+fn a_deleted_message_shows_only_when_preferences_ask_for_it(cx: &mut TestAppContext) {
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let mut ghost = Message {
+            ts: Ts::from("1700009960.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: "gone".into(),
+            ..Default::default()
+        };
+        ghost.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        cx.update(|window, cx| {
+            let list = harness.read(cx).list.clone();
+            list.update(cx, |l, cx| l.append(ChannelId::from("C0ENG"), ghost, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("deleted-1700009960.000100").is_none());
+        cx.update(|window, cx| {
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    show_deleted_messages: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("deleted-1700009960.000100").is_some());
+    });
+}
+
+/// A hidden deleted message leaves no trace in the rows around it: the next day's first
+/// visible message still opens that day under its divider.
+#[gpui::test]
+fn a_hidden_deleted_message_leaves_the_next_day_its_divider(cx: &mut TestAppContext) {
+    with_transcript("C0ENG", cx, |harness, cx| {
+        let message = |ts: &str| Message {
+            ts: Ts::from(ts),
+            user: Some(UserId::from("U0ALICE")),
+            text: "hello".into(),
+            ..Default::default()
+        };
+        let mut ghost = message("1800086400.000100");
+        ghost.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        cx.update(|window, cx| {
+            let list = harness.read(cx).list.clone();
+            list.update(cx, |l, cx| {
+                for m in [
+                    message("1800000000.000100"),
+                    ghost,
+                    message("1800086460.000100"),
+                ] {
+                    l.append(ChannelId::from("C0ENG"), m, cx);
+                }
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("day-1800086400.000100").is_none());
+        assert!(
+            cx.debug_bounds("day-1800086460.000100").is_some(),
+            "the day's first visible message opens it"
+        );
+    });
+}
+
 #[gpui::test]
 fn recent_channel_history_cache_avoids_blank_flash_on_switch(cx: &mut TestAppContext) {
     with_transcript("C0ENG", cx, |harness, cx| {
@@ -1295,6 +1474,7 @@ fn test_run_theme() -> RunTheme {
         border: fg,
         link: fg,
         mention_bg: fg,
+        self_mention: (fg, fg),
         link_wash: fg,
         code_bg: fg,
         code_fg: fg,
@@ -1446,11 +1626,12 @@ fn mrkdwn_lines_model_references_links_styles_and_emoji() {
             .map(|(text, style)| (text.as_str(), style.tone))
             .collect::<Vec<_>>(),
         [
-            (me_name.as_str(), Tone::Mention),
+            // A mention addressed to you (your name, `@here`) is Slack's yellow; others are washed.
+            (me_name.as_str(), Tone::SelfMention),
             ("@zoe", Tone::Mention),
             ("#eng", Tone::Reference),
             ("#engineering", Tone::Reference),
-            ("@here", Tone::Mention),
+            ("@here", Tone::SelfMention),
             ("@eng", Tone::Mention),
         ]
     );

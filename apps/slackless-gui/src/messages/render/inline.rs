@@ -66,6 +66,8 @@ pub(in crate::messages) struct RunTheme {
     pub(in crate::messages) border: Hsla,
     pub(in crate::messages) link: Hsla,
     pub(in crate::messages) mention_bg: Hsla,
+    /// A mention addressed to you: Slack's yellow text and wash ([`crate::theme::self_mention`]).
+    pub(in crate::messages) self_mention: (Hsla, Hsla),
     /// Slack's tint behind chip links: address-labelled links and app chips.
     pub(in crate::messages) link_wash: Hsla,
     pub(in crate::messages) code_bg: Hsla,
@@ -116,6 +118,7 @@ impl RunTheme {
             border: theme.border,
             link: theme.link,
             mention_bg: theme.accent.opacity(0.25),
+            self_mention: crate::theme::self_mention(cx),
             link_wash: theme.link.opacity(0.1),
             code_bg: theme.secondary,
             code_fg: crate::theme::code_foreground(cx),
@@ -202,6 +205,7 @@ impl RunTheme {
             }
             Tone::Reference => (Some(self.link), None),
             Tone::Mention => (Some(self.link), Some(self.mention_bg)),
+            Tone::SelfMention => (Some(self.self_mention.0), Some(self.self_mention.1)),
             Tone::App => (Some(self.link), Some(self.link_wash)),
             Tone::Muted => (Some(self.muted), None),
         };

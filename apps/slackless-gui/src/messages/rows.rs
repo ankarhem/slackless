@@ -17,7 +17,17 @@ pub(super) fn transcript_row(
     let messages = &store.messages;
     let fixtures = &store.fixtures;
     let message = &messages[ix];
-    let previous = ix.checked_sub(1).map(|previous| &messages[previous]);
+    let prefs = crate::preferences::display_prefs(cx);
+    // Like Slack, a deleted message leaves no row unless Preferences show deleted messages, and
+    // the rows around it read as if it never was: no day divider or grouping of its own.
+    // A deleted thread root with replies stays, so its thread is still reachable.
+    let hidden = |m: &Message| {
+        !prefs.show_deleted_messages && is_deleted_ghost(m) && m.reply_count.unwrap_or(0) == 0
+    };
+    if hidden(message) {
+        return div();
+    }
+    let previous = messages[..ix].iter().rev().find(|m| !hidden(m));
     // Like Slack, a run of joins (or of leaves) reads as its first line, "<name> and N others
     // left #channel."; the rest of the run keeps a row (and so its scroll position) that takes
     // no space: the row gap below rides only rows that show something.
@@ -53,30 +63,33 @@ pub(super) fn transcript_row(
         })
     };
 
-    let prefs = crate::preferences::display_prefs(cx);
     let mut row = v_flex()
         .min_w_0()
-        .pb(px(if prefs.compact { 0. } else { ROW_GAP }));
+        .pb(px(if prefs.compact { 0. } else { ROW_GAP }))
+        .when(is_deleted_ghost(message), |row| {
+            let ts = message.ts.clone();
+            row.debug_selector(move || format!("deleted-{}", ts.as_str()))
+        });
     if date_break {
         let label = message
             .ts
             .secs()
             .map(|secs| date_label(&CivilTime::from_unix(secs), now))
             .unwrap_or_else(|| message.ts.as_str().to_owned());
-        row = row.child(date_divider(
-            label,
-            format!("day-{}", message.ts.as_str()),
-            Some(this.downgrade()),
-            cx,
-        ));
+        let key = format!("day-{}", message.ts.as_str());
+        row = row.child(
+            date_divider(label, key.clone(), Some(this.downgrade()), cx)
+                .debug_selector(move || key),
+        );
     }
     if new_break {
-        row = row.child(new_messages_divider(cx));
+        row = row.child(new_messages_divider(cx).debug_selector(|| "new-divider".to_owned()));
     }
     if is_membership(message) {
         let author = author_name(message, fixtures);
         let others = messages[ix + 1..]
             .iter()
+            .filter(|next| !hidden(next))
             .take_while(|next| membership_run(message, next))
             .count();
         return row.child(membership_line(message, &author, others, store, &links, cx));
@@ -340,7 +353,8 @@ pub(super) fn transcript_row(
             },
             cx,
         ) {
-            body = body.child(bar);
+            let selector = format!("replies-{}", message.ts.as_str());
+            body = body.child(bar.debug_selector(move || selector));
         }
     }
 
@@ -516,11 +530,10 @@ pub(crate) fn reply_bar(
     } else {
         format!("{reply_count} replies")
     };
-    let last_reply = message
-        .latest_reply
-        .as_ref()
-        .and_then(|ts| ts.secs())
-        .map(|secs| format!("Last reply {}", crate::image_viewer::relative_stamp(secs)));
+    let clock_24h = crate::preferences::display_prefs(cx).clock_24h;
+    let last_reply = (message.latest_reply.as_ref())
+        .and_then(|ts| super::time::last_reply_stamp(ts, clock_24h))
+        .map(|when| format!("Last reply {when}"));
     let theme = cx.theme();
     let (surface, edge, muted, link) = (
         theme.background,
@@ -1089,7 +1102,7 @@ fn message_header(
                 .is_none_or(|end| end == 0 || end > now)
         })
         .and_then(|profile| profile.status_emoji.as_deref())
-        .map(|code| code.trim_matches(':'))
+        .map(|code| code.trim().trim_matches(':').trim())
         .filter(|code| !code.is_empty())
         .map(|code| crate::emoji::emoji_element(code, fixtures, px(14.)));
     let badge = classify_author_badge(message, fixtures);

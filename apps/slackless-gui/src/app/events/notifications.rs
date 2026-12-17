@@ -217,14 +217,14 @@ impl App {
             .entry((channel.clone(), thread_ts.cloned()))
             .or_default();
         typists.retain(|(typist, _)| typist != user);
-        typists.push((user.clone(), Instant::now() + TYPING_TTL));
+        typists.push((user.clone(), cx.background_executor().now() + TYPING_TTL));
         self.expire_typing(cx);
     }
 
     /// Drop typists whose announcement ran out, show who is left, and wake again when the
     /// next announcement runs out.
     pub(in crate::app) fn expire_typing(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         for typists in self.typing.values_mut() {
             typists.retain(|(_, until)| *until > now);
         }
@@ -238,7 +238,7 @@ impl App {
             .min();
         self.typing_expiry = match next {
             Some(next) => cx.spawn(async move |this, cx| {
-                let wait = next.saturating_duration_since(Instant::now());
+                let wait = next.saturating_duration_since(cx.background_executor().now());
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |app, cx| app.expire_typing(cx));
             }),

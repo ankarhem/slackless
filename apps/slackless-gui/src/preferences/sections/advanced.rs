@@ -51,7 +51,7 @@ impl Preferences {
         let links = self.select_w("adv-links", 220., OPEN_LINKS, |s| &mut s.open_links, cx);
         let remote_search = self.checkbox(
             "adv-remote-search",
-            "Also search Slack remotely by default (slower; local FTS5 stays instant otherwise)",
+            "Search Slack first, like Slack (off: start on the instant local archive)",
             |s| &mut s.remote_search_auto,
             cx,
         );
@@ -63,7 +63,7 @@ impl Preferences {
         );
         let show_deleted = self.checkbox(
             "adv-show-deleted",
-            "Expand deleted messages by default (otherwise show a minimal toggle row)",
+            "Show deleted messages (Slack hides them; the archive keeps them either way)",
             |s| &mut s.show_deleted_messages,
             cx,
         );

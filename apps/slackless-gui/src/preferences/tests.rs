@@ -96,6 +96,20 @@ fn media_cache_policy_settings_default_safely_and_convert() {
     assert!(MEDIA_CACHE_AGE_OPTIONS.iter().any(|(d, _)| *d == 0));
 }
 
+/// Slack's defaults reach a settings file written before they existed, and a choice the person
+/// saved is kept: search starts on Slack's results and deleted messages stay hidden.
+#[test]
+fn slack_defaults_fill_older_settings_and_saved_choices_win() {
+    let older: Settings = serde_json::from_str(r#"{"clock_24h":true}"#).unwrap();
+    assert!(older.remote_search_auto);
+    assert!(!older.show_deleted_messages);
+    let saved: Settings =
+        serde_json::from_str(r#"{"remote_search_auto":false,"show_deleted_messages":true}"#)
+            .unwrap();
+    assert!(!saved.remote_search_auto);
+    assert!(saved.show_deleted_messages);
+}
+
 #[test]
 fn spellcheck_language_timezone_and_schedule_helpers() {
     let mut s = Settings::default();
