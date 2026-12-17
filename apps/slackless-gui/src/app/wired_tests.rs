@@ -3889,6 +3889,38 @@ fn wired_primary_keyboard_shortcuts_dispatch_all_shell_actions(cx: &mut gpui::Te
     cx.simulate_keystrokes(&pri("shift-m"));
     assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Activity);
 
+    // Re-entering Activity while the rail is already on it must keep the page: the deferred
+    // LeftActivity from close_full_column_views used to pull it back to the channel, leaving
+    // the rail on Activity and the page stuck on the conversation.
+    cx.simulate_keystrokes(&pri("shift-m"));
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |a, _| a.page),
+        MainPage::Activity,
+        "a second Activity shortcut must stay on the Activity page"
+    );
+    let sb = cx.update(|_, cx| app.read(cx).sidebar.clone());
+    sb.update(cx, |_, cx| cx.emit(SidebarEvent::OpenActivity));
+    cx.run_until_parked();
+    sb.update(cx, |_, cx| cx.emit(SidebarEvent::OpenActivity));
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |a, _| a.page),
+        MainPage::Activity,
+        "re-opening Activity from Activity must keep the page"
+    );
+    cx.update(|_, cx| app.update(cx, |a, cx| a.open_home(cx)));
+    cx.run_until_parked();
+    while cx.read(|cx| app.read(cx).sidebar.read(cx).active_nav()) != NavItem::Activity {
+        sb.update(cx, |s, cx| s.cycle_nav(true, cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        app.read_with(cx, |a, _| a.page),
+        MainPage::Activity,
+        "Ctrl+Tab into Activity must land on the Activity page"
+    );
+
     cx.simulate_keystrokes(&pri("shift-a"));
     assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Unreads);
 

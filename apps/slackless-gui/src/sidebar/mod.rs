@@ -376,6 +376,16 @@ impl Sidebar {
     /// Activity through the root, which owns the page).
     pub(crate) fn show_nav(&mut self, item: NavItem, cx: &mut Context<Self>) {
         let leaving_activity = self.active_nav == NavItem::Activity && item != NavItem::Activity;
+        self.switch_nav(item, cx);
+        if leaving_activity {
+            cx.emit(SidebarEvent::LeftActivity);
+        }
+    }
+
+    /// Move the rail to `item` without announcing it: the root drives this and sets the page
+    /// itself, so no deferred `LeftActivity` can pull the column back after a page that
+    /// re-entered Activity has already set it.
+    fn switch_nav(&mut self, item: NavItem, cx: &mut Context<Self>) {
         // One scroll container serves every destination: each keeps its own position, and a
         // first visit starts at the top.
         self.nav_offsets
@@ -384,9 +394,6 @@ impl Sidebar {
         self.scroll
             .set_offset(offset.unwrap_or_else(|| point(px(0.), px(0.))));
         self.active_nav = item;
-        if leaving_activity {
-            cx.emit(SidebarEvent::LeftActivity);
-        }
         cx.notify();
     }
 
@@ -398,7 +405,7 @@ impl Sidebar {
             self.active_nav,
             NavItem::Activity | NavItem::Files | NavItem::Agents | NavItem::Todos
         ) {
-            self.show_nav(NavItem::Home, cx);
+            self.switch_nav(NavItem::Home, cx);
         }
     }
 
