@@ -2048,6 +2048,82 @@ fn agent_apps_get_the_agent_badge_and_other_apps_the_app_badge() {
     assert_eq!(app_badge_label(&from(&bot), &fixtures), "APP");
 }
 
+#[gpui::test]
+fn message_rows_render_the_agent_badge_for_ai_agent_apps(cx: &mut gpui::TestAppContext) {
+    use slackless_core::types::{Message, Ts, User, UserId};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fixtures = crate::fixtures::load();
+    let agent = UserId::from("U_AGENT");
+    let bot = UserId::from("U_BOT");
+    fixtures.users_mut().push(User {
+        id: agent.clone(),
+        is_bot: true,
+        agent_status: Some("consistently_an_agent".into()),
+        ..Default::default()
+    });
+    fixtures.users_mut().push(User {
+        id: bot.clone(),
+        is_bot: true,
+        agent_status: Some("not_an_agent".into()),
+        ..Default::default()
+    });
+    let fixtures = std::sync::Arc::new(fixtures);
+    let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+    let channel = ChannelId::from("C0ENG");
+    let (root, cx) = {
+        let slot = slot.clone();
+        let fixtures = fixtures.clone();
+        let channel = channel.clone();
+        cx.add_window_view(|window, cx| {
+            let list = MessageList::new(fixtures, channel, window, cx);
+            *slot.borrow_mut() = Some(list.clone());
+            gpui_kit::base::Root::new(list, window, cx)
+        })
+    };
+    let list = slot.borrow().clone().expect("list");
+    cx.update(|_, cx| {
+        list.update(cx, |l, cx| {
+            l.append(
+                channel.clone(),
+                Message {
+                    ts: Ts::from("1700009001.000100"),
+                    user: Some(agent.clone()),
+                    text: "agent here".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            l.append(
+                channel.clone(),
+                Message {
+                    ts: Ts::from("1700009002.000100"),
+                    user: Some(bot.clone()),
+                    text: "bot here".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("app-badge-AGENT").is_some(),
+        "an AI agent app's rows show the AGENT badge"
+    );
+    assert!(
+        cx.debug_bounds("app-badge-APP").is_some(),
+        "a regular bot's rows keep the APP badge"
+    );
+    drop(root);
+}
+
 #[test]
 #[ignore = "benchmark; run with --release -- --ignored --nocapture"]
 fn benchmark_highlight_mrkdwn_and_time_1000_messages() {

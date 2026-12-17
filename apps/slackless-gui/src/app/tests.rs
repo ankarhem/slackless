@@ -2109,12 +2109,37 @@ fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
         });
         assert!(title.starts_with(expected), "{expected}: {title}");
     }
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_later(cx)));
+    let todos = cx.update(|_, cx| app.read(cx).window_title.clone());
+    assert!(todos.starts_with("To-dos - "), "{todos}");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_saved(cx)));
+    let saved = cx.update(|_, cx| app.read(cx).window_title.clone());
+    assert!(saved.starts_with("Saved - "), "{saved}");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_later(cx)));
+    let todos = cx.update(|_, cx| app.read(cx).window_title.clone());
+    assert!(todos.starts_with("To-dos - "), "{todos}");
     cx.update(|_, cx| app.update(cx, |app, cx| app.select(channel, cx)));
     let conversation = cx.update(|window, cx| {
         let _ = window.draw(cx);
         app.read(cx).window_title.clone()
     });
     assert!(conversation.contains(" (Channel) - "), "{conversation}");
+}
+
+/// Back and Forward replay the Later page under the title it had when visited: the Saved
+/// row's page reads "Saved", the rail's To-dos reads "To-dos".
+#[gpui::test]
+fn later_history_restores_the_saved_and_todos_titles(cx: &mut gpui::TestAppContext) {
+    let fx = fixtures::load();
+    let (_root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_saved(cx)));
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_later(cx)));
+    cx.update(|window, cx| app.update(cx, |app, cx| app.go_back(window, cx)));
+    let saved = cx.update(|_, cx| app.read(cx).window_title.clone());
+    assert!(saved.starts_with("Saved - "), "{saved}");
+    cx.update(|window, cx| app.update(cx, |app, cx| app.go_forward(window, cx)));
+    let todos = cx.update(|_, cx| app.read(cx).window_title.clone());
+    assert!(todos.starts_with("To-dos - "), "{todos}");
 }
 
 /// Sending a message brings the conversation back to its newest message, as in Slack, even

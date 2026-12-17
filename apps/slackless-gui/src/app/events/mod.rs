@@ -349,7 +349,7 @@ impl App {
             MainPage::Search => Some("Search Results"),
             MainPage::Tools => Some("Agents & tools"),
             MainPage::Directory => Some("Home"),
-            _ => None,
+            MainPage::Channel | MainPage::CatchUp => None,
         };
         if let Some(page) = page {
             parts.push(page.to_owned());

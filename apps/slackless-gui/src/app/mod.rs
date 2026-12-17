@@ -671,6 +671,7 @@ pub(super) enum NavPlace {
     Huddles,
     Drafts,
     Saved,
+    Todos,
     Directories,
     Activity,
     Files,

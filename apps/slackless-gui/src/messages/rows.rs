@@ -977,6 +977,7 @@ fn avatar_gutter(spec: AvatarGutterSpec<'_>, cx: &App) -> AnyElement {
 fn app_badge(cx: &App, label: &'static str) -> Div {
     let theme = cx.theme();
     h_flex()
+        .debug_selector(move || format!("app-badge-{label}"))
         .flex_none()
         .h(px(14.))
         .px(px(3.))

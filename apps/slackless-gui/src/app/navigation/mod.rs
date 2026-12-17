@@ -8,14 +8,14 @@ use super::*;
 
 impl App {
     pub(super) fn open_later(&mut self, cx: &mut Context<Self>) {
+        self.record_nav(&NavPlace::Todos, cx);
         self.later_from_saved = false;
-        self.record_nav(&NavPlace::Saved, cx);
         self.show_later(cx);
     }
 
     pub(super) fn open_saved(&mut self, cx: &mut Context<Self>) {
-        self.later_from_saved = true;
         self.record_nav(&NavPlace::Saved, cx);
+        self.later_from_saved = true;
         self.show_later(cx);
     }
 
@@ -27,6 +27,7 @@ impl App {
             s.set_home_page(Some(crate::sidebar::HomePage::Saved), cx)
         });
         self.bridge.send(MessagingCommand::LoadSaved);
+        self.sync_window_title(cx);
         cx.notify();
     }
 
@@ -252,7 +253,13 @@ impl App {
             MainPage::Unreads => NavPlace::Unreads,
             MainPage::Huddles => NavPlace::Huddles,
             MainPage::Drafts => NavPlace::Drafts,
-            MainPage::Later => NavPlace::Saved,
+            MainPage::Later => {
+                if self.later_from_saved {
+                    NavPlace::Saved
+                } else {
+                    NavPlace::Todos
+                }
+            }
             MainPage::Directory => NavPlace::Directories,
             MainPage::Tools => NavPlace::Tools,
             MainPage::Activity => NavPlace::Activity,
@@ -310,7 +317,14 @@ impl App {
             NavPlace::Unreads => self.show_unreads(window, cx),
             NavPlace::Huddles => self.show_huddles(cx),
             NavPlace::Drafts => self.show_drafts(cx),
-            NavPlace::Saved => self.show_later(cx),
+            NavPlace::Saved => {
+                self.later_from_saved = true;
+                self.show_later(cx);
+            }
+            NavPlace::Todos => {
+                self.later_from_saved = false;
+                self.show_later(cx);
+            }
             NavPlace::Directories => self.show_directory(cx),
             NavPlace::Activity => self.show_activity(window, cx),
             NavPlace::Files => self.show_files(cx),

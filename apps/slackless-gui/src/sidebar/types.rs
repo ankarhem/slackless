@@ -28,9 +28,10 @@ pub enum SidebarEvent {
     SectionPrefsChanged,
     /// The "Drafts & sent" row.
     OpenDrafts,
-    /// The "Saved" row.
+    /// The rail's "To-dos" destination and the menu bar's "Later": opens the Later view
+    /// titled "To-dos".
     OpenLater,
-    /// The Home sidebar's "Saved" row (Slack's Saved page).
+    /// The Home sidebar's "Saved" row: opens the Later view titled "Saved".
     OpenSaved,
     /// The "Threads" row: open the Threads view.
     OpenThreads,
