@@ -30,6 +30,8 @@ pub enum SidebarEvent {
     OpenDrafts,
     /// The "Saved" row.
     OpenLater,
+    /// The Home sidebar's "Saved" row (Slack's Saved page).
+    OpenSaved,
     /// The "Threads" row: open the Threads view.
     OpenThreads,
     /// The Home list's "Unreads" row: open the All Unreads view (Slack's `p-unreads_view`).

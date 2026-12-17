@@ -337,12 +337,18 @@ impl App {
             MainPage::Activity => Some("Activity"),
             MainPage::Files => Some("Files"),
             MainPage::Threads => Some("Threads"),
-            MainPage::Unreads => Some("Unreads"),
+            MainPage::Unreads => Some("Unread Messages"),
             MainPage::Huddles => Some("Huddles"),
             MainPage::Drafts => Some("Drafts & sent"),
-            MainPage::Later => Some("Later"),
+            MainPage::Later => Some(if self.later_from_saved {
+                "Saved"
+            } else {
+                "To-dos"
+            }),
             MainPage::Compose => Some("New message"),
             MainPage::Search => Some("Search Results"),
+            MainPage::Tools => Some("Agents & tools"),
+            MainPage::Directory => Some("Home"),
             _ => None,
         };
         if let Some(page) = page {

@@ -73,6 +73,7 @@ pub(super) fn subscribe_workspace(
                 }
                 SidebarEvent::OpenDrafts => this.open_drafts(cx),
                 SidebarEvent::OpenLater => this.open_later(cx),
+                SidebarEvent::OpenSaved => this.open_saved(cx),
                 SidebarEvent::OpenThreads => this.open_threads(cx),
                 SidebarEvent::OpenUnreads => this.open_unreads(window, cx),
                 SidebarEvent::OpenCatchUp => this.open_catchup(window, cx),

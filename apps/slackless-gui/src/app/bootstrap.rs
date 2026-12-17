@@ -2143,6 +2143,7 @@ impl App {
                 results,
                 browser,
                 page: MainPage::Channel,
+                later_from_saved: false,
                 right_pane: RightPane::None,
                 tab: ConversationTab::Messages,
                 huddle_session: None,

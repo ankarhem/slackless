@@ -164,7 +164,7 @@ impl Render for Sidebar {
                         },
                         cx,
                     )
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenLater))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenSaved))),
                     self.nav_row(
                         super::home::NavRowArgs {
                             id: "directories",

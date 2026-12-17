@@ -760,6 +760,9 @@ pub struct App {
     browser: Entity<ChannelBrowser>,
     /// Which top-level page currently owns the main column.
     page: MainPage,
+    /// Whether the Later page was opened from the Home sidebar's "Saved" row (Slack titles
+    /// that page "Saved") rather than the rail's "To-dos" destination ("To-dos").
+    later_from_saved: bool,
     /// Which right-hand flexpane is currently open (thread, profile, or pins).
     right_pane: RightPane,
     tab: ConversationTab,

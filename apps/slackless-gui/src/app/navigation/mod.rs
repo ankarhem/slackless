@@ -8,6 +8,13 @@ use super::*;
 
 impl App {
     pub(super) fn open_later(&mut self, cx: &mut Context<Self>) {
+        self.later_from_saved = false;
+        self.record_nav(&NavPlace::Saved, cx);
+        self.show_later(cx);
+    }
+
+    pub(super) fn open_saved(&mut self, cx: &mut Context<Self>) {
+        self.later_from_saved = true;
         self.record_nav(&NavPlace::Saved, cx);
         self.show_later(cx);
     }

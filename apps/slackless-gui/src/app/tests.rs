@@ -2080,12 +2080,15 @@ fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
     });
     assert!(threads.starts_with("Threads - "), "{threads}");
     for (open, expected) in [
-        (0usize, "Unreads - "),
+        (0usize, "Unread Messages - "),
         (1, "Huddles - "),
         (2, "Drafts & sent - "),
-        (3, "Later - "),
+        (3, "To-dos - "),
         (4, "New message - "),
         (5, "Search Results - "),
+        (6, "Saved - "),
+        (7, "Agents & tools - "),
+        (8, "Home - "),
     ] {
         cx.update(|window, cx| {
             app.update(cx, |app, cx| match open {
@@ -2094,7 +2097,10 @@ fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
                 2 => app.open_drafts(cx),
                 3 => app.open_later(cx),
                 4 => app.open_compose("", window, cx),
-                _ => app.run_message_search("deploy".to_owned(), cx),
+                5 => app.run_message_search("deploy".to_owned(), cx),
+                6 => app.open_saved(cx),
+                7 => app.open_tools(cx),
+                _ => app.open_directory(cx),
             });
         });
         let title = cx.update(|window, cx| {
