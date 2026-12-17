@@ -1842,20 +1842,24 @@ impl App {
     /// Ask the core for page one of the Activity feed (live mode; fixture mode keeps its derived rows).
     pub(super) fn fetch_activity(&mut self, cx: &mut Context<Self>) {
         if self.bridge.store().is_some() {
+            let filter = self.activity.read(cx).feed_filter();
             self.activity.update(cx, |view, cx| view.start_loading(cx));
             self.bridge.send(MessagingCommand::FetchActivity {
                 with_bodies: true,
                 cursor: None,
+                filter,
             });
         }
     }
 
     /// Ask the core for the next older page of the Activity feed (`cursor` from the prior page).
-    pub(super) fn fetch_activity_more(&self, cursor: String) {
+    pub(super) fn fetch_activity_more(&self, cursor: String, cx: &Context<Self>) {
         if self.bridge.store().is_some() {
+            let filter = self.activity.read(cx).feed_filter();
             self.bridge.send(MessagingCommand::FetchActivity {
                 with_bodies: true,
                 cursor: Some(cursor),
+                filter,
             });
         }
     }

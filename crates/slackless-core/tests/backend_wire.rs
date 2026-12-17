@@ -1477,7 +1477,7 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
             .is_empty()
     );
     assert!(
-        MessagingBackend::activity_feed(&api, None)
+        MessagingBackend::activity_feed(&api, None, slackless_api::ActivityFeedFilter::default())
             .await
             .unwrap()
             .items

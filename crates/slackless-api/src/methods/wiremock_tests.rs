@@ -1141,7 +1141,10 @@ async fn reads_return_slacks_answer_parsed() {
         }),
     )
     .await;
-    let feed = api.activity_feed(20, None).await.expect("activity.feed");
+    let feed = api
+        .activity_feed(20, None, &ActivityFeedFilter::default())
+        .await
+        .expect("activity.feed");
     assert_eq!(feed.next_cursor.as_deref(), Some("older"));
     let rows: Vec<(ActivityKind, &str)> =
         feed.items.iter().map(|i| (i.kind, i.ts.as_str())).collect();
@@ -2003,7 +2006,11 @@ async fn activity_feed_sends_cursor_and_returns_next_cursor() {
         .await;
 
         let feed = api
-            .activity_feed(50, case.req_cursor.map(str::to_owned))
+            .activity_feed(
+                50,
+                case.req_cursor.map(str::to_owned),
+                &ActivityFeedFilter::default(),
+            )
             .await
             .expect("activity.feed");
         let form = last_form(&server, method::ACTIVITY_FEED).await;
@@ -2025,6 +2032,110 @@ async fn activity_feed_sends_cursor_and_returns_next_cursor() {
             feed.items[0].ts.as_str(),
             case.item_ts,
             "case: {}",
+            case.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn activity_feed_sends_filter_params_only_when_non_default() {
+    struct Case {
+        name: &'static str,
+        filter: ActivityFeedFilter,
+        expected_archive_only: Option<&'static str>,
+        expected_channel_ids: Option<&'static str>,
+        expected_section_ids: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "default filter omits all filter params",
+            filter: ActivityFeedFilter::default(),
+            expected_archive_only: None,
+            expected_channel_ids: None,
+            expected_section_ids: None,
+        },
+        Case {
+            name: "archive_only sends archive_only=true",
+            filter: ActivityFeedFilter {
+                archive_only: true,
+                ..ActivityFeedFilter::default()
+            },
+            expected_archive_only: Some("true"),
+            expected_channel_ids: None,
+            expected_section_ids: None,
+        },
+        Case {
+            name: "channel_ids sends comma-joined non-empty ids",
+            filter: ActivityFeedFilter {
+                channel_ids: vec![
+                    ChannelId::from("C001"),
+                    ChannelId::from(""),
+                    ChannelId::from("C002"),
+                ],
+                ..ActivityFeedFilter::default()
+            },
+            expected_archive_only: None,
+            expected_channel_ids: Some("C001,C002"),
+            expected_section_ids: None,
+        },
+        Case {
+            name: "channel_section_ids sends comma-joined non-empty section ids",
+            filter: ActivityFeedFilter {
+                channel_section_ids: vec!["L001".to_owned(), String::new(), "L002".to_owned()],
+                ..ActivityFeedFilter::default()
+            },
+            expected_archive_only: None,
+            expected_channel_ids: None,
+            expected_section_ids: Some("L001,L002"),
+        },
+        Case {
+            name: "combined archive_only, channel_ids, and channel_section_ids",
+            filter: ActivityFeedFilter {
+                archive_only: true,
+                channel_ids: vec![ChannelId::from("C123")],
+                channel_section_ids: vec!["L456".to_owned()],
+            },
+            expected_archive_only: Some("true"),
+            expected_channel_ids: Some("C123"),
+            expected_section_ids: Some("L456"),
+        },
+    ];
+
+    for case in &cases {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::ACTIVITY_FEED,
+            json!({
+                "ok": true,
+                "items": [],
+                "response_metadata": { "next_cursor": "" }
+            }),
+        )
+        .await;
+
+        let feed = api
+            .activity_feed(50, None, &case.filter)
+            .await
+            .expect("activity.feed");
+        assert!(feed.items.is_empty(), "case: {}", case.name);
+        let form = last_form(&server, method::ACTIVITY_FEED).await;
+        assert_eq!(
+            form.get("archive_only").map(String::as_str),
+            case.expected_archive_only,
+            "archive_only case: {}",
+            case.name
+        );
+        assert_eq!(
+            form.get("channel_ids").map(String::as_str),
+            case.expected_channel_ids,
+            "channel_ids case: {}",
+            case.name
+        );
+        assert_eq!(
+            form.get("channel_section_ids").map(String::as_str),
+            case.expected_section_ids,
+            "channel_section_ids case: {}",
             case.name
         );
     }

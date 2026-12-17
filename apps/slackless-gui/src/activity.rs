@@ -44,11 +44,13 @@ use gpui_kit::gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, anchored,
     deferred, div, list, px, relative,
 };
-use slackless_core::api::{ActivityEntry, ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+use slackless_core::api::{
+    ActivityEntry, ActivityFeed as SlackFeed, ActivityFeedFilter, ActivityItem, ActivityKind,
+};
 use slackless_core::types::rich_text::{BroadcastRange, ListStyle};
 use slackless_core::types::{
-    Block, ChannelId, ChannelSection, Message, RichTextContainer, RichTextElement, SectionKind, Ts,
-    User, UserId,
+    Block, ChannelId, ChannelSection, ConversationKind, Message, RichTextContainer,
+    RichTextElement, SectionKind, Ts, User, UserId,
 };
 
 use crate::avatars::{author_avatar, user_chip};
@@ -91,6 +93,12 @@ const CUSTOM_VIEW_DIALOG_TITLE: &str = "Save this view";
 /// Subtitle of the custom view creation dialog (matching Slack).
 const CUSTOM_VIEW_DIALOG_SUBTITLE: &str =
     "Name it something you'll remember - your future self will thank you";
+
+/// Placeholder for the "In" ("Specific channel or section") filter search input (matching Slack).
+const IN_PICKER_PLACEHOLDER: &str = "Ex. #project-unicorn";
+
+/// Maximum channels listed in the "In" filter picker popover at once.
+const MAX_IN_PICKER_CHANNELS: usize = 50;
 
 /// Where a live fetch stands; the rows stay visible across refreshes, so the states only
 /// matter before the first page lands.
@@ -320,11 +328,18 @@ impl NotificationsFrom {
     }
 }
 
-/// Checked kinds, mention sub-filters, sender-origin filter, and VIP filter from the toolbar's
-/// "Filter by" popover.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
+/// Specific channel or sidebar section chosen in "Additional Filters" -> "Specific channel or
+/// section" (`channel_ids` / `channel_section_ids` on `activity.feed`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SpecificTarget {
+    Channel { id: ChannelId },
+    Section { id: String },
+}
+
+/// Checked kinds, mention sub-filters, sender-origin filter, and additional filters (VIP,
+/// Cleared items, Specific channel or section) from the toolbar's "Filter by" popover.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct FilterBy {
     pub dms: bool,
@@ -339,6 +354,9 @@ pub(crate) struct FilterBy {
     pub apps: bool,
     pub reminders: bool,
     pub vip: bool,
+    pub cleared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specific_target: Option<SpecificTarget>,
     pub notifications_from: NotificationsFrom,
 }
 
@@ -356,26 +374,26 @@ impl FilterBy {
         self.keyword = checked;
     }
 
-    fn all_mentions(self) -> bool {
+    fn all_mentions(&self) -> bool {
         self.at_user && self.at_channel && self.at_user_group && self.keyword
     }
 
-    fn any_mentions(self) -> bool {
+    fn any_mentions(&self) -> bool {
         self.at_user || self.at_channel || self.at_user_group || self.keyword
     }
 
-    fn partial_mentions(self) -> bool {
+    fn partial_mentions(&self) -> bool {
         self.any_mentions() && !self.all_mentions()
     }
 
-    fn mention_count(self) -> usize {
+    fn mention_count(&self) -> usize {
         usize::from(self.at_user)
             + usize::from(self.at_channel)
             + usize::from(self.at_user_group)
             + usize::from(self.keyword)
     }
 
-    fn has_kind_filter(self) -> bool {
+    fn has_kind_filter(&self) -> bool {
         self.dms
             || self.any_mentions()
             || self.threads
@@ -386,11 +404,29 @@ impl FilterBy {
             || self.reminders
     }
 
-    fn is_active(self) -> bool {
-        self.has_kind_filter() || self.vip || self.notifications_from != NotificationsFrom::Everyone
+    fn is_active(&self) -> bool {
+        self.has_kind_filter()
+            || self.vip
+            || self.cleared
+            || self.specific_target.is_some()
+            || self.notifications_from != NotificationsFrom::Everyone
     }
 
-    fn admits_kind(self, kind: ActivityKind) -> bool {
+    /// Server-side `activity.feed` filter params corresponding to this `FilterBy` state.
+    pub(crate) fn feed_filter(&self) -> ActivityFeedFilter {
+        let mut filter = ActivityFeedFilter {
+            archive_only: self.cleared,
+            ..ActivityFeedFilter::default()
+        };
+        match &self.specific_target {
+            Some(SpecificTarget::Channel { id }) => filter.channel_ids.push(id.clone()),
+            Some(SpecificTarget::Section { id }) => filter.channel_section_ids.push(id.clone()),
+            None => {}
+        }
+        filter
+    }
+
+    fn admits_kind(&self, kind: ActivityKind) -> bool {
         if !self.has_kind_filter() {
             return true;
         }
@@ -408,7 +444,7 @@ impl FilterBy {
     /// Whether a `Mention` row with `entry_kind` (from `item.entry.as_ref().map(|e| e.kind.as_str())`)
     /// is admitted by the mention sub-filters. Rows without an entry (`None`) count as `at_user`.
     /// When all four sub-filters are checked (parent Mentions checked), every mention is admitted.
-    fn admits_mention_subtype(self, entry_kind: Option<&str>) -> bool {
+    fn admits_mention_subtype(&self, entry_kind: Option<&str>) -> bool {
         if !self.has_kind_filter() || self.all_mentions() {
             return true;
         }
@@ -421,7 +457,7 @@ impl FilterBy {
         }
     }
 
-    fn admits_notifications_from(self, item: &Item) -> bool {
+    fn admits_notifications_from(&self, item: &Item) -> bool {
         let is_app_or_agent = item.kind == ActivityKind::App || item.is_app_author;
         match self.notifications_from {
             NotificationsFrom::Everyone => true,
@@ -430,7 +466,7 @@ impl FilterBy {
         }
     }
 
-    fn admits_item(self, item: &Item) -> bool {
+    fn admits_item(&self, item: &Item) -> bool {
         if !self.admits_kind(item.kind) {
             return false;
         }
@@ -445,8 +481,8 @@ impl FilterBy {
 
 /// Effective filter state produced by folding `tab`'s built-in filter criteria with `filters`.
 /// Shared by `active_filter_count`, "Create Custom View" enablement, and saving a custom view.
-fn effective_filters(tab: &ActivityTab, filters: FilterBy) -> FilterBy {
-    let mut eff = filters;
+fn effective_filters(tab: &ActivityTab, filters: &FilterBy) -> FilterBy {
+    let mut eff = filters.clone();
     match tab {
         ActivityTab::Fixed(FixedTab::All)
         | ActivityTab::Added(
@@ -480,14 +516,14 @@ fn effective_filters(tab: &ActivityTab, filters: FilterBy) -> FilterBy {
 /// saved filter set for a custom view tab.
 fn tab_default_filters(tab: &ActivityTab) -> FilterBy {
     match tab {
-        ActivityTab::Added(AddedView::Custom { filters, .. }) => *filters,
-        _ => effective_filters(tab, FilterBy::default()),
+        ActivityTab::Added(AddedView::Custom { filters, .. }) => filters.clone(),
+        _ => effective_filters(tab, &FilterBy::default()),
     }
 }
 
 /// Whether the "Filter by" popover's "Create Custom View" button should be enabled: true only when
 /// the current effective filter state differs from the active tab's default state.
-fn can_create_custom_view(tab: &ActivityTab, filters: FilterBy) -> bool {
+fn can_create_custom_view(tab: &ActivityTab, filters: &FilterBy) -> bool {
     effective_filters(tab, filters) != tab_default_filters(tab)
 }
 
@@ -513,9 +549,10 @@ fn clamp_custom_view_name(raw: &str) -> String {
 /// - `All`, `Unreads` (top-level toggle), `Starred`, and sidebar sections contribute 0 base
 ///   filters;
 /// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, mention sub-filters,
-///   `threads`, `channels`, `reactions`, `invitations`, `apps`, `reminders`, `vip`) union with
-///   the active tab's built-in filters, and `notifications_from != Everyone` adds 1.
-fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
+///   `threads`, `channels`, `reactions`, `invitations`, `apps`, `reminders`, `vip`, `cleared`)
+///   union with the active tab's built-in filters; `specific_target.is_some()` adds 1, and
+///   `notifications_from != Everyone` adds 1.
+fn active_filter_count(tab: &ActivityTab, filters: &FilterBy) -> usize {
     let eff = effective_filters(tab, filters);
     usize::from(eff.dms)
         + eff.mention_count()
@@ -526,6 +563,8 @@ fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
         + usize::from(eff.apps)
         + usize::from(eff.reminders)
         + usize::from(eff.vip)
+        + usize::from(eff.cleared)
+        + usize::from(eff.specific_target.is_some())
         + usize::from(eff.notifications_from != NotificationsFrom::Everyone)
 }
 
@@ -543,12 +582,24 @@ fn self_mention_label(fixtures: &Fixtures) -> SharedString {
     SharedString::from(format!("@{name}"))
 }
 
+/// Sidebar section entry offered in the "In" ("Specific channel or section") filter picker.
+struct PickerSection {
+    id: String,
+    name: String,
+    is_starred: bool,
+}
+
 /// Precomputed sidebar-section lookup derived when the workspace snapshot changes, so rendering
 /// and filtering never walk sections or conversations per frame.
 #[derive(Default)]
 struct SectionIndex {
     /// Custom (`Standard`) sections and `"Starred"` (`Stars`) in snapshot display order.
     suggestions: Vec<AddedView>,
+    /// Filterable sections (`Starred` when backed by a section id, plus custom `Standard` sections)
+    /// in snapshot display order.
+    picker_sections: Vec<PickerSection>,
+    /// First non-empty `SectionKind::Stars` section id, if present.
+    starred_section_id: Option<String>,
     /// Conversation membership per custom section id.
     channels_by_section: HashMap<String, HashSet<ChannelId>>,
     /// Display name and optional emoji shortcode per custom section id.
@@ -569,6 +620,14 @@ impl SectionIndex {
                         saw_stars = true;
                         index.suggestions.push(AddedView::Starred);
                     }
+                    if index.starred_section_id.is_none() && !section.id.is_empty() {
+                        index.starred_section_id = Some(section.id.clone());
+                        index.picker_sections.push(PickerSection {
+                            id: section.id.clone(),
+                            name: "Starred".to_owned(),
+                            is_starred: true,
+                        });
+                    }
                 }
                 SectionKind::Standard if !section.id.is_empty() && !section.name.is_empty() => {
                     let members: HashSet<ChannelId> = section.channel_ids.iter().cloned().collect();
@@ -582,6 +641,11 @@ impl SectionIndex {
                     index.suggestions.push(AddedView::Section {
                         id: section.id.clone(),
                         name: section.name.clone(),
+                    });
+                    index.picker_sections.push(PickerSection {
+                        id: section.id.clone(),
+                        name: section.name.clone(),
+                        is_starred: false,
                     });
                 }
                 _ => {}
@@ -604,7 +668,14 @@ impl SectionIndex {
         self.meta_by_section.contains_key(section_id)
     }
 
+    fn is_starred_section(&self, section_id: &str) -> bool {
+        self.starred_section_id.as_deref() == Some(section_id)
+    }
+
     fn section_name<'a>(&'a self, section_id: &str, fallback: &'a str) -> &'a str {
+        if self.is_starred_section(section_id) {
+            return "Starred";
+        }
         self.meta_by_section
             .get(section_id)
             .map(|(name, _)| name.as_str())
@@ -1005,6 +1076,8 @@ pub enum ActivityEvent {
     Archive { entries: Vec<ActivityEntry> },
     /// The error state's Retry: fetch page one again.
     Retry,
+    /// A server-side filter changed (`cleared` / `specific_target`): refetch page one.
+    Refresh,
     /// Scrolled near the end of the feed: fetch the next older page using `cursor`.
     LoadMore { cursor: String },
     /// Open the Activity feed in a standalone pop-out window (`F-SHELL-149`).
@@ -1069,6 +1142,16 @@ pub struct ActivityFeed {
     filter_popover_open: bool,
     notifications_from_menu_open: bool,
     mentions_subfilters_open: bool,
+    /// Whether the "In" ("Specific channel or section") filter picker popover is open.
+    in_picker_open: bool,
+    /// Search input for the "In" picker (placeholder `Ex. #project-unicorn`, created lazily).
+    in_picker_input: Option<Entity<InputState>>,
+    /// Subscription observing `in_picker_input` edits and Enter submission.
+    _in_picker_subscription: Option<Subscription>,
+    /// Raw query in the "In" filter picker.
+    in_picker_query: String,
+    /// Precomputed normalized query (trimmed, leading `#` stripped, lowercased) for "In" picker.
+    in_picker_needle: String,
     /// Precomputed `"@<display name>"` label for the `at_user` mention sub-filter.
     self_mention_label: SharedString,
     add_menu_open: bool,
@@ -1191,6 +1274,11 @@ impl ActivityFeed {
                 filter_popover_open: false,
                 notifications_from_menu_open: false,
                 mentions_subfilters_open: false,
+                in_picker_open: false,
+                in_picker_input: None,
+                _in_picker_subscription: None,
+                in_picker_query: String::new(),
+                in_picker_needle: String::new(),
                 self_mention_label: self_mention,
                 add_menu_open: false,
                 select_menu_open: false,
@@ -1235,9 +1323,11 @@ impl ActivityFeed {
 
     /// Drop `Section` views whose section no longer exists once the snapshot's sections are known,
     /// adopt renamed section names, and fall back to `All` if the active tab disappeared. Returns
-    /// `true` when `added_views` was modified so callers can persist the updated list.
-    fn reconcile_section_views(&mut self) -> bool {
+    /// `(views_changed, server_filter_changed)` so callers can persist `added_views` and refetch
+    /// page one if leaving a deleted custom view changed `feed_filter()`.
+    fn reconcile_section_views(&mut self) -> (bool, bool) {
         let mut changed = false;
+        let mut server_filter_changed = false;
         if !self.fixtures.sections.is_empty() {
             let before = self.added_views.len();
             self.added_views.retain(|view| match view {
@@ -1262,8 +1352,11 @@ impl ActivityFeed {
                 let leaving_custom = matches!(active, AddedView::Custom { .. });
                 self.active_tab = ActivityTab::Fixed(FixedTab::All);
                 if leaving_custom {
+                    let prev_feed = self.filters.feed_filter();
                     self.filters = self.pre_custom_filters.take().unwrap_or_default();
                     self.notifications_from_menu_open = false;
+                    self.in_picker_open = false;
+                    server_filter_changed = prev_feed != self.filters.feed_filter();
                 }
             }
             ActivityTab::Added(AddedView::Section { id, name }) => {
@@ -1274,7 +1367,25 @@ impl ActivityFeed {
             }
             _ => {}
         }
-        changed
+        (changed, server_filter_changed)
+    }
+
+    /// Server-side `activity.feed` filter derived from the current `FilterBy` state.
+    pub fn feed_filter(&self) -> ActivityFeedFilter {
+        self.filters.feed_filter()
+    }
+
+    /// Invalidate stale continuation paging state and ask the host app to refetch page one for
+    /// the updated server-side filter.
+    fn on_server_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.next_cursor = None;
+        self.in_flight_cursor = None;
+        self.followed_cursors.clear();
+        self.more_load = MoreLoad::Idle;
+        self.has_appended_pages = false;
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        cx.emit(ActivityEvent::Refresh);
     }
 
     /// Persisted user-added views for this workspace (`bridge::ACTIVITY_VIEWS`).
@@ -1291,7 +1402,10 @@ impl ActivityFeed {
             }
         }
         self.added_views = deduped;
-        let views_changed = self.reconcile_section_views();
+        let (views_changed, server_filter_changed) = self.reconcile_section_views();
+        if server_filter_changed {
+            self.on_server_filter_changed(cx);
+        }
         self.rebuild_visible(false);
         self.clamp_selection();
         if views_changed {
@@ -1308,18 +1422,25 @@ impl ActivityFeed {
     }
 
     /// Close the innermost open toolbar/tab popover (first the nested "Notifications from"
-    /// dropdown, then "Filter by", "+" add-view menu, or "Select options"). Returns `true` when
-    /// a popover was open and dismissed (used by Escape handling).
+    /// dropdown, then "Filter by", "In" picker, "+" add-view menu, or "Select options"). Returns
+    /// `true` when a popover was open and dismissed (used by Escape handling).
     pub fn dismiss_popover(&mut self, cx: &mut Context<Self>) -> bool {
         if self.notifications_from_menu_open {
             self.notifications_from_menu_open = false;
             cx.notify();
             return true;
         }
-        if !self.filter_popover_open && !self.add_menu_open && !self.select_menu_open {
+        if !self.filter_popover_open
+            && !self.in_picker_open
+            && !self.add_menu_open
+            && !self.select_menu_open
+        {
             return false;
         }
         self.filter_popover_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
         cx.notify();
@@ -1331,6 +1452,7 @@ impl ActivityFeed {
     pub(crate) fn close_all_popovers(&mut self, cx: &mut Context<Self>) {
         if !self.notifications_from_menu_open
             && !self.filter_popover_open
+            && !self.in_picker_open
             && !self.add_menu_open
             && !self.select_menu_open
         {
@@ -1338,6 +1460,9 @@ impl ActivityFeed {
         }
         self.notifications_from_menu_open = false;
         self.filter_popover_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
         cx.notify();
@@ -1351,13 +1476,18 @@ impl ActivityFeed {
 
     /// Handle `Escape` inside Activity:
     /// 1. When the "Save this view" dialog is open, close it first (before popovers).
-    /// 2. When the inline search field is open and focused, close it and clear the query.
-    /// 3. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
-    /// 4. Otherwise close the inline search field if open.
-    /// 5. Otherwise exit bulk-select mode and clear the bulk selection.
+    /// 2. When the "In" ("Specific channel or section") picker popover is open, close it.
+    /// 3. When the inline search field is open and focused, close it and clear the query.
+    /// 4. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
+    /// 5. Otherwise close the inline search field if open.
+    /// 6. Otherwise exit bulk-select mode and clear the bulk selection.
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.custom_view_dialog_open {
             self.close_custom_view_dialog(window, cx);
+            return true;
+        }
+        if self.in_picker_open {
+            self.close_in_picker(window, cx);
             return true;
         }
         if self.search_open && self.is_search_focused(window, cx) {
@@ -1413,6 +1543,9 @@ impl ActivityFeed {
         self.select_menu_open = false;
         self.filter_popover_open = false;
         self.notifications_from_menu_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.bulk_mode = true;
         self.select_all_in_view = false;
@@ -1575,6 +1708,9 @@ impl ActivityFeed {
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_popover_open = false;
         self.notifications_from_menu_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
         self.search_open = true;
@@ -1625,6 +1761,164 @@ impl ActivityFeed {
         cx.notify();
     }
 
+    fn ensure_in_picker_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(existing) = &self.in_picker_input {
+            return existing.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(IN_PICKER_PLACEHOLDER));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut ActivityFeed, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = input.read(cx).value().to_string();
+                    if this.in_picker_query != raw {
+                        this.in_picker_needle = normalize_in_picker_query(&raw);
+                        this.in_picker_query = raw;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } => {
+                    this.select_first_in_picker_match(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.in_picker_input = Some(input.clone());
+        self._in_picker_subscription = Some(sub);
+        input
+    }
+
+    /// Open the "In" ("Specific channel or section") filter chip and focus its search input.
+    fn open_in_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
+        self.add_menu_open = false;
+        self.select_menu_open = false;
+        self.in_picker_open = true;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
+        let input = self.ensure_in_picker_input(window, cx);
+        input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_in_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_picker_open {
+            self.close_in_picker(window, cx);
+        } else {
+            self.open_in_picker(window, cx);
+        }
+    }
+
+    fn close_in_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_picker_open {
+            return;
+        }
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
+        if let Some(input) = self.in_picker_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn select_specific_target(
+        &mut self,
+        target: SpecificTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
+        if let Some(input) = self.in_picker_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        let mut next = self.filters.clone();
+        next.specific_target = Some(target);
+        self.set_filters(next, cx);
+        self.focus.focus(window, cx);
+    }
+
+    fn select_first_in_picker_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options =
+            matching_in_picker_options(&self.in_picker_needle, &self.sections, &self.fixtures);
+        if let Some(first) = options.into_iter().next() {
+            self.select_specific_target(first.into_target(), window, cx);
+        }
+    }
+
+    fn clear_specific_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
+        if let Some(input) = self.in_picker_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        if self.filters.specific_target.is_some() {
+            let mut next = self.filters.clone();
+            next.specific_target = None;
+            self.set_filters(next, cx);
+        } else {
+            cx.notify();
+        }
+        self.focus.focus(window, cx);
+    }
+
+    /// Empty-state "Show all activity" action: resets filters, unreads toggle, search query,
+    /// and returns to the All tab, refetching page one if a server-side filter was active.
+    fn show_all_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_feed = self.filters.feed_filter();
+        self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
+        if let Some(input) = self.in_picker_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_needle.clear();
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        self.unreads_only = false;
+        self.active_tab = ActivityTab::Fixed(FixedTab::All);
+        self.pre_custom_filters = None;
+        self.filters = FilterBy::default();
+        self.clear_bulk_selection();
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        if prev_feed != self.filters.feed_filter() {
+            self.on_server_filter_changed(cx);
+        }
+        self.refresh_visible(true, cx);
+        self.focus.focus(window, cx);
+    }
+
     fn ensure_custom_view_name_input(
         &mut self,
         window: &mut Window,
@@ -1671,6 +1965,9 @@ impl ActivityFeed {
     /// closes the dialog first (before the popover), while Save closes both.
     fn open_custom_view_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notifications_from_menu_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
         self.custom_view_dialog_open = true;
@@ -1727,11 +2024,14 @@ impl ActivityFeed {
             return;
         }
         let id = self.next_custom_view_id();
-        let filters = effective_filters(&self.active_tab, self.filters);
+        let filters = effective_filters(&self.active_tab, &self.filters);
         let view = AddedView::Custom { id, name, filters };
         self.custom_view_dialog_open = false;
         self.filter_popover_open = false;
         self.notifications_from_menu_open = false;
+        self.in_picker_open = false;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         // When promoting ad-hoc filters from a non-custom tab into a new custom view, leaving the
         // new custom tab later returns to `FilterBy::default()` rather than re-imposing them.
         if !matches!(
@@ -1749,26 +2049,33 @@ impl ActivityFeed {
     ///   (unless already set, e.g. by `save_custom_view`) and applies the Custom tab's filters.
     /// - Leaving Custom tab(s) for a fixed or non-custom added tab restores `pre_custom_filters`.
     /// - Switching between fixed / non-custom added tabs keeps `self.filters` unchanged.
-    fn apply_tab_filter_transition(&mut self, next_tab: &ActivityTab) {
+    ///
+    /// Returns `true` when the server-side [`ActivityFeedFilter`] changed and page one must be
+    /// refetched.
+    fn apply_tab_filter_transition(&mut self, next_tab: &ActivityTab) -> bool {
+        let prev_feed = self.filters.feed_filter();
         let was_custom = matches!(
             self.active_tab,
             ActivityTab::Added(AddedView::Custom { .. })
         );
         match next_tab {
             ActivityTab::Added(AddedView::Custom { filters, .. }) => {
-                if !was_custom {
-                    self.pre_custom_filters.get_or_insert(self.filters);
+                if !was_custom && self.pre_custom_filters.is_none() {
+                    self.pre_custom_filters = Some(self.filters.clone());
                 }
-                self.filters = *filters;
+                self.filters = filters.clone();
                 self.notifications_from_menu_open = false;
+                self.in_picker_open = false;
             }
             _ => {
                 if was_custom {
                     self.filters = self.pre_custom_filters.take().unwrap_or_default();
                     self.notifications_from_menu_open = false;
+                    self.in_picker_open = false;
                 }
             }
         }
+        prev_feed != self.filters.feed_filter()
     }
 
     /// Switch the active tab (fixed or user-added view) and refresh visible rows.
@@ -1778,12 +2085,15 @@ impl ActivityFeed {
     /// restores the pre-custom filter state; switching between fixed/non-custom added tabs keeps
     /// `self.filters` unchanged.
     pub(crate) fn select_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
-        self.apply_tab_filter_transition(&tab);
+        let server_changed = self.apply_tab_filter_transition(&tab);
         self.active_tab = tab;
         self.add_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
+        if server_changed {
+            self.on_server_filter_changed(cx);
+        }
         self.refresh_visible(true, cx);
     }
 
@@ -1796,13 +2106,24 @@ impl ActivityFeed {
         self.refresh_visible(true, cx);
     }
 
-    /// Replace the "Filter by" popover state and refresh visible rows.
+    /// Replace the "Filter by" popover state and refresh visible rows (refetching page one
+    /// whenever the server-side `feed_filter()` changes).
     pub(crate) fn set_filters(&mut self, filters: FilterBy, cx: &mut Context<Self>) {
+        let prev_feed = self.filters.feed_filter();
+        let next_feed = filters.feed_filter();
         self.filters = filters;
         self.notifications_from_menu_open = false;
+        if self.filters.specific_target.is_none() {
+            self.in_picker_open = false;
+            self.in_picker_query.clear();
+            self.in_picker_needle.clear();
+        }
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
+        if prev_feed != next_feed {
+            self.on_server_filter_changed(cx);
+        }
         self.refresh_visible(true, cx);
     }
 
@@ -1816,12 +2137,15 @@ impl ActivityFeed {
             self.added_views.push(view.clone());
         }
         let next_tab = ActivityTab::Added(view);
-        self.apply_tab_filter_transition(&next_tab);
+        let server_changed = self.apply_tab_filter_transition(&next_tab);
         self.active_tab = next_tab;
         self.add_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
+        if server_changed {
+            self.on_server_filter_changed(cx);
+        }
         self.refresh_visible(true, cx);
         if changed {
             cx.emit(ActivityEvent::ViewsChanged);
@@ -1839,11 +2163,14 @@ impl ActivityFeed {
             matches!(&self.active_tab, ActivityTab::Added(active) if active.same_view(view));
         if reset_scroll {
             let next_tab = ActivityTab::Fixed(FixedTab::All);
-            self.apply_tab_filter_transition(&next_tab);
+            let server_changed = self.apply_tab_filter_transition(&next_tab);
             self.active_tab = next_tab;
             self.clear_bulk_selection();
             self.last_load_scroll_top = None;
             self.auto_fill_pages = 0;
+            if server_changed {
+                self.on_server_filter_changed(cx);
+            }
         }
         self.refresh_visible(reset_scroll, cx);
         cx.emit(ActivityEvent::ViewsChanged);
@@ -1912,7 +2239,7 @@ impl ActivityFeed {
             &self.items,
             &self.active_tab,
             self.unreads_only,
-            self.filters,
+            &self.filters,
             &self.search_needle,
             &self.sections,
             &self.vips,
@@ -2072,7 +2399,10 @@ impl ActivityFeed {
         self.fixtures_dirty = false;
         self.sections = SectionIndex::from_sections(&self.fixtures.sections);
         self.self_mention_label = self_mention_label(&self.fixtures);
-        let views_changed = self.reconcile_section_views();
+        let (views_changed, server_filter_changed) = self.reconcile_section_views();
+        if server_filter_changed {
+            self.on_server_filter_changed(cx);
+        }
         if self.fixtures.sample {
             self.items = fixture_items(&self.fixtures);
             self.recompute_unread_count();
@@ -2103,6 +2433,11 @@ impl ActivityFeed {
         self.filter_popover_open = false;
         self.notifications_from_menu_open = false;
         self.mentions_subfilters_open = false;
+        self.in_picker_open = false;
+        self.in_picker_input = None;
+        self._in_picker_subscription = None;
+        self.in_picker_query.clear();
+        self.in_picker_needle.clear();
         self.self_mention_label = self_mention_label(&self.fixtures);
         self.add_menu_open = false;
         self.clear_bulk_selection();
@@ -2438,6 +2773,7 @@ impl ActivityFeed {
     pub(crate) fn is_popover_open_for_test(&self) -> bool {
         self.filter_popover_open
             || self.notifications_from_menu_open
+            || self.in_picker_open
             || self.add_menu_open
             || self.select_menu_open
     }
@@ -2875,6 +3211,9 @@ impl ActivityFeed {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.filter_popover_open = false;
                         this.notifications_from_menu_open = false;
+                        this.in_picker_open = false;
+                        this.in_picker_query.clear();
+                        this.in_picker_needle.clear();
                         this.select_menu_open = false;
                         this.add_menu_open = !this.add_menu_open;
                         if this.add_menu_open {
@@ -3126,7 +3465,7 @@ impl ActivityFeed {
         );
         let unreads_on = self.unreads_only;
         let filter_on = self.filters.is_active();
-        let filter_count = active_filter_count(&self.active_tab, self.filters);
+        let filter_count = active_filter_count(&self.active_tab, &self.filters);
         let bulk_mode = self.bulk_mode;
         let selected_count = self.selected_visible_count();
         let all_selected = self.all_visible_selected();
@@ -3165,6 +3504,9 @@ impl ActivityFeed {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.filter_popover_open = false;
                                 this.notifications_from_menu_open = false;
+                                this.in_picker_open = false;
+                                this.in_picker_query.clear();
+                                this.in_picker_needle.clear();
                                 this.add_menu_open = false;
                                 this.select_menu_open = !this.select_menu_open;
                                 if this.select_menu_open {
@@ -3269,6 +3611,9 @@ impl ActivityFeed {
                                     this.add_menu_open = false;
                                     this.select_menu_open = false;
                                     this.notifications_from_menu_open = false;
+                                    this.in_picker_open = false;
+                                    this.in_picker_query.clear();
+                                    this.in_picker_needle.clear();
                                     this.filter_popover_open = !this.filter_popover_open;
                                     if this.filter_popover_open {
                                         this.focus.focus(window, cx);
@@ -3286,6 +3631,10 @@ impl ActivityFeed {
                                 .with_priority(1),
                             )
                         })),
+                )
+                .when(
+                    self.in_picker_open || self.filters.specific_target.is_some(),
+                    |bar| bar.child(self.in_chip(cx)),
                 )
                 .when(filter_on, |bar| {
                     bar.child(
@@ -3342,6 +3691,379 @@ impl ActivityFeed {
                     .justify_end()
                     .child(search_control),
             )
+    }
+
+    /// Leading icon/emoji and display label for a chosen [`SpecificTarget`].
+    fn specific_target_display(&self, target: &SpecificTarget) -> (AnyElement, String) {
+        match target {
+            SpecificTarget::Channel { id } => {
+                let conv = self.fixtures.conversation(id);
+                let is_private = conv.is_some_and(|c| c.kind() == ConversationKind::PrivateChannel);
+                let icon = if is_private {
+                    IconName::Lock
+                } else {
+                    IconName::Hash
+                };
+                let name = conv
+                    .and_then(|c| c.name.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| channel_label(&self.fixtures, id));
+                (
+                    Icon::new(icon).flex_none().size(px(13.)).into_any_element(),
+                    name,
+                )
+            }
+            SpecificTarget::Section { id } => {
+                let label = self.sections.section_name(id, id).to_owned();
+                let leading = if self.sections.is_starred_section(id) {
+                    Icon::new(IconName::Star)
+                        .flex_none()
+                        .size(px(13.))
+                        .into_any_element()
+                } else if let Some(shortcode) = self.sections.section_emoji(id)
+                    && emoji::resolve(shortcode, &self.fixtures).is_known()
+                {
+                    emoji::emoji_element(shortcode, &self.fixtures, px(13.))
+                } else {
+                    Icon::new(IconName::Folder)
+                        .flex_none()
+                        .size(px(13.))
+                        .into_any_element()
+                };
+                (leading, label)
+            }
+        }
+    }
+
+    /// Toolbar "In" filter chip shown while selecting or filtering by a specific channel or
+    /// sidebar section, together with its anchored search picker popover when open.
+    fn in_chip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, dim, accent) = (theme.foreground, theme.muted_foreground, theme.accent);
+        let picker = self.in_picker_open.then(|| self.in_picker_popover(cx));
+        let target_display = self
+            .filters
+            .specific_target
+            .as_ref()
+            .map(|target| self.specific_target_display(target));
+        let has_target = target_display.is_some();
+
+        let mut chip = h_flex()
+            .id("activity-in-chip")
+            .debug_selector(|| "activity-in-chip".to_owned())
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .border_1()
+            .border_color(fg)
+            .text_color(fg)
+            .bg(accent.opacity(0.35))
+            .child(div().flex_none().text_color(dim).child("In"));
+
+        if let Some((leading, label)) = target_display {
+            chip = chip.child(leading).child(
+                div()
+                    .id("activity-in-chip-label")
+                    .debug_selector(|| "activity-in-chip-label".to_owned())
+                    .max_w(px(160.))
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            );
+        } else {
+            chip = chip.child(Icon::new(IconName::ChevronDown).size(px(12.)));
+        }
+
+        chip = chip
+            .child(
+                h_flex()
+                    .id("activity-in-chip-clear")
+                    .debug_selector(|| "activity-in-chip-clear".to_owned())
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(16.))
+                    .rounded_sm()
+                    .text_color(dim)
+                    .hover(move |el| el.bg(accent).text_color(fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.clear_specific_target(window, cx);
+                    }))
+                    .child(Icon::new(IconName::X).size(px(12.))),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if has_target || !this.in_picker_open {
+                    this.toggle_in_picker(window, cx);
+                } else {
+                    this.close_in_picker(window, cx);
+                }
+            }));
+
+        div().relative().child(chip).children(picker.map(|panel| {
+            div().absolute().top(relative(1.)).left_0().mt_1().child(
+                deferred(
+                    anchored()
+                        .snap_to_window_with_margin(Edges::all(px(8.)))
+                        .child(panel),
+                )
+                .with_priority(1),
+            )
+        }))
+    }
+
+    /// Popover under the "In" chip: search input (`Ex. #project-unicorn`) + matching sidebar
+    /// sections and channels.
+    fn in_picker_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, dim, border, popover_bg, hover, input_border) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.popover,
+            theme.accent,
+            theme.input,
+        );
+        let m = crate::preferences::control_metrics(cx);
+        let options =
+            matching_in_picker_options(&self.in_picker_needle, &self.sections, &self.fixtures);
+        let current_target = self.filters.specific_target.clone();
+
+        let search_box = self.in_picker_input.as_ref().map(|input| {
+            h_flex()
+                .id("activity-in-picker-search")
+                .debug_selector(|| "activity-in-picker-search".to_owned())
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .pr_1p5()
+                .h(m.height)
+                .rounded_md()
+                .border_1()
+                .border_color(input_border)
+                .child(
+                    Icon::new(IconName::Search)
+                        .flex_none()
+                        .size(px(14.))
+                        .text_color(dim),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(input)
+                            .with_size(m.input_size)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+                )
+        });
+
+        let mut section_rows = Vec::new();
+        let mut channel_rows = Vec::new();
+        for option in options {
+            match option {
+                InPickerOption::Section {
+                    id,
+                    label,
+                    is_starred,
+                } => {
+                    let selected = matches!(
+                        &current_target,
+                        Some(SpecificTarget::Section { id: cur }) if cur == &id
+                    );
+                    let leading: AnyElement = if is_starred {
+                        Icon::new(IconName::Star)
+                            .flex_none()
+                            .size(px(14.))
+                            .text_color(dim)
+                            .into_any_element()
+                    } else if let Some(shortcode) = self.sections.section_emoji(&id)
+                        && emoji::resolve(shortcode, &self.fixtures).is_known()
+                    {
+                        emoji::emoji_element(shortcode, &self.fixtures, px(14.))
+                    } else {
+                        Icon::new(IconName::Folder)
+                            .flex_none()
+                            .size(px(14.))
+                            .text_color(dim)
+                            .into_any_element()
+                    };
+                    let row_id = SharedString::from(format!("activity-in-option-section-{id}"));
+                    let selector = row_id.clone();
+                    let pick_id = id.clone();
+                    section_rows.push(
+                        h_flex()
+                            .id(row_id)
+                            .debug_selector(move || selector.to_string())
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .hover(move |row| row.bg(hover))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(leading)
+                                    .child(div().flex_1().min_w_0().truncate().child(label)),
+                            )
+                            .when(selected, |row| {
+                                row.child(
+                                    Icon::new(IconName::Check)
+                                        .flex_none()
+                                        .size(px(13.))
+                                        .text_color(fg),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_specific_target(
+                                    SpecificTarget::Section {
+                                        id: pick_id.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                InPickerOption::Channel {
+                    id,
+                    label,
+                    is_private,
+                } => {
+                    let selected = matches!(
+                        &current_target,
+                        Some(SpecificTarget::Channel { id: cur }) if cur == &id
+                    );
+                    let icon = if is_private {
+                        IconName::Lock
+                    } else {
+                        IconName::Hash
+                    };
+                    let row_id =
+                        SharedString::from(format!("activity-in-option-channel-{}", id.as_str()));
+                    let selector = row_id.clone();
+                    let pick_id = id.clone();
+                    channel_rows.push(
+                        h_flex()
+                            .id(row_id)
+                            .debug_selector(move || selector.to_string())
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .hover(move |row| row.bg(hover))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(icon).flex_none().size(px(14.)).text_color(dim),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(label)),
+                            )
+                            .when(selected, |row| {
+                                row.child(
+                                    Icon::new(IconName::Check)
+                                        .flex_none()
+                                        .size(px(13.))
+                                        .text_color(fg),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_specific_target(
+                                    SpecificTarget::Channel {
+                                        id: pick_id.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+            }
+        }
+
+        let mut list = v_flex()
+            .id("activity-in-picker-list")
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .gap_0p5();
+        if section_rows.is_empty() && channel_rows.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("No matching channels or sections"),
+            );
+        } else {
+            let has_sections = !section_rows.is_empty();
+            if has_sections {
+                list = list
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(dim)
+                            .child("Sections"),
+                    )
+                    .children(section_rows);
+            }
+            if !channel_rows.is_empty() {
+                if has_sections {
+                    list = list.child(div().my_0p5().h(px(1.)).bg(border));
+                }
+                list = list
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(dim)
+                            .child("Channels"),
+                    )
+                    .children(channel_rows);
+            }
+        }
+
+        v_flex()
+            .id("activity-in-picker-popover")
+            .debug_selector(|| "activity-in-picker-popover".to_owned())
+            .w(px(280.))
+            .p_2()
+            .gap_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(popover_bg)
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .children(search_box)
+            .child(list)
     }
 
     /// Inline toolbar search filter field: reuses `ui::forms::search_input_box` (leading
@@ -3486,7 +4208,7 @@ impl ActivityFeed {
 
     /// Slack's "Filter by" popover: "Notifications from" dropdown, kind checkboxes with leading
     /// icons (including expandable Mentions sub-filters), and an "Additional Filters" section with
-    /// VIP.
+    /// VIP, Cleared items, and Specific channel or section.
     fn filter_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (fg, dim, border, popover_bg, hover) = (
@@ -3496,7 +4218,7 @@ impl ActivityFeed {
             theme.popover,
             theme.accent,
         );
-        let filters = self.filters;
+        let filters = self.filters.clone();
         let notif_open = self.notifications_from_menu_open;
         let mentions_open = self.mentions_subfilters_open;
         let self_mention_label = self.self_mention_label.clone();
@@ -3506,7 +4228,7 @@ impl ActivityFeed {
             |feed: &WeakEntity<Self>, field: Flag, explicit: Option<bool>, cx: &mut App| {
                 if let Some(feed) = feed.upgrade() {
                     feed.update(cx, |this, cx| {
-                        let mut next_filters = this.filters;
+                        let mut next_filters = this.filters.clone();
                         let slot = field(&mut next_filters);
                         *slot = explicit.unwrap_or(!*slot);
                         this.set_filters(next_filters, cx);
@@ -3604,7 +4326,7 @@ impl ActivityFeed {
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut next = this.filters;
+                            let mut next = this.filters.clone();
                             next.notifications_from = opt;
                             this.set_filters(next, cx);
                         })),
@@ -3656,7 +4378,7 @@ impl ActivityFeed {
         let toggle_mentions = |feed: &WeakEntity<Self>, cx: &mut App| {
             if let Some(feed) = feed.upgrade() {
                 feed.update(cx, |this, cx| {
-                    let mut next = this.filters;
+                    let mut next = this.filters.clone();
                     let enable = !next.all_mentions();
                     next.set_mentions(enable);
                     this.set_filters(next, cx);
@@ -3879,7 +4601,60 @@ impl ActivityFeed {
             ));
         }
 
-        let can_create = can_create_custom_view(&self.active_tab, filters);
+        let can_create = can_create_custom_view(&self.active_tab, &filters);
+        let this_specific_cb = cx.entity().downgrade();
+        let this_specific_row = cx.entity().downgrade();
+        let specific_checked = filters.specific_target.is_some();
+        let specific_row = h_flex()
+            .id("activity-filter-specific-row")
+            .debug_selector(|| "activity-filter-specific-row".to_owned())
+            .items_center()
+            .gap_2()
+            .px_1p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |row| row.bg(hover))
+            .child(
+                Checkbox::new("activity-filter-specific")
+                    .debug_selector(|| "activity-filter-specific".to_owned())
+                    .accessibility_label("Specific channel or section")
+                    .checked(specific_checked)
+                    .on_click(move |next, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(feed) = this_specific_cb.upgrade() {
+                            feed.update(cx, |this, cx| {
+                                if *next {
+                                    this.open_in_picker(window, cx);
+                                } else {
+                                    this.clear_specific_target(window, cx);
+                                }
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Icon::new(IconName::Hash)
+                    .flex_none()
+                    .size(px(14.))
+                    .text_color(dim),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(fg)
+                    .child("Specific channel or section"),
+            )
+            .on_click(move |_, window, cx| {
+                if let Some(feed) = this_specific_row.upgrade() {
+                    feed.update(cx, |this, cx| {
+                        this.open_in_picker(window, cx);
+                    });
+                }
+            });
+
         panel
             .child(div().my_1().h(px(1.)).bg(border))
             .child(
@@ -3900,6 +4675,16 @@ impl ActivityFeed {
                 |f| &mut f.vip,
                 cx,
             ))
+            .child(checkbox_row(
+                "activity-filter-cleared",
+                SharedString::from("Cleared items"),
+                Some(IconName::Archive),
+                false,
+                filters.cleared,
+                |f| &mut f.cleared,
+                cx,
+            ))
+            .child(specific_row)
             .child(div().my_1().h(px(1.)).bg(border))
             .child(
                 div().px_1p5().pt_0p5().child(
@@ -3911,7 +4696,7 @@ impl ActivityFeed {
                         .label("Create Custom View")
                         .disabled(!can_create)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if can_create_custom_view(&this.active_tab, this.filters) {
+                            if can_create_custom_view(&this.active_tab, &this.filters) {
                                 this.open_custom_view_dialog(window, cx);
                             }
                         })),
@@ -4115,7 +4900,12 @@ impl Render for ActivityFeed {
             }
         }
         let theme = cx.theme();
-        let (fg, dim, border) = (theme.foreground, theme.muted_foreground, theme.border);
+        let (fg, dim, border, link) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.link,
+        );
         let clock_24h = crate::preferences::display_prefs(cx).clock_24h;
         let selected = self
             .selected
@@ -4182,18 +4972,58 @@ impl Render for ActivityFeed {
                 .when(
                     matches!(self.load, Load::Idle) && matches!(self.more_load, MoreLoad::Idle),
                     |col| {
+                        let has_active_filters = self.filters.is_active()
+                            || self.unreads_only
+                            || !self.search_needle.is_empty()
+                            || self.active_tab != ActivityTab::Fixed(FixedTab::All);
                         col.child(
                             v_flex()
+                                .id("activity-empty-state")
+                                .debug_selector(|| "activity-empty-state".to_owned())
                                 .items_center()
                                 .gap_2()
                                 .p_6()
-                                .text_color(dim)
                                 .child(
                                     Icon::new(IconName::CircleCheck)
                                         .text_color(dim)
                                         .size(px(28.)),
                                 )
-                                .child("You're all caught up"),
+                                .child(
+                                    div()
+                                        .id("activity-empty-title")
+                                        .debug_selector(|| "activity-empty-title".to_owned())
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(fg)
+                                        .child("All caught up"),
+                                )
+                                .child(
+                                    div()
+                                        .id("activity-empty-subtitle")
+                                        .debug_selector(|| "activity-empty-subtitle".to_owned())
+                                        .text_sm()
+                                        .text_color(dim)
+                                        .child("Looks like things are quiet for now. When there's new activity, it'll be here."),
+                                )
+                                .when(has_active_filters, |empty| {
+                                    empty.child(
+                                        div()
+                                            .id("activity-empty-show-all")
+                                            .debug_selector(|| {
+                                                "activity-empty-show-all".to_owned()
+                                            })
+                                            .mt_1()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(link)
+                                            .cursor_pointer()
+                                            .hover(|el| el.underline())
+                                            .child("Show all activity")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_all_activity(window, cx);
+                                            })),
+                                    )
+                                }),
                         )
                     },
                 )
@@ -4289,7 +5119,10 @@ impl Render for ActivityFeed {
             .when(self.bulk_mode, |root| root.child(self.bulk_banner(cx)))
             .child(page)
             .when(
-                self.filter_popover_open || self.add_menu_open || self.select_menu_open,
+                self.filter_popover_open
+                    || self.in_picker_open
+                    || self.add_menu_open
+                    || self.select_menu_open,
                 |root| {
                     root.child(
                         div()
@@ -5091,14 +5924,92 @@ fn item_matches_search(item: &Item, needle_lower: &str) -> bool {
     body != item.text.as_str() && contains_case_insensitive(body, needle_lower)
 }
 
+/// One selectable row in the "In" ("Specific channel or section") filter picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InPickerOption {
+    Section {
+        id: String,
+        label: String,
+        is_starred: bool,
+    },
+    Channel {
+        id: ChannelId,
+        label: String,
+        is_private: bool,
+    },
+}
+
+impl InPickerOption {
+    fn into_target(self) -> SpecificTarget {
+        match self {
+            Self::Section { id, .. } => SpecificTarget::Section { id },
+            Self::Channel { id, .. } => SpecificTarget::Channel { id },
+        }
+    }
+}
+
+/// Normalize the "In" picker search query: trim whitespace, strip any leading `#`, and lowercase.
+fn normalize_in_picker_query(raw: &str) -> String {
+    raw.trim().trim_start_matches('#').to_lowercase()
+}
+
+/// Sections and non-archived channels matching `needle_lower` for the "In" filter picker.
+fn matching_in_picker_options(
+    needle_lower: &str,
+    sections: &SectionIndex,
+    fixtures: &Fixtures,
+) -> Vec<InPickerOption> {
+    let mut out = Vec::new();
+    for sec in &sections.picker_sections {
+        if needle_lower.is_empty() || contains_case_insensitive(&sec.name, needle_lower) {
+            out.push(InPickerOption::Section {
+                id: sec.id.clone(),
+                label: sec.name.clone(),
+                is_starred: sec.is_starred,
+            });
+        }
+    }
+    let mut channel_count = 0usize;
+    for ch in &fixtures.channels {
+        if ch.is_archived {
+            continue;
+        }
+        let label = ch
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| fixtures.conversation_label(ch));
+        if label.is_empty() {
+            continue;
+        }
+        if needle_lower.is_empty() || contains_case_insensitive(&label, needle_lower) {
+            out.push(InPickerOption::Channel {
+                id: ch.id.clone(),
+                label,
+                is_private: ch.kind() == ConversationKind::PrivateChannel,
+            });
+            channel_count += 1;
+            if channel_count >= MAX_IN_PICKER_CHANNELS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Fills `out` with the indices of rows admitted by `tab`, `unreads_only`, `filters`, and
 /// `search_needle`, in `items` order, reusing `out`'s allocation.
+///
+/// Server-side filters (`filters.cleared` and `filters.specific_target`) are intentionally NOT
+/// re-applied here: Slack already filtered the feed via `archive_only` / `channel_ids` /
+/// `channel_section_ids`.
 #[allow(clippy::too_many_arguments)]
 fn visible_into(
     items: &[Item],
     tab: &ActivityTab,
     unreads_only: bool,
-    filters: FilterBy,
+    filters: &FilterBy,
     search_needle: &str,
     sections: &SectionIndex,
     vips: &Vips,
@@ -5711,7 +6622,7 @@ mod tests {
                 &items,
                 tab,
                 *unreads_only,
-                FilterBy::default(),
+                &FilterBy::default(),
                 "",
                 &sections,
                 &vips,
@@ -5925,7 +6836,7 @@ mod tests {
                 &items,
                 tab,
                 *unreads_only,
-                *filters,
+                filters,
                 "",
                 &sections,
                 &vips,
@@ -6149,7 +7060,7 @@ mod tests {
         let mut out = Vec::new();
         for (case, tab, filters, expected) in cases {
             visible_into(
-                &items, tab, false, *filters, "", &sections, &vips, &fixtures, &mut out,
+                &items, tab, false, filters, "", &sections, &vips, &fixtures, &mut out,
             );
             assert_eq!(out.as_slice(), *expected, "case: {case}");
         }
@@ -6289,7 +7200,7 @@ mod tests {
             &b1_items,
             &ActivityTab::Fixed(FixedTab::All),
             false,
-            FilterBy {
+            &FilterBy {
                 notifications_from: NotificationsFrom::AppsOnly,
                 ..Default::default()
             },
@@ -6308,7 +7219,7 @@ mod tests {
             &b1_items,
             &ActivityTab::Fixed(FixedTab::All),
             false,
-            FilterBy {
+            &FilterBy {
                 notifications_from: NotificationsFrom::PeopleOnly,
                 ..Default::default()
             },
@@ -6936,7 +7847,7 @@ mod tests {
                 match action {
                     UiAction::Tab(tab) => f.select_tab(tab.clone(), cx),
                     UiAction::ToggleUnreads => f.toggle_unreads(cx),
-                    UiAction::Filters(filters) => f.set_filters(*filters, cx),
+                    UiAction::Filters(filters) => f.set_filters(filters.clone(), cx),
                 }
                 assert_eq!(f.visible_cache.as_slice(), *expected, "ui case: {case}");
                 assert_eq!(f.selected, None, "ui case resets selection: {case}");
@@ -8002,7 +8913,7 @@ mod tests {
         ];
         for (case, tab, filters, expected) in count_cases {
             assert_eq!(
-                active_filter_count(tab, *filters),
+                active_filter_count(tab, filters),
                 *expected,
                 "count case: {case}"
             );
@@ -9670,7 +10581,7 @@ mod tests {
             let f = feed.read(cx);
             assert_eq!(f.search_query, "deploy");
             assert_eq!(f.visible_cache, vec![0]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
             assert_eq!(f.unread_count(), 2);
         });
 
@@ -9689,7 +10600,7 @@ mod tests {
         vcx.update(|_, cx| {
             let f = feed.read(cx);
             assert_eq!(f.visible_cache, vec![0]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
             assert_eq!(f.unread_count(), 2);
         });
 
@@ -9997,7 +10908,7 @@ mod tests {
             let f = feed.read(cx);
             assert!(f.filters.channels);
             assert_eq!(f.visible_cache, vec![2]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
         assert!(vcx.debug_bounds("activity-filter-reset").is_some());
 
@@ -10008,7 +10919,7 @@ mod tests {
             let f = feed.read(cx);
             assert!(f.filters.invitations);
             assert!(f.visible_cache.is_empty());
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
         click_id(&mut vcx, "activity-filter-invitations");
         click_id(&mut vcx, "activity-filter-reminders");
@@ -10016,7 +10927,7 @@ mod tests {
             let f = feed.read(cx);
             assert!(f.filters.reminders);
             assert!(f.visible_cache.is_empty());
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
         click_id(&mut vcx, "activity-filter-reminders");
 
@@ -10050,7 +10961,7 @@ mod tests {
             assert!(f.filters.partial_mentions());
             assert!(!f.filters.all_mentions());
             assert_eq!(f.visible_cache, vec![4, 5]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
 
         // Clicking parent Mentions while partial checks all 4 sub-filters (count 4, all mentions).
@@ -10060,7 +10971,7 @@ mod tests {
             assert!(f.filters.all_mentions());
             assert!(!f.filters.partial_mentions());
             assert_eq!(f.visible_cache, vec![3, 4, 5, 6, 7]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 4);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 4);
         });
 
         // Clicking parent Mentions again clears all 4 sub-filters.
@@ -10105,7 +11016,7 @@ mod tests {
             assert_eq!(f.filters.notifications_from.label(), "People only");
             // Excludes App (1) and agent Thread (8).
             assert_eq!(f.visible_cache, vec![0, 2, 3, 4, 5, 6, 7]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
 
         click_id(&mut vcx, "activity-filter-notifications-from");
@@ -10116,7 +11027,7 @@ mod tests {
             assert_eq!(f.filters.notifications_from.label(), "Apps and agents only");
             // Only App (1) and agent Thread (8).
             assert_eq!(f.visible_cache, vec![1, 8]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
         });
 
         // 6. Close X button closes the popover while keeping active filters intact.
@@ -10140,7 +11051,7 @@ mod tests {
                 "People, apps, and agents"
             );
             assert_eq!(f.visible_cache, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
         });
         assert!(vcx.debug_bounds("activity-filter-reset").is_none());
 
@@ -10217,7 +11128,7 @@ mod tests {
         let custom_view = AddedView::Custom {
             id: "cv-1".into(),
             name: "VIP DMs".into(),
-            filters: custom_filters,
+            filters: custom_filters.clone(),
         };
 
         // 1. "Create Custom View" enablement across fixed and added tabs.
@@ -10231,7 +11142,7 @@ mod tests {
             (
                 "All tab + DMs -> enabled",
                 ActivityTab::Fixed(FixedTab::All),
-                dm_only,
+                dm_only.clone(),
                 true,
             ),
             (
@@ -10252,13 +11163,13 @@ mod tests {
             (
                 "DMs tab matching default (dms+apps) -> disabled",
                 ActivityTab::Fixed(FixedTab::Dms),
-                dm_and_apps,
+                dm_and_apps.clone(),
                 false,
             ),
             (
                 "DMs tab narrowed to dms only -> enabled",
                 ActivityTab::Fixed(FixedTab::Dms),
-                dm_only,
+                dm_only.clone(),
                 true,
             ),
             (
@@ -10306,13 +11217,13 @@ mod tests {
             (
                 "Reactions added tab + DMs -> enabled",
                 ActivityTab::Added(AddedView::Reactions),
-                dm_only,
+                dm_only.clone(),
                 true,
             ),
             (
                 "Custom tab with its own saved filters -> disabled",
                 ActivityTab::Added(custom_view.clone()),
-                custom_filters,
+                custom_filters.clone(),
                 false,
             ),
             (
@@ -10320,14 +11231,14 @@ mod tests {
                 ActivityTab::Added(custom_view.clone()),
                 FilterBy {
                     threads: true,
-                    ..custom_filters
+                    ..custom_filters.clone()
                 },
                 true,
             ),
         ];
         for (name, tab, filters, expected) in enable_cases {
             assert_eq!(
-                can_create_custom_view(tab, *filters),
+                can_create_custom_view(tab, filters),
                 *expected,
                 "case: {name}"
             );
@@ -10346,10 +11257,10 @@ mod tests {
         assert!(!custom_view.same_view(&AddedView::Custom {
             id: "cv-2".into(),
             name: "VIP DMs".into(),
-            filters: custom_filters,
+            filters: custom_filters.clone(),
         }));
         assert_eq!(
-            active_filter_count(&ActivityTab::Added(custom_view.clone()), custom_filters),
+            active_filter_count(&ActivityTab::Added(custom_view.clone()), &custom_filters),
             4
         );
 
@@ -10720,7 +11631,7 @@ mod tests {
             }
             assert_eq!(f.active_tab, ActivityTab::Added(saved.clone()));
             assert_eq!(f.filters, expected_filters);
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 2);
             assert_eq!(f.visible_cache, vec![0]);
             saved
         });
@@ -10762,7 +11673,7 @@ mod tests {
                     "leaving a newly created custom tab must not leak its filters onto All"
                 );
                 assert_eq!(f.visible_cache, vec![0, 1, 2, 3]);
-                assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+                assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
 
                 // Re-restore from decoded payload + a static-id custom view so we can click its tab.
                 let mut restored = decoded.clone();
@@ -10771,7 +11682,7 @@ mod tests {
 
                 // Set a non-default filter on All, enter Custom tab, then leave -> pre-custom filter
                 // must be preserved and restored rather than leaked or dropped.
-                f.set_filters(threads_only, cx);
+                f.set_filters(threads_only.clone(), cx);
                 assert_eq!(f.visible_cache, vec![3]);
                 f.select_tab(ActivityTab::Added(saved_view.clone()), cx);
                 assert_eq!(f.active_tab, ActivityTab::Added(saved_view.clone()));
@@ -10783,7 +11694,7 @@ mod tests {
                         ..FilterBy::default()
                     }
                 );
-                assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+                assert_eq!(active_filter_count(&f.active_tab, &f.filters), 2);
                 assert_eq!(f.visible_cache, vec![0]);
 
                 f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
@@ -10791,7 +11702,7 @@ mod tests {
                     f.filters, threads_only,
                     "leaving a custom tab must restore the pre-custom filters"
                 );
-                assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+                assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
                 assert_eq!(f.visible_cache, vec![3]);
             });
             let _ = window.draw(cx);
@@ -10808,7 +11719,7 @@ mod tests {
                     ..FilterBy::default()
                 }
             );
-            assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 2);
             assert_eq!(f.visible_cache, vec![0]);
         });
 
@@ -10929,7 +11840,7 @@ mod tests {
                 assert!(!f.custom_view_dialog_open);
                 assert_eq!(f.filters, *expected_filters, "tab {fixed_tab:?} fold");
                 assert_eq!(
-                    active_filter_count(&f.active_tab, f.filters),
+                    active_filter_count(&f.active_tab, &f.filters),
                     *expected_count,
                     "tab {fixed_tab:?} count"
                 );
@@ -11033,5 +11944,517 @@ mod tests {
             "an Activity row must span the list width, not shrink to its content: {:?}",
             bounds.size.width
         );
+    }
+
+    #[test]
+    fn additional_filters_count_enablement_serde_and_server_only_visibility() {
+        let ch_a = ChannelId::from("C_ADD_A");
+        let ch_b = ChannelId::from("C_ADD_B");
+        let sec_eng = "L_ADD_ENG".to_owned();
+
+        let cleared_only = FilterBy {
+            cleared: true,
+            ..FilterBy::default()
+        };
+        let channel_only = FilterBy {
+            specific_target: Some(SpecificTarget::Channel { id: ch_a.clone() }),
+            ..FilterBy::default()
+        };
+        let section_only = FilterBy {
+            specific_target: Some(SpecificTarget::Section {
+                id: sec_eng.clone(),
+            }),
+            ..FilterBy::default()
+        };
+        let combined = FilterBy {
+            vip: true,
+            cleared: true,
+            specific_target: Some(SpecificTarget::Channel { id: ch_a.clone() }),
+            ..FilterBy::default()
+        };
+
+        // 1. active_filter_count & is_active & feed_filter mapping.
+        assert!(cleared_only.is_active());
+        assert!(channel_only.is_active());
+        assert!(section_only.is_active());
+        assert_eq!(
+            active_filter_count(&ActivityTab::Fixed(FixedTab::All), &cleared_only),
+            1
+        );
+        assert_eq!(
+            active_filter_count(&ActivityTab::Fixed(FixedTab::All), &channel_only),
+            1
+        );
+        assert_eq!(
+            active_filter_count(&ActivityTab::Fixed(FixedTab::All), &section_only),
+            1
+        );
+        assert_eq!(
+            active_filter_count(&ActivityTab::Fixed(FixedTab::All), &combined),
+            3
+        );
+        assert_eq!(
+            active_filter_count(&ActivityTab::Fixed(FixedTab::Threads), &combined),
+            4
+        );
+        assert_eq!(
+            cleared_only.feed_filter(),
+            ActivityFeedFilter {
+                archive_only: true,
+                channel_ids: Vec::new(),
+                channel_section_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            channel_only.feed_filter(),
+            ActivityFeedFilter {
+                archive_only: false,
+                channel_ids: vec![ch_a.clone()],
+                channel_section_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            section_only.feed_filter(),
+            ActivityFeedFilter {
+                archive_only: false,
+                channel_ids: Vec::new(),
+                channel_section_ids: vec![sec_eng.clone()],
+            }
+        );
+        assert_eq!(
+            combined.feed_filter(),
+            ActivityFeedFilter {
+                archive_only: true,
+                channel_ids: vec![ch_a.clone()],
+                channel_section_ids: Vec::new(),
+            }
+        );
+
+        // 2. can_create_custom_view enablement for cleared & specific_target.
+        assert!(can_create_custom_view(
+            &ActivityTab::Fixed(FixedTab::All),
+            &cleared_only
+        ));
+        assert!(can_create_custom_view(
+            &ActivityTab::Fixed(FixedTab::All),
+            &channel_only
+        ));
+        assert!(can_create_custom_view(
+            &ActivityTab::Fixed(FixedTab::All),
+            &section_only
+        ));
+        let saved_channel_view = AddedView::Custom {
+            id: "cv-ch".into(),
+            name: "Channel Cleared".into(),
+            filters: combined.clone(),
+        };
+        assert!(!can_create_custom_view(
+            &ActivityTab::Added(saved_channel_view.clone()),
+            &combined
+        ));
+        assert!(can_create_custom_view(
+            &ActivityTab::Added(saved_channel_view.clone()),
+            &FilterBy {
+                specific_target: Some(SpecificTarget::Channel { id: ch_b.clone() }),
+                ..combined.clone()
+            }
+        ));
+
+        // 3. AddedView::Custom serde round-trip with cleared + channel/section targets + legacy compat.
+        let saved_section_view = AddedView::Custom {
+            id: "cv-sec".into(),
+            name: "Section View".into(),
+            filters: section_only.clone(),
+        };
+        let encoded =
+            serde_json::to_string(&[saved_channel_view.clone(), saved_section_view.clone()])
+                .expect("serialize custom views");
+        let decoded = decode_added_views(&encoded).expect("decode custom views");
+        assert_eq!(decoded, vec![saved_channel_view, saved_section_view]);
+
+        let legacy_json = r#"[{"kind":"custom","id":"old","name":"Old","filters":{"vip":true}}]"#;
+        let legacy_decoded = decode_added_views(legacy_json).expect("decode legacy custom view");
+        assert_eq!(
+            legacy_decoded,
+            vec![AddedView::Custom {
+                id: "old".into(),
+                name: "Old".into(),
+                filters: FilterBy {
+                    vip: true,
+                    cleared: false,
+                    specific_target: None,
+                    ..FilterBy::default()
+                },
+            }]
+        );
+
+        // 4. Server-side only: visible_into must NOT filter out rows by cleared/specific_target.
+        let mut fixtures = crate::fixtures::load();
+        fixtures.channels.push(slackless_core::types::Conversation {
+            id: ch_a.clone(),
+            name: Some("project-unicorn".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        fixtures.channels.push(slackless_core::types::Conversation {
+            id: ch_b.clone(),
+            name: Some("archived-chan".into()),
+            is_channel: true,
+            is_archived: true,
+            ..Default::default()
+        });
+        let sections = SectionIndex::from_sections(&[
+            ChannelSection {
+                id: "L_STARS".into(),
+                name: String::new(),
+                kind: SectionKind::Stars,
+                emoji: String::new(),
+                next_id: None,
+                channel_ids: vec![ch_a.clone()],
+            },
+            ChannelSection {
+                id: sec_eng.clone(),
+                name: "Engineering".into(),
+                kind: SectionKind::Standard,
+                emoji: String::new(),
+                next_id: None,
+                channel_ids: vec![ch_a.clone()],
+            },
+        ]);
+        let mut row_a = item(ActivityKind::Mention, DAY_ONE, true);
+        row_a.channel = ch_a.clone();
+        let mut row_b = item(ActivityKind::Dm, DAY_ONE_LATER, false);
+        row_b.channel = ch_b.clone();
+        let items = vec![row_a, row_b];
+        let vips = Vips::default();
+        let mut out = Vec::new();
+        for (label, filter) in [
+            ("cleared", &cleared_only),
+            ("specific channel", &channel_only),
+            ("specific section", &section_only),
+        ] {
+            visible_into(
+                &items,
+                &ActivityTab::Fixed(FixedTab::All),
+                false,
+                filter,
+                "",
+                &sections,
+                &vips,
+                &fixtures,
+                &mut out,
+            );
+            assert_eq!(
+                out,
+                vec![0, 1],
+                "{label} must be server-side only (visible_into must not re-filter rows)"
+            );
+        }
+
+        // Client-side kind filters still apply alongside server-side specific_target.
+        visible_into(
+            &items,
+            &ActivityTab::Fixed(FixedTab::All),
+            false,
+            &FilterBy {
+                dms: true,
+                specific_target: Some(SpecificTarget::Channel { id: ch_a.clone() }),
+                ..FilterBy::default()
+            },
+            "",
+            &sections,
+            &vips,
+            &fixtures,
+            &mut out,
+        );
+        assert_eq!(out, vec![1]);
+
+        // 5. "In" picker query normalization and matching (strips '#', excludes archived channels).
+        assert_eq!(
+            normalize_in_picker_query("  #Project-Unicorn "),
+            "project-unicorn"
+        );
+        let uni_matches = matching_in_picker_options(
+            &normalize_in_picker_query("#unicorn"),
+            &sections,
+            &fixtures,
+        );
+        assert_eq!(
+            uni_matches,
+            vec![InPickerOption::Channel {
+                id: ch_a,
+                label: "project-unicorn".into(),
+                is_private: false,
+            }]
+        );
+        let archived_matches = matching_in_picker_options("archived-chan", &sections, &fixtures);
+        assert!(
+            archived_matches.is_empty(),
+            "archived channels must not appear in the In picker"
+        );
+        let star_matches = matching_in_picker_options("star", &sections, &fixtures);
+        assert_eq!(
+            star_matches,
+            vec![InPickerOption::Section {
+                id: "L_STARS".into(),
+                label: "Starred".into(),
+                is_starred: true,
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn additional_filters_cleared_specific_in_chip_and_empty_state_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U98_ALICE");
+        let c_unicorn = ChannelId::from("C98_UNICORN");
+        let c_eng = ChannelId::from("C98_ENG");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_unicorn.clone(),
+            name: Some("project-unicorn".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            is_private: true,
+            ..Default::default()
+        });
+        fx.sections.push(ChannelSection {
+            id: "L98_ENG".into(),
+            name: "Engineering".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![c_eng.clone()],
+        });
+        let fx = Arc::new(fx);
+
+        let refresh_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let refresh_sub = refresh_count.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| {
+                    if matches!(event, ActivityEvent::Refresh) {
+                        refresh_sub.set(refresh_sub.get() + 1);
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let sample_item = ActivityItem {
+            kind: ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from("1795300050.000100"),
+            key: "at_user-unicorn-1".into(),
+            channel: c_unicorn.clone(),
+            ts: Ts::from("1795300050.000100"),
+            actor: Some(alice.clone()),
+            message: Some(Message {
+                ts: Ts::from("1795300050.000100"),
+                user: Some(alice.clone()),
+                text: "hello unicorn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![sample_item.clone()],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let click_id = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+            let pt = vcx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected debug_bounds for {id}"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Open Filter by popover: Additional Filters shows VIP, Cleared items, Specific channel or section.
+        click_id(&mut vcx, "activity-filter-btn");
+        assert!(vcx.debug_bounds("activity-filter-vip").is_some());
+        assert!(vcx.debug_bounds("activity-filter-cleared").is_some());
+        assert!(vcx.debug_bounds("activity-filter-specific-row").is_some());
+
+        // 2. Check "Cleared items" -> sets cleared=true, count=1, emits Refresh.
+        click_id(&mut vcx, "activity-filter-cleared");
+        assert_eq!(refresh_count.get(), 1);
+        vcx.update(|window, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.cleared);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
+            assert!(f.feed_filter().archive_only);
+            // Server answers with empty cleared feed -> empty state with "Show all activity".
+            feed.update(cx, |f, cx| {
+                f.close_all_popovers(cx);
+                f.show_remote(
+                    SlackFeed {
+                        items: Vec::new(),
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("activity-empty-state").is_some());
+        assert!(vcx.debug_bounds("activity-empty-title").is_some());
+        assert!(vcx.debug_bounds("activity-empty-subtitle").is_some());
+        assert!(vcx.debug_bounds("activity-empty-show-all").is_some());
+
+        // 3. Click "Show all activity" -> resets filters back to default and emits Refresh.
+        click_id(&mut vcx, "activity-empty-show-all");
+        assert_eq!(refresh_count.get(), 2);
+        vcx.update(|window, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.filters, FilterBy::default());
+            assert_eq!(f.feed_filter(), ActivityFeedFilter::default());
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![sample_item.clone()],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 4. Click "Specific channel or section" -> closes Filter popover, opens "In" chip + picker
+        //    with search placeholder "Ex. #project-unicorn".
+        click_id(&mut vcx, "activity-filter-btn");
+        click_id(&mut vcx, "activity-filter-specific-row");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.filter_popover_open);
+            assert!(f.in_picker_open);
+            let input = f.in_picker_input.as_ref().expect("in_picker_input");
+            assert_eq!(IN_PICKER_PLACEHOLDER, "Ex. #project-unicorn");
+            assert!(input.read(cx).value().is_empty());
+        });
+        assert!(vcx.debug_bounds("activity-in-chip").is_some());
+        assert!(vcx.debug_bounds("activity-in-picker-popover").is_some());
+        assert!(vcx.debug_bounds("activity-in-picker-search").is_some());
+
+        // 5. Type "#unicorn" and pick #project-unicorn -> sets target, keeps chip, emits Refresh.
+        vcx.simulate_input("#unicorn");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("activity-in-option-channel-C98_UNICORN")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-in-option-section-L98_ENG")
+                .is_none(),
+            "search query '#unicorn' must filter out non-matching sections"
+        );
+        click_id(&mut vcx, "activity-in-option-channel-C98_UNICORN");
+        assert_eq!(refresh_count.get(), 3);
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.in_picker_open);
+            assert_eq!(
+                f.filters.specific_target,
+                Some(SpecificTarget::Channel {
+                    id: c_unicorn.clone()
+                })
+            );
+            assert_eq!(f.feed_filter().channel_ids, vec![c_unicorn.clone()]);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
+            // Server-side only: existing row stays visible without client re-filtering.
+            assert_eq!(f.visible_cache, vec![0]);
+        });
+        assert!(vcx.debug_bounds("activity-in-chip").is_some());
+        assert!(vcx.debug_bounds("activity-in-chip-label").is_some());
+
+        // 6. Click the "In" chip to reopen, search "Engineering", pick section -> emits Refresh.
+        click_id(&mut vcx, "activity-in-chip");
+        vcx.simulate_input("Engineering");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        click_id(&mut vcx, "activity-in-option-section-L98_ENG");
+        assert_eq!(refresh_count.get(), 4);
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(
+                f.filters.specific_target,
+                Some(SpecificTarget::Section {
+                    id: "L98_ENG".into()
+                })
+            );
+            assert_eq!(f.feed_filter().channel_section_ids, vec!["L98_ENG"]);
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
+        });
+
+        // 7. Click the "In" chip clear X button -> clears target, hides chip, emits Refresh.
+        click_id(&mut vcx, "activity-in-chip-clear");
+        assert_eq!(refresh_count.get(), 5);
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.filters.specific_target.is_none());
+            assert!(!f.in_picker_open);
+            assert_eq!(f.feed_filter(), ActivityFeedFilter::default());
+            assert_eq!(active_filter_count(&f.active_tab, &f.filters), 0);
+        });
+        assert!(vcx.debug_bounds("activity-in-chip").is_none());
+
+        // 8. Escape dismisses the "In" picker popover without changing filters.
+        click_id(&mut vcx, "activity-filter-btn");
+        click_id(&mut vcx, "activity-filter-specific-row");
+        assert!(vcx.debug_bounds("activity-in-picker-popover").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(!f.in_picker_open);
+            assert!(f.filters.specific_target.is_none());
+        });
+        assert_eq!(refresh_count.get(), 5);
+        assert!(vcx.debug_bounds("activity-in-chip").is_none());
     }
 }

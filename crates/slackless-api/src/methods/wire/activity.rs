@@ -5,6 +5,18 @@ use serde::{Deserialize, Serialize};
 use crate::de::{lenient_bool, lenient_u32, lenient_u64, lenient_vec, null_default, or_default};
 use crate::types::{ChannelId, Message, Ts, UserId};
 
+/// Server-side filters for `activity.feed`: archived ("Cleared") items and scoping to specific
+/// channels or sidebar channel sections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityFeedFilter {
+    /// Request cleared (archived) activity items (`archive_only=true`).
+    pub archive_only: bool,
+    /// Restrict feed to specific channels (`channel_ids=<comma-joined>`).
+    pub channel_ids: Vec<ChannelId>,
+    /// Restrict feed to specific sidebar channel sections (`channel_section_ids=<comma-joined>`).
+    pub channel_section_ids: Vec<String>,
+}
+
 /// `activity.feed`: the Activity view's items, newest first, with the read state Slack
 /// tracks per entry.
 #[derive(Debug, Clone, Default, PartialEq)]

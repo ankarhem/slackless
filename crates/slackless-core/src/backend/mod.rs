@@ -10,10 +10,10 @@ use std::future::Future;
 #[cfg(doc)]
 use crate::api::SlackApi;
 use crate::api::{
-    self, ActionContainer, ActivityEntry, ActivityFeed, AttachmentActionPayload,
-    BlockSuggestionsRequest, ChannelBookmark, ClientCounts, FilesFilter, MessageContent, Page,
-    PinnedItem, PostedMessage, ScheduledMessage, ScheduledMessageCreated, SectionCreated,
-    ThreadsView, UploadFile, UserBoot,
+    self, ActionContainer, ActivityEntry, ActivityFeed, ActivityFeedFilter,
+    AttachmentActionPayload, BlockSuggestionsRequest, ChannelBookmark, ClientCounts, FilesFilter,
+    MessageContent, Page, PinnedItem, PostedMessage, ScheduledMessage, ScheduledMessageCreated,
+    SectionCreated, ThreadsView, UploadFile, UserBoot,
 };
 use crate::types::{
     Block, BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message,
@@ -241,6 +241,7 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
     fn activity_feed(
         &self,
         cursor: Option<String>,
+        filter: ActivityFeedFilter,
     ) -> impl Future<Output = api::Result<ActivityFeed>> + Send;
     /// `messages.list`: the bodies of the given (channel, ts) pairs, batched per call.
     fn messages_list(

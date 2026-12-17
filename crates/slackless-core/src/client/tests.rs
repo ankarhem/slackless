@@ -278,6 +278,7 @@ struct FakeState {
     fail_activity_feed: bool,
     activity_pages: HashMap<Option<String>, api::ActivityFeed>,
     activity_feed_cursors: Vec<Option<String>>,
+    activity_feed_filters: Vec<api::ActivityFeedFilter>,
     messages_list_calls: Vec<Vec<(ChannelId, Vec<Ts>)>>,
     fail_messages_list: bool,
     fail_block_suggestions: bool,
@@ -1120,9 +1121,14 @@ impl crate::backend::MessagingBackend for FakeBackend {
         Ok(self.state.lock().unwrap().threads_view.clone())
     }
 
-    async fn activity_feed(&self, cursor: Option<String>) -> api::Result<api::ActivityFeed> {
+    async fn activity_feed(
+        &self,
+        cursor: Option<String>,
+        filter: api::ActivityFeedFilter,
+    ) -> api::Result<api::ActivityFeed> {
         let mut state = self.state.lock().unwrap();
         state.activity_feed_cursors.push(cursor.clone());
+        state.activity_feed_filters.push(filter);
         if state.fail_activity_feed {
             return Err(ApiError::Slack("activity_unavailable".into()));
         }
@@ -4333,6 +4339,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: false,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
@@ -4349,6 +4356,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: true,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
@@ -4422,6 +4430,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: false,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     assert!(matches!(
@@ -4443,6 +4452,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: false,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     assert!(matches!(
@@ -4499,6 +4509,7 @@ async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: true,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
@@ -4531,6 +4542,73 @@ async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
         late_views, 0,
         "a late bodyless boot fetch must not emit over the hydrated page one"
     );
+}
+
+#[tokio::test]
+async fn fetch_activity_forwards_filter_and_boot_uses_default() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Boot hydration issues activity_feed with ActivityFeedFilter::default().
+    core.hydrate().await;
+    loop {
+        if let Event::ActivityView { .. } = next(&mut rx).await {
+            break;
+        }
+    }
+    assert_eq!(
+        fake.state.lock().unwrap().activity_feed_filters,
+        vec![api::ActivityFeedFilter::default()],
+        "boot fetch must use ActivityFeedFilter::default()"
+    );
+
+    // Explicit FetchActivity commands forward their filter to backend.activity_feed.
+    let cases = [
+        api::ActivityFeedFilter {
+            archive_only: true,
+            ..api::ActivityFeedFilter::default()
+        },
+        api::ActivityFeedFilter {
+            channel_ids: vec![ChannelId::from("C001")],
+            ..api::ActivityFeedFilter::default()
+        },
+        api::ActivityFeedFilter {
+            channel_section_ids: vec!["L001".to_owned()],
+            ..api::ActivityFeedFilter::default()
+        },
+        api::ActivityFeedFilter {
+            archive_only: true,
+            channel_ids: vec![ChannelId::from("C002")],
+            channel_section_ids: vec!["L002".to_owned()],
+        },
+    ];
+    for expected in cases {
+        fake.state.lock().unwrap().activity_feed_filters.clear();
+        core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+            with_bodies: true,
+            cursor: Some("cursor_p2".to_owned()),
+            filter: expected.clone(),
+        }))
+        .await;
+        loop {
+            if let Event::ActivityView { .. } = next(&mut rx).await {
+                break;
+            }
+        }
+        assert_eq!(
+            fake.state.lock().unwrap().activity_feed_filters,
+            vec![expected],
+            "FetchActivity must forward filter to backend.activity_feed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4654,6 +4732,7 @@ async fn fetch_activity_cursor_marks_continuation_and_hydrates_bodies() {
         core.handle(Command::Messaging(MessagingCommand::FetchActivity {
             with_bodies: case.with_bodies,
             cursor: case.cursor.map(str::to_owned),
+            filter: api::ActivityFeedFilter::default(),
         }))
         .await;
         let (feed, event_cursor) = loop {
@@ -8568,6 +8647,7 @@ async fn hydrate_partial_failures_self_user_and_activity_errors() {
     core.handle(Command::Messaging(MessagingCommand::FetchActivity {
         with_bodies: true,
         cursor: None,
+        filter: api::ActivityFeedFilter::default(),
     }))
     .await;
     // Hydrate's own last events may still be on their way.

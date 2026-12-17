@@ -129,7 +129,8 @@ impl<B: Backend> Core<B> {
             MessagingCommand::FetchActivity {
                 with_bodies,
                 cursor,
-            } => self.fetch_activity(with_bodies, cursor),
+                filter,
+            } => self.fetch_activity(with_bodies, cursor, filter),
             MessagingCommand::MarkActivity { entries, read } => self.mark_activity(entries, read),
             MessagingCommand::ArchiveActivity { entries } => self.archive_activity(entries),
             MessagingCommand::LoadSaved => self.fetch_saved(),

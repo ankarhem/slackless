@@ -1053,9 +1053,9 @@ fn wire_feature_view_subscriptions(
                         entries: entries.clone(),
                     });
                 }
-                ActivityEvent::Retry => this.fetch_activity(cx),
+                ActivityEvent::Retry | ActivityEvent::Refresh => this.fetch_activity(cx),
                 ActivityEvent::LoadMore { cursor } => {
-                    this.fetch_activity_more(cursor.clone());
+                    this.fetch_activity_more(cursor.clone(), cx);
                 }
                 ActivityEvent::PopOut => this.pop_out_activity(window, cx),
                 ActivityEvent::ViewsChanged => {

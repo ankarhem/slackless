@@ -19987,3 +19987,217 @@ fn wired_activity_bulk_archive_and_main_window_escape_interceptor(cx: &mut gpui:
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_activity_server_filters_refetch_page_one_and_page_more_with_filter(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::{
+        ActivityFeed as SlackFeed, ActivityFeedFilter, ActivityItem, ActivityKind,
+    };
+
+    let c_gen = ChannelId::from("C0ACTF1");
+    let c_uni = ChannelId::from("C0ACTF2");
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0ACTF",
+            "ActFilterCo",
+            &[("C0ACTF1", "general"), ("C0ACTF2", "project-unicorn")],
+            &people,
+            cx,
+        )
+    });
+    let mut fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    fixtures
+        .sections
+        .push(slackless_core::types::ChannelSection {
+            id: "L0ENG".into(),
+            name: "Engineering".into(),
+            kind: slackless_core::types::SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![c_uni.clone()],
+        });
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    let sample_row = |key: &str, ch: &ChannelId| ActivityItem {
+        kind: ActivityKind::Mention,
+        unread: true,
+        feed_ts: Ts::from("1795200020.000100"),
+        key: key.into(),
+        channel: ch.clone(),
+        ts: Ts::from("1795200020.000100"),
+        actor: Some(UserId::from("U0ALICE")),
+        message: Some(Message {
+            ts: Ts::from("1795200020.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: key.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let click_id = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+        let pt = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("expected debug_bounds for {id}"))
+            .center();
+        vcx.simulate_click(pt, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+
+    let drain_activity_fetches = |cmds: Vec<Command>| -> Vec<(Option<String>, ActivityFeedFilter)> {
+        cmds.into_iter()
+            .filter_map(|c| match c {
+                Command::Messaging(MessagingCommand::FetchActivity { cursor, filter, .. }) => {
+                    Some((cursor, filter))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Open Activity: initial page-one fetch uses ActivityFeedFilter::default().
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+            a.activity.update(cx, |feed, cx| {
+                feed.show_remote(
+                    SlackFeed {
+                        items: vec![sample_row("init-k1", &c_gen)],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(None, ActivityFeedFilter::default())],
+        "opening Activity must request page one with default filter"
+    );
+
+    // 2. Check "Cleared items": refetches page one with archive_only=true; paging passes same filter.
+    click_id(vcx, "activity-filter-btn");
+    click_id(vcx, "activity-filter-cleared");
+    let cleared_filter = ActivityFeedFilter {
+        archive_only: true,
+        ..ActivityFeedFilter::default()
+    };
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(None, cleared_filter.clone())],
+        "checking Cleared items must refetch page one with archive_only=true"
+    );
+
+    vcx.update(|window, cx| {
+        let activity = app.read(cx).activity.clone();
+        activity.update(cx, |feed, cx| {
+            feed.close_all_popovers(cx);
+            feed.show_remote(
+                SlackFeed {
+                    items: vec![sample_row("cleared-k1", &c_gen)],
+                    next_cursor: Some("cleared_p2".into()),
+                },
+                cx,
+            );
+            assert!(feed.request_next_page_for_test(cx));
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(Some("cleared_p2".into()), cleared_filter)],
+        "paging Cleared items must carry archive_only=true"
+    );
+
+    // 3. Empty cleared feed -> click "Show all activity" -> refetches page one with default filter.
+    vcx.update(|window, cx| {
+        let activity = app.read(cx).activity.clone();
+        activity.update(cx, |feed, cx| {
+            feed.show_remote(
+                SlackFeed {
+                    items: Vec::new(),
+                    next_cursor: None,
+                },
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    click_id(vcx, "activity-empty-show-all");
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(None, ActivityFeedFilter::default())],
+        "Show all activity must reset filters and refetch page one with default filter"
+    );
+
+    // 4. Pick a specific channel via "Specific channel or section" -> refetches page one with
+    //    channel_ids, paging carries channel_ids, and clearing the chip refetches default.
+    click_id(vcx, "activity-filter-btn");
+    click_id(vcx, "activity-filter-specific-row");
+    click_id(vcx, "activity-in-option-channel-C0ACTF2");
+    let chan_filter = ActivityFeedFilter {
+        channel_ids: vec![c_uni.clone()],
+        ..ActivityFeedFilter::default()
+    };
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(None, chan_filter.clone())],
+        "picking #project-unicorn must refetch page one with channel_ids=[C0ACTF2]"
+    );
+
+    vcx.update(|window, cx| {
+        let activity = app.read(cx).activity.clone();
+        activity.update(cx, |feed, cx| {
+            feed.show_remote(
+                SlackFeed {
+                    items: vec![sample_row("uni-k1", &c_uni)],
+                    next_cursor: Some("uni_p2".into()),
+                },
+                cx,
+            );
+            assert!(feed.request_next_page_for_test(cx));
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(Some("uni_p2".into()), chan_filter)],
+        "paging a specific-channel feed must carry channel_ids=[C0ACTF2]"
+    );
+
+    // Switch to section via the "In" chip -> refetches with channel_section_ids=[L0ENG].
+    click_id(vcx, "activity-in-chip");
+    click_id(vcx, "activity-in-option-section-L0ENG");
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(
+            None,
+            ActivityFeedFilter {
+                channel_section_ids: vec!["L0ENG".into()],
+                ..ActivityFeedFilter::default()
+            }
+        )],
+        "picking section Engineering must refetch page one with channel_section_ids=[L0ENG]"
+    );
+
+    // Clear the "In" chip -> refetches page one with default filter.
+    click_id(vcx, "activity-in-chip-clear");
+    assert_eq!(
+        drain_activity_fetches(core.drain_commands()),
+        vec![(None, ActivityFeedFilter::default())],
+        "clearing the In chip must refetch page one with default filter"
+    );
+
+    drop(root);
+}

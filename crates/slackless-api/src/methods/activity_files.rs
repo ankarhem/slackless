@@ -398,9 +398,15 @@ impl SlackApi {
 
     /// `activity.feed`: one page of up to `limit` items, newest first; pass the previous
     /// page's [`ActivityFeed::next_cursor`] as `cursor` to load older items (`None` for page
-    /// one). Row bodies arrive separately through [`SlackApi::messages_list`] when the feed
-    /// itself carried none.
-    pub async fn activity_feed(&self, limit: u32, cursor: Option<String>) -> Result<ActivityFeed> {
+    /// one) and `filter` for server-side narrowing (`archive_only`, `channel_ids`,
+    /// `channel_section_ids`). Row bodies arrive separately through [`SlackApi::messages_list`]
+    /// when the feed itself carried none.
+    pub async fn activity_feed(
+        &self,
+        limit: u32,
+        cursor: Option<String>,
+        filter: &ActivityFeedFilter,
+    ) -> Result<ActivityFeed> {
         let mut params = vec![
             ("types", ACTIVITY_TYPES.to_owned()),
             ("mode", "chrono_v1".to_owned()),
@@ -409,6 +415,27 @@ impl SlackApi {
         ];
         if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
             params.push(("cursor", cursor));
+        }
+        if filter.archive_only {
+            params.push(("archive_only", "true".to_owned()));
+        }
+        let channel_ids: Vec<&str> = filter
+            .channel_ids
+            .iter()
+            .map(ChannelId::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if !channel_ids.is_empty() {
+            params.push(("channel_ids", channel_ids.join(",")));
+        }
+        let section_ids: Vec<&str> = filter
+            .channel_section_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if !section_ids.is_empty() {
+            params.push(("channel_section_ids", section_ids.join(",")));
         }
         let resp = self
             .call::<ActivityFeedWire>(method::ACTIVITY_FEED, params)

@@ -186,6 +186,7 @@ pub enum MessagingCommand {
     FetchActivity {
         with_bodies: bool,
         cursor: Option<String>,
+        filter: api::ActivityFeedFilter,
     },
     /// Mark feed entries read (`activity.markRead`) or unread (`activity.markUnread`).
     MarkActivity {

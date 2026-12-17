@@ -52,7 +52,12 @@ impl<B: Backend> Core<B> {
     /// the badges does not). Passing a non-empty `cursor` fetches the next older page and marks
     /// the event as a continuation. A with-bodies page-one request also bumps
     /// [`Core::activity_page_seq`] so a boot answer still in flight is dropped.
-    pub(super) fn fetch_activity(&self, with_bodies: bool, cursor: Option<String>) {
+    pub(super) fn fetch_activity(
+        &self,
+        with_bodies: bool,
+        cursor: Option<String>,
+        filter: crate::api::ActivityFeedFilter,
+    ) {
         let cursor = cursor.filter(|c| !c.is_empty());
         if with_bodies && cursor.is_none() {
             self.activity_page_seq.fetch_add(1, Ordering::SeqCst);
@@ -63,6 +68,7 @@ impl<B: Backend> Core<B> {
             self.events.clone(),
             with_bodies,
             cursor,
+            filter,
             None,
         );
     }
@@ -336,6 +342,7 @@ async fn run_hydrate<B: Backend>(
         ctx.events.clone(),
         false,
         None,
+        crate::api::ActivityFeedFilter::default(),
         Some(Arc::clone(&ctx.activity_page_seq)),
     );
     spawn_fetch_saved(&tasks, ctx.backend.clone(), ctx.events.clone());
@@ -354,6 +361,7 @@ fn spawn_fetch_activity<B: Backend>(
     events: Emitter,
     with_bodies: bool,
     cursor: Option<String>,
+    filter: crate::api::ActivityFeedFilter,
     boot_guard: Option<Arc<AtomicU64>>,
 ) {
     let cursor = cursor.filter(|c| !c.is_empty());
@@ -368,7 +376,7 @@ fn spawn_fetch_activity<B: Backend>(
                 .as_ref()
                 .is_some_and(|seq| seq.load(Ordering::SeqCst) != 0)
         };
-        match backend.activity_feed(cursor).await {
+        match backend.activity_feed(cursor, filter).await {
             Ok(mut feed) => {
                 if with_bodies {
                     hydrate_activity(&backend, &events, &mut feed).await;
