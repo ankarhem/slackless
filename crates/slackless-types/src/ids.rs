@@ -201,6 +201,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ts_keeps_its_text_through_every_conversion() {
+        let ts = Ts::from(String::from("1700000000.000100"));
+        assert_eq!(AsRef::<str>::as_ref(&ts), "1700000000.000100");
+        assert_eq!(ts.to_string(), "1700000000.000100");
+    }
+
+    #[test]
     fn ts_orders_numerically_across_padding() {
         assert!(Ts::from("1700000000.000100") < Ts::from("1700000000.0002"));
         assert!(Ts::from("999999999.9") < Ts::from("1700000000.000001"));

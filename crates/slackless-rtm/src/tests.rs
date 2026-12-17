@@ -1138,6 +1138,60 @@ async fn a_stored_untrusted_reconnect_url_is_never_dialed() {
     );
 }
 
+/// A trusted reconnect URL that cannot become a handshake request costs one attempt, not the
+/// connection: the driver falls back to a fresh URL and connects.
+#[tokio::test]
+async fn a_malformed_reconnect_url_falls_back_to_a_fresh_url() {
+    let base_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_addr = base_listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = base_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        ws.send(Message::text(r#"{"type":"hello"}"#)).await.unwrap();
+        let _ = ws.next().await;
+    });
+
+    let mut config = RtmConfig::new(ConnectParams::new("xoxc-sec"));
+    config.base_url = format!("ws://{base_addr}/link/");
+    config.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (_cmd_tx, commands) = mpsc::channel(4);
+    let (close_tx, close) = watch::channel(false);
+    let (events, mut rx) = mpsc::channel(16);
+    let driver = Driver {
+        tls: tls_connector().unwrap(),
+        config,
+        commands,
+        close,
+        events,
+        pending: Default::default(),
+        next_id: 1,
+        reconnect_url: Some(format!("ws://{base_addr}/bad path")),
+        presence_sub: None,
+    };
+    let drv = tokio::spawn(driver.run());
+    let mut connected = false;
+    for _ in 0..15 {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            connected = true;
+            break;
+        }
+    }
+    assert!(
+        connected,
+        "driver never connected after the malformed reconnect_url"
+    );
+
+    close_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.abort();
+}
+
 #[tokio::test]
 async fn bounded_command_channel_returns_queue_full_and_close_still_succeeds() {
     let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-bounded"));
@@ -1958,4 +2012,105 @@ async fn untrusted_reconnect_url_and_expired_reconnect_url_401_fall_back_to_base
     client.close();
     let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_handshake_request_stops_on_base_url_but_recovers_on_reconnect_url() {
+    // 1. An invalid handshake request built from base_url (e.g. control chars in user_agent)
+    //    is fatal: the driver emits Disconnected and stops without reconnecting.
+    {
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-bad-ua"));
+        cfg.base_url = "ws://127.0.0.1:9/link/".to_owned();
+        cfg.user_agent = "bad\r\nagent".to_owned();
+        let (_client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+        let drv = tokio::spawn(driver);
+
+        assert_eq!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connecting)
+        );
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Disconnected { reason }) => {
+                assert!(
+                    reason.contains("invalid handshake request"),
+                    "unexpected stop reason: {reason}"
+                );
+            }
+            other => panic!("expected Disconnected on invalid base_url request, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(2), drv)
+            .await
+            .expect("driver should exit promptly on invalid base_url request")
+            .unwrap();
+    }
+
+    // 2. A server-supplied reconnect_url on a trusted host that fails HTTP URI construction
+    //    (e.g. unencoded space in path) is treated as transient loss, falling back to base_url.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let malformed_trusted_reconnect = format!("ws://{addr}/bad path");
+
+        let server = tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+            ws1.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .unwrap();
+            ws1.send(Message::text(format!(
+                r#"{{"type":"reconnect_url","url":"{malformed_trusted_reconnect}"}}"#
+            )))
+            .await
+            .unwrap();
+            ws1.send(Message::text(r#"{"type":"goodbye"}"#))
+                .await
+                .unwrap();
+            let _ = ws1.close(None).await;
+
+            // After rejecting the malformed reconnect_url as transient, client falls back to base_url.
+            let (s2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+            ws2.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .unwrap();
+            let _ = ws2.next().await;
+        });
+
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-malformed-redir"));
+        cfg.base_url = format!("ws://{addr}/link/");
+        cfg.backoff = Backoff {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(10),
+        };
+        let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+        let drv = tokio::spawn(driver);
+
+        let mut connected = 0usize;
+        let mut saw_invalid_reconnect = false;
+        for _ in 0..20 {
+            match next_event(&mut rx).await {
+                RtmEvent::State(ConnectionState::Connected { .. }) => {
+                    connected += 1;
+                    if connected == 2 {
+                        break;
+                    }
+                }
+                RtmEvent::State(ConnectionState::Reconnecting { reason, .. })
+                    if reason.contains("invalid reconnect_url request") =>
+                {
+                    saw_invalid_reconnect = true;
+                }
+                RtmEvent::State(ConnectionState::Disconnected { reason }) => {
+                    panic!("driver must not stop on malformed reconnect_url: {reason}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(connected, 2);
+        assert!(saw_invalid_reconnect);
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+        server.await.unwrap();
+    }
 }

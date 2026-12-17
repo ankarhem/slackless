@@ -945,6 +945,78 @@ mod tests {
         assert_eq!(empty_obj.latest, None);
     }
 
+    /// Each `is_*` flag Slack sends as `false` clears the stored `true`, and only that one: every
+    /// flag's presence is tracked on its own.
+    #[test]
+    fn merge_clears_exactly_the_flag_slack_sent_false() {
+        type Flag = (&'static str, fn(&Conversation) -> bool);
+        let flags: [Flag; 14] = [
+            ("is_channel", |c: &Conversation| c.is_channel),
+            ("is_group", |c: &Conversation| c.is_group),
+            ("is_im", |c: &Conversation| c.is_im),
+            ("is_mpim", |c: &Conversation| c.is_mpim),
+            ("is_private", |c: &Conversation| c.is_private),
+            ("is_archived", |c: &Conversation| c.is_archived),
+            ("is_general", |c: &Conversation| c.is_general),
+            ("is_member", |c: &Conversation| c.is_member),
+            ("is_open", |c: &Conversation| c.is_open),
+            ("is_shared", |c: &Conversation| c.is_shared),
+            ("is_ext_shared", |c: &Conversation| c.is_ext_shared),
+            ("is_org_shared", |c: &Conversation| c.is_org_shared),
+            ("is_org_default", |c: &Conversation| c.is_org_default),
+            ("is_org_mandatory", |c: &Conversation| c.is_org_mandatory),
+        ];
+        let with = |set: &mut dyn Iterator<Item = (&str, bool)>| -> Conversation {
+            let mut json = serde_json::Map::new();
+            json.insert("id".into(), "C1".into());
+            for (key, value) in set {
+                json.insert(key.into(), value.into());
+            }
+            serde_json::from_value(json.into()).expect("conversation")
+        };
+        for (sent, _) in flags {
+            let mut stored = with(&mut flags.iter().map(|&(key, _)| (key, true)));
+            stored.merge(&with(&mut std::iter::once((sent, false))));
+            for (key, read) in flags {
+                assert_eq!(read(&stored), key != sent, "{sent} sent false: {key}");
+            }
+        }
+    }
+
+    /// The host organization is Slack's `conversation_host_id`, else the legacy extra key, else
+    /// `context_team_id`, and an empty id never counts; a team is limited when listed in
+    /// `connected_limited_team_ids`, the legacy extra copy included.
+    #[test]
+    fn host_and_limited_teams_read_every_field_slack_uses() {
+        let team = |id: &str| Some(TeamId::from(id));
+        for (host, extra, context, expected) in [
+            (team("T1"), None, team("T3"), team("T1")),
+            (team(""), Some("T2"), team("T3"), team("T2")),
+            (team(""), Some(""), team("T3"), team("T3")),
+            (None, None, team(""), None),
+        ] {
+            let mut conversation = Conversation {
+                conversation_host_id: host.clone(),
+                context_team_id: context,
+                ..Default::default()
+            };
+            if let Some(extra) = extra {
+                conversation
+                    .extra
+                    .insert("conversation_host_id".into(), extra.into());
+            }
+            assert_eq!(conversation.host_team_id(), expected, "{host:?} {extra:?}");
+        }
+
+        let mut legacy = Conversation::default();
+        legacy.extra.insert(
+            "connected_limited_team_ids".into(),
+            serde_json::json!(["T9"]),
+        );
+        assert!(legacy.is_limited_external_team(&TeamId::from("T9")));
+        assert!(!legacy.is_limited_external_team(&TeamId::from("T8")));
+    }
+
     #[test]
     fn merge_clears_flags_when_explicitly_false_in_json_and_preserves_omitted() {
         let mut stored: Conversation = serde_json::from_value(serde_json::json!({
@@ -998,6 +1070,41 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stored, programmatic);
+    }
+
+    #[test]
+    fn any_one_connect_signal_marks_a_conversation_external() {
+        let partner = || vec![TeamId::from("T0PARTNER")];
+        for (conversation, external) in [
+            (Conversation::default(), false),
+            (
+                Conversation {
+                    is_ext_shared: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                Conversation {
+                    connected_team_ids: partner(),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                Conversation {
+                    connected_limited_team_ids: partner(),
+                    ..Default::default()
+                },
+                true,
+            ),
+        ] {
+            assert_eq!(
+                conversation.is_external_connect(),
+                external,
+                "{conversation:?}"
+            );
+        }
     }
 
     #[test]

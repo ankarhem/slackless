@@ -84,10 +84,12 @@ pub fn proxy_url() -> Option<String> {
     {
         return g.clone();
     }
-    std::env::var("SLACKLESS_PROXY")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    env_proxy(std::env::var("SLACKLESS_PROXY").ok())
+}
+
+/// A `SLACKLESS_PROXY` value as the proxy URL: trimmed, and no proxy when blank.
+fn env_proxy(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn push_net_log_entry(
@@ -820,6 +822,15 @@ mod tests {
         assert_ne!(proxy_url().as_deref(), Some("http://127.0.0.1:8080"));
 
         set_proxy_url(None);
+
+        // `SLACKLESS_PROXY` reads the same way: trimmed, and blank means no proxy.
+        let env = |raw: Option<&str>| env_proxy(raw.map(str::to_owned));
+        assert_eq!(
+            env(Some(" http://proxy:3128 ")).as_deref(),
+            Some("http://proxy:3128")
+        );
+        assert_eq!(env(Some("  ")), None);
+        assert_eq!(env(None), None);
     }
 
     #[test]

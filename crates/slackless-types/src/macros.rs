@@ -591,6 +591,15 @@ mod tests {
         }
         let mm = serde_json::to_value(TaggedWrap("type", "custom", ManualMap)).expect("manual map");
         assert_eq!(mm, json!({"type": "custom", "k": "v"}));
+
+        // Nothing but the tag is still one well-formed object: the length hint counts the tag.
+        #[derive(Serialize)]
+        struct Empty {}
+        let only_tag = serde_json::to_string(&TaggedWrap("type", "divider", Empty {}));
+        assert_eq!(only_tag.expect("struct"), r#"{"type":"divider"}"#);
+        let no_entries: BTreeMap<&str, &str> = BTreeMap::new();
+        let only_tag = serde_json::to_string(&TaggedWrap("type", "divider", no_entries));
+        assert_eq!(only_tag.expect("map"), r#"{"type":"divider"}"#);
     }
 
     struct TaggedWrap<T>(&'static str, &'static str, T);

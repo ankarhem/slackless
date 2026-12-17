@@ -764,3 +764,71 @@ fn run_attrs_at(runs: &[StyledRun], offset: usize) -> Attrs {
         _ => Attrs::default(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_at_finds_the_line_holding_an_offset() {
+        let parsed = Doc::from("ab\ncd\nef").parse();
+        for (offset, start) in [(0, 0), (2, 0), (3, 3), (5, 3), (6, 6), (99, 6)] {
+            assert_eq!(parsed.line_at(offset).start, start, "offset {offset}");
+        }
+    }
+
+    /// The formatting toolbar shows a format as active only when every selected character has it.
+    #[test]
+    fn common_style_is_the_formatting_every_selected_character_shares() {
+        let doc = Doc::from("*ab* cd\n*ef*");
+        let parsed = doc.parse();
+        assert_eq!(parsed.common_style(&doc, 1..3), Style::BOLD);
+        assert_eq!(parsed.common_style(&doc, 0..7), Style::NONE);
+        assert_eq!(parsed.common_style(&doc, 9..11), Style::BOLD);
+    }
+
+    #[test]
+    fn link_at_finds_a_link_the_selection_touches() {
+        let text = "go [site](https://x.y) now";
+        let doc = Doc::from(text);
+        let parsed = doc.parse();
+        let (start, end) = (text.find('[').unwrap(), text.find(')').unwrap() + 1);
+        for (selection, touches) in [
+            (0..1, false),
+            (0..start, true),
+            (start + 2..start + 2, true),
+            (end..end, true),
+            (end + 1..end + 2, false),
+        ] {
+            assert_eq!(
+                parsed.link_at(&selection).map(|c| c.outer.clone()),
+                touches.then_some(start..end),
+                "{selection:?}"
+            );
+        }
+    }
+
+    /// `1.` starts a numbered list and later numbers continue it; an indented line continues an
+    /// open list; a fence makes code of what it encloses.
+    #[test]
+    fn block_kinds_follow_list_and_fence_state() {
+        use LineKind::{Bullet, Code, Fence, Ordered, Soft};
+        let kinds = |text: &str| -> Vec<Option<LineKind>> {
+            (Doc::from(text).parse().lines.into_iter())
+                .map(|line| line.kind)
+                .collect()
+        };
+        assert_eq!(kinds("1. a\n2. b"), [Some(Ordered), Some(Ordered)]);
+        assert_eq!(kinds("2. b"), [None]);
+        assert_eq!(
+            kinds("1. a\n    more\n2. b"),
+            [Some(Ordered), Some(Soft), Some(Ordered)]
+        );
+        assert_eq!(kinds("- a\n    more"), [Some(Bullet), Some(Soft)]);
+        assert_eq!(kinds("    indented"), [None]);
+        assert_eq!(
+            kinds("```\n*x*\n```"),
+            [Some(Fence), Some(Code), Some(Fence)]
+        );
+    }
+}

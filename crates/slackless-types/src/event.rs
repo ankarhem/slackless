@@ -591,6 +591,16 @@ mod tests {
     }
 
     #[test]
+    fn channel_or_id_reads_the_id_from_either_wire_shape() {
+        let bare = ChannelOrId::Id(ChannelId::from("C1"));
+        let object = ChannelOrId::Object(Box::new(Conversation {
+            id: ChannelId::from("C2"),
+            ..Default::default()
+        }));
+        assert_eq!((bare.id().as_str(), object.id().as_str()), ("C1", "C2"));
+    }
+
+    #[test]
     fn unknown_event_type_is_preserved() {
         let ev = parse(r#"{"type": "brand_new_event", "foo": {"bar": 1}, "event_ts": "1.2"}"#);
         match &ev {

@@ -908,6 +908,16 @@ mod tests {
         live.insert((SemanticDocKind::Message, "C1:1700000001.000000".to_owned()));
         assert_eq!(idx.prune_workspace(&ws1, &live).unwrap(), 1);
         assert_eq!(idx.stats().unwrap().total_docs, 2);
+        let remaining_t1 = idx.existing_hashes(&ws1).unwrap();
+        assert_eq!(remaining_t1.len(), 1);
+        assert!(
+            remaining_t1
+                .contains_key(&(SemanticDocKind::Message, "C1:1700000001.000000".to_owned()))
+        );
+        assert!(
+            !remaining_t1
+                .contains_key(&(SemanticDocKind::Canvas, "C1:1700000002.000000".to_owned()))
+        );
 
         // Switching models clears incompatible vectors automatically.
         assert!(idx.ensure_model("bge-small", 4).unwrap());
@@ -1211,10 +1221,12 @@ mod tests {
             .execute(
                 "INSERT INTO semantic_embedding
                  (workspace_id, doc_kind, doc_id, channel_id, ts, content_hash, dims, vec_blob, updated_at)
-                 VALUES ('T1', 'bogus_kind', 'x', 'C1', '3.0', 'hx', 2, X'0000000000000000', 0)",
+                 VALUES
+                 ('T1', 'bogus_kind', 'x', 'C1', '3.0', 'hx', 2, X'0000000000000000', 0),
+                 ('T1', 'message', 'zero_dim', 'C1', '4.0', 'hz', 0, X'', 0)",
                 [],
             )
-            .expect("insert bogus");
+            .expect("insert bogus and zero-dim rows");
         let hashes = idx.existing_hashes(&TeamId::from("T1")).expect("hashes");
         assert_eq!(hashes.len(), 2);
         assert_eq!(
@@ -1240,5 +1252,105 @@ mod tests {
             Some(SemanticDocKind::FileTranscript)
         );
         assert_eq!(SemanticDocKind::from_tag("nope"), None);
+    }
+
+    #[test]
+    fn math_invariants_rrf_tie_break_ranked_hit_eq_and_file_vacuum() {
+        // 1. Exact RRF formula `1 / (k + rank)` and deterministic earliest-appearance tie-breaking.
+        assert!((rrf_score(1, 60.0) - 1.0 / 61.0).abs() < 1e-12);
+        assert!((rrf_score(2, 60.0) - 1.0 / 62.0).abs() < 1e-12);
+        assert!((rrf_score(0, 0.0) - 0.5).abs() < 1e-12);
+        let tied_lists: Vec<(f64, Vec<String>)> =
+            (0..16).map(|i| (1.0, vec![format!("k{i:02}")])).collect();
+        let fused = fuse_rrf(&tied_lists, DEFAULT_RRF_K);
+        let expected_keys: Vec<String> = (0..16).map(|i| format!("k{i:02}")).collect();
+        let actual_keys: Vec<String> = fused.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(actual_keys, expected_keys);
+
+        // 2. Non-clamped cosine similarity across asymmetric magnitudes, zero vectors, and blobs.
+        let cases: &[(&[f32], &[f32], f32)] = &[
+            (&[3.0, 0.0], &[6.0, 8.0], 0.6),
+            (&[3.0, 4.0], &[4.0, 3.0], 0.96),
+            (&[1.0, 2.0], &[-1.0, -2.0], -1.0),
+            (&[0.0, 0.0], &[1.0, 0.0], 0.0),
+            (&[1.0, 0.0], &[0.0, 0.0], 0.0),
+        ];
+        for &(a, b, expected) in cases {
+            let got = cosine_similarity(a, b);
+            assert!(
+                got.is_finite() && (got - expected).abs() < 1e-5,
+                "cosine({a:?}, {b:?}) = {got}, expected {expected}"
+            );
+        }
+        let zero_blob = encode_f32_blob(&[0.0, 0.0]);
+        assert_eq!(cosine_against_blob(&[1.0, 0.0], &zero_blob), Some(0.0));
+
+        // 3. `l2_normalize` leaves zero and all-non-finite vectors zeroed (never NaN).
+        let mut zeros = [0.0_f32, 0.0];
+        l2_normalize(&mut zeros);
+        assert_eq!(zeros, [0.0, 0.0]);
+        let mut non_finite = [f32::NAN, f32::INFINITY];
+        l2_normalize(&mut non_finite);
+        assert_eq!(non_finite, [0.0, 0.0]);
+
+        // 4. `RankedHit` `PartialEq` agrees with `Ord`.
+        let make_hit = |score: f32, doc_id: &str, scan_ix: usize| RankedHit {
+            hit: SemanticHit {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Message,
+                doc_id: doc_id.into(),
+                channel_id: "C1".into(),
+                ts: "1.0".into(),
+                score,
+            },
+            scan_ix,
+        };
+        let h1 = make_hit(0.9, "a", 0);
+        let h1_same = make_hit(0.9, "a", 0);
+        let h2 = make_hit(0.5, "b", 1);
+        assert!(h1 == h1_same);
+        assert!(h1 != h2);
+
+        // 5. File-backed `SemanticIndex::vacuum` reclaims freed pages and shrinks on-disk size.
+        let dir = TempDir::new("vacuum");
+        let path = dir.0.join("semantic.sqlite");
+        let mut idx = SemanticIndex::open(&path).expect("open");
+        idx.ensure_model("test", 128).expect("model");
+        let docs: Vec<SemanticDocInput> = (0..200)
+            .map(|i| SemanticDocInput {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Message,
+                doc_id: format!("doc-{i:04}"),
+                channel_id: "C1".into(),
+                ts: format!("1700000{i:03}.000100"),
+                content_hash: format!("hash-{i:04}"),
+                embedding: vec![(i as f32 + 1.0) / 200.0; 128],
+            })
+            .collect();
+        idx.upsert_batch(&docs).expect("upsert");
+        idx.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint");
+        idx.clear().expect("clear");
+        let freelist_before: i64 = idx
+            .conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .expect("freelist before");
+        let bytes_before = idx.stats().expect("stats before").db_bytes;
+        assert!(
+            freelist_before > 0,
+            "clearing bulk vectors should free pages"
+        );
+        idx.vacuum().expect("vacuum");
+        let freelist_after: i64 = idx
+            .conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .expect("freelist after");
+        let bytes_after = idx.stats().expect("stats after").db_bytes;
+        assert_eq!(freelist_after, 0);
+        assert!(
+            bytes_after < bytes_before,
+            "vacuum should shrink allocated pages ({bytes_after} < {bytes_before})"
+        );
     }
 }

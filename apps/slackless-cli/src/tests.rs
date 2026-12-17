@@ -93,6 +93,43 @@ fn parses_since_cutoffs_and_schedule_offsets() {
     assert!(crate::write::parse_schedule_at("+0m", 1_700_000_000).is_err());
 }
 
+/// A test session's archives live in a throwaway directory, never the person's data folder.
+#[test]
+fn test_sessions_keep_archives_out_of_the_real_data_folder() {
+    for ctx in [
+        crate::Ctx::new(true, None),
+        crate::Ctx::with_sessions(true, None, Vec::new()),
+    ] {
+        assert!(ctx.sessions().is_empty());
+        assert_eq!(ctx.workspace(), None);
+        let archive =
+            crate::archive::store_path(&crate::TeamId::from("T0ANY")).expect("archive path");
+        let data_dir = slackless_paths::app_data_dir().expect("data dir");
+        assert!(data_dir.starts_with(std::env::temp_dir()), "{data_dir:?}");
+        assert!(archive.starts_with(&data_dir), "{archive:?}");
+    }
+
+    // `auth status` lists each stored session with its archive, here in the pinned folder.
+    let session = slackless_core::auth::Session::new(
+        "https://acme.slack.com/",
+        "T0STATUS",
+        "xoxc-1",
+        "xoxd-1",
+        "U0ME",
+    );
+    let entries = crate::session::status_entries(std::slice::from_ref(&session));
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry.team_id.as_str(), "T0STATUS");
+    assert!(entry.has_secrets && !entry.archive_exists && entry.messages == 0);
+    let data_dir = slackless_paths::app_data_dir().expect("data dir");
+    assert!(
+        std::path::Path::new(&entry.archive_path).starts_with(&data_dir),
+        "{}",
+        entry.archive_path
+    );
+}
+
 #[test]
 fn parse_since_cutoff_validates_calendar_dates_leap_years_and_edges() {
     let now = 1_764_000_000i64;

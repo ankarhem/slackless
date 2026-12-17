@@ -301,6 +301,26 @@ mod tests {
         assert_eq!(parse(json!({})), 0);
     }
 
+    /// Numbers just past the 64-bit range are rejected rather than clamped, and a fractional
+    /// timestamp keeps its exact whole seconds beyond `f64` precision.
+    #[test]
+    fn lenient_numbers_reject_out_of_range_and_keep_exact_whole_seconds() {
+        #[derive(Deserialize)]
+        struct Numbers {
+            #[serde(default, deserialize_with = "lenient_i64")]
+            i: Option<i64>,
+            #[serde(default, deserialize_with = "lenient_u64")]
+            u: u64,
+        }
+        let read = |v| serde_json::from_value::<Numbers>(v).expect("numbers");
+        assert_eq!(read(json!({"i": "9223372036854775808"})).i, None);
+        assert_eq!(read(json!({"u": 18_446_744_073_709_551_616.0})).u, 0);
+        assert_eq!(
+            read(json!({"u": "9007199254740993.000100"})).u,
+            9_007_199_254_740_993
+        );
+    }
+
     #[test]
     fn lenient_bool_accepts_bools_ints_and_strings() {
         let parse = |v: Value| {

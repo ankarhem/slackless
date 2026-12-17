@@ -651,6 +651,22 @@ mod tests {
         assert_eq!(domain_url("-acme"), None);
         assert_eq!(domain_url("acme-"), None);
         assert_eq!(domain_url("a.-b"), None);
+        // Sign-in only ever opens Slack: userinfo or a port on a full URL, another host, or a
+        // character no workspace name has are refused; a bare workspace name is its Slack URL.
+        for refused in [
+            "https://user@acme.slack.com/",
+            "https://:secret@acme.slack.com/",
+            "https://acme.slack.com:8443/",
+            "https://evil.example.com/",
+            "acme/evil",
+            "acme:8443",
+        ] {
+            assert_eq!(domain_url(refused), None, "{refused}");
+        }
+        assert_eq!(
+            domain_url("acme").as_deref(),
+            Some("https://acme.slack.com/")
+        );
 
         // `team_workspace_url` normalizes non-root URLs (paths/queries) to `https://<host>/`.
         let team_with_path = serde_json::json!({ "url": "https://acme.slack.com/client/T1?foo=1" });

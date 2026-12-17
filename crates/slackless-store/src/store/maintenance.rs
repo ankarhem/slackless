@@ -461,3 +461,16 @@ pub(crate) fn validate_backup_dest(dest: &Path, live_db: Option<&Path>) -> Resul
     }
     Ok(normalized)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::now_nanos;
+
+    #[test]
+    fn backup_temp_nonce_is_a_wall_clock_nanosecond_timestamp() {
+        assert!(
+            now_nanos() > 1_000_000_000_000_000_000,
+            "expected post-2001 epoch nanoseconds"
+        );
+    }
+}

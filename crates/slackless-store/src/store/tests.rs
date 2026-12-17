@@ -4082,8 +4082,13 @@ fn outbox_crud_status_transitions_filtering_and_workspace_isolation() {
     assert_eq!(claimed.status, OutboxStatus::Sending);
     assert_eq!(claimed.attempts, 1);
 
-    // Crash recovery resets `'sending'` rows back to `'pending'`.
+    // Crash recovery resets `'sending'` rows back to `'pending'`, refreshing the transcript only
+    // when a row changed.
+    let before = store.local_message_revision();
     assert_eq!(store.reset_outbox_sending_to_pending(&ws1).unwrap(), 1);
+    assert_eq!(store.local_message_revision(), before + 1);
+    assert_eq!(store.reset_outbox_sending_to_pending(&ws1).unwrap(), 0);
+    assert_eq!(store.local_message_revision(), before + 1);
     let recovered = store.get_outbox_item(item1.id).unwrap().unwrap();
     assert_eq!(recovered.status, OutboxStatus::Pending);
     assert_eq!(recovered.attempts, 1);
@@ -5653,6 +5658,66 @@ fn user_lookup_channel_message_count_and_digest_edge_cases() {
     assert_eq!(digest[0].author_count, 0);
 }
 
+/// A DM's catch-up entry is labelled with the other person even when you wrote its latest
+/// message, and the latest message's snippet is cut only past 120 characters.
+#[test]
+fn digest_labels_dms_by_peer_and_cuts_long_snippets() {
+    let mut store = Store::open_in_memory().expect("store");
+    for (id, name) in [("U1", "me"), ("U2", "bob")] {
+        let user = User {
+            id: UserId::from(id),
+            name: name.into(),
+            ..Default::default()
+        };
+        store.upsert_user(&ws(), &user).expect("user");
+    }
+    let dm = Conversation {
+        id: ChannelId::from("D1"),
+        is_im: true,
+        user: Some(UserId::from("U2")),
+        ..Default::default()
+    };
+    store.upsert_conversation(&ws(), &dm).expect("dm");
+    let exact = "x".repeat(120);
+    store
+        .upsert_message(&ws(), &dm.id, &msg("1700000300.000100", "U1", &exact))
+        .expect("msg");
+    let digest = store.digest_since(&ws(), 1_700_000_000, 10).unwrap();
+    assert_eq!(digest[0].label, "@bob");
+    assert_eq!(digest[0].latest_text, exact);
+
+    let long = "y".repeat(121);
+    store
+        .upsert_message(&ws(), &dm.id, &msg("1700000400.000100", "U1", &long))
+        .expect("msg");
+    let digest = store.digest_since(&ws(), 1_700_000_000, 10).unwrap();
+    assert_eq!(digest[0].latest_text, format!("{}…", "y".repeat(119)));
+}
+
+/// The channel list sorts by name ignoring case, unnamed channels last.
+#[test]
+fn channels_list_by_name_ignoring_case_unnamed_last() {
+    let mut store = Store::open_in_memory().expect("store");
+    for (id, name) in [
+        ("C1", Some("alpha")),
+        ("C2", Some("Zeta")),
+        ("C3", None),
+        ("C4", Some("beta")),
+    ] {
+        let channel = Conversation {
+            id: ChannelId::from(id),
+            name: name.map(str::to_owned),
+            is_channel: true,
+            ..Default::default()
+        };
+        store.upsert_conversation(&ws(), &channel).expect("channel");
+    }
+    let ids: Vec<String> = (store.list_channels(&ws()).unwrap().into_iter())
+        .map(|c| c.id.as_str().to_owned())
+        .collect();
+    assert_eq!(ids, ["C1", "C4", "C2", "C3"]);
+}
+
 /// Another connection (the CLI beside the app) cannot write between `update_local`'s read and
 /// its write, so neither side's update is lost.
 #[test]
@@ -5680,4 +5745,547 @@ fn update_local_holds_off_other_writers_until_it_commits() {
         app.local(&ws(), "spans").unwrap().as_deref(),
         Some("a+app+cli")
     );
+}
+
+#[test]
+fn store_open_wal_drop_and_has_message_invariants() {
+    let dir = MaintTempDir::new("open-invariants");
+
+    // 1. `enable_wal` fails promptly on a non-SQLite file instead of retrying until BUSY_TIMEOUT.
+    let corrupt_path = dir.0.join("corrupt.sqlite");
+    std::fs::write(&corrupt_path, b"not a sqlite database").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let corrupt_clone = corrupt_path.clone();
+    let handle = std::thread::spawn(move || {
+        let conn = Connection::open_with_flags(
+            &corrupt_clone,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let _ = tx.send(enable_wal(&conn).is_err());
+    });
+    let failed_fast = rx
+        .recv_timeout(BUSY_TIMEOUT / 2)
+        .expect("enable_wal must fail fast on non-busy SQLite errors");
+    assert!(failed_fast);
+    handle.join().unwrap();
+
+    // 2. `Store::open` supports SQLite URI paths (`SQLITE_OPEN_URI`) and `Drop` runs `PRAGMA optimize`.
+    let uri_db_path = dir.0.join("uri.sqlite");
+    let uri = format!("file:{}?mode=rwc", uri_db_path.display());
+    {
+        let mut store = Store::open(&uri).expect("open via SQLite URI");
+        assert!(uri_db_path.exists());
+        let ts = Ts::from("1700000010.000100");
+        assert!(!store.has_message(&ws(), &general(), &ts).unwrap());
+        store
+            .upsert_message(&ws(), &general(), &msg(ts.as_str(), "U1", "hello uri"))
+            .unwrap();
+        assert!(store.has_message(&ws(), &general(), &ts).unwrap());
+        assert!(
+            !store
+                .has_message(&TeamId::from("T2"), &general(), &ts)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_message(&ws(), &ChannelId::from("C2"), &ts)
+                .unwrap()
+        );
+        // Query through index so `PRAGMA optimize` records `sqlite_stat1` on Drop.
+        assert_eq!(
+            store
+                .message(&ws(), &general(), &ts)
+                .unwrap()
+                .unwrap()
+                .message
+                .text,
+            "hello uri"
+        );
+        // Tombstoned messages still count as present in `message_current`.
+        store
+            .record_deletion(&ws(), &general(), &ts, None, None)
+            .unwrap();
+        assert!(store.has_message(&ws(), &general(), &ts).unwrap());
+    }
+    let check_conn = Connection::open(&uri_db_path).unwrap();
+    let has_stat1: i64 = check_conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        has_stat1, 1,
+        "writable Store::drop should run PRAGMA optimize"
+    );
+    drop(check_conn);
+
+    // 3. `open_for_reading` refuses a 0-byte (user_version == 0) file without initializing it.
+    let empty_path = dir.0.join("empty.sqlite");
+    std::fs::File::create(&empty_path).unwrap();
+    match Store::open_for_reading(&empty_path) {
+        Err(StoreError::OutdatedSchema { found: 0, .. }) => {}
+        Ok(_) => panic!("open_for_reading must refuse an uninitialized 0-byte file"),
+        Err(other) => panic!("expected OutdatedSchema(found: 0), got {other:?}"),
+    }
+    assert_eq!(std::fs::metadata(&empty_path).unwrap().len(), 0);
+
+    // 4. `open_for_reading` falls back to read-write when an existing database needs hot-journal
+    //    rollback recovery (`SQLITE_READONLY_ROLLBACK` on `open_read_only`).
+    let hot_src_path = dir.0.join("hot-src.sqlite");
+    let recovered_path = dir.0.join("hot-recovered.sqlite");
+    {
+        let mut store = Store::open(&hot_src_path).unwrap();
+        store
+            .upsert_message(
+                &ws(),
+                &general(),
+                &msg("1700000020.000100", "U1", "committed before crash"),
+            )
+            .unwrap();
+        // Switch back to rollback journal mode with a 1-page cache so an open write tx spills
+        // dirty pages and flushes a real non-zero rollback journal header (`0xd9...`) to disk.
+        store
+            .conn
+            .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA cache_size = 1;")
+            .unwrap();
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let pad = "x".repeat(1024);
+        for i in 0..32 {
+            tx.execute(
+                "INSERT INTO local_state (workspace_id, key, value) VALUES ('T1', ?1, ?2)",
+                params![format!("uncommitted_{i}"), pad],
+            )
+            .unwrap();
+        }
+        // Copy main DB + hot `-journal` while the transaction is uncommitted to simulate a crash.
+        std::fs::copy(&hot_src_path, &recovered_path).unwrap();
+        let src_journal = dir.0.join("hot-src.sqlite-journal");
+        let dst_journal = dir.0.join("hot-recovered.sqlite-journal");
+        assert!(src_journal.exists(), "expected hot rollback -journal file");
+        std::fs::copy(&src_journal, &dst_journal).unwrap();
+        tx.rollback().unwrap();
+    }
+    match Store::open_read_only(&recovered_path) {
+        Err(StoreError::Sqlite(_)) => {}
+        Ok(_) => panic!("read-only open should fail on a database with a hot rollback journal"),
+        Err(other) => panic!("expected Sqlite error on hot-journal recovery, got {other:?}"),
+    }
+    let recovered = Store::open_for_reading(&recovered_path)
+        .expect("open_for_reading should fall back to read-write for hot-journal recovery");
+    assert!(
+        recovered
+            .has_message(&ws(), &general(), &Ts::from("1700000020.000100"))
+            .unwrap()
+    );
+    assert_eq!(recovered.local(&ws(), "uncommitted_0").unwrap(), None);
+}
+
+#[test]
+fn list_users_matches_each_identity_field_and_preserves_bot_flag() {
+    let mut store = Store::open_in_memory().unwrap();
+    let human = User {
+        id: UserId::from("U_HUM"),
+        name: "alice".into(),
+        real_name: Some("Smith".into()),
+        profile: Profile {
+            display_name: Some("Wonderland".into()),
+            ..Default::default()
+        },
+        is_bot: false,
+        deleted: false,
+        ..Default::default()
+    };
+    let bot = User {
+        id: UserId::from("U_BOT"),
+        name: "deploybot".into(),
+        real_name: Some("Build Automation".into()),
+        profile: Profile {
+            display_name: Some("CI Runner".into()),
+            ..Default::default()
+        },
+        is_bot: true,
+        deleted: false,
+        ..Default::default()
+    };
+    store.upsert_users(&ws(), &[human, bot]).unwrap();
+
+    let all = store.list_users(&ws(), None, false).unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|u| u.id.as_str() == "U_HUM" && !u.is_bot));
+    assert!(all.iter().any(|u| u.id.as_str() == "U_BOT" && u.is_bot));
+
+    for (query, expected_id) in [
+        ("u_hum", "U_HUM"),
+        ("alice", "U_HUM"),
+        ("wonderland", "U_HUM"),
+        ("smith", "U_HUM"),
+        ("ci runner", "U_BOT"),
+    ] {
+        let got: Vec<String> = store
+            .list_users(&ws(), Some(query), false)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id.as_str().to_owned())
+            .collect();
+        assert_eq!(got, vec![expected_id], "query {query:?}");
+    }
+}
+
+#[test]
+fn maintenance_stats_integrity_vacuum_and_backup_dest_invariants() {
+    // 1. `StoreStats::db_bytes` computes exact `page_count * page_size`.
+    assert_eq!(StoreStats::default().db_bytes(), 0);
+    assert_eq!(
+        StoreStats {
+            page_count: 10,
+            page_size: 4096,
+            ..Default::default()
+        }
+        .db_bytes(),
+        40_960
+    );
+
+    let mut store = Store::open_in_memory().unwrap();
+    // 2. `stats().revisions` counts untouched messages once plus each revision row for revised messages.
+    store
+        .upsert_message(
+            &ws(),
+            &general(),
+            &msg("1700000100.000100", "U1", "untouched"),
+        )
+        .unwrap();
+    store
+        .upsert_message(&ws(), &general(), &msg("1700000200.000100", "U1", "v1"))
+        .unwrap();
+    let mut edited = msg("1700000200.000100", "U1", "v2");
+    edited.edited = Some(Edited {
+        user: Some(UserId::from("U1")),
+        ts: Ts::from("1700000200.000200"),
+    });
+    store.upsert_message(&ws(), &general(), &edited).unwrap();
+    let stats = store.stats(&ws()).unwrap();
+    assert_eq!(stats.messages, 2);
+    assert_eq!(stats.revisions, 3);
+    assert_eq!(stats.db_bytes(), stats.page_count * stats.page_size);
+    assert!(stats.db_bytes() >= 4096);
+
+    // 3. `vacuum` compresses legacy uncompressed large text JSON rows into zlib blobs.
+    let big_text = "compressible payload ".repeat(30);
+    let legacy_ts = Ts::from("1700000300.000100");
+    let legacy_json = serde_json::to_string(&msg(legacy_ts.as_str(), "U1", &big_text)).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO message_current
+             (workspace_id, channel_id, ts, ts_key, edit_ts, user_id, text, file_names, deleted,
+              has_link, has_file, is_pinned, reply_count, json, updated_at)
+             VALUES (?1, ?2, ?3, 1700000300000100, '', 'U1', ?4, '', 0, 0, 0, 0, NULL, ?5, 100)",
+            params![
+                ws().as_str(),
+                general().as_str(),
+                legacy_ts.as_str(),
+                big_text,
+                legacy_json
+            ],
+        )
+        .unwrap();
+    store.vacuum().unwrap();
+    let json_type: String = store
+        .conn
+        .query_row(
+            "SELECT typeof(json) FROM message_current WHERE workspace_id = ?1 AND ts = ?2",
+            params![ws().as_str(), legacy_ts.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(json_type, "blob");
+    assert_eq!(
+        store
+            .message(&ws(), &general(), &legacy_ts)
+            .unwrap()
+            .unwrap()
+            .message
+            .text,
+        big_text
+    );
+
+    // 4. `integrity_check_with` reports failure even when there is only a single error line.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TABLE _chk_test (x INTEGER CHECK (x > 0));
+             PRAGMA ignore_check_constraints = ON;
+             INSERT INTO _chk_test VALUES (-1);
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    let report = store.integrity_check_with(IntegrityMode::Full).unwrap();
+    assert!(!report.ok, "single integrity error must mark ok = false");
+    assert_eq!(report.problems.len(), 1);
+
+    // 5. `validate_backup_dest` accepts a bare relative filename (parent falls back to `.`).
+    let normalized = maintenance::validate_backup_dest(Path::new("backup.sqlite"), None)
+        .expect("bare relative filename should resolve against cwd");
+    assert!(normalized.ends_with("backup.sqlite"));
+}
+
+#[test]
+fn memberships_scale_past_sql_bind_limit_and_bump_revision_only_on_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    // Seed two channels: one that will join and one that will leave.
+    let joined = Conversation {
+        id: ChannelId::from("C00000"),
+        name: Some("joined".into()),
+        is_channel: true,
+        is_member: false,
+        ..Default::default()
+    };
+    let left = Conversation {
+        id: ChannelId::from("C_LEAVE"),
+        name: Some("left".into()),
+        is_channel: true,
+        is_member: true,
+        ..Default::default()
+    };
+    store.upsert_conversations(&ws(), &[joined, left]).unwrap();
+
+    // Exceed SQLite's default 32,766 SQL variable limit so `> SQL_IN_CHUNK` MUST take the temp-table
+    // path instead of building a giant `IN (?, ...)` bind list.
+    let many_ids: Vec<ChannelId> = (0..33_000)
+        .map(|i| ChannelId::from(format!("C{i:05}")))
+        .collect();
+    let rev0 = store.local_message_revision();
+    let flipped = store.set_channel_memberships(&ws(), &many_ids).unwrap();
+    assert_eq!(flipped.len(), 2);
+    assert!(flipped.contains(&ChannelId::from("C00000")));
+    assert!(flipped.contains(&ChannelId::from("C_LEAVE")));
+    let rev1 = store.local_message_revision();
+    assert!(rev1 > rev0, "flipping memberships must bump revision");
+
+    // Re-applying identical memberships flips nothing and must NOT bump revision.
+    let noop = store.set_channel_memberships(&ws(), &many_ids).unwrap();
+    assert!(noop.is_empty());
+    assert_eq!(
+        store.local_message_revision(),
+        rev1,
+        "no-op membership update must not bump revision"
+    );
+}
+
+#[test]
+fn messages_replies_page_same_second_freshness_deletion_ts_and_ephemeral_revision() {
+    let mut store = Store::open_in_memory().unwrap();
+
+    // 1. `upsert_replies_page` stores replies and does NOT tombstone unrelated channel messages
+    //    whose timestamps fall between the thread root and latest reply.
+    let mid_ts = Ts::from("1700000150.000100");
+    store
+        .upsert_message(&ws(), &general(), &msg(mid_ts.as_str(), "U1", "unrelated"))
+        .unwrap();
+    let root_ts = Ts::from("1700000100.000100");
+    let mut reply = msg("1700000200.000100", "U2", "thread reply");
+    reply.thread_ts = Some(root_ts.clone());
+    store
+        .upsert_replies_page(
+            &ws(),
+            &general(),
+            &[msg(root_ts.as_str(), "U1", "thread root"), reply.clone()],
+            1_700_000_300,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .message(&ws(), &general(), &reply.ts)
+            .unwrap()
+            .unwrap()
+            .message
+            .text,
+        "thread reply"
+    );
+    assert!(
+        !store
+            .message(&ws(), &general(), &mid_ts)
+            .unwrap()
+            .unwrap()
+            .deleted,
+        "replies page must not tombstone unrelated channel messages"
+    );
+
+    // 2. `SameRevision::SkipIfUpdatedSince` preserves a row updated in the exact same second
+    //    (`updated_at == fetched_at`) and replaces only when `updated_at < fetched_at`.
+    let live_ts = Ts::from("1700000400.000100");
+    store
+        .upsert_message(&ws(), &general(), &msg(live_ts.as_str(), "U1", "live copy"))
+        .unwrap();
+    let pinned_sec = 1_700_000_500_i64;
+    store
+        .conn
+        .execute(
+            "UPDATE message_current SET updated_at = ?1 WHERE workspace_id = ?2 AND ts = ?3",
+            params![pinned_sec, ws().as_str(), live_ts.as_str()],
+        )
+        .unwrap();
+    store
+        .upsert_history_page(
+            &ws(),
+            &general(),
+            &[msg(live_ts.as_str(), "U1", "same-second stale")],
+            pinned_sec,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .message(&ws(), &general(), &live_ts)
+            .unwrap()
+            .unwrap()
+            .message
+            .text,
+        "live copy"
+    );
+    store
+        .upsert_history_page(
+            &ws(),
+            &general(),
+            &[msg(live_ts.as_str(), "U1", "strictly newer page")],
+            pinned_sec + 1,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .message(&ws(), &general(), &live_ts)
+            .unwrap()
+            .unwrap()
+            .message
+            .text,
+        "strictly newer page"
+    );
+
+    // 3. `drop_ephemeral` with 0 ephemeral rows must not bump revision.
+    let rev_before = store.local_message_revision();
+    assert_eq!(store.drop_ephemeral(&ws()).unwrap(), 0);
+    assert_eq!(store.local_message_revision(), rev_before);
+
+    // 4. `record_deletion` without `event_ts` mints a valid Slack unix timestamp via `now_ts`.
+    store
+        .record_deletion(&ws(), &general(), &live_ts, None, None)
+        .unwrap();
+    let revs = store.revisions(&ws(), &general(), &live_ts).unwrap();
+    let tomb = revs.iter().find(|r| r.deleted).expect("tombstone revision");
+    let tomb_key = messages::parse_ts_key(&Ts::from(tomb.edit_ts.as_str()))
+        .expect("tombstone edit_ts must be a valid Slack timestamp");
+    assert!(tomb_key >= 1_000_000_000_000_000, "got {tomb_key}");
+
+    // 5. `parse_ts_key` right-pads fractional digits shorter than 6 places.
+    for (raw, expected) in [
+        ("1700000000", Some(1_700_000_000_000_000)),
+        ("1700000000.5", Some(1_700_000_000_500_000)),
+        ("1700000000.123", Some(1_700_000_000_123_000)),
+        ("1700000000.000100", Some(1_700_000_000_000_100)),
+    ] {
+        assert_eq!(messages::parse_ts_key(&Ts::from(raw)), expected, "{raw}");
+    }
+}
+
+#[test]
+fn transcripts_and_inline_file_body_invariants() {
+    // 1. `extract_inline_file_body` skips whitespace-only strings and deduplicates repeated text.
+    let whitespace_file = File {
+        id: FileId::from("F_WS"),
+        preview: Some("   \t\n ".into()),
+        ..Default::default()
+    };
+    assert_eq!(extract_inline_file_body(&whitespace_file), None);
+
+    let mut dup_file = File {
+        id: FileId::from("F_DUP"),
+        preview: Some("repeated snippet".into()),
+        ..Default::default()
+    };
+    dup_file.extra.insert(
+        "plain_text".into(),
+        serde_json::Value::String("repeated snippet".into()),
+    );
+    assert_eq!(
+        extract_inline_file_body(&dup_file).as_deref(),
+        Some("repeated snippet")
+    );
+
+    // 2. Huddle segments & sessions preserve non-empty `thread_root_ts` and normalize `""` to `None`.
+    let mut store = Store::open_in_memory().unwrap();
+    let root = Ts::from("1700000100.000100");
+    store
+        .insert_huddle_transcript_segment(
+            &ws(),
+            &NewHuddleTranscriptSegment {
+                channel: &general(),
+                call_id: "R_THREADED",
+                thread_root_ts: Some(&root),
+                speaker_id: Some(&UserId::from("U1")),
+                lang: Some("en-US"),
+                source: "local",
+                text: "threaded huddle note",
+                at_ms: 1_000,
+            },
+        )
+        .unwrap();
+    store
+        .insert_huddle_transcript_segment(
+            &ws(),
+            &NewHuddleTranscriptSegment {
+                channel: &general(),
+                call_id: "R_BLANK_THREAD",
+                thread_root_ts: Some(&Ts::from("")),
+                speaker_id: None,
+                lang: None,
+                source: "local",
+                text: "unthreaded huddle note",
+                at_ms: 2_000,
+            },
+        )
+        .unwrap();
+
+    let threaded_segs = store
+        .huddle_transcript_for_call(&ws(), "R_THREADED")
+        .unwrap();
+    assert_eq!(threaded_segs.len(), 1);
+    assert_eq!(threaded_segs[0].thread_root_ts, Some(root.clone()));
+
+    let blank_segs = store
+        .huddle_transcript_for_call(&ws(), "R_BLANK_THREAD")
+        .unwrap();
+    assert_eq!(blank_segs.len(), 1);
+    assert_eq!(blank_segs[0].thread_root_ts, None);
+
+    let sessions = store
+        .list_huddle_transcript_sessions(&ws(), Some(&general()), 10)
+        .unwrap();
+    let s_threaded = sessions
+        .iter()
+        .find(|s| s.call_id == "R_THREADED")
+        .expect("threaded session");
+    let s_blank = sessions
+        .iter()
+        .find(|s| s.call_id == "R_BLANK_THREAD")
+        .expect("blank session");
+    assert_eq!(s_threaded.thread_root_ts, Some(root));
+    assert_eq!(s_blank.thread_root_ts, None);
+
+    // 3. `delete_huddle_transcript` bumps revision only when rows are actually deleted.
+    let rev0 = store.local_message_revision();
+    assert_eq!(
+        store.delete_huddle_transcript(&ws(), "R_MISSING").unwrap(),
+        0
+    );
+    assert_eq!(store.local_message_revision(), rev0);
+    assert_eq!(
+        store.delete_huddle_transcript(&ws(), "R_THREADED").unwrap(),
+        1
+    );
+    assert!(store.local_message_revision() > rev0);
 }

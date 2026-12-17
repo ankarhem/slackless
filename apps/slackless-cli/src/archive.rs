@@ -664,6 +664,20 @@ mod tests {
                 .expect("resolve")
                 .is_none()
         );
+        // Direct lookup by id returns the conversation row or None when absent.
+        assert_eq!(
+            archive
+                .conversation_by_id(&ws, &ChannelId::from("C_ENG"))
+                .expect("by id")
+                .map(|r| r.id),
+            Some(ChannelId::from("C_ENG"))
+        );
+        assert!(
+            archive
+                .conversation_by_id(&ws, &ChannelId::from("C_MISSING"))
+                .expect("missing by id")
+                .is_none()
+        );
     }
 
     #[test]

@@ -10034,6 +10034,7 @@ dependencies = [
  "serde_json",
  "slackless-auth",
  "slackless-core",
+ "slackless-paths",
  "tokio",
  "wiremock",
 ]

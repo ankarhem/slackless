@@ -41,6 +41,18 @@ pub(crate) fn validate_workspace_id(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Points this test binary's archives at a throwaway directory: a test's session must never
+/// create archives in the person's real data folder.
+#[cfg(test)]
+fn isolate_test_data_dir() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("slackless-cli-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test data dir");
+        slackless_paths::pin_data_dir(dir);
+    });
+}
+
 /// One invocation's output mode, validated `--workspace`, and stored sessions. The sessions are
 /// read at most once, and only by commands that need them: every read spawns
 /// `/usr/bin/security` for each session whose secrets live in the Keychain.
@@ -54,9 +66,14 @@ pub(crate) struct Ctx {
 impl Ctx {
     /// `flag` is the `--workspace` value, already validated.
     pub(crate) fn new(json: bool, flag: Option<String>) -> Self {
+        #[cfg(test)]
+        isolate_test_data_dir();
         Self {
             json,
             flag,
+            #[cfg(test)]
+            sessions: OnceLock::from(Vec::new()),
+            #[cfg(not(test))]
             sessions: OnceLock::new(),
             workspace: OnceLock::new(),
         }
@@ -65,6 +82,7 @@ impl Ctx {
     /// Test constructor seeding in-memory sessions so live commands never read the user's Keychain.
     #[cfg(test)]
     pub(crate) fn with_sessions(json: bool, flag: Option<String>, sessions: Vec<Session>) -> Self {
+        isolate_test_data_dir();
         Self {
             sessions: OnceLock::from(sessions),
             ..Self::new(json, flag)
@@ -259,5 +277,28 @@ mod tests {
         assert!(validate_workspace_id("semantic_index").is_err());
         assert!(validate_workspace_id("SEMANTIC_INDEX").is_err());
         assert!(!is_valid_workspace_id("semantic_index"));
+    }
+
+    #[test]
+    fn status_entries_summarizes_sessions_with_and_without_secrets() {
+        let _ctx = Ctx::new(true, None);
+        assert!(status_entries(&[]).is_empty());
+
+        let with_secrets = session("T_AUTH1", "xoxc-1", "xoxd-1");
+        let missing_secrets = session("T_AUTH2", "", "xoxd-2");
+        let entries = status_entries(&[with_secrets, missing_secrets]);
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].team_id, TeamId::from("T_AUTH1"));
+        assert_eq!(entries[0].workspace_url, "https://T_AUTH1.slack.com/");
+        assert_eq!(entries[0].user_id, UserId::from("U1"));
+        assert!(entries[0].has_secrets);
+        assert!(entries[0].archive_path.ends_with("T_AUTH1.sqlite"));
+        assert!(!entries[0].archive_exists);
+        assert_eq!(entries[0].messages, 0);
+
+        assert_eq!(entries[1].team_id, TeamId::from("T_AUTH2"));
+        assert!(!entries[1].has_secrets);
+        assert!(entries[1].archive_path.ends_with("T_AUTH2.sqlite"));
     }
 }

@@ -1097,3 +1097,66 @@ pub(crate) enum AuthCommand {
     /// Forget the stored session of `--workspace`, or every stored session without it.
     Logout,
 }
+
+#[cfg(test)]
+mod tests {
+    use slackless_core::embeddings::EmbeddingModel;
+    use slackless_core::huddle::TranscriptionProvider;
+    use slackless_core::store::SearchSort;
+    use slackless_core::summarize::AiProvider;
+
+    use super::*;
+
+    /// Every flag value reaches the core as the option it names.
+    #[test]
+    fn flag_values_become_the_options_they_name() {
+        for (arg, sort) in [
+            (SearchSortArg::Recent, SearchSort::Recent),
+            (SearchSortArg::Relevant, SearchSort::Relevant),
+        ] {
+            assert_eq!(SearchSort::from(arg), sort);
+        }
+        for (arg, provider) in [
+            (AiProviderArg::Ollama, AiProvider::Ollama),
+            (AiProviderArg::Lmstudio, AiProvider::LmStudio),
+            (AiProviderArg::Openai, AiProvider::OpenAi),
+            (AiProviderArg::Custom, AiProvider::Custom),
+        ] {
+            assert_eq!(AiProvider::from(arg), provider);
+        }
+        for (arg, model) in [
+            (EmbeddingModelArg::Minilm, EmbeddingModel::AllMiniLmL6V2),
+            (EmbeddingModelArg::BgeSmall, EmbeddingModel::BgeSmallEnV15),
+        ] {
+            assert_eq!(EmbeddingModel::from(arg), model);
+        }
+        for (arg, provider) in [
+            (
+                LocalTranscriberArg::Parakeet,
+                TranscriptionProvider::ParakeetV3,
+            ),
+            (
+                LocalTranscriberArg::Whisper,
+                TranscriptionProvider::WhisperTurbo,
+            ),
+        ] {
+            assert_eq!(TranscriptionProvider::from(arg), provider);
+        }
+        for (arg, provider) in [
+            (
+                HuddleTranscriberArg::Slack,
+                TranscriptionProvider::SlackBuiltIn,
+            ),
+            (
+                HuddleTranscriberArg::Parakeet,
+                TranscriptionProvider::ParakeetV3,
+            ),
+            (
+                HuddleTranscriberArg::Whisper,
+                TranscriptionProvider::WhisperTurbo,
+            ),
+        ] {
+            assert_eq!(TranscriptionProvider::from(arg), provider);
+        }
+    }
+}

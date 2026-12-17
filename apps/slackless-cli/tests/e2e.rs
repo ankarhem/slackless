@@ -1231,3 +1231,392 @@ fn archive_browse_maintenance_search_and_huddle_commands_emit_expected_outputs()
         );
     }
 }
+
+/// Covers CLI dispatch routing, missing-archive stderr hints, search/read/export flags,
+/// multi-workspace catch-up formatting, signed-out subcommand guards, and offline archive commands.
+#[test]
+fn cli_dispatch_hints_exports_catchup_and_offline_guards() {
+    let dir = TempArchiveDir::new("dispatch-guards");
+    dir.seed_workspace("T0A");
+    dir.seed_workspace("T0B");
+
+    // Add a deleted message and a fresh message to T0A, and seed a combined two-workspace DB.
+    let now = slackless_core::types::time::now_epoch_secs();
+    {
+        let mut store = Store::open(dir.data().join("T0A.sqlite")).unwrap();
+        let ws = TeamId::from("T0A");
+        let del_ts = Ts::from("1700000175.000100");
+        store
+            .upsert_messages(
+                &ws,
+                &ChannelId::from("C0ENG"),
+                &[
+                    Message {
+                        ts: del_ts.clone(),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "Deleted scratch note".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000100", now - 60)),
+                        user: Some(UserId::from("U0BOB")),
+                        text: "Fresh status update for catchup".into(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .record_deletion(
+                &ws,
+                &ChannelId::from("C0ENG"),
+                &del_ts,
+                Some(&Ts::from("1700000176.000100")),
+                None,
+            )
+            .unwrap();
+    }
+    // Single-archive directory for `catchup --all-workspaces` with 1 workspace.
+    let single_dir = TempArchiveDir::new("catchup-single");
+    single_dir.seed_workspace("T0S");
+    {
+        let mut store = Store::open(single_dir.data().join("T0S.sqlite")).unwrap();
+        store
+            .upsert_message(
+                &TeamId::from("T0S"),
+                &ChannelId::from("C0ENG"),
+                &Message {
+                    ts: Ts::from(format!("{}.000100", now - 60)),
+                    user: Some(UserId::from("U0BOB")),
+                    text: "Single workspace fresh ping".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    // Single sqlite file holding two workspaces to exercise `briefing.workspaces.len() > 1`
+    // without `--all-workspaces`.
+    {
+        let mut store = Store::open(dir.data().join("T0MULTI.sqlite")).unwrap();
+        for (id, name) in [("T0M1", "Multi One"), ("T0M2", "Multi Two")] {
+            let ws = TeamId::from(id);
+            store
+                .upsert_team(
+                    &ws,
+                    &Team {
+                        id: ws.clone(),
+                        name: name.into(),
+                        domain: id.to_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &ws,
+                    &ChannelId::from("C0GEN"),
+                    &Message {
+                        ts: Ts::from(format!("{}.000100", now - 60)),
+                        user: Some(UserId::from("U0BOB")),
+                        text: format!("Activity in {name}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    // 1. Missing-archive stderr hints: shown in human mode, silent in --json or when archive exists.
+    for args in [
+        &["--workspace", "T0NONE", "read", "C0X"][..],
+        &["--workspace", "T0NONE", "archive", "status"][..],
+    ] {
+        let out = cli(&dir).args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no local archive for workspace T0NONE"),
+            "human missing archive {args:?} stderr={stderr:?}"
+        );
+    }
+    for args in [
+        &["--json", "--workspace", "T0NONE", "read", "C0X"][..],
+        &["--json", "--workspace", "T0NONE", "archive", "status"][..],
+    ] {
+        let out = cli(&dir).args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "--json missing archive must not emit hint: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if args.contains(&"status") {
+            assert_eq!(val["archive_exists"], false);
+        }
+    }
+    let out = cli(&dir)
+        .args(["--workspace", "T0A", "read", "C0ENG"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "human read with existing archive must not emit hint: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Search routing: --semantic, single-workspace, --all-workspaces, and --format export.
+    let (code, sem) = run_json(
+        &dir,
+        &["--workspace", "T0A", "search", "Deploying", "--semantic"],
+    );
+    assert_eq!(
+        (code, &sem["error"]),
+        (Some(1), &json!("semantic_model_missing"))
+    );
+
+    let (code, one) = run_json(&dir, &["--workspace", "T0A", "search", "Deploying"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(one["count"], 1);
+    assert!(one.get("all_workspaces").is_none());
+
+    let (code, all) = run_json(&dir, &["search", "Deploying", "--all-workspaces"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(all["all_workspaces"], true);
+    assert_eq!(all["count"], 2);
+
+    // Search stdout export: human `--format md` emits Markdown; `--json --format md` emits JSON
+    // terminated with a single trailing newline.
+    let md_out = cli(&dir)
+        .args([
+            "--workspace",
+            "T0A",
+            "search",
+            "Deploying",
+            "--format",
+            "md",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(md_out.status.success());
+    let md_text = String::from_utf8(md_out.stdout).unwrap();
+    assert!(md_text.starts_with("# Search: Deploying"), "{md_text:?}");
+
+    let json_export = cli(&dir)
+        .args([
+            "--json",
+            "--workspace",
+            "T0A",
+            "search",
+            "Deploying",
+            "--format",
+            "md",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(json_export.status.success());
+    let json_text = String::from_utf8(json_export.stdout).unwrap();
+    assert!(
+        json_text.ends_with('\n') && !json_text.ends_with("\n\n"),
+        "stdout export must end with one newline: {json_text:?}"
+    );
+    let parsed_export: Value = serde_json::from_str(json_text.trim()).unwrap();
+    assert_eq!(parsed_export["count"], 1);
+
+    // 3. `read --since` and `--include-deleted`, and `export --exclude-deleted`.
+    let (code, since_read) = run_json(
+        &dir,
+        &[
+            "--workspace",
+            "T0A",
+            "read",
+            "C0ENG",
+            "--since",
+            "1700000120",
+        ],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(since_read["count"], 2);
+    assert!(
+        !since_read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["ts"] == "1700000100.000100"),
+        "--since must exclude older messages: {since_read}"
+    );
+
+    let (_, no_del) = run_json(&dir, &["--workspace", "T0A", "read", "C0ENG"]);
+    let (_, with_del) = run_json(
+        &dir,
+        &["--workspace", "T0A", "read", "C0ENG", "--include-deleted"],
+    );
+    assert_eq!(no_del["count"], 3);
+    assert_eq!(with_del["count"], 4);
+
+    let exp_with_del = cli(&dir)
+        .args(["--workspace", "T0A", "export", "C0ENG", "--format", "md"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&exp_with_del.stdout).contains("Deleted scratch note"),
+        "default export includes deleted messages"
+    );
+    let exp_no_del = cli(&dir)
+        .args([
+            "--workspace",
+            "T0A",
+            "export",
+            "C0ENG",
+            "--format",
+            "md",
+            "--exclude-deleted",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&exp_no_del.stdout).contains("Deleted scratch note"),
+        "--exclude-deleted must omit deleted messages"
+    );
+
+    // 4. `catchup` workspace tags: omitted for single workspace, shown for `--all-workspaces`
+    //    even with one archive, and shown when one archive holds multiple workspaces.
+    let single_human = cli(&single_dir)
+        .args(["--workspace", "T0S", "catchup", "--since", "24h"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let single_txt = String::from_utf8(single_human.stdout).unwrap();
+    assert!(
+        single_txt.contains("Single workspace fresh ping")
+            && !single_txt.contains("[CLI Test Corp]"),
+        "single-workspace catchup must omit workspace tag: {single_txt}"
+    );
+
+    let all_single_human = cli(&single_dir)
+        .args(["catchup", "--since", "24h", "--all-workspaces"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let all_single_txt = String::from_utf8(all_single_human.stdout).unwrap();
+    assert!(
+        all_single_txt.contains("[CLI Test Corp]"),
+        "--all-workspaces catchup must include workspace tag: {all_single_txt}"
+    );
+
+    let multi_in_one = cli(&dir)
+        .args(["--workspace", "T0MULTI", "catchup", "--since", "24h"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let multi_txt = String::from_utf8(multi_in_one.stdout).unwrap();
+    assert!(
+        multi_txt.contains("[Multi One]") && multi_txt.contains("[Multi Two]"),
+        "multi-workspace briefing without --all-workspaces must tag workspaces: {multi_txt}"
+    );
+
+    // 5. Signed-out dispatch for `saved`, `list`, and `status` returns structured `not_signed_in`.
+    for args in [
+        &["saved", "list"][..],
+        &["list", "read", "F1"][..],
+        &["status", "show"][..],
+    ] {
+        let (code, err) = run_json(&dir, args);
+        assert_eq!(
+            (code, &err["error"]),
+            (Some(1), &json!("not_signed_in")),
+            "{args:?}: {err}"
+        );
+    }
+
+    // 6. Offline semantic-model status, index-semantic missing-model error, and isolated prune.
+    let (code, model_status) = run_json(&dir, &["archive", "semantic-model", "status"]);
+    assert_eq!(code, Some(0), "{model_status}");
+    assert_eq!(model_status["model_ready"], false);
+    assert!(model_status["model"].is_string());
+
+    let (code, idx_err) = run_json(&dir, &["archive", "index-semantic"]);
+    assert_eq!(
+        (code, &idx_err["error"]),
+        (Some(1), &json!("semantic_model_missing")),
+        "{idx_err}"
+    );
+
+    let tmp_cache = dir.path.join("tmp");
+    std::fs::create_dir_all(&tmp_cache).unwrap();
+    let prune_out = cli(&dir)
+        .env("TMPDIR", &tmp_cache)
+        .args(["--json", "archive", "prune"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(prune_out.status.success());
+    let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+    assert_eq!(prune_json["ok"], true);
+    assert!(prune_json["media"]["removed_files"].is_number());
+}
+
+/// Signed-in `auth status` reports the stored workspace + archive count, and `send` mirrors the
+/// echoed message into the local SQLite archive so offline `read` sees it immediately.
+#[tokio::test]
+async fn auth_status_and_send_echo_work_end_to_end() {
+    let dir = TempArchiveDir::new("auth-echo");
+    dir.seed_workspace("T0ECHO");
+    let server = MockServer::start().await;
+    Mock::given(path("/api/chat.postMessage"))
+        .and(body_string_contains("text=echoed+locally"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "channel": "C0ENG",
+            "ts": "1700000300.000100",
+            "message": {
+                "type": "message",
+                "user": "U0E2E",
+                "text": "echoed locally",
+                "ts": "1700000300.000100"
+            }
+        })))
+        .mount(&server)
+        .await;
+    sign_in(&dir, "T0ECHO", &server);
+
+    let (code, status) = run_json(&dir, &["auth", "status"]);
+    assert_eq!(code, Some(0), "{status}");
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["workspaces"][0]["team_id"], "T0ECHO");
+    assert_eq!(status["workspaces"][0]["archive_exists"], true);
+    assert_eq!(status["workspaces"][0]["messages"], 3);
+
+    let (code, sent) = run_json(&dir, &["send", "C0ENG", "echoed locally"]);
+    assert_eq!(code, Some(0), "{sent}");
+    assert_eq!(sent["ts"], "1700000300.000100");
+
+    let (code, read_back) = run_json(&dir, &["--workspace", "T0ECHO", "read", "C0ENG"]);
+    assert_eq!(code, Some(0), "{read_back}");
+    assert!(
+        read_back["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["text"] == "echoed locally" && m["ts"] == "1700000300.000100"),
+        "record_echo/store_echo must persist sent message locally: {read_back}"
+    );
+}

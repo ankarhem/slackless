@@ -731,4 +731,59 @@ mod tests {
         assert!(out_signed.contains("secrets: stored"));
         assert!(out_signed.contains("archive: /tmp/T2.sqlite (42 messages)"));
     }
+
+    #[test]
+    fn message_view_and_error_message_helpers() {
+        let no_ws = no_workspace_message("reading");
+        assert!(
+            no_ws.contains("no workspace known for reading") && no_ws.contains("--workspace"),
+            "unexpected no_workspace_message: {no_ws}"
+        );
+        let no_arch = no_archive_message(&TeamId::from("T1"));
+        assert!(
+            no_arch.contains("no local archive for workspace T1"),
+            "unexpected no_archive_message: {no_arch}"
+        );
+
+        let user_names = HashMap::from([(UserId::from("U1"), "Ana".to_owned())]);
+        let stored = StoredMessage {
+            channel: ChannelId::from("C1"),
+            deleted: false,
+            message: Message {
+                ts: Ts::from("1700000001.000100"),
+                user: Some(UserId::from("U1")),
+                text: "Shipped *v2*".into(),
+                files: vec![
+                    File {
+                        id: FileId::from("F1"),
+                        name: Some("notes.md".into()),
+                        title: Some("Notes".into()),
+                        filetype: Some("markdown".into()),
+                        ..File::default()
+                    },
+                    File {
+                        id: FileId::from(""),
+                        name: Some("orphan.bin".into()),
+                        ..File::default()
+                    },
+                ],
+                ..Message::default()
+            },
+        };
+
+        let with_name = MessageView::from_stored(&stored, &user_names, Some("#eng"));
+        assert_eq!(with_name.file_refs.len(), 1);
+        assert_eq!(with_name.file_refs[0].id, "F1");
+        assert_eq!(with_name.file_refs[0].name.as_deref(), Some("notes.md"));
+        assert_eq!(
+            with_name.human_line(),
+            "#eng\t1700000001.000100\tAna: Shipped v2\n"
+        );
+
+        let without_name = MessageView::from_stored(&stored, &user_names, None);
+        assert_eq!(
+            without_name.human_line(),
+            "C1\t1700000001.000100\tAna: Shipped v2\n"
+        );
+    }
 }

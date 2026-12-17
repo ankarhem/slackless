@@ -1031,6 +1031,21 @@ mod tests {
             .unwrap();
         assert!(unpinned.message.pinned_to.is_empty());
 
+        // A pin whose channel arrives only inside its item still lands on the message.
+        let item_only = event(
+            r#"{"type":"pin_added","item":{"type":"message","channel":"C1",
+                "message":{"ts":"1700000000.000100"}}}"#,
+        );
+        assert_eq!(
+            apply_event(&mut store, &ws(), item_only),
+            Some(Event::StoreChanged { channel: c1() })
+        );
+        let pinned = store
+            .message(&ws(), &c1(), &Ts::from("1700000000.000100"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.message.pinned_to, [c1()]);
+
         // `channel_left` clears `is_member` directly without dropping metadata.
         assert_eq!(
             apply_event(
@@ -1198,6 +1213,84 @@ mod tests {
         let stored_g3 = store.conversation(&ws(), &g3).unwrap().unwrap();
         assert!(stored_g3.is_mpim);
         assert!(stored_g3.is_open);
+
+        // Every close and reopen Slack sends by bare id flips `is_open`: the sidebar lists a DM
+        // only while it is open.
+        for (frame, id, open) in [
+            ("group_close", &g2, false),
+            ("group_open", &g2, true),
+            ("im_close", &d, false),
+            ("im_open", &d, true),
+        ] {
+            let json = format!(r#"{{"type":"{frame}","channel":"{id}"}}"#);
+            assert_eq!(
+                apply_event(&mut store, &ws(), event(&json)),
+                Some(Event::Conversations(vec![id.clone()])),
+                "{frame}"
+            );
+            let stored = store.conversation(&ws(), id).unwrap().unwrap();
+            assert_eq!(stored.is_open, open, "{frame}");
+        }
+
+        // Opening never turns a private channel or a group DM into a 1:1 DM.
+        let private = ChannelId::from("C_PRIV");
+        store
+            .upsert_conversation(
+                &ws(),
+                &crate::types::Conversation {
+                    id: private.clone(),
+                    name: Some("secret".into()),
+                    is_channel: true,
+                    is_private: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for (frame, id) in [("group_open", &private), ("im_open", &g)] {
+            let json = format!(r#"{{"type":"{frame}","channel":"{id}"}}"#);
+            apply_event(&mut store, &ws(), event(&json));
+            let stored = store.conversation(&ws(), id).unwrap().unwrap();
+            assert!(stored.is_open && !stored.is_im, "{frame} on {id}");
+        }
+    }
+
+    /// A channel's latest message (its sidebar preview and order) moves with top-level messages
+    /// and replies also sent to the channel, never with a reply kept in its thread.
+    #[test]
+    fn only_top_level_messages_and_broadcast_replies_become_the_channels_latest() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_conversation(
+                &ws(),
+                &crate::types::Conversation {
+                    id: c1(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let latest = |store: &Store| {
+            let conv = store.conversation(&ws(), &c1()).unwrap().unwrap();
+            conv.latest.map(|latest| latest.ts().as_str().to_owned())
+        };
+        for (frame, expected) in [
+            (
+                r#"{"type":"message","channel":"C1","user":"U1","text":"root","ts":"1700000000.000100"}"#,
+                "1700000000.000100",
+            ),
+            (
+                r#"{"type":"message","channel":"C1","user":"U2","text":"reply","ts":"1700000001.000100","thread_ts":"1700000000.000100"}"#,
+                "1700000000.000100",
+            ),
+            (
+                r#"{"type":"message","subtype":"thread_broadcast","channel":"C1","user":"U2","text":"also","ts":"1700000002.000100","thread_ts":"1700000000.000100"}"#,
+                "1700000002.000100",
+            ),
+        ] {
+            apply_event(&mut store, &ws(), event(frame));
+            assert_eq!(latest(&store).as_deref(), Some(expected), "{frame}");
+        }
     }
 
     #[test]
@@ -1322,6 +1415,20 @@ mod tests {
             ],
             ..Default::default()
         };
+        // Reactions, pins and repliers too, which a newer copy below replaces.
+        let stale: Message = serde_json::from_value(serde_json::json!({
+            "ts": "1700000100.000100",
+            "reactions": [{"name": "eyes", "count": 1, "users": ["U1"]}],
+            "pinned_to": ["C1"],
+            "reply_users": ["U2"]
+        }))
+        .expect("stale fields");
+        let root = Message {
+            reactions: stale.reactions,
+            pinned_to: stale.pinned_to,
+            reply_users: stale.reply_users,
+            ..root
+        };
         store.upsert_message(&ws(), &ch, &root).expect("seed root");
 
         // `message_replied` omitting files/attachments/blocks must preserve them on the stored root.
@@ -1343,6 +1450,39 @@ mod tests {
         assert_eq!(after_reply.files.len(), 1);
         assert_eq!(after_reply.attachments.len(), 1);
         assert_eq!(after_reply.blocks.len(), 1);
+
+        // A `message_replied` that carries the root's content is the newer copy: everything it
+        // carries replaces the stored values.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_replied","channel":"C1",
+                    "message":{"ts":"1700000100.000100","text":"root with rich content",
+                               "files":[{"id":"F2","name":"spec-v2.pdf"}],
+                               "attachments":[{"title":"Fresh preview"}],
+                               "blocks":[{"type":"divider"},{"type":"divider"}],
+                               "reactions":[{"name":"tada","count":2,"users":["U1","U2"]}],
+                               "pinned_to":["C9"],"reply_users":["U3"],
+                               "reply_count":1,"latest_reply":"1700000101.000100"}}"#,
+            ),
+        );
+        let replaced = store
+            .message(&ws(), &ch, &root_ts)
+            .expect("read")
+            .expect("present")
+            .message;
+        let files: Vec<&str> = replaced.files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(files, ["F2"]);
+        assert_eq!(
+            replaced.attachments[0].title.as_deref(),
+            Some("Fresh preview")
+        );
+        assert_eq!(replaced.blocks.len(), 2);
+        let reactions: Vec<&str> = replaced.reactions.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(reactions, ["tada"]);
+        assert_eq!(replaced.pinned_to, [ChannelId::from("C9")]);
+        assert_eq!(replaced.reply_users, [UserId::from("U3")]);
 
         // `thread_marked` persists `last_read` onto the stored thread root.
         apply_event(

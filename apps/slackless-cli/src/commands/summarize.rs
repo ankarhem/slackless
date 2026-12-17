@@ -41,6 +41,24 @@ fn infer_provider_from_endpoint(endpoint: Option<&str>) -> AiProvider {
 }
 
 fn resolve_ai_config(args: &SummarizeArgs) -> Result<AiSummaryConfig, String> {
+    resolve_ai_config_with(
+        args,
+        |name| std::env::var(name).ok(),
+        || {
+            SecretStore::new()
+                .ok()
+                .and_then(|store| store.get(AI_SUMMARY_API_KEY_ACCOUNT).ok().flatten())
+        },
+    )
+}
+
+/// [`resolve_ai_config`] reading the environment through `env` and the stored key through
+/// `stored_key`, so tests need not touch the process environment or the Keychain.
+fn resolve_ai_config_with(
+    args: &SummarizeArgs,
+    env: impl Fn(&str) -> Option<String>,
+    stored_key: impl FnOnce() -> Option<String>,
+) -> Result<AiSummaryConfig, String> {
     let endpoint_trimmed = args
         .endpoint
         .as_deref()
@@ -70,8 +88,8 @@ fn resolve_ai_config(args: &SummarizeArgs) -> Result<AiSummaryConfig, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match std::env::var(var_name) {
-            Ok(val) if !val.trim().is_empty() => Some(val.trim().to_owned()),
+        match env(var_name) {
+            Some(val) if !val.trim().is_empty() => Some(val.trim().to_owned()),
             _ => {
                 return Err(format!(
                     "environment variable `{var_name}` (passed to --api-key-env) is unset or empty"
@@ -79,15 +97,10 @@ fn resolve_ai_config(args: &SummarizeArgs) -> Result<AiSummaryConfig, String> {
             }
         }
     } else if provider.requires_api_key() {
-        std::env::var("OPENAI_API_KEY")
-            .ok()
+        env("OPENAI_API_KEY")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
-            .or_else(|| {
-                SecretStore::new()
-                    .ok()
-                    .and_then(|store| store.get(AI_SUMMARY_API_KEY_ACCOUNT).ok().flatten())
-            })
+            .or_else(stored_key)
     } else {
         None
     };
@@ -365,7 +378,10 @@ mod tests {
             api_key_env: None,
             timeout: 30,
         };
-        assert!(resolve_ai_config(&bad_url).is_err());
+        // The environment and the stored key are the test's own, never the machine's.
+        let env = |name: &str| (name == "SLACKLESS_TEST_KEY").then(|| " sk-test ".to_owned());
+        let resolve = |args: &SummarizeArgs| resolve_ai_config_with(args, env, || None);
+        assert!(resolve(&bad_url).is_err());
 
         let missing_env = SummarizeArgs {
             channel: Some("#eng".to_owned()),
@@ -381,8 +397,74 @@ mod tests {
             api_key_env: Some("SLACKLESS_DEFINITELY_UNSET_KEY_987654".to_owned()),
             timeout: 30,
         };
-        let err = resolve_ai_config(&missing_env).expect_err("unset env must error");
+        let err = resolve(&missing_env).expect_err("unset env must error");
         assert!(err.contains("SLACKLESS_DEFINITELY_UNSET_KEY_987654"));
+
+        // The key from a named variable (trimmed), and the model and timeout asked for, reach the
+        // config.
+        let cfg = resolve(&SummarizeArgs {
+            model: Some("custom-model".to_owned()),
+            api_key_env: Some("SLACKLESS_TEST_KEY".to_owned()),
+            timeout: 7,
+            ..missing_env
+        })
+        .expect("a set variable resolves");
+        assert_eq!(cfg.model, "custom-model");
+        assert_eq!(cfg.timeout_secs, 7);
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
+    }
+
+    /// The API key comes from the named variable (blank counts as unset); otherwise, for a
+    /// provider that needs one, from `OPENAI_API_KEY` (blank skipped) and then the stored key.
+    #[test]
+    fn resolve_ai_config_takes_the_key_from_the_named_variable_then_openai_then_the_store() {
+        use crate::cli::AiProviderArg::{Ollama, Openai};
+        let args = |provider, api_key_env: Option<&str>| SummarizeArgs {
+            channel: Some("#eng".to_owned()),
+            thread: None,
+            transcript: None,
+            catchup: false,
+            since: None,
+            all_workspaces: false,
+            limit: 50,
+            provider: Some(provider),
+            endpoint: None,
+            model: Some("m".to_owned()),
+            api_key_env: api_key_env.map(str::to_owned),
+            timeout: 30,
+        };
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let stored = || Some("stored-key".to_owned());
+        let key = |config: Result<AiSummaryConfig, String>| config.expect("resolves").api_key;
+
+        let named = args(Ollama, Some("MY_KEY"));
+        let found = resolve_ai_config_with(&named, env(&[("MY_KEY", " k1 ")]), stored);
+        assert_eq!(key(found).as_deref(), Some("k1"));
+        let blank = resolve_ai_config_with(&named, env(&[("MY_KEY", "   ")]), stored);
+        assert!(
+            blank
+                .expect_err("a blank variable is unset")
+                .contains("MY_KEY")
+        );
+
+        let openai = args(Openai, None);
+        let from_env = resolve_ai_config_with(&openai, env(&[("OPENAI_API_KEY", " sk ")]), stored);
+        assert_eq!(key(from_env).as_deref(), Some("sk"));
+        let from_store = resolve_ai_config_with(&openai, env(&[("OPENAI_API_KEY", "  ")]), stored);
+        assert_eq!(key(from_store).as_deref(), Some("stored-key"));
+
+        let keyless = resolve_ai_config_with(
+            &args(Ollama, None),
+            env(&[("OPENAI_API_KEY", "sk")]),
+            stored,
+        );
+        assert_eq!(key(keyless), None);
     }
 
     #[test]

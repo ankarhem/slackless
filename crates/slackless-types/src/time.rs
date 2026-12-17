@@ -200,6 +200,7 @@ mod tests {
 
         assert_eq!(format_huddle_duration(0), "0s");
         assert_eq!(format_huddle_duration(16), "16s");
+        assert_eq!(format_huddle_duration(60), "1m");
         assert_eq!(format_huddle_duration(120), "2m");
         assert_eq!(format_huddle_duration(724), "12m 4s");
         assert_eq!(format_huddle_duration(3600), "1h");

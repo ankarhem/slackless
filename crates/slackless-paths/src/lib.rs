@@ -3,6 +3,19 @@
 //! Leaf crate depending only on `dirs` (no GUI, AppKit, or async runtime dependencies).
 
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::OnceLock;
+
+#[cfg(any(test, feature = "test-support"))]
+static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Pins the application and huddle data directory for this process (first call wins); test
+/// builds only, so a test never reads or writes the person's real data folder.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn pin_data_dir(dir: PathBuf) {
+    DATA_DIR_OVERRIDE.get_or_init(|| dir);
+}
 
 fn parse_env_dir(raw: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw?.trim();
@@ -35,6 +48,10 @@ pub fn config_dir() -> Option<PathBuf> {
 /// otherwise `~/Library/Application Support/slackless` on macOS, `$XDG_DATA_HOME/slackless` or
 /// `~/.local/share/slackless` on Linux, `%APPDATA%\slackless` on Windows).
 pub fn app_data_dir() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(pinned) = DATA_DIR_OVERRIDE.get() {
+        return Some(pinned.clone());
+    }
     if let Some(override_dir) = env_dir("SLACKLESS_DATA_DIR") {
         return Some(override_dir);
     }
@@ -74,6 +91,10 @@ pub fn logs_dir() -> Option<PathBuf> {
 /// Preserves existing `~/.local/share/slackless` installs on Unix/macOS (and `$SLACKLESS_DATA_DIR` /
 /// `$XDG_DATA_HOME`), uses `%APPDATA%\slackless` on Windows, and falls back to the OS temp dir.
 pub fn huddle_data_dir() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(pinned) = DATA_DIR_OVERRIDE.get() {
+        return pinned.clone();
+    }
     if let Some(override_dir) = env_dir("SLACKLESS_DATA_DIR") {
         return override_dir;
     }

@@ -955,4 +955,74 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn v11_backfill_indexes_message_files_and_deduplicates_inline_transcript_and_body() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Start at V9 so V10 runs before V11 (catching any migration step running V11 backfill
+        // before `message_file` / `file_transcripts` exist).
+        apply_up_to_for_test(&conn, 9);
+        assert_eq!(schema_version(&conn).unwrap(), 9);
+
+        let body_only = r#"{"ts":"1700000101.000100","text":"snippet","files":[{"id":"F_BODY","name":"s.rs","preview":"fn alpha_body() {}"}]}"#;
+        let both_distinct = r#"{"ts":"1700000102.000100","text":"clip","files":[{"id":"F_BOTH","name":"c.mp4","transcription":{"text":"spoken summary"},"preview":"written notes"}]}"#;
+        let same_text = r#"{"ts":"1700000103.000100","text":"dup","files":[{"id":"F_SAME","name":"d.mp4","transcription":{"text":"identical copy"},"preview":"identical copy"}]}"#;
+
+        conn.execute(
+            "INSERT INTO message_current
+             (workspace_id, channel_id, ts, ts_key, edit_ts, user_id, text, file_names, deleted,
+              has_link, has_file, is_pinned, reply_count, json, updated_at)
+             VALUES
+             ('T1','C1','1700000101.000100',1700000101000100,'','U1','snippet','s.rs',0,0,1,0,NULL,?1,100),
+             ('T1','C1','1700000102.000100',1700000102000100,'','U1','clip','c.mp4',0,0,1,0,NULL,?2,101),
+             ('T1','C1','1700000103.000100',1700000103000100,'','U1','dup','d.mp4',0,0,1,0,NULL,?3,102)",
+            rusqlite::params![body_only, both_distinct, same_text],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT ts, file_transcripts FROM message_current ORDER BY ts")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "1700000101.000100".to_owned(),
+                    "fn alpha_body() {}".to_owned()
+                ),
+                (
+                    "1700000102.000100".to_owned(),
+                    "spoken summary written notes".to_owned()
+                ),
+                ("1700000103.000100".to_owned(), "identical copy".to_owned()),
+            ]
+        );
+
+        let linked: Vec<String> = conn
+            .prepare("SELECT file_id FROM message_file WHERE workspace_id = 'T1' ORDER BY file_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(linked, vec!["F_BODY", "F_BOTH", "F_SAME"]);
+
+        for term in ["alpha_body", "written", "identical"] {
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM message_fts WHERE message_fts MATCH ?1",
+                    [term],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 1, "expected FTS hit for {term}");
+        }
+    }
 }

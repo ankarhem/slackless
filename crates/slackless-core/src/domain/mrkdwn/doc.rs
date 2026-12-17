@@ -305,6 +305,18 @@ mod tests {
     }
 
     #[test]
+    fn trimming_keeps_text_lines_and_placing_keeps_atoms_in_order() {
+        assert_eq!(Doc::from("a\nb").trimmed().text(), "a\nb");
+
+        let mut doc = Doc::from("a b c");
+        for at in [4, 0, 2] {
+            doc.place(at..at + 1, Atom::User(UserId::from("U1")), "x");
+        }
+        let starts: Vec<usize> = doc.atoms().iter().map(|a| a.range.start).collect();
+        assert_eq!(starts, [0, 2, 4]);
+    }
+
+    #[test]
     fn doc_replace_and_place_shift_and_dissolve_atoms_correctly() {
         let mut doc = Doc::from("hi ");
         doc.append_atom(Atom::User(UserId::from("U1")), "@alice");

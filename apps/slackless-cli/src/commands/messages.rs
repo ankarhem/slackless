@@ -1096,3 +1096,365 @@ pub(crate) fn format_markdown_export(label: &str, rows: &[MessageView]) -> Strin
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use slackless_core::types::Message;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_hit(
+        kind: SearchHitKind,
+        text: &str,
+        transcript_excerpt: Option<&str>,
+    ) -> UnifiedSearchHit {
+        UnifiedSearchHit {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            channel: ChannelId::from("C1"),
+            channel_name: Some("#eng".into()),
+            user_name: Some("Ana".into()),
+            message: Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(UserId::from("U1")),
+                text: text.to_owned(),
+                ..Message::default()
+            },
+            deleted: false,
+            kind,
+            transcript_file_id: None,
+            transcript_excerpt: transcript_excerpt.map(ToOwned::to_owned),
+            rank: None,
+            semantic_score: None,
+        }
+    }
+
+    #[test]
+    fn unified_search_formatting_and_export_helpers() {
+        // 1. Table-driven `unified_hit_human_line` across message, transcript, and excerpt cases.
+        let cases = [
+            (
+                make_hit(SearchHitKind::Message, "hello *world*", None),
+                "T1\t#eng\t1700000100.000100\tAna: hello world\n",
+            ),
+            (
+                make_hit(SearchHitKind::FileTranscript, "  ", Some("spoken words")),
+                "T1\t#eng\t1700000100.000100\tAna: [transcript] spoken words\n",
+            ),
+            (
+                make_hit(
+                    SearchHitKind::FileTranscript,
+                    "clip title",
+                    Some("spoken words"),
+                ),
+                "T1\t#eng\t1700000100.000100\tAna: [transcript] clip title — spoken words\n",
+            ),
+            (
+                make_hit(
+                    SearchHitKind::Message,
+                    "plain body",
+                    Some("ignored excerpt"),
+                ),
+                "T1\t#eng\t1700000100.000100\tAna: plain body\n",
+            ),
+        ];
+        for (hit, expected) in cases {
+            assert_eq!(unified_hit_human_line(&hit), expected);
+        }
+
+        // 2. `format_unified_markdown_export` writes non-empty body and omits empty body block.
+        let md = format_unified_markdown_export(
+            "deploy",
+            false,
+            &[
+                make_hit(SearchHitKind::Message, "Shipped v2", None),
+                make_hit(SearchHitKind::FileTranscript, "", Some("audio note")),
+            ],
+        );
+        assert!(md.contains("Shipped v2\n\n---"), "{md}");
+        assert!(
+            md.contains(
+                "`1700000100.000100`) _[Transcript]_ \n\n> _Transcript:_ audio note\n\n---"
+            ),
+            "empty text must not emit an extra blank paragraph: {md}"
+        );
+
+        // 3. `export_not_found` and `export_item_noun` cover every ExportRequest variant.
+        let fid = FileId::from("F9");
+        let file_req = ExportRequest::FileTranscript { file_id: &fid };
+        let huddle_req = ExportRequest::HuddleTranscript { call_id: "R9" };
+        let ch_req = ExportRequest::Channel {
+            channel: "#eng",
+            thread_ts: None,
+        };
+        assert_eq!(
+            export_not_found(&file_req),
+            "no local transcript stored for file F9"
+        );
+        assert_eq!(
+            export_not_found(&huddle_req),
+            "no local huddle transcript stored for call R9"
+        );
+        assert_eq!(export_not_found(&ch_req), "nothing to export");
+        assert_eq!(export_item_noun(&file_req), "transcript");
+        assert_eq!(export_item_noun(&huddle_req), "huddle transcript lines");
+        assert_eq!(export_item_noun(&ch_req), "messages");
+
+        // 4. `all_archives` with no sessions in the isolated empty data dir returns empty.
+        let ctx_human = Ctx::new(false, None);
+        let ctx_json = Ctx::new(true, None);
+        assert!(all_archives(&[]).is_empty());
+
+        // 5. `export_search_if_asked` file-output routing table.
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-cli-msg-export-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let json_doc = serde_json::json!({"count": 1, "messages": []});
+
+        assert!(
+            !export_search_if_asked(&ctx_human, None, None, 0, &json_doc, || "# md\n".into())
+                .expect("none/none")
+        );
+        assert!(
+            export_search_if_asked(
+                &ctx_human,
+                Some(ExportFormat::Md),
+                None,
+                0,
+                &json_doc,
+                || "# md\n".into(),
+            )
+            .expect("format only")
+        );
+
+        let f_explicit = dir.join("explicit.md");
+        assert!(
+            export_search_if_asked(
+                &ctx_json,
+                Some(ExportFormat::Md),
+                Some(&f_explicit),
+                1,
+                &json_doc,
+                || "# explicit md\n".into(),
+            )
+            .expect("explicit md to file under --json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f_explicit).expect("read explicit.md"),
+            "# explicit md\n"
+        );
+
+        let f_default = dir.join("default.md");
+        assert!(
+            export_search_if_asked(&ctx_json, None, Some(&f_default), 1, &json_doc, || {
+                "# default md\n".into()
+            },)
+            .expect("default md to file under --json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f_default).expect("read default.md"),
+            "# default md\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_channel_and_thread_reads_paginate_truncate_and_stop_on_empty_or_repeat_cursor() {
+        let server = MockServer::start().await;
+
+        // 1. `live_thread_read`: passes `limit=5` and stops on empty `next_cursor` (expect 1 call).
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.replies"))
+            .and(body_string_contains("channel=C_TH1"))
+            .and(body_string_contains("limit=5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000100.000100", "text": "root"},
+                    {"type": "message", "ts": "1700000101.000100", "thread_ts": "1700000100.000100", "text": "reply"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. `live_thread_read`: stops on repeated cursor `"stuck"` (expect 2 calls).
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.replies"))
+            .and(body_string_contains("channel=C_TH2"))
+            .and(body_string_contains("cursor=stuck"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000102.000100", "text": "page2"}
+                ],
+                "response_metadata": {"next_cursor": "stuck"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.replies"))
+            .and(body_string_contains("channel=C_TH2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000100.000100", "text": "page1"}
+                ],
+                "response_metadata": {"next_cursor": "stuck"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 3. `live_channel_read`: follows `next_cursor: "p2"`, truncates at `target = 3`, reverses oldest-first.
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_HIST1"))
+            .and(body_string_contains("cursor=p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000200.000100", "text": "m2"},
+                    {"type": "message", "ts": "1700000100.000100", "text": "m1"}
+                ],
+                "response_metadata": {"next_cursor": "p3"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_HIST1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000400.000100", "text": "m4"},
+                    {"type": "message", "ts": "1700000300.000100", "text": "m3"}
+                ],
+                "response_metadata": {"next_cursor": "p2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 4. `live_channel_read`: stops immediately on empty `next_cursor: ""` (expect 1 call).
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_HIST2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000500.000100", "text": "solo"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 5. `live_channel_read`: stops on a repeated cursor `"stuck"` (expect 2 calls).
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_HIST3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000600.000100", "text": "looped"}
+                ],
+                "response_metadata": {"next_cursor": "stuck"}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ws = TeamId::from("T1");
+        let mut archive = Ok(Archive::from_store(
+            Store::open_in_memory().expect("in-memory store"),
+        ));
+
+        let th1 = live_thread_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_TH1",
+            &Ts::from("1700000100.000100"),
+            5,
+        )
+        .await
+        .expect("live_thread_read empty cursor");
+        assert_eq!(th1.messages.len(), 2);
+
+        let th2 = live_thread_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_TH2",
+            &Ts::from("1700000100.000100"),
+            10,
+        )
+        .await
+        .expect("live_thread_read repeat cursor");
+        assert_eq!(th2.messages.len(), 2);
+
+        let ch1 = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_HIST1",
+            &ChannelWindow {
+                limit: 3,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("live_channel_read paginate");
+        let texts: Vec<&str> = ch1
+            .messages
+            .iter()
+            .map(|m| m.message.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["m2", "m3", "m4"]);
+
+        let ch2 = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_HIST2",
+            &ChannelWindow {
+                limit: 5,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("live_channel_read empty cursor");
+        assert_eq!(ch2.messages.len(), 1);
+
+        let ch3 = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_HIST3",
+            &ChannelWindow {
+                limit: 10,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("live_channel_read repeat cursor");
+        assert!(!ch3.messages.is_empty());
+    }
+}

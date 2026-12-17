@@ -663,6 +663,19 @@ mod tests {
         assert_eq!(remaining.d_cookie, "xoxd-2");
     }
 
+    /// A sessions file that isn't there yet means no sessions; one that can't be read is an error,
+    /// never an empty list that would silently sign every workspace out.
+    #[test]
+    fn a_missing_sessions_file_is_empty_but_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = SessionStore::with_path(dir.path().join("sessions.json"));
+        assert!(missing.load().expect("a missing file").is_empty());
+        assert!(
+            SessionStore::with_path(dir.path()).load().is_err(),
+            "a directory can't be read as the sessions file"
+        );
+    }
+
     #[test]
     fn write_sessions_file_handles_empty_parent_path() {
         let dir = tempfile::tempdir().expect("tempdir");

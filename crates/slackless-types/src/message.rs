@@ -410,6 +410,18 @@ mod tests {
         BroadcastRange, ListStyle, RichTextBlock, RichTextContainer, RichTextElement,
     };
 
+    #[test]
+    fn only_a_reply_under_another_message_is_a_thread_reply() {
+        let message = |thread_ts: Option<&str>| Message {
+            ts: Ts::from("2.0"),
+            thread_ts: thread_ts.map(Ts::from),
+            ..Default::default()
+        };
+        for (thread_ts, reply) in [(None, false), (Some("2.0"), false), (Some("1.0"), true)] {
+            assert_eq!(message(thread_ts).is_thread_reply(), reply, "{thread_ts:?}");
+        }
+    }
+
     /// A `chat.postMessage` response as the web client receives it: one rich_text block with
     /// styled text, mentions, emoji, a link, a list, a quote and a code block.
     const POST_MESSAGE_RESPONSE: &str = r##"{

@@ -3321,13 +3321,15 @@ mod tests {
 
     fn check(label: &str, value: &Value, checks: &[(&str, Value)]) {
         for (path, want) in checks {
-            let found = lookup(value, path.trim_end_matches('~'));
+            // `path~` must contain `want`; `path!~` must not.
+            let absent = path.ends_with("!~");
+            let found = lookup(value, path.trim_end_matches('~').trim_end_matches('!'));
             if path.ends_with('~') {
                 let hit = found
                     .as_ref()
                     .and_then(Value::as_str)
                     .is_some_and(|s| want.as_str().is_some_and(|w| s.contains(w)));
-                assert!(hit, "{label}: {path} should contain {want}, got {found:?}");
+                assert_eq!(hit, !absent, "{label}: {path} {want}, got {found:?}");
             } else {
                 assert_eq!(found.as_ref(), Some(want), "{label}: {path}");
             }
@@ -3645,6 +3647,8 @@ mod tests {
                 ]),
                 tool(28, "list_transcripts", json!({"workspace":"T1","kind":"huddle","channel":"#eng"}), vec![
                     ("count", json!(2)),
+                    ("file_count", json!(0)),
+                    ("huddle_count", json!(2)),
                     ("transcripts[*].id", json!(["R_PROMPT1", "R_HUDDLE1"])),
                     ("transcripts[1].cue_count", json!(2)),
                     ("transcripts[1].duration_secs", json!(45.5)),
@@ -3662,6 +3666,7 @@ mod tests {
                 tool(30, "export_conversation", json!({"channel":"C_ENG","format":"json","include_deleted":true}), vec![
                     ("format", json!("json")),
                     ("item_count", json!(4)),
+                    ("content~", json!("\"messages\"")),
                 ]),
                 tool(31, "export_conversation", json!({"channel":"#eng","thread_ts":"1700000200.000100"}), vec![
                     ("target", json!("thread")),
@@ -3744,6 +3749,7 @@ mod tests {
                     ("messages[0].content.type", json!("text")),
                     ("messages[0].content.text~", json!("TRANSCRIPTS (2)")),
                     ("messages[0].content.text~", json!("failover drill passed in 14 seconds")),
+                    ("messages[0].content.text!~", json!("[T1] ")),
                     ("description~", json!("Summarize recent Slack activity")),
                 ])),
                 (json!({"jsonrpc":"2.0","id":56,"method":"prompts/get","params":{"name":"summarize_thread","arguments":{"channel":"#eng","thread_ts":"1700000200.000100"}}}), Expect::Result(vec![
@@ -3755,6 +3761,7 @@ mod tests {
                 ])),
                 (json!({"jsonrpc":"2.0","id":58,"method":"prompts/get","params":{"name":"find_decisions","arguments":{"query":"decided","channel":"#eng"}}}), Expect::Result(vec![
                     ("messages[0].content.text~", json!("ship the eu-north rollout on Friday")),
+                    ("messages[0].content.text!~", json!("No matching archived messages found")),
                 ])),
                 (json!({"jsonrpc":"2.0","id":59,"method":"prompts/get","params":{"name":"find_decisions","arguments":{"query":"cutover","channel":"@ana"}}}), Expect::Result(vec![
                     ("messages[0].content.text~", json!("approved the staging cutover with Ana")),
@@ -3763,7 +3770,37 @@ mod tests {
                     ("messages[0].content.text~", json!("F_CLIP1")),
                     ("messages[0].content.text~", json!("R_PROMPT1")),
                     ("messages[0].content.text~", json!("failover drill passed in 14 seconds")),
+                    ("messages[0].content.text!~", json!("No matching audio/video file transcripts")),
+                    ("messages[0].content.text!~", json!("No matching huddle transcript segments")),
                 ])),
+                // A `since` window keeps older messages out of a prompt's context.
+                (json!({"jsonrpc":"2.0","id":100,"method":"prompts/get","params":{"name":"summarize_channel","arguments":{"channel":"#eng","since":"1700000150"}}}), Expect::Result(vec![
+                    ("messages[0].content.text~", json!("Watch the rollout demo clip")),
+                    ("messages[0].content.text!~", json!("Earlier status check")),
+                ])),
+                (json!({"jsonrpc":"2.0","id":101,"method":"prompts/get","params":{"name":"find_decisions","arguments":{"query":"status","channel":"#eng","since":"1700000150"}}}), Expect::Result(vec![
+                    ("messages[0].content.text!~", json!("Earlier status check")),
+                ])),
+                (json!({"jsonrpc":"2.0","id":102,"method":"prompts/get","params":{"name":"find_decisions","arguments":{"query":"status","since":"1700000150"}}}), Expect::Result(vec![
+                    ("messages[0].content.text!~", json!("Earlier status check")),
+                ])),
+                // Every match across the archive is gathered, not just the first.
+                (json!({"jsonrpc":"2.0","id":103,"method":"prompts/get","params":{"name":"find_decisions","arguments":{"query":"rollout"}}}), Expect::Result(vec![
+                    ("messages[0].content.text~", json!("Watch the rollout demo clip")),
+                    ("messages[0].content.text~", json!("ship the eu-north rollout on Friday")),
+                    ("messages[0].content.text!~", json!("No matching archived messages found")),
+                ])),
+                tool(104, "list_channels", json!({"filter":"c_eng"}), vec![
+                    ("channels[*].id", json!(["C_ENG"])),
+                ]),
+                tool(105, "list_channels", json!({"workspace":"T2"}), vec![
+                    ("workspace", json!("T2")),
+                    ("channels[*].id", json!(["C_OPS"])),
+                ]),
+                // A filter typed the way Slack shows the channel (`#eng`) finds it.
+                tool(107, "list_channels", json!({"filter":"#eng"}), vec![
+                    ("channels[*].id", json!(["C_ENG"])),
+                ]),
                 rpc_err(61, "prompts/get", json!({"name":"unknown_prompt"})),
                 rpc_err(62, "prompts/get", json!({"name":"summarize_thread","arguments":{"channel":"#eng"}})),
                 rpc_err(63, "prompts/get", json!({"name":"search_transcripts","arguments":{}})),
@@ -3871,6 +3908,11 @@ mod tests {
                     ("count", json!(2)),
                 ]),
                 tool(9, "get_transcript", json!({"file_id":"F_CLIP1"}), vec![("workspace", json!("T1"))]),
+                // Multi-workspace catch_up prompt (2 archives, no default) prefixes workspace tags.
+                (json!({"jsonrpc":"2.0","id":106,"method":"prompts/get","params":{"name":"catch_up","arguments":{"since_hours":"24"}}}), Expect::Result(vec![
+                    ("messages[0].content.text~", json!("[T1] ")),
+                    ("messages[0].content.text~", json!("[T2] ")),
+                ])),
             ],
         )
         .await;
@@ -4131,6 +4173,112 @@ mod tests {
         let channels = payload["channels"].as_array().expect("channels array");
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0]["id"].as_str(), Some("C1"));
+    }
+
+    /// The prompts gather every match in every workspace, and `since` keeps a message sent at
+    /// that very second while dropping older ones.
+    #[test]
+    fn prompts_gather_every_match_across_workspaces_and_keep_since_inclusive() {
+        let dir = TempDir::new("mcp-prompt-gather");
+        for (team, channel, name, messages, files, calls) in [
+            (
+                "T1",
+                "C_ENG",
+                "eng",
+                vec![
+                    ("1700000100.000000", "glacier plan drafted"),
+                    ("1700000150.000000", "glacier decided at the boundary"),
+                    ("1700000200.000000", "glacier rollout approved"),
+                ],
+                vec![
+                    ("F_GA", "glacier walkthrough one"),
+                    ("F_GB", "glacier walkthrough two"),
+                ],
+                vec![
+                    ("R_GA", "glacier standup notes", 1_700_000_000_000),
+                    ("R_GB", "glacier retro notes", 1_700_000_001_000),
+                ],
+            ),
+            (
+                "T2",
+                "C_OPS",
+                "ops",
+                vec![("1700000300.000000", "glacier ops handoff")],
+                vec![("F_GC", "glacier ops recording")],
+                vec![("R_GC", "glacier ops sync", 1_700_000_002_000)],
+            ),
+        ] {
+            let ws = TeamId::from(team);
+            let mut store =
+                Store::open(dir.path().join(format!("{team}.sqlite"))).expect("open store");
+            store
+                .upsert_conversation(&ws, &conv(channel, name))
+                .expect("conversation");
+            for (ts, text) in messages {
+                store
+                    .upsert_message(&ws, &ChannelId::from(channel), &msg(ts, Some("U1"), text))
+                    .expect("message");
+            }
+            for (file, text) in files {
+                store
+                    .upsert_file_transcript(&ws, &FileId::from(file), "whisper", text)
+                    .expect("file transcript");
+            }
+            for (call, text, at_ms) in calls {
+                huddle_segment(&mut store, &ws, call, "U1", "en", text, at_ms);
+            }
+        }
+        // No session names a default workspace, so the prompts search every archive.
+        let mcp = McpServer::for_test(dir.path().to_path_buf(), Vec::new(), None, false);
+        let args = |pairs: &[(&str, &str)]| -> Map<String, Value> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), json!(value)))
+                .collect()
+        };
+
+        let transcripts = mcp
+            .prompt_search_transcripts(&args(&[("query", "glacier")]))
+            .expect("search_transcripts");
+        let transcripts = format!("{:?}", transcripts.messages);
+        for id in ["F_GA", "F_GB", "F_GC", "R_GA", "R_GB", "R_GC"] {
+            assert!(transcripts.contains(id), "search_transcripts lists {id}");
+        }
+
+        let gathered = mcp
+            .prompt_find_decisions(&args(&[("query", "glacier")]))
+            .expect("find_decisions");
+        let gathered = format!("{:?}", gathered.messages);
+        for text in [
+            "glacier plan drafted",
+            "glacier decided at the boundary",
+            "glacier rollout approved",
+            "glacier ops handoff",
+        ] {
+            assert!(gathered.contains(text), "find_decisions gathers {text:?}");
+        }
+
+        let searched = mcp
+            .prompt_find_decisions(&args(&[("query", "glacier"), ("since", "1700000150")]))
+            .expect("find_decisions since");
+        let searched = format!("{:?}", searched.messages);
+        assert!(searched.contains("glacier decided at the boundary"));
+        assert!(searched.contains("glacier rollout approved"));
+        assert!(!searched.contains("glacier plan drafted"));
+
+        // A channel read lists its window's messages, never "nothing found" beside them.
+        let channel = mcp
+            .prompt_find_decisions(&args(&[
+                ("channel", "#eng"),
+                ("workspace", "T1"),
+                ("since", "1700000150"),
+            ]))
+            .expect("find_decisions channel");
+        let channel = format!("{:?}", channel.messages);
+        assert!(channel.contains("glacier decided at the boundary"));
+        assert!(channel.contains("glacier rollout approved"));
+        assert!(!channel.contains("glacier plan drafted"));
+        assert!(!channel.contains("No matching archived messages found"));
     }
 
     #[tokio::test]
@@ -4524,5 +4672,107 @@ mod tests {
             .expect("collect file transcripts in #ops");
         assert_eq!(transcripts.len(), 1);
         assert_eq!(transcripts[0].id, "F_NOTE");
+    }
+
+    #[test]
+    fn mcp_schema_display_error_prompt_and_transcript_cutoff_edges() {
+        // 1. `Args<P>::schema_name` forwards to `P`, `NonEmpty::fmt` prints its inner value,
+        //    `ExportKind -> ExportFormat` maps both variants, and `internal_error` sets code/msg.
+        assert_eq!(
+            <Args<ListChannelsArgs> as JsonSchema>::schema_name(),
+            <ListChannelsArgs as JsonSchema>::schema_name()
+        );
+        let non_empty: NonEmpty = serde_json::from_value(json!("hello")).expect("NonEmpty");
+        assert_eq!(non_empty.to_string(), "hello");
+        assert_eq!(ExportFormat::from(ExportKind::Md), ExportFormat::Markdown);
+        assert_eq!(ExportFormat::from(ExportKind::Json), ExportFormat::Json);
+        let err = internal_error("db locked");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(err.message, "db locked");
+
+        // 2. `format_prompt_message` omits reply suffix when reply_count == 0 and shows it when > 0.
+        let users = HashMap::from([(UserId::from("U1"), "Ana".to_owned())]);
+        let zero_replies = StoredMessage {
+            channel: ChannelId::from("C1"),
+            deleted: false,
+            message: Message {
+                ts: Ts::from("1700000100.000000"),
+                user: Some(UserId::from("U1")),
+                text: "plain body".into(),
+                reply_count: Some(0),
+                ..Message::default()
+            },
+        };
+        let two_replies = StoredMessage {
+            message: Message {
+                reply_count: Some(2),
+                text: "threaded body".into(),
+                ..zero_replies.message.clone()
+            },
+            ..zero_replies.clone()
+        };
+        let line_zero = format_prompt_message(&zero_replies, &users, Some("#eng"));
+        assert!(!line_zero.contains(" replies)"), "{line_zero}");
+        let line_two = format_prompt_message(&two_replies, &users, Some("#eng"));
+        assert!(line_two.contains(" (2 replies)"), "{line_two}");
+
+        // 3. `effective_workspace_flag` accepts explicit non-empty id and ignores blank explicit id.
+        let dir = TempDir::new("mcp-cutoff-edges");
+        let ws = TeamId::from("T_CUT");
+        let db = dir.path().join("T_CUT.sqlite");
+        let file_updated_at;
+        let huddle_ended_secs = 1_700_000_500i64;
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_file_transcript(&ws, &FileId::from("F_CUT"), "whisper", "file body")
+                .expect("upsert file transcript");
+            file_updated_at = store
+                .file_transcript(&ws, &FileId::from("F_CUT"))
+                .expect("read file transcript")
+                .expect("present")
+                .updated_at;
+            huddle_segment(
+                &mut store,
+                &ws,
+                "R_CUT",
+                "U1",
+                "en",
+                "huddle body",
+                huddle_ended_secs * 1_000,
+            );
+        }
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T_CUT".into()),
+            false,
+        );
+        assert_eq!(mcp.effective_workspace_flag(Some(" T2 ")), Ok(Some("T2")));
+        assert_eq!(mcp.effective_workspace_flag(Some("   ")), Ok(Some("T_CUT")));
+
+        // 4. `collect_transcripts` inclusive cutoff boundary (`t < cutoff` skipped; `t == cutoff`
+        //    and `t > cutoff` kept) for both file and huddle transcripts.
+        for (kind, exact_ts, expected_id) in [
+            (TranscriptKind::File, file_updated_at, "F_CUT"),
+            (TranscriptKind::Huddle, huddle_ended_secs, "R_CUT"),
+        ] {
+            for (cutoff, expect_present) in [
+                (exact_ts - 1, true),
+                (exact_ts, true),
+                (exact_ts + 1, false),
+            ] {
+                let items = mcp
+                    .collect_transcripts(std::slice::from_ref(&ws), kind, None, Some(cutoff), 10)
+                    .expect("collect_transcripts");
+                let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+                let want: Vec<&str> = if expect_present {
+                    vec![expected_id]
+                } else {
+                    vec![]
+                };
+                assert_eq!(ids, want, "kind={kind:?} cutoff={cutoff} exact={exact_ts}");
+            }
+        }
     }
 }

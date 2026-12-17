@@ -219,9 +219,35 @@ mod tests {
         assert_eq!(TranscriptCue::active_index(&cues, 3.0), Some(1));
         assert_eq!(TranscriptCue::active_index(&cues, 6.0), Some(2));
         assert_eq!(TranscriptCue::active_index(&cues, 10.0), Some(2));
+        assert_eq!(TranscriptCue::active_index(&cues, f64::INFINITY), None);
+
+        let cue = |start_secs: f64, end_secs: f64| TranscriptCue {
+            start_secs,
+            end_secs,
+            text: String::new(),
+        };
+        let single = [cue(0.0, 2.0)];
+        assert_eq!(TranscriptCue::active_index(&single, 0.0), Some(0));
+        assert_eq!(
+            TranscriptCue::active_index(&single, 2.0),
+            Some(0),
+            "the last cue holds through its end"
+        );
+        assert_eq!(TranscriptCue::active_index(&single, 2.5), None);
+        let gapped = [cue(0.0, 2.0), cue(3.0, 4.0)];
+        assert_eq!(
+            TranscriptCue::active_index(&gapped, 2.0),
+            None,
+            "an earlier cue ends at its end"
+        );
+        // A cue without a usable end lasts until the next one starts.
+        let open = [cue(1.0, f64::NAN), cue(4.0, 5.0)];
+        assert_eq!(TranscriptCue::active_index(&open, 3.0), Some(0));
+        assert_eq!(TranscriptCue::active_index(&open, 5.5), None);
 
         assert_eq!(TranscriptCue::format_timestamp(0.0), "0:00");
         assert_eq!(TranscriptCue::format_timestamp(-5.0), "0:00");
+        assert_eq!(TranscriptCue::format_timestamp(f64::INFINITY), "0:00");
         assert_eq!(TranscriptCue::format_timestamp(5.9), "0:05");
         assert_eq!(TranscriptCue::format_timestamp(125.0), "2:05");
         assert_eq!(TranscriptCue::format_timestamp(3665.2), "1:01:05");

@@ -483,3 +483,112 @@ pub(crate) fn cmd_catchup(
         catchup_payload(&briefing, all_workspaces || briefing.workspaces.len() > 1),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::store::Store;
+    use slackless_core::types::{Profile, User};
+
+    #[test]
+    fn users_payload_prefers_non_empty_display_name_over_real_name_and_handle() {
+        let ws = TeamId::from("T1");
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_users(
+                &ws,
+                &[
+                    User {
+                        id: UserId::from("U1"),
+                        name: "alice".into(),
+                        real_name: Some("Alice Real".into()),
+                        profile: Profile {
+                            display_name: Some("Alice Display".into()),
+                            real_name: Some("Alice Real".into()),
+                            ..Profile::default()
+                        },
+                        ..User::default()
+                    },
+                    User {
+                        id: UserId::from("U2"),
+                        name: "bob".into(),
+                        real_name: Some("Bob Real".into()),
+                        profile: Profile {
+                            display_name: Some(String::new()),
+                            real_name: Some("Bob Real".into()),
+                            ..Profile::default()
+                        },
+                        ..User::default()
+                    },
+                    User {
+                        id: UserId::from("U3"),
+                        name: "zbot".into(),
+                        is_bot: true,
+                        deleted: true,
+                        ..User::default()
+                    },
+                ],
+            )
+            .expect("upsert users");
+        let archive = Archive::from_store(store);
+
+        let (json, human) = users_payload(&ws, Some(&archive), None, true).expect("users_payload");
+        assert_eq!(json["count"], 3);
+        assert_eq!(
+            human,
+            "U1\t@alice\tAlice Display\nU2\t@bob\tBob Real\nU3\t@zbot\tzbot (bot, deleted)\n"
+        );
+    }
+
+    #[test]
+    fn catchup_window_and_scope_cover_all_aliases_and_user_mapping() {
+        let now = 1_764_000_000i64;
+        for (spec, expected) in [
+            (None, Ok(CatchUpWindow::SinceLastVisit)),
+            (Some("   "), Ok(CatchUpWindow::SinceLastVisit)),
+            (Some("since-last-visit"), Ok(CatchUpWindow::SinceLastVisit)),
+            (Some("last-visit"), Ok(CatchUpWindow::SinceLastVisit)),
+            (Some("LAST_VISIT"), Ok(CatchUpWindow::SinceLastVisit)),
+            (Some("24h"), Ok(CatchUpWindow::Last24h)),
+            (Some("1d"), Ok(CatchUpWindow::Last24h)),
+            (Some("7d"), Ok(CatchUpWindow::Last7d)),
+            (Some("1w"), Ok(CatchUpWindow::Last7d)),
+            (
+                Some("1700000000"),
+                Ok(CatchUpWindow::Custom {
+                    since_secs: 1_700_000_000,
+                }),
+            ),
+        ] {
+            assert_eq!(parse_catchup_window(spec, now), expected, "{spec:?}");
+        }
+        assert!(parse_catchup_window(Some("not-a-window"), now).is_err());
+
+        let _ctx = Ctx::new(true, None);
+        let s1 = Session::new("https://t1.slack.com/", "T1", "xoxc-1", "xoxd-1", "U1");
+        let s2 = Session::new("https://t2.slack.com/", "T2", "xoxc-2", "xoxd-2", "U2");
+        let sessions = [s1, s2];
+
+        let (single_archives, single_users) =
+            catchup_scope(&sessions, Some(&TeamId::from("T2")), false);
+        assert_eq!(single_archives.len(), 1);
+        assert_eq!(single_archives[0].0, TeamId::from("T2"));
+        assert_eq!(
+            single_users.get(&TeamId::from("T2")),
+            Some(&UserId::from("U2"))
+        );
+        assert_eq!(single_users.len(), 1);
+
+        let (all_archives, all_users) = catchup_scope(&sessions, None, true);
+        let ids: Vec<TeamId> = all_archives.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![TeamId::from("T1"), TeamId::from("T2")]);
+        assert_eq!(
+            all_users.get(&TeamId::from("T1")),
+            Some(&UserId::from("U1"))
+        );
+        assert_eq!(
+            all_users.get(&TeamId::from("T2")),
+            Some(&UserId::from("U2"))
+        );
+    }
+}

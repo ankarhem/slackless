@@ -844,3 +844,144 @@ pub(crate) fn emit_semantic_index_report(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use slackless_core::store::Store;
+    use slackless_core::types::{Conversation, Message, Ts};
+    use slackless_core::{HistorySpan, Synced, write_synced_spans};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn archive_check_and_status_reports_cover_recovery_hint_and_channel_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-cli-maint-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ws = TeamId::from("T_MAINT");
+        let ok_db = dir.join("ok.sqlite");
+        let corrupt_db = dir.join("corrupt.sqlite");
+        std::fs::write(&corrupt_db, b"not a valid sqlite file").expect("write corrupt");
+
+        {
+            let mut store = Store::open(&ok_db).expect("open store");
+            store
+                .upsert_conversations(
+                    &ws,
+                    &[
+                        Conversation {
+                            id: ChannelId::from("C_DONE"),
+                            name: Some("done".into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Conversation::default()
+                        },
+                        Conversation {
+                            id: ChannelId::from("C_PARTIAL"),
+                            name: Some("partial".into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Conversation::default()
+                        },
+                        Conversation {
+                            id: ChannelId::from("C_IDLE"),
+                            name: Some("idle".into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Conversation::default()
+                        },
+                        // A second idle channel, so "with local history" (complete + partial)
+                        // cannot equal complete + idle by coincidence.
+                        Conversation {
+                            id: ChannelId::from("C_QUIET"),
+                            name: Some("quiet".into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Conversation::default()
+                        },
+                    ],
+                )
+                .expect("upsert conversations");
+            store
+                .upsert_messages(
+                    &ws,
+                    &ChannelId::from("C_PARTIAL"),
+                    &[
+                        Message {
+                            ts: Ts::from("1700000100.000100"),
+                            text: "one".into(),
+                            ..Message::default()
+                        },
+                        Message {
+                            ts: Ts::from("1700000200.000100"),
+                            text: "two".into(),
+                            ..Message::default()
+                        },
+                    ],
+                )
+                .expect("upsert partial messages");
+            write_synced_spans(
+                &mut store,
+                &ws,
+                &HashMap::from([(
+                    ChannelId::from("C_DONE"),
+                    Synced::from(HistorySpan {
+                        oldest: Ts::from("1700000001.000000"),
+                        newest: Ts::from("1700000002.000000"),
+                        complete: true,
+                    }),
+                )]),
+            )
+            .expect("write synced spans");
+        }
+
+        // Healthy archive omits the recovery hint; corrupt archive prints it.
+        let (ok_json, ok_human, ok) = archive_check_report(&ws, &ok_db, IntegrityMode::Quick);
+        assert!(ok && ok_json["ok"] == true);
+        assert!(
+            !ok_human.contains("Back up the archive"),
+            "healthy check must not print recovery hint: {ok_human}"
+        );
+
+        let (bad_json, bad_human, bad_ok) =
+            archive_check_report(&ws, &corrupt_db, IntegrityMode::Quick);
+        assert!(!bad_ok && bad_json["ok"] == false);
+        assert!(
+            bad_human.contains("Back up the archive"),
+            "failed check must print recovery hint: {bad_human}"
+        );
+
+        // Status distinguishes complete (1), partial via messages > 0 without span (1), and idle (2).
+        let archive = Archive::open_path(&ok_db)
+            .expect("open")
+            .expect("archive exists");
+        let (status_json, status_human) =
+            build_archive_status_report(&ws, &archive).expect("status report");
+        assert_eq!(status_json["total_channels"], 4);
+        assert_eq!(status_json["completed_channels"], 1);
+        assert_eq!(status_json["synced_channels"], 2);
+        assert!(
+            status_human.contains("C_DONE\t#done\tcomplete\t0 msgs"),
+            "{status_human}"
+        );
+        assert!(
+            status_human.contains("C_PARTIAL\t#partial\tpartial\t2 msgs\toldest=-"),
+            "{status_human}"
+        );
+        assert!(
+            status_human.contains("C_IDLE\t#idle\tidle\t0 msgs\toldest=-"),
+            "{status_human}"
+        );
+
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

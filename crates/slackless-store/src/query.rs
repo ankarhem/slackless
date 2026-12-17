@@ -475,6 +475,10 @@ mod tests {
         ] {
             assert!(Date::parse(valid).is_some(), "expected valid date {valid}");
         }
+        // A sign is not a digit, though Rust's integer parsing would take it.
+        for signed in ["2026-+1-05", "2026-01-+5", "+026-01-05"] {
+            assert_eq!(Date::parse(signed), None, "{signed}");
+        }
 
         // Exact UTC midnight unix_start values.
         assert_eq!(Date::parse("1969-12-31").unwrap().unix_start(), -86_400);
@@ -578,5 +582,13 @@ mod tests {
             fts_prefix_match("hello\0world*"),
             Some("\"helloworld\"*".to_owned())
         );
+    }
+
+    #[test]
+    fn quoted_hyphen_stays_positive_literal_while_negated_quote_excludes() {
+        let q = SearchQuery::parse(r#""-" -"skip phrase" "in:general""#);
+        assert_eq!(q.terms, vec!["-", "in:general"]);
+        assert_eq!(q.excluded_terms, vec!["skip phrase"]);
+        assert!(q.filters.in_channels.is_empty());
     }
 }

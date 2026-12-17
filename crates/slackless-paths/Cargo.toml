@@ -7,5 +7,9 @@ license.workspace = true
 [dependencies]
 dirs = "7"
 
+[features]
+# `pin_data_dir`, for test builds that must never touch the person's real data folder.
+test-support = []
+
 [lints]
 workspace = true

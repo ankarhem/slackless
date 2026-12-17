@@ -264,6 +264,16 @@ pub struct Team {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_usergroup_with_a_delete_date_is_deleted() {
+        let group = |date_delete| super::Usergroup {
+            date_delete,
+            ..Default::default()
+        };
+        assert!(!group(0).is_deleted());
+        assert!(group(1_700_000_000).is_deleted());
+    }
+
     use super::DndStatus;
 
     #[test]

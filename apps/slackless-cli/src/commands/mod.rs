@@ -128,3 +128,18 @@ pub(crate) fn parse_since_cutoff(spec: &str, now_secs: i64) -> Result<i64, Strin
     let delta_i64 = i64::try_from(delta).unwrap_or(i64::MAX);
     Ok(now_secs.saturating_sub(delta_i64))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_error_display_and_raw_channel_id() {
+        let err = CmdError::new("store_error", "disk full");
+        assert_eq!(err.to_string(), "disk full");
+
+        for (input, expected) in [("#C123", "C123"), ("C123", "C123"), ("#general", "general")] {
+            assert_eq!(raw_channel_id(input), ChannelId::from(expected), "{input}");
+        }
+    }
+}
