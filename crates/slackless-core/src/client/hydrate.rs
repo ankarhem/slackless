@@ -50,8 +50,10 @@ impl<B: Backend> Core<B> {
     /// lands, or the same event carrying the error text when it does not. `with_bodies` also
     /// hydrates the rows through `messages.list` (the view wants bodies; the boot fetch that feeds
     /// the badges does not). Passing a non-empty `cursor` fetches the next older page and marks
-    /// the event as a continuation.
+    /// the event as a continuation. A with-bodies page-one request also bumps
+    /// [`Core::activity_page_seq`] so a boot answer still in flight is dropped.
     pub(super) fn fetch_activity(&self, with_bodies: bool, cursor: Option<String>) {
+        let cursor = cursor.filter(|c| !c.is_empty());
         if with_bodies && cursor.is_none() {
             self.activity_page_seq.fetch_add(1, Ordering::SeqCst);
         }
@@ -358,8 +360,10 @@ fn spawn_fetch_activity<B: Backend>(
     spawn_tracked(tasks, &events.clone(), "activity.feed", async move {
         let requested_cursor = cursor.clone();
         // The boot fetch feeds only the unread badges; once the view has asked for a hydrated
-        // page one, its answer must not overwrite that feed with bodyless rows.
-        let superseded = |boot_guard: &Option<Arc<AtomicU64>>| {
+        // page one, its answer must not overwrite that feed with bodyless rows. (If that view
+        // fetch fails, the boot answer is dropped too — both hit the same endpoint seconds
+        // apart, and the view can retry or reopen.)
+        let superseded = || {
             boot_guard
                 .as_ref()
                 .is_some_and(|seq| seq.load(Ordering::SeqCst) != 0)
@@ -369,7 +373,8 @@ fn spawn_fetch_activity<B: Backend>(
                 if with_bodies {
                     hydrate_activity(&backend, &events, &mut feed).await;
                 }
-                if superseded(&boot_guard) {
+                if superseded() {
+                    tracing::debug!("activity.feed: dropped a superseded boot page one");
                     return Ok(());
                 }
                 events.emit(Event::ActivityView {
@@ -379,7 +384,8 @@ fn spawn_fetch_activity<B: Backend>(
                 Ok(())
             }
             Err(e) => {
-                if superseded(&boot_guard) {
+                if superseded() {
+                    tracing::debug!("activity.feed: dropped a superseded boot page-one error");
                     return Ok(());
                 }
                 events.emit(Event::ActivityView {

@@ -4515,14 +4515,18 @@ async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
     // Boot hydration now runs its own bodyless page-one fetch (the one that feeds the badges):
     // it must stay quiet instead of replacing the hydrated rows the view already holds.
     core.hydrate().await;
-    let mut late_views = 0;
-    loop {
-        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
-            Ok(Ok(Event::ActivityView { .. })) => late_views += 1,
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
+    wait_until("the boot activity fetch finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.state.lock().unwrap().activity_feed_cursors,
+        vec![None, None],
+        "both the view's and the boot's page-one fetch must have run"
+    );
+    let late_views = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| matches!(event, Event::ActivityView { .. }))
+        .count();
     assert_eq!(
         late_views, 0,
         "a late bodyless boot fetch must not emit over the hydrated page one"
