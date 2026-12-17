@@ -465,6 +465,8 @@ pub struct MessageList {
     pending_jump: Option<i64>,
     /// Target message to highlight once a pending jump finishes loading.
     pending_highlight: Option<Ts>,
+    /// Whether the pending highlight stays outlined until explicitly cleared (Activity split).
+    pending_highlight_persistent: bool,
     /// Whether the current conversation still owes its one-time initial scroll to the first
     /// unread message (`mark_read == 0`). Cleared once scrolled or as soon as the user scrolls,
     /// so background backfill pages (`Event::StoreChanged`) never yank the reader back.
@@ -581,6 +583,7 @@ impl MessageList {
                 jump_id: 0,
                 pending_jump: None,
                 pending_highlight: None,
+                pending_highlight_persistent: false,
                 pending_initial_unread_jump: false,
                 highlight_clear: gpui_kit::gpui::Task::ready(()),
                 rendered_range: Rc::new(std::cell::Cell::new(None)),
@@ -766,6 +769,8 @@ impl MessageList {
                 cx.emit(MessageListEvent::CancelJump { channel: leaving });
             }
             self.pending_highlight = None;
+            self.pending_highlight_persistent = false;
+            self.highlight_clear = gpui_kit::gpui::Task::ready(());
             self.requested_newer = None;
             self.data.update(cx, |data, _| {
                 data.toggled_deleted.clear();
@@ -1770,6 +1775,7 @@ impl MessageList {
             });
         }
         self.pending_highlight = None;
+        self.pending_highlight_persistent = false;
     }
 
     /// Whether a history load for `jump` still serves the latest jump.
@@ -2413,6 +2419,7 @@ impl MessageList {
         }
         self.set_loading_jump(None, cx);
         let pending_highlight = self.pending_highlight.take();
+        let pending_persistent = std::mem::take(&mut self.pending_highlight_persistent);
         let pending_jump = self.pending_jump.take();
         match finish {
             JumpFinish::Failed => false,
@@ -2443,7 +2450,7 @@ impl MessageList {
                         self.scroller
                             .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
                         if highlight {
-                            self.flash_highlight(landed_ts, cx);
+                            self.apply_highlight(landed_ts, pending_persistent, cx);
                         }
                         return false;
                     }
@@ -2460,6 +2467,30 @@ impl MessageList {
     /// and briefly highlight the row, asking the root for history first when the loaded window
     /// does not cover it.
     pub fn reveal(&mut self, ts: &Ts, cx: &mut Context<Self>) {
+        self.reveal_inner(ts, false, cx);
+    }
+
+    /// Like [`Self::reveal`], but keeps the landed target message outlined until another reveal,
+    /// conversation change, or [`Self::clear_highlight`] dismisses it (used by the Activity split
+    /// panel so the target message remains visibly marked beside the feed).
+    pub fn reveal_persistent(&mut self, ts: &Ts, cx: &mut Context<Self>) {
+        self.reveal_inner(ts, true, cx);
+    }
+
+    /// Clear any active or pending target-message highlight outline.
+    pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
+        self.pending_highlight_persistent = false;
+        self.highlight_clear = gpui_kit::gpui::Task::ready(());
+        if self.data.read(cx).highlighted.is_some() {
+            self.data.update(cx, |data, cx| {
+                data.highlighted = None;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    fn reveal_inner(&mut self, ts: &Ts, persistent: bool, cx: &mut Context<Self>) {
         self.start_jump(cx);
         // If we are viewing a detached far-back window and `ts` lives inside the saved live tail,
         // re-attach the tail immediately so `ts` lands without a round trip.
@@ -2490,7 +2521,7 @@ impl MessageList {
             {
                 self.scroller
                     .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
-                self.flash_highlight(landed, cx);
+                self.apply_highlight(landed, persistent, cx);
             }
             None if newest.is_some() && !detached => {
                 // `ts` is newer than every loaded message at the live tail; stay at the newest row
@@ -2498,7 +2529,7 @@ impl MessageList {
                 if let Some((ix, newest_ts)) = newest {
                     self.scroller
                         .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
-                    self.flash_highlight(newest_ts, cx);
+                    self.apply_highlight(newest_ts, persistent, cx);
                 }
             }
             _ => {
@@ -2512,6 +2543,7 @@ impl MessageList {
                     };
                 self.pending_jump = Some(since);
                 self.pending_highlight = Some(ts.clone());
+                self.pending_highlight_persistent = persistent;
                 self.set_loading_jump(Some(label), cx);
                 self.mark_older_requested(cx);
                 cx.emit(MessageListEvent::NeedHistorySince {
@@ -2527,6 +2559,10 @@ impl MessageList {
     }
 
     fn flash_highlight(&mut self, ts: Ts, cx: &mut Context<Self>) {
+        self.apply_highlight(ts, false, cx);
+    }
+
+    fn apply_highlight(&mut self, ts: Ts, persistent: bool, cx: &mut Context<Self>) {
         // The highlight outline paints as an absolute inset overlay, so toggling it never shifts
         // row heights and needs only a repaint (no `scroller.remeasure`).
         self.data.update(cx, |data, cx| {
@@ -2534,6 +2570,10 @@ impl MessageList {
             cx.notify();
         });
         cx.notify();
+        if persistent {
+            self.highlight_clear = gpui_kit::gpui::Task::ready(());
+            return;
+        }
         self.highlight_clear = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(2500))

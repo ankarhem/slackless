@@ -379,7 +379,8 @@ fn wire_window_and_input_subscriptions(
         }),
         // While Activity has an open search field, popover ("Filter by", "+", or "Select options"),
         // or active bulk-select mode, Escape closes/exits it without swallowing Escape for
-        // unrelated search inputs or dialogs outside Activity.
+        // unrelated search inputs or dialogs outside Activity. When none of those are open and
+        // the Activity split conversation pane is showing, Escape closes the split pane.
         cx.intercept_keystrokes(move |event, window, cx| {
             if event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
@@ -387,17 +388,33 @@ fn wire_window_and_input_subscriptions(
                 return;
             }
             let _ = activity_keys.update(cx, |app, cx| {
+                if app.page != MainPage::Activity {
+                    return;
+                }
                 let activity_focus = app.activity.read(cx).focus_handle(cx);
                 let focus_in_activity = activity_focus.contains_focused(window, cx)
                     || window
                         .focused(cx)
                         .is_none_or(|focused| focused == app.focus);
-                if app.page == MainPage::Activity
-                    && focus_in_activity
-                    && app
-                        .activity
-                        .update(cx, |feed, cx| feed.handle_escape(window, cx))
+                if !focus_in_activity {
+                    return;
+                }
+                if app
+                    .activity
+                    .update(cx, |feed, cx| feed.handle_escape(window, cx))
                 {
+                    cx.stop_propagation();
+                    return;
+                }
+                if app.activity_split
+                    && !window.has_active_dialog(cx)
+                    && !app.search_menu_open
+                    && app.picker.is_none()
+                    && app.remind_menu.is_none()
+                    && app.image_viewer.is_none()
+                    && !app.user_menu_open
+                {
+                    app.close_activity_split_in(window, cx);
                     cx.stop_propagation();
                 }
             });
@@ -1029,18 +1046,7 @@ fn wire_feature_view_subscriptions(
                     thread_ts,
                     ts,
                 } => {
-                    this.select(channel.clone(), cx);
-                    if let Some(thread_ts) = thread_ts {
-                        this.messages
-                            .update(cx, |list, cx| list.reveal(thread_ts, cx));
-                        this.open_thread(channel.clone(), thread_ts.clone(), cx);
-                        if !ts.as_str().is_empty() {
-                            this.thread
-                                .update(cx, |panel, cx| panel.reveal(ts.clone(), cx));
-                        }
-                    } else if !ts.as_str().is_empty() {
-                        this.messages.update(cx, |list, cx| list.reveal(ts, cx));
-                    }
+                    this.open_activity_row(channel.clone(), thread_ts.clone(), ts.clone(), cx);
                 }
                 ActivityEvent::Mark { entries, read } => {
                     this.bridge.send(MessagingCommand::MarkActivity {
@@ -2150,6 +2156,7 @@ impl App {
                 results,
                 browser,
                 page: MainPage::Channel,
+                activity_split: false,
                 later_from_saved: false,
                 right_pane: RightPane::None,
                 tab: ConversationTab::Messages,

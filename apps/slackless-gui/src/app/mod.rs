@@ -195,6 +195,8 @@ const DM_LIST_WIDTH: Pixels = px(524.);
 const PANEL_RADIUS: f32 = 6.;
 /// The thread / profile / pins panel, measured on Slack desktop.
 const FLEXPANE_WIDTH: Pixels = px(540.);
+/// The Activity feed pane when a conversation is open beside it in split view.
+const ACTIVITY_SPLIT_WIDTH: Pixels = px(440.);
 
 mod bootstrap;
 mod chrome;
@@ -761,6 +763,9 @@ pub struct App {
     browser: Entity<ChannelBrowser>,
     /// Which top-level page currently owns the main column.
     page: MainPage,
+    /// Whether an Activity row's target conversation is currently open in a split panel beside
+    /// the Activity feed (valid only while `page == MainPage::Activity`).
+    activity_split: bool,
     /// Whether the Later page was opened from the Home sidebar's "Saved" row (Slack titles
     /// that page "Saved") rather than the rail's "To-dos" destination ("To-dos").
     later_from_saved: bool,

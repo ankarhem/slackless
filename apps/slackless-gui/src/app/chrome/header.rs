@@ -544,7 +544,20 @@ impl App {
                                 this.search_in_conversation(window, cx)
                             })),
                     )
-                    .child(self.conversation_menu(conversation, cx)),
+                    .child(self.conversation_menu(conversation, cx))
+                    .when(self.activity_split_open(), |actions| {
+                        actions.child(
+                            Button::new("activity-split-close")
+                                .debug_selector(|| "activity-split-close".to_owned())
+                                .ghost()
+                                .with_size(Size::Small)
+                                .icon(IconName::X)
+                                .tooltip("Close")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_activity_split_in(window, cx);
+                                })),
+                        )
+                    }),
             )
     }
 

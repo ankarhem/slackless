@@ -80,6 +80,7 @@ pub(super) fn subscribe_workspace(
                 SidebarEvent::OpenActivity => this.open_activity(window, cx),
                 SidebarEvent::LeftActivity => {
                     if this.page == MainPage::Activity {
+                        this.clear_activity_split(cx);
                         this.page = MainPage::Channel;
                     }
                     cx.notify();

@@ -19021,6 +19021,20 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         assert_eq!(
+            app.read(cx).page,
+            MainPage::Activity,
+            "opening a non-thread Activity row must stay on the Activity page in split mode"
+        );
+        assert_eq!(
+            app.read(cx).sidebar.read(cx).active_nav(),
+            NavItem::Activity,
+            "opening a non-thread Activity row must keep the rail on Activity"
+        );
+        assert!(
+            app.read(cx).activity_split,
+            "opening a non-thread Activity row must open the Activity split panel"
+        );
+        assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             Some(ts_old.clone()),
             "opening a non-thread Activity row must jump to and highlight its target message ts"
@@ -19070,6 +19084,15 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).page,
+            MainPage::Activity,
+            "opening a thread Activity row must stay on the Activity page in split mode"
+        );
+        assert!(
+            app.read(cx).activity_split,
+            "opening a thread Activity row must keep the Activity split panel open"
+        );
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             Some(ts_root.clone()),
@@ -20231,6 +20254,528 @@ fn wired_activity_server_filters_refetch_page_one_and_page_more_with_filter(
         vec![(None, ActivityFeedFilter::default())],
         "clearing the In chip must refetch page one with default filter"
     );
+
+    drop(root);
+}
+
+#[gpui::test]
+fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Focusable as _;
+    use slackless_core::HistoryRangeOutcome;
+    use slackless_core::api::{ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+
+    let c_home = ChannelId::from("C0AS1");
+    let c_design = ChannelId::from("C0AS2");
+    let ts_home_1 = Ts::from("1700001010.000100");
+    let ts_design_1 = Ts::from("1700001020.000100");
+    let ts_design_root = Ts::from("1700001030.000100");
+    let ts_design_reply = Ts::from("1700001040.000100");
+    let far_since = 1_700_000_100_i64;
+    let ts_far = Ts::from(format!("{far_since}.000100"));
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge1, core1) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0AS1",
+            "SplitCo",
+            &[("C0AS1", "home"), ("C0AS2", "design")],
+            &people,
+            cx,
+        )
+    });
+    let (bridge2, _core2) = cx.update(|cx| {
+        make_wired_workspace("T0AS2", "OtherCo", &[("C0OT1", "general")], &people, cx)
+    });
+    {
+        let mut s = core1.store().lock().expect("store lock");
+        s.upsert_message(
+            &TeamId::from("T0AS1"),
+            &c_home,
+            &Message {
+                ts: ts_home_1.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Home mention target".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert home msg");
+        for (ts, text, thread_ts) in [
+            (&ts_design_1, "Design mention target", None),
+            (&ts_design_root, "Design thread root", None),
+            (
+                &ts_design_reply,
+                "Design thread reply",
+                Some(ts_design_root.clone()),
+            ),
+        ] {
+            s.upsert_message(
+                &TeamId::from("T0AS1"),
+                &c_design,
+                &Message {
+                    ts: ts.clone(),
+                    thread_ts,
+                    user: Some(UserId::from("U0ALICE")),
+                    text: text.into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert design msg");
+        }
+    }
+    let mut fixtures = bridge1.snapshot(&HashMap::new()).expect("snapshot");
+    fixtures.set_rail_workspaces(vec![
+        bridge1.team_summary().expect("ws1 team"),
+        bridge2.team_summary().expect("ws2 team"),
+    ]);
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge1, bridge2], cx);
+
+    // 1. Open Activity and seed rows; initially full-width (no split rendered).
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+            a.activity.update(cx, |feed, cx| {
+                feed.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: ts_design_1.clone(),
+                                key: "split-k1".into(),
+                                channel: c_design.clone(),
+                                thread_ts: None,
+                                ts: ts_design_1.clone(),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: ts_design_1.clone(),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "Design mention target".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: ts_home_1.clone(),
+                                key: "split-k2".into(),
+                                channel: c_home.clone(),
+                                thread_ts: None,
+                                ts: ts_home_1.clone(),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: ts_home_1.clone(),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "Home mention target".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("activity-split").is_none());
+    assert!(vcx.debug_bounds("activity-split-close").is_none());
+
+    // Open inline search in Activity to verify feed state stays intact across opening a split.
+    let search_btn = vcx
+        .debug_bounds("activity-search-btn")
+        .expect("activity-search-btn bounds");
+    vcx.simulate_click(search_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(app.read(cx).activity.read(cx).is_search_open_for_test());
+    });
+
+    // 2. Click the first Activity row -> opens split beside Activity without leaving Activity.
+    let row0 = vcx
+        .debug_bounds("activity-row-0")
+        .expect("activity-row-0 bounds");
+    vcx.simulate_click(row0.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
+        assert!(a.activity_split);
+        assert_eq!(a.channel, c_design);
+        assert_eq!(
+            a.messages.read(cx).highlighted_for_test(cx),
+            Some(ts_design_1.clone())
+        );
+        assert!(
+            a.activity.read(cx).is_search_open_for_test(),
+            "Activity feed state must stay intact while the split is open"
+        );
+    });
+    let feed_bounds = vcx
+        .debug_bounds("activity-split-feed")
+        .expect("activity-split-feed bounds");
+    let conv_bounds = vcx
+        .debug_bounds("activity-split-conversation")
+        .expect("activity-split-conversation bounds");
+    assert!(feed_bounds.size.width > px(0.) && feed_bounds.size.height > px(0.));
+    assert!(conv_bounds.size.width > px(0.) && conv_bounds.size.height > px(0.));
+    assert!(
+        feed_bounds.right() <= conv_bounds.left() + px(2.),
+        "Activity feed must render beside the conversation column (feed={feed_bounds:?}, conv={conv_bounds:?})"
+    );
+    let close_bounds = vcx
+        .debug_bounds("activity-split-close")
+        .expect("activity-split-close button bounds");
+    assert!(close_bounds.size.width > px(0.) && close_bounds.size.height > px(0.));
+    assert!(
+        vcx.debug_bounds("highlight-overlay-msg-1700001020.000100")
+            .is_some(),
+        "target message must render its persistent highlight outline overlay"
+    );
+
+    // Advance test clock well past the 2.5s flash timer: split highlight must stay persistent.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            Some(ts_design_1.clone()),
+            "Activity split target outline must persist beyond the 2.5s flash timer"
+        );
+    });
+
+    // Close the inline search we opened earlier (Escape hits Activity search first, NOT the split).
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!app.read(cx).activity.read(cx).is_search_open_for_test());
+        assert!(
+            app.read(cx).activity_split,
+            "Escape closing Activity search must keep the split panel open"
+        );
+    });
+
+    // 3. Opening a second row while split is open swaps the pane target without leaving Activity.
+    let row1 = vcx
+        .debug_bounds("activity-row-1")
+        .expect("activity-row-1 bounds");
+    vcx.simulate_click(row1.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
+        assert!(a.activity_split);
+        assert_eq!(a.channel, c_home);
+        assert_eq!(
+            a.messages.read(cx).highlighted_for_test(cx),
+            Some(ts_home_1.clone())
+        );
+    });
+
+    // 4. Far-back jump inside the Activity split: detached window + persistent highlight + jump to recent.
+    let _ = core1.drain_commands();
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_design.clone(),
+                thread_ts: None,
+                ts: ts_far.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    let far_cmds = core1.drain_commands();
+    assert!(
+        far_cmds.iter().any(|c| matches!(
+            c,
+            Command::Channel(ChannelCommand::FetchHistoryUntil { channel, since, .. })
+                if *channel == c_design && *since == far_since
+        )),
+        "far-back Activity split open must request FetchHistoryUntil; got {far_cmds:?}"
+    );
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).page, MainPage::Activity);
+        assert!(app.read(cx).activity_split);
+        assert!(app.read(cx).messages.read(cx).is_loading_jump(cx));
+    });
+    let detached_window = vec![Message {
+        ts: ts_far.clone(),
+        user: Some(UserId::from("U0ALICE")),
+        text: "Far-back activity message".into(),
+        ..Default::default()
+    }];
+    vcx.update(|_, cx| {
+        core1.emit(
+            Event::HistoryRangeLoaded {
+                channel: c_design.clone(),
+                since: far_since,
+                outcome: HistoryRangeOutcome::Reached,
+                detached: Some(detached_window),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert!(a.activity_split);
+        let list = a.messages.read(cx);
+        assert_eq!(
+            list.detached_source(&c_design),
+            Some(crate::messages::DetachedSource::Remote),
+            "far-back Activity split jump must stay in detached mode"
+        );
+        assert_eq!(
+            list.highlighted_for_test(cx),
+            Some(ts_far.clone()),
+            "far-back Activity split target must remain persistently highlighted"
+        );
+        // Jump to recent inside the split re-attaches the live tail.
+        a.messages
+            .clone()
+            .update(cx, |m, cx| m.jump(crate::messages::Jump::Recent, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            app.read(cx).messages.read(cx).detached_source(&c_design),
+            None,
+            "Jump::Recent inside the Activity split must re-attach the live tail"
+        );
+    });
+
+    // 5. Clicking the close X button returns to full-width Activity and clears the highlight.
+    let close_pt = vcx
+        .debug_bounds("activity-split-close")
+        .expect("activity-split-close bounds")
+        .center();
+    vcx.simulate_click(close_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
+        assert!(!a.activity_split);
+        assert_eq!(a.messages.read(cx).highlighted_for_test(cx), None);
+    });
+    assert!(vcx.debug_bounds("activity-split").is_none());
+    assert!(vcx.debug_bounds("activity-split-close").is_none());
+    assert!(vcx.debug_bounds("activity-filter-btn").is_some());
+
+    // 6. Escape priority: popovers/pickers/focused search win over split; plain Escape closes
+    //    both the split and any thread opened with it without emitting MarkRead.
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_design.clone(),
+                thread_ts: Some(ts_design_root.clone()),
+                ts: ts_design_reply.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split);
+        assert!(a.right_pane.is_thread());
+    });
+    let filter_btn = vcx
+        .debug_bounds("activity-filter-btn")
+        .expect("activity-filter-btn bounds while split open");
+    vcx.simulate_click(filter_btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(app.read(cx).activity.read(cx).is_popover_open_for_test());
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(!app.read(cx).activity.read(cx).is_popover_open_for_test());
+        assert!(
+            app.read(cx).activity_split,
+            "Escape closing an Activity popover must not close the split panel"
+        );
+    });
+    // Emoji picker open -> Escape does not close split.
+    vcx.update(|_, cx| {
+        app.update(cx, |a, _| {
+            a.picker = Some((PickerTarget::Composer, gpui::point(px(0.), px(0.))));
+        });
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx).activity_split,
+            "Escape while emoji picker is open must not close the Activity split"
+        );
+        app.update(cx, |a, _| a.picker = None);
+    });
+    // Global search focused -> Escape does not close split.
+    vcx.update(|window, cx| {
+        app.read(cx)
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(
+            app.read(cx).activity_split,
+            "Escape while global search is focused must not close the Activity split"
+        );
+        app.read(cx)
+            .activity
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    });
+    let _ = core1.drain_commands();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert!(!a.activity_split, "Escape must close the Activity split");
+        assert!(
+            !a.right_pane.is_open(),
+            "closing the Activity split must also close the thread panel opened with it"
+        );
+        assert_eq!(a.messages.read(cx).highlighted_for_test(cx), None);
+    });
+    let esc_cmds = core1.drain_commands();
+    assert!(
+        !esc_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "Escape closing the Activity split must not trigger MarkRead: {esc_cmds:?}"
+    );
+
+    // 7. Re-entering Activity, navigating away (show_nav / open_home / select), and switching
+    //    workspaces all clear the split and its persistent highlight.
+    let reopen_split = |vcx: &mut gpui::VisualTestContext, app: &Entity<App>| {
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                if a.page != MainPage::Activity {
+                    a.show_activity(window, cx);
+                }
+            });
+            app.read(cx).activity.clone().update(cx, |_, cx| {
+                cx.emit(ActivityEvent::Open {
+                    channel: c_design.clone(),
+                    thread_ts: None,
+                    ts: ts_design_1.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(app.read(cx).activity_split);
+            assert_eq!(
+                app.read(cx).messages.read(cx).highlighted_for_test(cx),
+                Some(ts_design_1.clone())
+            );
+        });
+    };
+
+    // Re-showing Activity closes any open split.
+    reopen_split(vcx, &app);
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.show_activity(window, cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).page, MainPage::Activity);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
+
+    // show_nav(NavItem::Home) clears the split.
+    reopen_split(vcx, &app);
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.show_nav(NavItem::Home, window, cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).page, MainPage::Channel);
+        assert_eq!(app.read(cx).sidebar.read(cx).active_nav(), NavItem::Home);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
+
+    // open_home clears the split.
+    reopen_split(vcx, &app);
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.open_home(cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).page, MainPage::Channel);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
+
+    // select(channel) clears the split.
+    reopen_split(vcx, &app);
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.select(c_home.clone(), cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).page, MainPage::Channel);
+        assert_eq!(app.read(cx).sidebar.read(cx).active_nav(), NavItem::Home);
+        assert_eq!(app.read(cx).channel, c_home);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
+
+    // switch_workspace clears the split and drops the parked workspace's persistent highlight.
+    reopen_split(vcx, &app);
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).workspace, 1);
+        assert_eq!(app.read(cx).page, MainPage::Channel);
+        assert!(!app.read(cx).activity_split);
+        app.update(cx, |a, cx| a.switch_workspace(0, window, cx));
+        let _ = window.draw(cx);
+        assert_eq!(app.read(cx).workspace, 0);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
 
     drop(root);
 }

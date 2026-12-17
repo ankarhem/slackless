@@ -929,7 +929,53 @@ impl App {
             MainPage::Directory => page(cached_pane(self.directory.clone())),
             MainPage::Tools => page(cached_pane(self.tools_page.clone())),
             MainPage::Compose => page(cached_pane(self.compose.clone())),
-            MainPage::Activity => page(cached_pane(self.activity.clone())),
+            MainPage::Activity => {
+                if self.activity_split {
+                    let divider = cx.theme().border;
+                    let split = h_resizable("activity-split")
+                        .with_handle_appearance(Rc::new(
+                            |_: &gpui_kit::base::ResizeHandleContext,
+                             _: &mut Window,
+                             _: &mut gpui::App| {
+                                Some(div().into_any_element())
+                            },
+                        ))
+                        .child(
+                            resizable_panel()
+                                .size(ACTIVITY_SPLIT_WIDTH)
+                                .size_range(px(320.)..px(720.))
+                                .fixed()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .debug_selector(|| "activity-split-feed".to_owned())
+                                        .child(cached_pane(self.activity.clone())),
+                                ),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .debug_selector(|| "activity-split-conversation".to_owned())
+                                    .border_l_1()
+                                    .border_color(divider)
+                                    .child(self.render_channel_column(
+                                        title,
+                                        topic,
+                                        conversation,
+                                        window,
+                                        cx,
+                                    )),
+                            ),
+                        );
+                    div()
+                        .size_full()
+                        .debug_selector(|| "activity-split".to_owned())
+                        .child(split)
+                } else {
+                    page(cached_pane(self.activity.clone()))
+                }
+            }
             MainPage::Files => page(cached_pane(self.files_page.clone())),
             MainPage::Channel => {
                 if self.sidebar.read(cx).active_nav() == NavItem::Files {
