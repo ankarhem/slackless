@@ -540,6 +540,16 @@ type Platform = macos::MacPlatform;
 #[cfg(not(target_os = "macos"))]
 type Platform = fallback::FallbackPlatform;
 
+/// Whether this is a test build (this crate's tests, or the `test-support` feature every test
+/// build of the app enables): it opens nothing, posts no notification, speaks nothing, asks no
+/// other app, and writes no login item, on any OS.
+pub(crate) const TEST_BUILD: bool = cfg!(any(test, feature = "test-support"));
+
+/// Why a test build refused an action with an effect outside the process.
+pub(crate) fn off_limits(action: &str) -> String {
+    format!("{action} is off limits to a test build")
+}
+
 /// The platform integration for the current OS.
 ///
 /// Cheap to construct and `Send + Sync`; construct it once and share it.

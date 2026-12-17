@@ -88,7 +88,7 @@ impl Notifier for MacPlatform {
     /// Center with `osascript display notification` instead. The child is
     /// detached; delivery failures only lose the notification.
     fn notify(&self, title: &str, body: &str) {
-        if NSBundle::mainBundle().bundleIdentifier().is_some() {
+        if crate::TEST_BUILD || NSBundle::mainBundle().bundleIdentifier().is_some() {
             return;
         }
         let spawned = Command::new("/usr/bin/osascript")
@@ -713,6 +713,9 @@ fn set_quarantine_xattr(path: &Path) -> std::io::Result<()> {
 
 impl ShellOpener for MacPlatform {
     fn open_file(&self, path: &Path) -> Result<(), String> {
+        if crate::TEST_BUILD {
+            return Err(crate::off_limits("opening a file"));
+        }
         let mut cmd = Command::new("open");
         cmd.arg("--").arg(path);
         spawn_detached(cmd)
@@ -723,12 +726,18 @@ impl ShellOpener for MacPlatform {
     }
 
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
+        if crate::TEST_BUILD {
+            return Err(crate::off_limits("revealing a file"));
+        }
         let mut cmd = Command::new("open");
         cmd.arg("-R").arg("--").arg(path);
         spawn_detached(cmd)
     }
 
     fn open_url_in_browser(&self, url: &str, browser: BrowserApp) -> bool {
+        if crate::TEST_BUILD {
+            return false;
+        }
         let mut cmd = Command::new("open");
         cmd.args(["-a", macos_browser_app_name(browser), "--", url]);
         spawn_detached(cmd).is_ok()
@@ -747,6 +756,9 @@ impl LaunchAtLogin for MacPlatform {
     }
 
     fn set_launch_at_login(&self, enabled: bool) {
+        if crate::TEST_BUILD {
+            return;
+        }
         let Some(home) = crate::paths::home_dir() else {
             return;
         };
@@ -776,7 +788,7 @@ impl SpeechAnnouncer for MacPlatform {
 
     fn announce(&self, text: &str) {
         let spoken = truncate_announcement(text, 160);
-        if spoken.is_empty() {
+        if crate::TEST_BUILD || spoken.is_empty() {
             return;
         }
         let mut cmd = Command::new("/usr/bin/say");
@@ -791,6 +803,9 @@ impl CalendarProvider for MacPlatform {
     }
 
     fn is_calendar_busy(&self) -> Option<bool> {
+        if crate::TEST_BUILD {
+            return None;
+        }
         const SCRIPT: &str = r#"
 tell application "System Events"
     if not (exists process "Calendar") then return "FREE"

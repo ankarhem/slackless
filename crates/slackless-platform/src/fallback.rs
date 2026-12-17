@@ -84,6 +84,9 @@ fn reveal_target_dir(path: &Path) -> &Path {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn_xdg_open(target: &Path) -> Result<(), String> {
+    if crate::TEST_BUILD {
+        return Err(crate::off_limits("opening a file"));
+    }
     let mut child = std::process::Command::new("xdg-open")
         .arg(target)
         .spawn()

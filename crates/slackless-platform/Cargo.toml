@@ -34,6 +34,11 @@ dispatch2 = "0.3.1"
 # A `-p` test run never resolves the real data folder either.
 slackless-paths = { workspace = true, features = ["test-support"] }
 
+[features]
+# Nothing with an effect outside the process (opening files and URLs, notifications, speech,
+# Calendar, login items) and only scratch folders: for test builds. Never enabled outside them.
+test-support = ["slackless-paths/test-support"]
+
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1.1"
 

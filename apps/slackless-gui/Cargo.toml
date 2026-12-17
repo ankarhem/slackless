@@ -54,6 +54,8 @@ windows = { version = "0.62", default-features = false, features = ["Win32_Found
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # The deterministic hash embedder the semantic-search tests index with.
 slackless-core = { workspace = true, features = ["test-support"] }
+# Tests open nothing, notify nothing and write no login item outside the process.
+slackless-platform = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

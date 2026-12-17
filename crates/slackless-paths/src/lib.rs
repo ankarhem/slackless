@@ -35,11 +35,16 @@ mod scratch {
         parts.iter().fold(root(), |dir, part| dir.join(part))
     }
 
-    /// The data folder; like the real one, it exists.
-    pub(super) fn data() -> PathBuf {
-        let dir = dir(&["data"]);
-        std::fs::create_dir_all(&dir).expect("scratch test data dir");
+    /// The scratch counterpart of a folder that, like the real one, exists.
+    pub(super) fn existing(parts: &[&str]) -> PathBuf {
+        let dir = dir(parts);
+        std::fs::create_dir_all(&dir).expect("scratch test dir");
         dir
+    }
+
+    /// The data folder.
+    pub(super) fn data() -> PathBuf {
+        existing(&["data"])
     }
 
     /// Whether `dir` is a temporary location: the only kind an override may name in a test
@@ -78,9 +83,17 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// Current user's Downloads directory (`~/Downloads` on macOS, XDG downloads dir on Linux,
-/// `FOLDERID_Downloads` on Windows), falling back to `<home>/Downloads`.
+/// `FOLDERID_Downloads` on Windows), falling back to `<home>/Downloads`. A test build resolves a
+/// scratch folder (see the crate docs).
 pub fn downloads_dir() -> Option<PathBuf> {
-    dirs::download_dir().or_else(|| home_dir().map(|h| h.join("Downloads")))
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        Some(scratch::existing(&["downloads"]))
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        dirs::download_dir().or_else(|| home_dir().map(|h| h.join("Downloads")))
+    }
 }
 
 /// Slackless configuration directory, holding the stored sessions and the file fallback for
@@ -141,18 +154,28 @@ pub fn app_cache_dir() -> Option<PathBuf> {
 /// - macOS: `~/Library/Logs/Slackless`
 /// - Linux / other Unix: `$XDG_STATE_HOME/slackless` or `~/.local/state/slackless`
 /// - Windows: `%LOCALAPPDATA%\slackless\logs`
+///
+/// A test build resolves a scratch folder (see the crate docs).
 pub fn logs_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        Some(scratch::dir(&["logs"]))
+    }
+    #[cfg(all(not(any(test, feature = "test-support")), target_os = "macos"))]
     {
         home_dir().map(|h| h.join("Library").join("Logs").join("Slackless"))
     }
-    #[cfg(all(not(target_os = "macos"), unix))]
+    #[cfg(all(
+        not(any(test, feature = "test-support")),
+        not(target_os = "macos"),
+        unix
+    ))]
     {
         dirs::state_dir()
             .or_else(|| home_dir().map(|h| h.join(".local").join("state")))
             .map(|d| d.join("slackless"))
     }
-    #[cfg(windows)]
+    #[cfg(all(not(any(test, feature = "test-support")), windows))]
     {
         dirs::data_local_dir().map(|d| d.join("slackless").join("logs"))
     }
@@ -214,28 +237,44 @@ pub fn huddle_sound_cache_dir() -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A test build resolves no folder that holds the person's own data: every data, config and
-    /// cache directory is a temporary one.
+    /// A test build resolves no folder that holds the person's own data: every data, config,
+    /// cache, downloads and logs directory is a temporary one.
     #[test]
     fn a_test_build_resolves_only_temporary_data_config_and_cache_folders() {
         let home = home_dir().expect("home_dir");
-        assert!(
-            !downloads_dir()
-                .expect("downloads_dir")
-                .as_os_str()
-                .is_empty()
-        );
 
         let data = app_data_dir().expect("app_data_dir");
         assert!(data.is_dir(), "{data:?}");
         let config = config_dir().expect("config_dir");
         let cache = app_cache_dir().expect("app_cache_dir");
         let sounds = huddle_sound_cache_dir();
-        for dir in [&data, &huddle_data_dir(), &config, &cache, &sounds] {
+        let downloads = downloads_dir().expect("downloads_dir");
+        assert!(downloads.is_dir(), "{downloads:?}");
+        let logs = logs_dir().expect("logs_dir");
+        let resolved = [
+            &data,
+            &huddle_data_dir(),
+            &config,
+            &cache,
+            &sounds,
+            &downloads,
+            &logs,
+        ];
+        let os_dirs = [
+            dirs::data_dir(),
+            dirs::config_dir(),
+            dirs::cache_dir(),
+            dirs::download_dir(),
+        ];
+        let real: Vec<PathBuf> = os_dirs
+            .into_iter()
+            .flatten()
+            .chain([home.join("Library/Logs")])
+            .collect();
+        for dir in resolved {
             assert!(scratch::is_temporary(dir), "{dir:?}");
-            for real in [dirs::data_dir(), dirs::config_dir(), dirs::cache_dir()] {
-                let real = real.expect("OS directory");
-                assert!(!dir.starts_with(&real), "{dir:?} is under {real:?}");
+            for real in &real {
+                assert!(!dir.starts_with(real), "{dir:?} is under {real:?}");
             }
         }
         if std::env::var_os("SLACKLESS_DATA_DIR").is_none() {
@@ -252,14 +291,6 @@ mod tests {
             Some("slackless")
         );
         assert_eq!(sounds.file_name().and_then(|s| s.to_str()), Some("sounds"));
-
-        // Logs are written by the app's own start-up only, never by a test.
-        let logs = logs_dir().expect("logs_dir");
-        #[cfg(target_os = "macos")]
-        assert_eq!(logs, home.join("Library/Logs/Slackless"));
-        #[cfg(not(target_os = "macos"))]
-        assert!(logs.to_string_lossy().to_lowercase().contains("slackless"));
-        assert!(!home.as_os_str().is_empty());
     }
 
     /// An override naming the person's own folder is refused; a temporary one is accepted.
