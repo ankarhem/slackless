@@ -909,6 +909,16 @@ impl App {
         }
     }
 
+    /// Default width of the Activity feed pane while a conversation is split beside it: about half
+    /// of the content left after the rail (and the side panel, when open), as Slack splits the page.
+    fn activity_split_feed_width(window: &Window, side_panel_open: bool) -> Pixels {
+        let mut content = window.viewport_size().width - px(crate::sidebar::TAB_RAIL_WIDTH);
+        if side_panel_open {
+            content -= FLEXPANE_WIDTH;
+        }
+        (content * 0.5).max(px(320.)).min(px(1200.))
+    }
+
     fn render_main_column(
         &self,
         title: &str,
@@ -942,9 +952,11 @@ impl App {
                         ))
                         .child(
                             resizable_panel()
-                                .size(ACTIVITY_SPLIT_WIDTH)
-                                .size_range(px(320.)..px(720.))
-                                .fixed()
+                                .size(Self::activity_split_feed_width(
+                                    window,
+                                    self.right_pane.is_open(),
+                                ))
+                                .size_range(px(320.)..px(1200.))
                                 .child(
                                     div()
                                         .size_full()

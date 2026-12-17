@@ -2477,8 +2477,15 @@ impl MessageList {
         self.reveal_inner(ts, true, cx);
     }
 
-    /// Clear any active or pending target-message highlight outline.
+    /// Clear any active or pending target-message highlight outline and cancel a pending jump.
     pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.pending_jump.take().is_some() {
+            self.jump_id += 1;
+            cx.emit(MessageListEvent::CancelJump {
+                channel: self.channel.clone(),
+            });
+        }
+        self.pending_highlight = None;
         self.pending_highlight_persistent = false;
         self.highlight_clear = gpui_kit::gpui::Task::ready(());
         if self.data.read(cx).highlighted.is_some() {

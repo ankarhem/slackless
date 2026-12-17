@@ -20744,6 +20744,27 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         );
     });
 
+    // A rail move away from Activity (cycle_nav -> LeftActivity) clears the split.
+    reopen_split(vcx, &app);
+    vcx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |s, cx| s.cycle_nav(true, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_ne!(
+            app.read(cx).sidebar.read(cx).active_nav(),
+            NavItem::Activity
+        );
+        assert_ne!(app.read(cx).page, MainPage::Activity);
+        assert!(!app.read(cx).activity_split);
+        assert_eq!(
+            app.read(cx).messages.read(cx).highlighted_for_test(cx),
+            None
+        );
+    });
+
     // select(channel) clears the split.
     reopen_split(vcx, &app);
     vcx.update(|window, cx| {

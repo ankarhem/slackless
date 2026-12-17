@@ -430,7 +430,7 @@ pub(super) fn transcript_row(
                     .when(is_ephemeral, |card| {
                         card.child(actions::ephemeral_banner(&row_key, Some(&handler), cx))
                     })
-                    .when(!highlighted && thread_open, |card| card.bg(thread_bg))
+                    .when(thread_open, |card| card.bg(thread_bg))
                     .when(!highlighted && !thread_open && active_row, |card| {
                         card.bg(hover_bg)
                     })

@@ -1869,7 +1869,7 @@ impl App {
         }
         self.save_draft(cx);
         self.clear_activity_split(cx);
-        if self.right_pane.is_open() {
+        if self.right_pane.is_thread() {
             self.set_right_pane(RightPane::None, cx);
         }
         cx.notify();

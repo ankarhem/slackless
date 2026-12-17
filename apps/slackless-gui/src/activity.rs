@@ -2827,6 +2827,7 @@ impl ActivityFeed {
             ts,
         });
         self.rebuild_visible(false);
+        self.selected = self.visible_cache.iter().position(|&visible| visible == ix);
         self.clamp_selection();
         cx.notify();
     }
@@ -2973,7 +2974,6 @@ impl ActivityFeed {
             });
         let row_id = item.id.clone();
         let group = SharedString::from(format!("activity-group-{ix}"));
-        let ring = cx.theme().ring;
         let body_el: AnyElement = if item.kind == ActivityKind::Reaction {
             let text = item.reaction_body.clone().unwrap_or_else(|| {
                 item_reaction_body(item.reaction.as_deref(), body, &self.fixtures)
@@ -3039,9 +3039,7 @@ impl ActivityFeed {
             // Slack separates the items with hairlines.
             .border_b_1()
             .border_color(border)
-            .when(is_selected, |row| {
-                row.bg(hover).border_l_2().border_color(ring)
-            })
+            .when(is_selected, |row| row.bg(theme.warning.opacity(0.16)))
             .when(bulk_checked && !is_selected, |row| {
                 row.bg(hover.opacity(0.45))
             })

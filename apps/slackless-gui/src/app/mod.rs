@@ -196,8 +196,6 @@ const PANEL_RADIUS: f32 = 6.;
 /// The thread / profile / pins panel, measured on Slack desktop.
 const FLEXPANE_WIDTH: Pixels = px(540.);
 /// The Activity feed pane when a conversation is open beside it in split view.
-const ACTIVITY_SPLIT_WIDTH: Pixels = px(440.);
-
 mod bootstrap;
 mod chrome;
 mod demo;
