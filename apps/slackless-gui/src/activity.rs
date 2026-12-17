@@ -1314,6 +1314,9 @@ impl ActivityFeed {
     }
 
     fn recompute_unread_count(&mut self) {
+        if self.feed_filter() != ActivityFeedFilter::default() {
+            return;
+        }
         self.unread_count = self
             .items
             .iter()
@@ -12456,5 +12459,60 @@ mod tests {
         });
         assert_eq!(refresh_count.get(), 5);
         assert!(vcx.debug_bounds("activity-in-chip").is_none());
+    }
+
+    #[gpui::test]
+    fn a_filtered_page_keeps_the_unfiltered_activity_badge_count(cx: &mut gpui::TestAppContext) {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        let me = fixtures.self_user.clone();
+        let c1 = fixtures.channels[0].id.clone();
+        let feed = cx.update(|cx| ActivityFeed::new(Arc::new(fixtures), cx));
+
+        let item = |key: &str, unread: bool| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread,
+            feed_ts: Ts::from("1795176500.000100"),
+            key: key.into(),
+            channel: c1.clone(),
+            ts: Ts::from(DAY_ONE),
+            actor: Some(me.clone()),
+            ..Default::default()
+        };
+
+        feed.update(cx, |f, cx| {
+            f.show_remote(
+                SlackFeed {
+                    items: vec![item("a", true), item("b", true)],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.unread_count(), 2);
+
+            f.filters.cleared = true;
+            f.show_remote(
+                SlackFeed {
+                    items: vec![item("cleared", false)],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(
+                f.unread_count(),
+                2,
+                "a filtered page must not shrink the rail badge"
+            );
+
+            f.filters.cleared = false;
+            f.show_remote(
+                SlackFeed {
+                    items: vec![item("a", true)],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.unread_count(), 1);
+        });
     }
 }

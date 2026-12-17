@@ -50,8 +50,11 @@ impl<B: Backend> Core<B> {
     /// lands, or the same event carrying the error text when it does not. `with_bodies` also
     /// hydrates the rows through `messages.list` (the view wants bodies; the boot fetch that feeds
     /// the badges does not). Passing a non-empty `cursor` fetches the next older page and marks
-    /// the event as a continuation. A with-bodies page-one request also bumps
-    /// [`Core::activity_page_seq`] so a boot answer still in flight is dropped.
+    /// the event as a continuation.
+    ///
+    /// Every page-one request takes a ticket from [`Core::activity_page_seq`]; the newest ticket
+    /// wins, so a boot answer or an older filter's page one landing late is dropped instead of
+    /// replacing the rows on screen.
     pub(super) fn fetch_activity(
         &self,
         with_bodies: bool,
@@ -59,9 +62,14 @@ impl<B: Backend> Core<B> {
         filter: crate::api::ActivityFeedFilter,
     ) {
         let cursor = cursor.filter(|c| !c.is_empty());
-        if with_bodies && cursor.is_none() {
-            self.activity_page_seq.fetch_add(1, Ordering::SeqCst);
-        }
+        let ticket = if with_bodies && cursor.is_none() {
+            Some((
+                Arc::clone(&self.activity_page_seq),
+                self.activity_page_seq.fetch_add(1, Ordering::SeqCst) + 1,
+            ))
+        } else {
+            None
+        };
         spawn_fetch_activity(
             &self.tasks,
             self.backend.clone(),
@@ -69,7 +77,7 @@ impl<B: Backend> Core<B> {
             with_bodies,
             cursor,
             filter,
-            None,
+            ticket,
         );
     }
 }
@@ -343,7 +351,7 @@ async fn run_hydrate<B: Backend>(
         false,
         None,
         crate::api::ActivityFeedFilter::default(),
-        Some(Arc::clone(&ctx.activity_page_seq)),
+        Some((Arc::clone(&ctx.activity_page_seq), 0)),
     );
     spawn_fetch_saved(&tasks, ctx.backend.clone(), ctx.events.clone());
 }
@@ -362,19 +370,17 @@ fn spawn_fetch_activity<B: Backend>(
     with_bodies: bool,
     cursor: Option<String>,
     filter: crate::api::ActivityFeedFilter,
-    boot_guard: Option<Arc<AtomicU64>>,
+    page_one_ticket: Option<(Arc<AtomicU64>, u64)>,
 ) {
     let cursor = cursor.filter(|c| !c.is_empty());
     spawn_tracked(tasks, &events.clone(), "activity.feed", async move {
         let requested_cursor = cursor.clone();
-        // The boot fetch feeds only the unread badges; once the view has asked for a hydrated
-        // page one, its answer must not overwrite that feed with bodyless rows. (If that view
-        // fetch fails, the boot answer is dropped too — both hit the same endpoint seconds
-        // apart, and the view can retry or reopen.)
+        // A page-one answer is only good while its ticket is the newest: a boot answer (ticket
+        // 0) or an older filter's page one must not overwrite the rows a newer request owns.
         let superseded = || {
-            boot_guard
+            page_one_ticket
                 .as_ref()
-                .is_some_and(|seq| seq.load(Ordering::SeqCst) != 0)
+                .is_some_and(|(seq, ticket)| seq.load(Ordering::SeqCst) != *ticket)
         };
         match backend.activity_feed(cursor, filter).await {
             Ok(mut feed) => {
@@ -382,7 +388,7 @@ fn spawn_fetch_activity<B: Backend>(
                     hydrate_activity(&backend, &events, &mut feed).await;
                 }
                 if superseded() {
-                    tracing::debug!("activity.feed: dropped a superseded boot page one");
+                    tracing::debug!("activity.feed: dropped a superseded page one");
                     return Ok(());
                 }
                 events.emit(Event::ActivityView {
@@ -393,7 +399,7 @@ fn spawn_fetch_activity<B: Backend>(
             }
             Err(e) => {
                 if superseded() {
-                    tracing::debug!("activity.feed: dropped a superseded boot page-one error");
+                    tracing::debug!("activity.feed: dropped a superseded page-one error");
                     return Ok(());
                 }
                 events.emit(Event::ActivityView {

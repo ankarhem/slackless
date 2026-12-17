@@ -376,8 +376,8 @@ pub(super) struct TaskCtx<B: Backend> {
     pub unfurls: Unfurls<B>,
     /// Connection epoch shared with [`Core::conn_epoch`].
     pub conn_epoch: Arc<AtomicU64>,
-    /// Bumped on every with-bodies page-one Activity fetch; the boot (bodyless) fetch stays
-    /// quiet once one has been requested.
+    /// Tickets for page-one Activity fetches: the boot (bodyless) fetch holds 0, each with-bodies
+    /// page-one request takes the next number, and an answer is dropped once a newer ticket exists.
     pub activity_page_seq: Arc<AtomicU64>,
 }
 
@@ -581,8 +581,9 @@ pub(crate) struct Core<B: Backend> {
     /// Bumped on every RTM `Connected` (hello). A history request captures it when it starts; a
     /// page whose request began before the latest connect must not mark the tail verified.
     conn_epoch: Arc<AtomicU64>,
-    /// Bumped on every with-bodies page-one Activity fetch, so the slower boot fetch (which
-    /// carries no message bodies) never overwrites the hydrated feed it raced.
+    /// Tickets for page-one Activity fetches: the boot fetch holds 0 and each with-bodies page-one
+    /// request takes the next number, so a slower answer never overwrites the feed that superseded
+    /// it (the boot fetch, or a previous filter's page one).
     activity_page_seq: Arc<AtomicU64>,
     /// Outgoing mutations persisted in SQLite `offline_queue`, flushed FIFO on reconnect.
     offline_queue: VecDeque<(i64, QueuedMutation)>,

@@ -279,6 +279,7 @@ struct FakeState {
     activity_pages: HashMap<Option<String>, api::ActivityFeed>,
     activity_feed_cursors: Vec<Option<String>>,
     activity_feed_filters: Vec<api::ActivityFeedFilter>,
+    activity_feed_gates: std::collections::VecDeque<Arc<tokio::sync::Notify>>,
     messages_list_calls: Vec<Vec<(ChannelId, Vec<Ts>)>>,
     fail_messages_list: bool,
     fail_block_suggestions: bool,
@@ -1126,9 +1127,16 @@ impl crate::backend::MessagingBackend for FakeBackend {
         cursor: Option<String>,
         filter: api::ActivityFeedFilter,
     ) -> api::Result<api::ActivityFeed> {
-        let mut state = self.state.lock().unwrap();
-        state.activity_feed_cursors.push(cursor.clone());
-        state.activity_feed_filters.push(filter);
+        let gate = {
+            let mut state = self.state.lock().unwrap();
+            state.activity_feed_cursors.push(cursor.clone());
+            state.activity_feed_filters.push(filter);
+            state.activity_feed_gates.pop_front()
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        let state = self.state.lock().unwrap();
         if state.fail_activity_feed {
             return Err(ApiError::Slack("activity_unavailable".into()));
         }
@@ -4541,6 +4549,85 @@ async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
     assert_eq!(
         late_views, 0,
         "a late bodyless boot fetch must not emit over the hydrated page one"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_page_one_answer_never_replaces_a_newer_filter_page() {
+    let fake = FakeBackend::default();
+    let feed = api::ActivityFeed {
+        items: vec![api::ActivityItem {
+            kind: api::ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from("9.1"),
+            key: "at_user-C1-9.1".into(),
+            channel: ChannelId::from("C1"),
+            ts: Ts::from("9.1"),
+            ..Default::default()
+        }],
+        next_cursor: None,
+    };
+    fake.set_activity(feed, HashMap::new());
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // The unfiltered page one starts first and is held at the gate.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.state
+        .lock()
+        .unwrap()
+        .activity_feed_gates
+        .push_back(Arc::clone(&gate));
+    core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+        with_bodies: true,
+        cursor: None,
+        filter: api::ActivityFeedFilter::default(),
+    }))
+    .await;
+    wait_until("the unfiltered page one reached the gate", || {
+        fake.state.lock().unwrap().activity_feed_cursors.len() == 1
+    })
+    .await;
+
+    // Checking "Cleared items" asks for a filtered page one; its answer lands first.
+    let cleared = api::ActivityFeedFilter {
+        archive_only: true,
+        ..api::ActivityFeedFilter::default()
+    };
+    core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+        with_bodies: true,
+        cursor: None,
+        filter: cleared.clone(),
+    }))
+    .await;
+    let Event::ActivityView { cursor: None, .. } = next(&mut rx).await else {
+        panic!("expected the filtered activity page");
+    };
+
+    // The older unfiltered answer now arrives: it must be dropped, not replace the filtered rows.
+    gate.notify_one();
+    wait_until("both page-one fetches finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.state.lock().unwrap().activity_feed_filters,
+        vec![api::ActivityFeedFilter::default(), cleared],
+        "both page-one fetches must have run, unfiltered first"
+    );
+    let late_views = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| matches!(event, Event::ActivityView { .. }))
+        .count();
+    assert_eq!(
+        late_views, 0,
+        "the superseded page one must not emit over the newer filtered page"
     );
 }
 
