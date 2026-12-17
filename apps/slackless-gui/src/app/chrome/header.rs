@@ -495,8 +495,6 @@ impl App {
                                 .flex_none()
                                 .h_full()
                                 .w(px(28.))
-                                .border_r_1()
-                                .border_color(divider_color)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -528,13 +526,12 @@ impl App {
                                 .items_center()
                                 .rounded_sm()
                                 .overflow_hidden()
-                                .border_1()
-                                .border_color(if is_live {
-                                    success.opacity(0.35)
-                                } else {
-                                    border
+                                .when(is_live, |group| {
+                                    group
+                                        .border_1()
+                                        .border_color(success.opacity(0.35))
+                                        .bg(success.opacity(0.16))
                                 })
-                                .when(is_live, |group| group.bg(success.opacity(0.16)))
                                 .child(huddle_button)
                                 .child(self.huddle_menu(cx)),
                         )

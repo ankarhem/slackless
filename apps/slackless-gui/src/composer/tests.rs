@@ -1794,7 +1794,7 @@ fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
         let _ = window.draw(cx);
     });
 
-    // 1. Wide layout hides overflow buttons and renders no "MD" badge; Preferences still drives format_markup.
+    // 1. Wide layout hides overflow buttons and renders no "MD" badge; the setting still toggles.
     assert!(vcx.debug_bounds("fmt-more").is_none());
     assert!(vcx.debug_bounds("act-more").is_none());
     assert!(
@@ -1802,6 +1802,7 @@ fn composer_toolbar_buttons_overflow_and_edit_mode_mutate_draft_and_emit_events(
         "formatting toolbar must not render an MD badge"
     );
     assert!(vcx.debug_bounds("fmt-styles").is_some());
+    assert!(vcx.read(|cx| composer.read(cx).format_markup));
     vcx.update(|_, cx| {
         composer.update(cx, |c, cx| c.set_format_markup(false, cx));
     });

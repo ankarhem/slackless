@@ -80,12 +80,13 @@ pub(super) fn org_tooltip_text(teams: &[&Team]) -> Option<String> {
         [a, b] => format!("{} and {} are in this channel", a.name, b.name),
         [a, b, c] => format!("{}, {}, and {} are in this channel", a.name, b.name, c.name),
         [a, b, c, rest @ ..] => format!(
-            "{}, {}, {}, and {} other external organization{} are in this channel",
+            "{}, {}, {}, and {} other external organization{} {} in this channel",
             a.name,
             b.name,
             c.name,
             rest.len(),
-            if rest.len() == 1 { "" } else { "s" }
+            if rest.len() == 1 { "" } else { "s" },
+            if rest.len() == 1 { "is" } else { "are" }
         ),
     })
 }
@@ -100,7 +101,7 @@ pub(super) fn org_tooltip_colors(cx: &gpui_kit::gpui::App) -> (Hsla, Hsla, Optio
             theme.popover,
             theme.accent_foreground,
             Some(theme.foreground.opacity(0.2)),
-            theme.secondary,
+            theme.foreground.opacity(0.1),
         )
     } else {
         (
@@ -453,9 +454,7 @@ mod tests {
         let d = team("T4", "Delta");
         assert_eq!(
             org_tooltip_text(&[&p, &b, &c, &d]).as_deref(),
-            Some(
-                "Partnersense, Beta, Gamma, and 1 other external organization are in this channel"
-            )
+            Some("Partnersense, Beta, Gamma, and 1 other external organization is in this channel")
         );
 
         let e = team("T5", "Epsilon");
