@@ -52,12 +52,16 @@ impl<B: Backend> Core<B> {
     /// the badges does not). Passing a non-empty `cursor` fetches the next older page and marks
     /// the event as a continuation.
     pub(super) fn fetch_activity(&self, with_bodies: bool, cursor: Option<String>) {
+        if with_bodies && cursor.is_none() {
+            self.activity_page_seq.fetch_add(1, Ordering::SeqCst);
+        }
         spawn_fetch_activity(
             &self.tasks,
             self.backend.clone(),
             self.events.clone(),
             with_bodies,
             cursor,
+            None,
         );
     }
 }
@@ -324,7 +328,14 @@ async fn run_hydrate<B: Backend>(
     // The Activity badges need the feed's unread state; last, so the boot's own events
     // keep their order. The boot fetch skips the `messages.list` hydration (the view
     // asks for it with bodies when it opens).
-    spawn_fetch_activity(&tasks, ctx.backend.clone(), ctx.events.clone(), false, None);
+    spawn_fetch_activity(
+        &tasks,
+        ctx.backend.clone(),
+        ctx.events.clone(),
+        false,
+        None,
+        Some(Arc::clone(&ctx.activity_page_seq)),
+    );
     spawn_fetch_saved(&tasks, ctx.backend.clone(), ctx.events.clone());
 }
 
@@ -341,14 +352,25 @@ fn spawn_fetch_activity<B: Backend>(
     events: Emitter,
     with_bodies: bool,
     cursor: Option<String>,
+    boot_guard: Option<Arc<AtomicU64>>,
 ) {
     let cursor = cursor.filter(|c| !c.is_empty());
     spawn_tracked(tasks, &events.clone(), "activity.feed", async move {
         let requested_cursor = cursor.clone();
+        // The boot fetch feeds only the unread badges; once the view has asked for a hydrated
+        // page one, its answer must not overwrite that feed with bodyless rows.
+        let superseded = |boot_guard: &Option<Arc<AtomicU64>>| {
+            boot_guard
+                .as_ref()
+                .is_some_and(|seq| seq.load(Ordering::SeqCst) != 0)
+        };
         match backend.activity_feed(cursor).await {
             Ok(mut feed) => {
                 if with_bodies {
                     hydrate_activity(&backend, &events, &mut feed).await;
+                }
+                if superseded(&boot_guard) {
+                    return Ok(());
                 }
                 events.emit(Event::ActivityView {
                     feed: Ok(Box::new(feed)),
@@ -357,6 +379,9 @@ fn spawn_fetch_activity<B: Backend>(
                 Ok(())
             }
             Err(e) => {
+                if superseded(&boot_guard) {
+                    return Ok(());
+                }
                 events.emit(Event::ActivityView {
                     feed: Err(e.to_string()),
                     cursor: requested_cursor,

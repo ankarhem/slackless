@@ -4459,6 +4459,77 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
 }
 
 #[tokio::test]
+async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
+    let fake = FakeBackend::default();
+    let feed = api::ActivityFeed {
+        items: vec![api::ActivityItem {
+            kind: api::ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from("9.1"),
+            key: "at_user-C1-9.1".into(),
+            channel: ChannelId::from("C1"),
+            ts: Ts::from("9.1"),
+            actor: Some(UserId::from("U2")),
+            ..Default::default()
+        }],
+        next_cursor: None,
+    };
+    let mut bodies = HashMap::new();
+    bodies.insert(
+        ChannelId::from("C1"),
+        vec![Message {
+            ts: Ts::from("9.1"),
+            user: Some(UserId::from("U2")),
+            text: "hydrated body".into(),
+            ..Default::default()
+        }],
+    );
+    fake.set_activity(feed, bodies);
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // The Activity view opens: its hydrated page one lands.
+    core.handle(Command::Messaging(MessagingCommand::FetchActivity {
+        with_bodies: true,
+        cursor: None,
+    }))
+    .await;
+    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
+        panic!("expected the hydrated activity view");
+    };
+    assert_eq!(
+        feed.expect("the fake feed answers").items[0]
+            .message
+            .as_ref()
+            .map(|m| m.text.as_str()),
+        Some("hydrated body")
+    );
+
+    // Boot hydration now runs its own bodyless page-one fetch (the one that feeds the badges):
+    // it must stay quiet instead of replacing the hydrated rows the view already holds.
+    core.hydrate().await;
+    let mut late_views = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Ok(Event::ActivityView { .. })) => late_views += 1,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert_eq!(
+        late_views, 0,
+        "a late bodyless boot fetch must not emit over the hydrated page one"
+    );
+}
+
+#[tokio::test]
 async fn fetch_activity_cursor_marks_continuation_and_hydrates_bodies() {
     let fake = FakeBackend::default();
     let page1 = api::ActivityFeed {

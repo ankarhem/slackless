@@ -376,6 +376,9 @@ pub(super) struct TaskCtx<B: Backend> {
     pub unfurls: Unfurls<B>,
     /// Connection epoch shared with [`Core::conn_epoch`].
     pub conn_epoch: Arc<AtomicU64>,
+    /// Bumped on every with-bodies page-one Activity fetch; the boot (bodyless) fetch stays
+    /// quiet once one has been requested.
+    pub activity_page_seq: Arc<AtomicU64>,
 }
 
 /// Runs a fallible store closure on tokio's blocking pool without panicking on cancellation.
@@ -578,6 +581,9 @@ pub(crate) struct Core<B: Backend> {
     /// Bumped on every RTM `Connected` (hello). A history request captures it when it starts; a
     /// page whose request began before the latest connect must not mark the tail verified.
     conn_epoch: Arc<AtomicU64>,
+    /// Bumped on every with-bodies page-one Activity fetch, so the slower boot fetch (which
+    /// carries no message bodies) never overwrites the hydrated feed it raced.
+    activity_page_seq: Arc<AtomicU64>,
     /// Outgoing mutations persisted in SQLite `offline_queue`, flushed FIFO on reconnect.
     offline_queue: VecDeque<(i64, QueuedMutation)>,
     /// Serializes `offline_queue` flushes across reconnect flaps and manual retries so rows are
@@ -718,6 +724,7 @@ impl<B: Backend> Core<B> {
             is_offline: false,
             has_connected_once: false,
             conn_epoch,
+            activity_page_seq: Arc::new(AtomicU64::new(0)),
             offline_queue: persisted,
             offline_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -736,6 +743,7 @@ impl<B: Backend> Core<B> {
             events: self.events.clone(),
             unfurls: self.unfurls.clone(),
             conn_epoch: Arc::clone(&self.conn_epoch),
+            activity_page_seq: Arc::clone(&self.activity_page_seq),
         }
     }
 

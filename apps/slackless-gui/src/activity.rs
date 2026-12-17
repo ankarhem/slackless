@@ -2528,6 +2528,7 @@ impl ActivityFeed {
             MoreLoad::Loading => Some(
                 v_flex()
                     .id("activity-loading-more")
+                    .w_full()
                     .items_center()
                     .py_3()
                     .text_xs()
@@ -2536,37 +2537,41 @@ impl ActivityFeed {
                     .into_any_element(),
             ),
             MoreLoad::Failed(text) => Some(
-                h_flex()
-                    .id("activity-more-error")
-                    .mx_4()
-                    .my_2()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
+                v_flex()
+                    .w_full()
+                    .px_4()
                     .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .text_color(dim)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(format!("Could not load older activity: {text}")),
-                    )
-                    .child(
-                        Button::new("activity-more-retry")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(IconName::RotateCw)
-                            .tooltip("Try again")
-                            .on_click(move |_, _, cx| {
-                                if let Some(entity) = feed.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.retry_next_page(cx);
-                                    });
-                                }
-                            }),
+                        h_flex()
+                            .id("activity-more-error")
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .text_color(dim)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(format!("Could not load older activity: {text}")),
+                            )
+                            .child(
+                                Button::new("activity-more-retry")
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::RotateCw)
+                                    .tooltip("Try again")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(entity) = feed.upgrade() {
+                                            entity.update(cx, |this, cx| {
+                                                this.retry_next_page(cx);
+                                            });
+                                        }
+                                    }),
+                            ),
                     )
                     .into_any_element(),
             ),
@@ -2686,6 +2691,7 @@ impl ActivityFeed {
         h_flex()
             .id(("activity-row", ix))
             .debug_selector(move || format!("activity-row-{ix}"))
+            .w_full()
             .group(group.clone())
             .items_start()
             .gap_3()
@@ -4374,6 +4380,7 @@ fn agent_badge(cx: &App) -> Div {
 fn day_header_row(ix: usize, label: SharedString, fg: Hsla, border: Hsla) -> impl IntoElement {
     h_flex()
         .id(("activity-day-header", ix))
+        .w_full()
         .px_4()
         .pt_3()
         .pb_2()
@@ -10952,5 +10959,79 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
+    }
+
+    #[gpui::test]
+    fn activity_rows_span_the_full_list_width(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U97_ALICE");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        let c_eng = ChannelId::from("C97_ENG");
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![ActivityItem {
+                            kind: ActivityKind::Mention,
+                            unread: true,
+                            feed_ts: Ts::from("1795200080.000100"),
+                            key: "at_user-1".into(),
+                            channel: c_eng.clone(),
+                            ts: Ts::from("1795200080.000100"),
+                            actor: Some(alice.clone()),
+                            message: Some(Message {
+                                ts: Ts::from("1795200080.000100"),
+                                user: Some(alice.clone()),
+                                text: "hello".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let bounds = vcx
+            .debug_bounds("activity-row-0")
+            .expect("row 0 must be laid out");
+        assert!(
+            bounds.size.width >= gpui::px(700.),
+            "an Activity row must span the list width, not shrink to its content: {:?}",
+            bounds.size.width
+        );
     }
 }
