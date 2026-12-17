@@ -160,6 +160,8 @@ pub mod method {
     pub const SLACK_LISTS_ITEMS_DELETE: &str = "slackLists.items.delete";
     pub const SLACK_LISTS_ITEMS_LIST: &str = "slackLists.items.list";
     pub const SLACK_LISTS_ITEMS_UPDATE: &str = "slackLists.items.update";
+    pub const STARS_ADD: &str = "stars.add";
+    pub const STARS_REMOVE: &str = "stars.remove";
     pub const SUBSCRIPTIONS_THREAD_ADD: &str = "subscriptions.thread.add";
     pub const SUBSCRIPTIONS_THREAD_GET_VIEW: &str = "subscriptions.thread.getView";
     pub const SUBSCRIPTIONS_THREAD_MARK: &str = "subscriptions.thread.mark";

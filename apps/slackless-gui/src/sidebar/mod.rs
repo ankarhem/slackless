@@ -126,6 +126,9 @@ pub struct Sidebar {
     pub(super) local_sections: Option<Vec<ChannelSection>>,
     /// Locally starred conversations when the workspace has no server `SectionKind::Stars` (`F-CORE-019`).
     pub(super) local_starred: HashSet<ChannelId>,
+    /// Stars asked of Slack (`stars.add` / `stars.remove`): the person's last click, shown at
+    /// once, and how many of the channel's star writes Slack has not answered yet.
+    pub(super) pending_star: HashMap<ChannelId, (bool, u32)>,
     /// Fixture mode's notification-level overrides (a live write lands through the store's
     /// prefs on the next snapshot).
     pub(super) notify_override: HashMap<ChannelId, NotifyLevel>,
@@ -267,6 +270,7 @@ impl Sidebar {
                 section_sorts: HashMap::new(),
                 local_sections: None,
                 local_starred: HashSet::new(),
+                pending_star: HashMap::new(),
                 notify_override: HashMap::new(),
                 rows: RefCell::default(),
                 section_search: None,
@@ -295,6 +299,9 @@ impl Sidebar {
     /// Live refresh: draw `fixtures` while keeping the reader's scroll, collapsed sections and
     /// read marks. A changed collapse pref from Slack still lands.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        // Slack's sections as they now are settle every star it has answered; one still waiting
+        // for Slack keeps showing the person's last click.
+        self.pending_star.retain(|_, (_, in_flight)| *in_flight > 0);
         if fixtures.collapsed_sections != self.fixtures.collapsed_sections {
             self.collapsed = fixtures
                 .collapsed_sections

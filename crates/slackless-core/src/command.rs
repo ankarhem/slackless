@@ -294,6 +294,8 @@ pub enum ChannelCommand {
     RenameSection { section: String, name: String },
     /// Delete a sidebar section (`users.channelSections.delete`).
     DeleteSection { section: String },
+    /// Star or unstar `channel` (`stars.add` / `stars.remove`), as Slack's client does.
+    SetStarred { channel: ChannelId, starred: bool },
     /// Move `channel` between sidebar sections (`users.channelSections.channels.bulkUpdate`).
     MoveChannel {
         channel: ChannelId,

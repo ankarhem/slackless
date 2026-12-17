@@ -1983,6 +1983,30 @@ fn should_notify_and_system_notification_dedup_cover_all_rules(cx: &mut gpui::Te
     drop(root);
 }
 
+/// The header's star stars and unstars the open conversation, as Slack's does.
+#[gpui::test]
+fn the_header_star_toggles_the_open_conversation(cx: &mut gpui::TestAppContext) {
+    let (_root, app, cx) = mount_test_app(fixtures::load(), cx);
+    let eng = ChannelId::from("C0ENG");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.select(eng.clone(), cx)));
+    let starred = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            app.read(cx).sidebar.read(cx).is_starred(&eng)
+        })
+    };
+    let before = starred(cx);
+    for expected in [!before, before] {
+        let star = cx
+            .debug_bounds("hdr-star")
+            .expect("the header star")
+            .center();
+        cx.simulate_click(star, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(starred(cx), expected);
+    }
+}
+
 #[gpui::test]
 fn message_posted_typing_cleanup_thread_reply_rules_and_multi_workspace_sync_badge(
     cx: &mut gpui::TestAppContext,

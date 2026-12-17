@@ -202,6 +202,7 @@ impl<B: Backend> Core<B> {
             }
             ChannelCommand::RenameSection { section, name } => self.rename_section(section, name),
             ChannelCommand::DeleteSection { section } => self.delete_section(section),
+            ChannelCommand::SetStarred { channel, starred } => self.set_starred(channel, starred),
             ChannelCommand::MoveChannel { channel, from, to } => {
                 self.move_channel(channel, from, to);
             }

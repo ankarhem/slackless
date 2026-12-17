@@ -115,6 +115,9 @@ pub enum Event {
     /// Sidebar inputs (the team and its connected organizations, sections, custom emoji,
     /// prefs) changed in the store; re-read them.
     SidebarChanged,
+    /// Slack answered a star or unstar of `channel` (accepted or refused) and the sections were
+    /// re-read: the sidebar can drop the star it showed while waiting.
+    StarSettled { channel: ChannelId, starred: bool },
     /// Unread and mention counts from `client.counts`.
     Counts(Box<api::ClientCounts>),
     /// The read cursor of `channel` moved to `ts` (possibly from another client).

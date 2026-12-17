@@ -2032,6 +2032,11 @@ fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback
                         .borrow_mut()
                         .push(format!("move:{}:{from:?}->{to:?}", channel.as_str()));
                 }
+                SidebarEvent::SetStarred { channel, starred } => {
+                    moves_cb
+                        .borrow_mut()
+                        .push(format!("star:{}:{starred}", channel.as_str()));
+                }
                 SidebarEvent::RenameSection { section, name, .. } => {
                     moves_cb
                         .borrow_mut()
@@ -2068,16 +2073,46 @@ fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback
                     .contains(&ch0)
             );
 
+            // Live: a star shows at once and a second click flips it back. A reload while one
+            // of those writes is unanswered keeps the last click; once Slack has answered every
+            // write, its sections decide.
             s.local_sections = None;
             s.set_fixtures(mk_fx(false, init_sections.clone()), cx);
             s.toggle_star(ch0.clone(), cx);
-            assert!(s.local_starred.contains(&ch0));
+            assert!(s.is_starred(&ch0));
+            s.toggle_star(ch0.clone(), cx);
+            assert!(!s.is_starred(&ch0));
 
             let mut starred_sections = init_sections.clone();
             starred_sections[0].channel_ids.push(ch0.clone());
+            s.star_settled(&ch0);
+            s.set_fixtures(mk_fx(false, starred_sections.clone()), cx);
+            assert!(
+                !s.is_starred(&ch0),
+                "the unanswered unstar outlasts a reload showing only the star"
+            );
+            s.star_settled(&ch0);
             s.set_fixtures(mk_fx(false, starred_sections), cx);
+            assert!(s.is_starred(&ch0), "Slack's Starred section settles it");
             s.toggle_star(ch0.clone(), cx);
-            assert!(!s.local_starred.contains(&ch0));
+            assert!(!s.is_starred(&ch0));
+
+            // Moves into and out of Starred star through Slack too, then move on.
+            s.set_fixtures(mk_fx(false, init_sections.clone()), cx);
+            s.move_channel(
+                ch0.clone(),
+                Some(std_id.clone()),
+                Some(stars_id.clone()),
+                cx,
+            );
+            assert!(s.is_starred(&ch0));
+            s.move_channel(
+                ch0.clone(),
+                Some(stars_id.clone()),
+                Some(std_id.clone()),
+                cx,
+            );
+            assert!(!s.is_starred(&ch0));
 
             s.set_fixtures(mk_fx(false, Vec::new()), cx);
             s.toggle_star(ch0.clone(), cx);
@@ -2092,11 +2127,17 @@ fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback
         window.close_dialog(cx);
     });
     vcx.run_until_parked();
+    // Live starring asks Slack through `stars.add` / `stars.remove`, never a move into Starred
+    // (Slack refuses those with `cannot_modify_special_sections`).
     assert_eq!(
         moves.borrow().as_slice(),
         [
-            format!("move:{}:Some(\"S_TEAM\")->Some(\"S_STARS\")", ch0.as_str()),
-            format!("move:{}:Some(\"S_STARS\")->None", ch0.as_str()),
+            format!("star:{}:true", ch0.as_str()),
+            format!("star:{}:false", ch0.as_str()),
+            format!("star:{}:false", ch0.as_str()),
+            format!("star:{}:true", ch0.as_str()),
+            format!("star:{}:false", ch0.as_str()),
+            format!("move:{}:None->Some(\"S_TEAM\")", ch0.as_str()),
         ]
     );
 }

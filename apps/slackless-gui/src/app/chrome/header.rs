@@ -355,12 +355,42 @@ impl App {
                     }))
             });
 
+        // Slack's star toggle, left of the conversation's name.
+        let foreground = cx.theme().foreground;
+        let star = conversation.map(|conversation| {
+            let starred = self.sidebar.read(cx).is_starred(&conversation.id);
+            let id = conversation.id.clone();
+            div()
+                .id("hdr-star")
+                .debug_selector(|| "hdr-star".to_owned())
+                .flex_none()
+                .p_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|el| el.bg(accent))
+                .child(
+                    Icon::new(IconName::Star)
+                        .size(px(18.))
+                        .text_color(if starred {
+                            foreground
+                        } else {
+                            muted_foreground
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.toggle_star(id.clone(), cx));
+                    cx.notify();
+                }))
+        });
+
         h_flex()
             .items_center()
             .gap_2()
             .px_4()
             .h(px(50.))
             .flex_none()
+            .children(star)
             .child(name)
             .children(connect_badge)
             .when(!topic.is_empty(), |header| {

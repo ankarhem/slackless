@@ -105,6 +105,28 @@ impl Sidebar {
         if from == to {
             return;
         }
+        // Slack refuses section moves into or out of its Starred section: star through
+        // `stars.add` / `stars.remove` instead, then move into any other target.
+        let stars = (self.section_set().iter())
+            .find(|section| section.kind == SectionKind::Stars)
+            .map(|section| section.id.clone());
+        if !self.fixtures.sample && stars.is_some() && (from == stars || to == stars) {
+            let starred = to == stars;
+            self.ask_star(&channel, starred);
+            cx.emit(SidebarEvent::SetStarred {
+                channel: channel.clone(),
+                starred,
+            });
+            if !starred && to.is_some() {
+                cx.emit(SidebarEvent::MoveChannel {
+                    channel,
+                    from: None,
+                    to,
+                });
+            }
+            cx.notify();
+            return;
+        }
         if self.fixtures.sample {
             let mut sections = self.section_set().to_vec();
             for section in sections.iter_mut() {
@@ -129,12 +151,32 @@ impl Sidebar {
     /// Whether `channel` is currently starred (either in the server `Stars` section or in
     /// the local starred set, `F-CORE-019`).
     pub(crate) fn is_starred(&self, channel: &ChannelId) -> bool {
+        if let Some(&(starred, _)) = self.pending_star.get(channel) {
+            return starred;
+        }
         if self.local_starred.contains(channel) {
             return true;
         }
         self.section_set().iter().any(|section| {
             section.kind == SectionKind::Stars && section.channel_ids.contains(channel)
         })
+    }
+
+    /// Show `starred` for `channel` until Slack has answered every star asked of it.
+    fn ask_star(&mut self, channel: &ChannelId, starred: bool) {
+        let in_flight = self.pending_star.get(channel).map_or(0, |&(_, n)| n);
+        self.pending_star
+            .insert(channel.clone(), (starred, in_flight + 1));
+    }
+
+    /// Slack answered one star asked for `channel`; once none is left in flight, the next
+    /// snapshot of its sections decides. Returns whether none is left.
+    pub(crate) fn star_settled(&mut self, channel: &ChannelId) -> bool {
+        let Some((_, in_flight)) = self.pending_star.get_mut(channel) else {
+            return false;
+        };
+        *in_flight = in_flight.saturating_sub(1);
+        *in_flight == 0
     }
 
     /// Star or unstar `channel` (`F-CORE-019`). Uses Slack's `Stars` channel section when
@@ -158,25 +200,12 @@ impl Sidebar {
                 }
                 self.local_sections = Some(updated);
                 cx.notify();
-            } else if currently_in_stars {
-                self.local_starred.remove(&channel);
-                cx.emit(SidebarEvent::MoveChannel {
-                    channel,
-                    from: Some(stars_id),
-                    to: None,
-                });
-                cx.notify();
             } else {
-                let from = sections
-                    .iter()
-                    .find(|s| s.kind == SectionKind::Standard && s.channel_ids.contains(&channel))
-                    .map(|s| s.id.clone());
-                self.local_starred.insert(channel.clone());
-                cx.emit(SidebarEvent::MoveChannel {
-                    channel,
-                    from,
-                    to: Some(stars_id),
-                });
+                // Like Slack's client, star through `stars.add` / `stars.remove` (Slack refuses
+                // section moves into Starred); the choice shows until Slack's sections reload.
+                let starred = !self.is_starred(&channel);
+                self.ask_star(&channel, starred);
+                cx.emit(SidebarEvent::SetStarred { channel, starred });
                 cx.notify();
             }
             return;

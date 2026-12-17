@@ -68,6 +68,11 @@ pub enum SidebarEvent {
         from: Option<String>,
         to: Option<String>,
     },
+    /// Star or unstar `channel` on Slack (`stars.add` / `stars.remove`).
+    SetStarred {
+        channel: ChannelId,
+        starred: bool,
+    },
     /// A section menu's "Mark all as read": move `channel`'s cursor to `ts` (the root's
     /// existing `Command::MarkRead` path).
     MarkRead {

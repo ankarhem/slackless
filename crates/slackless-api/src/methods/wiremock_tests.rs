@@ -1474,6 +1474,31 @@ async fn scheduled_messages_move_to_drafts_on_not_allowed_token_type() {
     assert_eq!(unreported.post_at, 1_900_000_000);
 }
 
+/// Starring a conversation posts `stars.add` / `stars.remove` with just its `channel`, as
+/// Slack's client does.
+#[tokio::test]
+async fn starring_a_conversation_posts_stars_add_and_remove_with_its_channel() {
+    let (server, api) = mock_api().await;
+    for endpoint in [method::STARS_ADD, method::STARS_REMOVE] {
+        mount_post(&server, endpoint, json!({ "ok": true })).await;
+    }
+    let channel = ChannelId::from("C1");
+    for (starred, endpoint) in [(true, method::STARS_ADD), (false, method::STARS_REMOVE)] {
+        api.set_conversation_starred(&channel, starred)
+            .await
+            .expect("star");
+        let form = last_form(&server, endpoint).await;
+        assert_eq!(form.get("channel").map(String::as_str), Some("C1"));
+        let mut fields: Vec<&str> = form.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["channel", "token"],
+            "{endpoint} carries only the channel (and the session token)"
+        );
+    }
+}
+
 /// A write carries only what it was given: a scheduled draft keeps its blocks' formatting, a file
 /// share sends its comment as blocks or else as non-blank text, and a canvas gets only the title
 /// and body it was given, on the public API and on the web client's fallback.

@@ -556,8 +556,10 @@ pub(crate) struct Core<B: Backend> {
     draft_pending_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
     /// Per-channel async mutexes serializing `SyncDraft` so concurrent edits never double-create.
     draft_locks: Arc<Mutex<HashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>>,
-    /// The last do-not-disturb write still running: the next waits for it (see `spawn_dnd`).
+    /// The last do-not-disturb write still running: the next waits for it (see `spawn_ordered`).
     dnd_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// The last sidebar star or section move still running: the next waits for it.
+    sections_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Whether the RTM websocket is currently disconnected or reconnecting.
     is_offline: bool,
     /// Becomes `true` after the first RTM `Connected` transition so subsequent reconnects refresh
@@ -695,6 +697,7 @@ impl<B: Backend> Core<B> {
             draft_pending_seq: Arc::new(Mutex::new(HashMap::new())),
             draft_locks: Arc::new(Mutex::new(HashMap::new())),
             dnd_order: Arc::new(Mutex::new(None)),
+            sections_order: Arc::new(Mutex::new(None)),
             is_offline: false,
             has_connected_once: false,
             offline_queue: persisted,
@@ -724,16 +727,19 @@ impl<B: Backend> Core<B> {
         spawn_tracked(&self.tasks, &self.events, context, task);
     }
 
-    /// [`Self::spawn`] for a do-not-disturb write: each starts once the one sent before it has
-    /// finished, so Slack applies `dnd.setSnooze` / `dnd.endSnooze` in the order they were sent
-    /// and the last one wins.
-    fn spawn_dnd<F>(&self, context: &'static str, task: F)
-    where
+    /// [`Self::spawn`] for a write Slack must apply in the order sent (`dnd.setSnooze` /
+    /// `dnd.endSnooze`, a star then an unstar): each starts once the one sent before it on
+    /// `order` has finished, so the last one wins.
+    fn spawn_ordered<F>(
+        &self,
+        order: &Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        context: &'static str,
+        task: F,
+    ) where
         F: Future<Output = Result<(), CoreError>> + Send + 'static,
     {
         let (done, finished) = tokio::sync::oneshot::channel::<()>();
-        let previous = self
-            .dnd_order
+        let previous = order
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(finished);

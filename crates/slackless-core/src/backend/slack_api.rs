@@ -170,6 +170,9 @@ impl ChannelsBackend for SlackApi {
     ) -> api::Result<()> {
         helpers::move_channel(self, insert, remove).await
     }
+    async fn set_starred(&self, channel: ChannelId, starred: bool) -> api::Result<()> {
+        self.set_conversation_starred(&channel, starred).await
+    }
     async fn add_conversation_tab(
         &self,
         channel: ChannelId,

@@ -14790,3 +14790,67 @@ fn a_reload_during_an_older_history_read_lets_the_list_ask_again(cx: &mut gpui::
         "the top of the list asks for the older page again"
     );
 }
+
+/// A star asked in one workspace settles even when Slack answers after the person switched to
+/// another: back in it, Slack's sections decide again instead of the old click.
+#[gpui::test]
+fn wired_a_star_answered_in_the_background_settles_its_workspace(cx: &mut gpui::TestAppContext) {
+    let people = [user("U0ME", "me")];
+    let ((b1, c1), (b2, c2)) = cx.update(|cx| {
+        (
+            make_wired_workspace("T0ST1", "One", &[("C0ONE", "one")], &people, cx),
+            make_wired_workspace("T0ST2", "Two", &[("C0TWO", "two")], &people, cx),
+        )
+    });
+    let stars: slackless_core::types::ChannelSection = serde_json::from_value(serde_json::json!({
+        "id": "S_STARS", "name": "Starred", "kind": "stars", "channel_ids": []
+    }))
+    .expect("stars section");
+    c1.store()
+        .lock()
+        .expect("store lock")
+        .replace_sections(&TeamId::from("T0ST1"), &[stars])
+        .expect("sections");
+    let mut fx = b1.snapshot(&HashMap::new()).expect("ws1 snapshot");
+    fx.set_rail_workspaces(vec![b1.team_summary().unwrap(), b2.team_summary().unwrap()]);
+    let (_root, app, cx) = mount_wired(fx, vec![b1, b2], cx);
+    let _ = (c1.drain_commands(), c2.drain_commands());
+    let one = ChannelId::from("C0ONE");
+    let starred = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| app.read(cx).sidebar.read(cx).is_starred(&one))
+    };
+    let switch = |index: usize, cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| app.update(cx, |app, cx| app.switch_workspace(index, window, cx)));
+        cx.run_until_parked();
+    };
+    // Slack refuses the star while the person is in the other workspace; its sections re-read
+    // either arrives first (`SidebarChanged`) or fails and never comes.
+    for reread in [true, false] {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.sidebar
+                    .update(cx, |sidebar, cx| sidebar.toggle_star(one.clone(), cx));
+            });
+        });
+        assert!(starred(cx), "the star shows while Slack is asked");
+        switch(1, cx);
+        cx.update(|_, cx| {
+            if reread {
+                c1.emit(Event::SidebarChanged, cx);
+            }
+            c1.emit(
+                Event::StarSettled {
+                    channel: one.clone(),
+                    starred: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        switch(0, cx);
+        assert!(
+            !starred(cx),
+            "re-read {reread}: Slack's sections, without the star, decide again"
+        );
+    }
+}

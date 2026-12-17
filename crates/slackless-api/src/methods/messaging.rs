@@ -906,6 +906,19 @@ impl SlackApi {
             .await
     }
 
+    /// Star or unstar a conversation the way Slack's client does: `stars.add` / `stars.remove`
+    /// with only `channel`, after which Slack lists it in the sidebar's Starred section (a
+    /// section move into Starred fails `cannot_modify_special_sections`).
+    pub async fn set_conversation_starred(&self, channel: &ChannelId, starred: bool) -> Result<()> {
+        let method = if starred {
+            method::STARS_ADD
+        } else {
+            method::STARS_REMOVE
+        };
+        self.call_ok(method, vec![("channel", channel.to_string())])
+            .await
+    }
+
     /// `emoji.list`: custom emoji name -> image URL or `alias:<name>`.
     pub async fn emoji_list(&self) -> Result<HashMap<String, String>> {
         Ok(self

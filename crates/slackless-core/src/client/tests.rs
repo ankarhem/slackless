@@ -183,6 +183,12 @@ struct FakeState {
     section_deletes: Vec<String>,
     /// `users.channelSections.channels.bulkUpdate` asks: (insert, remove).
     section_moves: Vec<SectionMove>,
+    /// `stars.add` (true) / `stars.remove` (false) asks.
+    starred: Vec<(ChannelId, bool)>,
+    /// Fail `stars.add` / `stars.remove`.
+    fail_star: bool,
+    /// Each `stars.add` takes this long (an earlier write still in flight).
+    add_star_delay: Option<Duration>,
     /// `client.counts` answer and call count.
     counts: ClientCounts,
     counts_calls: usize,
@@ -582,6 +588,10 @@ impl FakeBackend {
     }
 
     /// `users.channelSections.channels.bulkUpdate` asks so far: (insert, remove).
+    pub fn starred(&self) -> Vec<(ChannelId, bool)> {
+        self.state.lock().unwrap().starred.clone()
+    }
+
     pub fn section_moves(&self) -> Vec<SectionMove> {
         self.state.lock().unwrap().section_moves.clone()
     }
@@ -1467,6 +1477,24 @@ impl crate::backend::ChannelsBackend for FakeBackend {
             state.sections = base_sections();
         }
         state.sections.retain(|known| known.id != section);
+        Ok(())
+    }
+
+    async fn set_starred(&self, channel: ChannelId, starred: bool) -> api::Result<()> {
+        let delay = self
+            .state
+            .lock()
+            .unwrap()
+            .add_star_delay
+            .filter(|_| starred);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.starred.push((channel, starred));
+        if state.fail_star {
+            return Err(ApiError::Slack("not_allowed".into()));
+        }
         Ok(())
     }
 
@@ -4387,6 +4415,103 @@ async fn move_channel_sends_the_remove_side_and_reloads() {
             (Some(("L2".to_owned(), c1())), None),
         ]
     );
+}
+
+/// Starring goes through `stars.add` / `stars.remove`, never a section move (Slack refuses
+/// moves into its Starred section), and the sidebar re-reads Slack's sections after each.
+#[tokio::test]
+async fn starring_a_conversation_stars_it_and_rereads_the_sections() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    for starred in [true, false] {
+        core.handle(Command::Channel(ChannelCommand::SetStarred {
+            channel: c1(),
+            starred,
+        }))
+        .await;
+        assert_eq!(next(&mut rx).await, Event::SidebarChanged);
+        let settled = Event::StarSettled {
+            channel: c1(),
+            starred,
+        };
+        assert_eq!(next(&mut rx).await, settled);
+    }
+    assert_eq!(fake.starred(), vec![(c1(), true), (c1(), false)]);
+    assert!(fake.section_moves().is_empty());
+
+    // A refused star still re-reads the sections and settles, so the sidebar drops its
+    // optimistic star.
+    fake.state.lock().unwrap().fail_star = true;
+    core.handle(Command::Channel(ChannelCommand::SetStarred {
+        channel: c1(),
+        starred: true,
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::SidebarChanged);
+    let settled = Event::StarSettled {
+        channel: c1(),
+        starred: true,
+    };
+    assert_eq!(next(&mut rx).await, settled);
+}
+
+/// A star, an unstar and a section move reach Slack in the order clicked even when an earlier
+/// one is slow, so the last click wins; each star says when Slack has answered it.
+#[tokio::test(start_paused = true)]
+async fn star_and_section_writes_reach_slack_in_the_order_sent() {
+    let fake = FakeBackend::default();
+    fake.state.lock().unwrap().add_star_delay = Some(Duration::from_secs(1));
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        store,
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    for command in [
+        ChannelCommand::SetStarred {
+            channel: c1(),
+            starred: true,
+        },
+        ChannelCommand::SetStarred {
+            channel: c1(),
+            starred: false,
+        },
+        ChannelCommand::MoveChannel {
+            channel: c1(),
+            from: None,
+            to: Some("S_WORK".to_owned()),
+        },
+    ] {
+        core.handle(Command::Channel(command)).await;
+    }
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        match next(&mut rx).await {
+            Event::SidebarChanged => seen.push("sections"),
+            Event::StarSettled { channel, starred } => {
+                assert_eq!(channel, c1());
+                seen.push(if starred { "starred" } else { "unstarred" });
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["sections", "starred", "sections", "unstarred", "sections"]
+    );
+    assert_eq!(fake.starred(), vec![(c1(), true), (c1(), false)]);
+    assert_eq!(fake.section_moves().len(), 1);
 }
 
 #[tokio::test]

@@ -383,6 +383,22 @@ impl<B: Backend> Core<B> {
         });
     }
 
+    pub(super) fn set_starred(&self, channel: ChannelId, starred: bool) {
+        let ctx = self.ctx();
+        let context = if starred { "stars.add" } else { "stars.remove" };
+        self.spawn_ordered(&self.sections_order, context, async move {
+            let asked = ctx.backend.set_starred(channel.clone(), starred).await;
+            // Re-read Slack's sections either way: a refused star must not stay shown.
+            let reread = refresh_sections(&ctx).await;
+            ctx.events.emit(Event::StarSettled { channel, starred });
+            asked?;
+            if let Err(err) = reread {
+                tracing::warn!(%err, "re-reading the sidebar sections after a star failed");
+            }
+            Ok(())
+        });
+    }
+
     pub(super) fn move_channel(
         &self,
         channel: ChannelId,
@@ -390,7 +406,8 @@ impl<B: Backend> Core<B> {
         to: Option<String>,
     ) {
         let ctx = self.ctx();
-        self.spawn("users.channelSections.channels.bulkUpdate", async move {
+        let context = "users.channelSections.channels.bulkUpdate";
+        self.spawn_ordered(&self.sections_order, context, async move {
             if from != to {
                 ctx.backend
                     .move_channel(
@@ -564,7 +581,7 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn set_dnd_snooze(&self, minutes: u32) {
         let ctx = self.ctx();
-        self.spawn_dnd("dnd.setSnooze", async move {
+        self.spawn_ordered(&self.dnd_order, "dnd.setSnooze", async move {
             let answer = ctx.backend.set_dnd_snooze(minutes).await;
             ctx.events.emit(Event::SelfDndAnswered(dnd_answer(&answer)));
             match answer {
@@ -576,7 +593,7 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn end_dnd_snooze(&self) {
         let ctx = self.ctx();
-        self.spawn_dnd("dnd.endSnooze", async move {
+        self.spawn_ordered(&self.dnd_order, "dnd.endSnooze", async move {
             let answer = ctx.backend.end_dnd_snooze().await;
             ctx.events.emit(Event::SelfDndAnswered(dnd_answer(&answer)));
             match answer {
@@ -590,7 +607,7 @@ impl<B: Backend> Core<B> {
     /// read is answered, `None` when it failed.
     pub(super) fn read_dnd(&self) {
         let ctx = self.ctx();
-        self.spawn_dnd("dnd.info (self)", async move {
+        self.spawn_ordered(&self.dnd_order, "dnd.info (self)", async move {
             let read = ctx.backend.self_dnd_info().await;
             ctx.events
                 .emit(Event::SelfDndRead(read.as_ref().ok().cloned()));

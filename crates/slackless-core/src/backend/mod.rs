@@ -483,6 +483,13 @@ pub trait ChannelsBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = api::Result<()>> + Send;
     /// Delete a sidebar section (`users.channelSections.delete`).
     fn delete_section(&self, section: String) -> impl Future<Output = api::Result<()>> + Send;
+    /// Star or unstar a conversation (`stars.add` / `stars.remove`); Slack then lists it in
+    /// the sidebar's Starred section.
+    fn set_starred(
+        &self,
+        channel: ChannelId,
+        starred: bool,
+    ) -> impl Future<Output = api::Result<()>> + Send;
     /// Move one channel between sections (`users.channelSections.channels.bulkUpdate`).
     fn move_channel(
         &self,

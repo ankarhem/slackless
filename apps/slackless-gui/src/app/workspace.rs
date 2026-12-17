@@ -135,6 +135,12 @@ pub(super) fn subscribe_workspace(
                         to: to.clone(),
                     });
                 }
+                SidebarEvent::SetStarred { channel, starred } => {
+                    this.bridge.send(ChannelCommand::SetStarred {
+                        channel: channel.clone(),
+                        starred: *starred,
+                    });
+                }
                 SidebarEvent::MarkRead { channel, ts } => {
                     this.mark_read(channel, ts.clone(), cx);
                 }

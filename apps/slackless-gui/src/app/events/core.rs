@@ -12,6 +12,16 @@ impl App {
     ) {
         match event {
             Event::Conversations(_) | Event::SidebarChanged => self.reload_live(window, cx),
+            Event::StarSettled { channel, .. } => {
+                // With every write answered, re-read: a failed sections read sends no
+                // `SidebarChanged`, and Slack's sections must still decide.
+                if self
+                    .sidebar
+                    .update(cx, |sidebar, _| sidebar.star_settled(channel))
+                {
+                    self.reload_live(window, cx);
+                }
+            }
             Event::UsersChanged(users) => self.reload_users(users, window, cx),
             Event::Counts(counts) => self.on_counts_event(counts, window, cx),
             Event::ReadMarker { channel, ts } => {
@@ -1361,6 +1371,8 @@ pub(crate) fn user_facing_error_title(error: &str) -> Option<&'static str> {
         ),
         ("screenhero.rooms.rename:", "Could not rename huddle"),
         ("huddles.update:", "Could not update huddle"),
+        ("stars.add:", "Could not star conversation"),
+        ("stars.remove:", "Could not unstar conversation"),
     ];
     if error.starts_with("chat.postMessage:")
         && (error.contains("at_channel_restricted")

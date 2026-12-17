@@ -153,6 +153,20 @@ impl App {
                     self.update_menus(cx);
                 }
             }
+            // A star asked here before the person switched away still settles in this
+            // workspace's parked sidebar, or its last click would show for the whole session.
+            // With no write left, its sections are read again on return: a failed re-read sends
+            // no `SidebarChanged`.
+            Event::StarSettled { channel, .. } => {
+                if let Some(parked) = &slot.parked
+                    && parked
+                        .views
+                        .sidebar
+                        .update(cx, |sidebar, _| sidebar.star_settled(channel))
+                {
+                    slot.state.reload = Some(Reload::Full);
+                }
+            }
             Event::Usergroups(groups) => slot.state.usergroups = groups.clone(),
             Event::AppCommands(commands) => slot.state.app_commands = commands.clone(),
             Event::Connection(state) => {
