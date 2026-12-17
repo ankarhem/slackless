@@ -336,6 +336,7 @@ impl App {
         let page = match self.page {
             MainPage::Activity => Some("Activity"),
             MainPage::Files => Some("Files"),
+            MainPage::Threads => Some("Threads"),
             _ => None,
         };
         if let Some(page) = page {

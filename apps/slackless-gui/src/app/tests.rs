@@ -2073,6 +2073,12 @@ fn the_window_title_names_the_shown_page(cx: &mut gpui::TestAppContext) {
         app.read(cx).window_title.clone()
     });
     assert!(files.starts_with("Files - "), "{files}");
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_threads(cx)));
+    let threads = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        app.read(cx).window_title.clone()
+    });
+    assert!(threads.starts_with("Threads - "), "{threads}");
     cx.update(|_, cx| app.update(cx, |app, cx| app.select(channel, cx)));
     let conversation = cx.update(|window, cx| {
         let _ = window.draw(cx);
