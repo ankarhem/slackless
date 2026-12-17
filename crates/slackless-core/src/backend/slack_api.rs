@@ -908,6 +908,9 @@ impl CollabBackend for SlackApi {
 
 #[deny(clippy::missing_trait_methods)]
 impl HuddleBackend for SlackApi {
+    async fn huddle_backgrounds(&self) -> api::Result<Vec<api::HuddleBackground>> {
+        self.huddles_list_backgrounds().await
+    }
     async fn rooms_join(&self, channel: ChannelId) -> api::Result<api::RoomJoinResponse> {
         SlackApi::rooms_join(self, &channel, None, None).await
     }

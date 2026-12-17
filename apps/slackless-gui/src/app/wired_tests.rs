@@ -10883,6 +10883,39 @@ fn wired_workspace_subscriptions_and_popout_tabs_dispatch_commands_and_open_wind
     drop(root);
 }
 
+/// A huddle whose background was chosen elsewhere (before you joined, or by someone else) asks
+/// Slack for its catalogue once, so the image can show.
+#[gpui::test]
+fn wired_a_huddle_background_asks_for_slacks_catalogue_once(cx: &mut gpui::TestAppContext) {
+    let people = [user("U0ME", "me")];
+    let (b1, c1) =
+        cx.update(|cx| make_wired_workspace("T0HB", "One", &[("C0ONE", "one")], &people, cx));
+    let fx = b1.snapshot(&HashMap::new()).expect("snapshot");
+    let (_root, _app, cx) = mount_wired(fx, vec![b1], cx);
+    let _ = c1.drain_commands();
+    for _ in 0..2 {
+        let update = Event::Huddle(HuddleEvent::Updated {
+            channel: ChannelId::from("C0ONE"),
+            participants: vec![UserId::from("U0ME")],
+            ended: false,
+            topic: None,
+            background_id: Some("GRADIENT_03".into()),
+            thread_root_ts: None,
+        });
+        cx.update(|_, cx| c1.emit(update, cx));
+        cx.run_until_parked();
+    }
+    let asked = (c1.drain_commands().into_iter())
+        .filter(|command| {
+            matches!(
+                command,
+                Command::Workspace(slackless_core::WorkspaceCommand::LoadHuddleBackgrounds)
+            )
+        })
+        .count();
+    assert_eq!(asked, 1);
+}
+
 #[gpui::test]
 fn wired_navigation_links_huddle_invite_and_storage_dialogs_work(cx: &mut gpui::TestAppContext) {
     use crate::huddle_invite::PendingHuddleInvite;

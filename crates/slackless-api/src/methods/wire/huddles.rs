@@ -2,8 +2,30 @@
 
 use serde::Deserialize;
 
-use crate::de::null_default;
+use crate::de::{lenient_vec, null_default};
 use crate::types::{ChannelId, Ts};
+
+/// One background a huddle can show behind its participants (`huddles.listBackgrounds`):
+/// Slack's art and color themes, picked by `id` (`huddles.update` `background_id`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct HuddleBackground {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub category_name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub preview_url: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub url: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(in crate::methods) struct BackgroundsWire {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub(in crate::methods) backgrounds: Vec<HuddleBackground>,
+}
 
 /// Chime attendee capabilities returned inside `rooms.join`'s `call.free_willy.attendee`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

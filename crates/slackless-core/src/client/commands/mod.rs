@@ -477,6 +477,7 @@ impl<B: Backend> Core<B> {
             WorkspaceCommand::DisableUsergroup(usergroup) => self.disable_usergroup(usergroup),
             WorkspaceCommand::EnableUsergroup(usergroup) => self.enable_usergroup(usergroup),
             WorkspaceCommand::LoadUsergroupUsers(usergroup) => self.load_usergroup_users(usergroup),
+            WorkspaceCommand::LoadHuddleBackgrounds => self.load_huddle_backgrounds(),
             WorkspaceCommand::UpdateUsergroupUsers { usergroup, users } => {
                 self.update_usergroup_users(usergroup, users);
             }

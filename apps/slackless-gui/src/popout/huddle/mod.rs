@@ -12,7 +12,7 @@ use gpui_kit::gpui::{
     Background, ClickEvent, Focusable as _, FontWeight, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathBuilder, StatefulInteractiveElement as _, canvas,
 };
-use slackless_core::{CollabCommand, HuddleCommand, HuddleControlCommand};
+use slackless_core::{CollabCommand, HuddleCommand, HuddleControlCommand, WorkspaceCommand};
 
 use crate::actions::{self, ActionHandler};
 use crate::huddle_state::{ActiveEffect, CaptionLine};
@@ -79,10 +79,10 @@ struct HuddlePalette {
 }
 
 impl HuddlePalette {
-    fn for_theme(bg_id: Option<&str>, cx: &App) -> Self {
+    fn for_theme(has_image: bool, cx: &App) -> Self {
         let theme = cx.theme();
         let chrome_dark = crate::theme::sidebar_is_dark(cx);
-        let stage = crate::theme::huddle_stage_tokens(bg_id, theme);
+        let stage = crate::theme::huddle_stage_tokens(has_image, theme);
 
         let (
             chrome_bg,
@@ -192,6 +192,17 @@ impl PopoutWindow {
 
     fn close_huddle_popovers(&mut self) {
         self.huddle_popover = None;
+    }
+
+    /// Ask Slack for its huddle backgrounds unless the theme picker already has them (an empty
+    /// catalogue, after a failed load, asks again).
+    fn request_huddle_backgrounds(&self, cx: &App) {
+        let known = cx
+            .try_global::<crate::huddle_state::HuddleBackgrounds>()
+            .is_some_and(|catalogue| !catalogue.0.is_empty());
+        if !known {
+            (self.send)(WorkspaceCommand::LoadHuddleBackgrounds.into());
+        }
     }
 
     fn toggle_huddle_popover(&mut self, popover: HuddlePopover) -> bool {
@@ -334,7 +345,7 @@ impl PopoutWindow {
 
         // The huddle has ended once its `HuddleState` is gone: say so over the theme backdrop.
         let Some(state) = self.huddle_state_entity() else {
-            let pal = HuddlePalette::for_theme(None, cx);
+            let pal = HuddlePalette::for_theme(false, cx);
             return v_flex()
                 .id("popout-huddle-ended")
                 .size_full()
@@ -388,7 +399,14 @@ impl PopoutWindow {
         };
         let state = state.read(cx);
         let session = state.session();
-        let pal = HuddlePalette::for_theme(session.background_id.as_deref(), cx);
+        // The chosen Slack background, drawn behind the participants as Slack does once its
+        // catalogue names the image; until then the stage keeps the theme's own colours.
+        let background_url = session.background_id.as_deref().and_then(|id| {
+            let catalogue = cx.try_global::<crate::huddle_state::HuddleBackgrounds>()?;
+            let background = catalogue.0.iter().find(|b| b.id == id)?;
+            Some(SharedString::from(background.url.clone()))
+        });
+        let pal = HuddlePalette::for_theme(background_url.is_some(), cx);
 
         let mut people = state.participants().to_vec();
         if !people.contains(&self.fixtures.self_user) {
@@ -442,7 +460,15 @@ impl PopoutWindow {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(pal.stage_bg)
+            .map(|stage| match background_url {
+                Some(url) => stage.child(
+                    div().absolute().top_0().left_0().size_full().child(
+                        crate::media::Picture::new(gpui_kit::gpui::ImageSource::from(url))
+                            .fit(gpui_kit::gpui::ObjectFit::Cover),
+                    ),
+                ),
+                None => stage.bg(pal.stage_bg),
+            })
             .px_5()
             .py_4()
             .gap_3()

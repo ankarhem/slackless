@@ -1196,6 +1196,12 @@ pub trait CollabBackend: Clone + Send + Sync + 'static {
 
 /// Native Huddle REST signaling & metadata calls.
 pub trait HuddleBackend: Clone + Send + Sync + 'static {
+    /// The backgrounds a huddle can show (`huddles.listBackgrounds`).
+    fn huddle_backgrounds(
+        &self,
+    ) -> impl Future<Output = api::Result<Vec<api::HuddleBackground>>> + Send {
+        async { Ok(Vec::new()) }
+    }
     /// Join or start a Slack huddle in `channel` (`rooms.join`, returns Chime `free_willy` credentials).
     fn rooms_join(
         &self,

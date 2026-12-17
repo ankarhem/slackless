@@ -3,6 +3,19 @@
 use super::*;
 
 impl SlackApi {
+    /// `huddles.listBackgrounds`: the backgrounds a huddle can show, as Slack's theme picker
+    /// lists them.
+    pub async fn huddles_list_backgrounds(&self) -> Result<Vec<HuddleBackground>> {
+        let wire: BackgroundsWire = (self.call(method::HUDDLES_LIST_BACKGROUNDS, Vec::new()))
+            .await?
+            .data;
+        Ok(wire
+            .backgrounds
+            .into_iter()
+            .filter(|background| !background.id.is_empty())
+            .collect())
+    }
+
     /// `rooms.join`: create or join a huddle in `channel_id` and obtain Amazon Chime (`free_willy`)
     /// signaling/media credentials (`docs/research/api-huddles.md`). Rejects legacy Screenhero
     /// rooms with [`ApiError::UnsupportedHuddleBackend`].

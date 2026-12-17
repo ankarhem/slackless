@@ -1474,6 +1474,37 @@ async fn scheduled_messages_move_to_drafts_on_not_allowed_token_type() {
     assert_eq!(unreported.post_at, 1_900_000_000);
 }
 
+/// Slack's huddle backgrounds parse with the fields the picker shows; an entry without an id
+/// (which `huddles.update` could not take) is dropped.
+#[tokio::test]
+async fn huddle_backgrounds_list_slacks_themes() {
+    let (server, api) = mock_api().await;
+    let listed = json!({ "ok": true, "backgrounds": [
+        { "id": "STAR_GAZING", "name": "Stargazing", "category_name": "Featured",
+          "preview_url": "https://a.test/star-preview.jpg", "url": "https://a.test/star.jpg" },
+        { "id": "GRADIENT_03", "name": "Midnight", "category_name": "Colors" },
+        { "name": "no id" }
+    ]});
+    mount_post(&server, method::HUDDLES_LIST_BACKGROUNDS, listed).await;
+    let backgrounds = api.huddles_list_backgrounds().await.expect("listed");
+    let ids: Vec<&str> = backgrounds.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids, ["STAR_GAZING", "GRADIENT_03"]);
+    assert_eq!(
+        (
+            backgrounds[0].name.as_str(),
+            backgrounds[0].category_name.as_str(),
+            backgrounds[0].preview_url.as_str(),
+            backgrounds[0].url.as_str()
+        ),
+        (
+            "Stargazing",
+            "Featured",
+            "https://a.test/star-preview.jpg",
+            "https://a.test/star.jpg"
+        )
+    );
+}
+
 /// Starring a conversation posts `stars.add` / `stars.remove` with just its `channel`, as
 /// Slack's client does.
 #[tokio::test]

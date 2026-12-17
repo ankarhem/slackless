@@ -1005,71 +1005,23 @@ pub struct HuddleStageTokens {
     pub scrim_muted: Hsla,
 }
 
-/// Resolve the Huddle pop-out stage palette for an optional room background preset and active theme.
-pub fn huddle_stage_tokens(bg_id: Option<&str>, theme: &Theme) -> HuddleStageTokens {
+/// The Huddle pop-out stage palette: dark glass over a background image (`has_image`), else the
+/// active theme's own.
+pub fn huddle_stage_tokens(has_image: bool, theme: &Theme) -> HuddleStageTokens {
     let dark_mode = theme.mode.is_dark();
-    let (stage_a, stage_b, stage_solid, tile_bg, stage_is_dark) = match bg_id {
-        Some("meadow") => (
-            color(0xBC_E3_CC),
-            color(0xDC_F2_E4),
-            color(0xCB_EA_D7),
-            color(0xFF_FF_FF),
-            false,
-        ),
-        Some("sky") => (
-            color(0xC5_E5_FA),
-            color(0xE8_F5_FE),
-            color(0xD6_EE_FC),
-            color(0xFF_FF_FF),
-            false,
-        ),
-        Some("midnight") => (
-            color(0x0E_16_29),
-            color(0x1B_29_4A),
-            color(0x10_17_2A),
-            color(0x1B_24_40),
-            true,
-        ),
-        Some("sunset") => (
-            color(0x2B_18_18),
-            color(0x47_23_29),
-            color(0x2B_18_18),
-            color(0x3B_22_22),
-            true,
-        ),
-        Some("forest") => (
-            color(0x10_24_1C),
-            color(0x1C_3D_30),
-            color(0x11_22_1B),
-            color(0x1B_33_28),
-            true,
-        ),
-        Some("ocean") => (
-            color(0x0D_22_30),
-            color(0x18_3A_52),
-            color(0x0F_21_2E),
-            color(0x18_32_44),
-            true,
-        ),
-        Some("plum") => (
-            color(0x24_14_2B),
-            color(0x3D_1D_47),
-            color(0x24_14_2B),
-            color(0x35_1F_3E),
-            true,
-        ),
-        _ if dark_mode => {
-            let top = theme.background.blend(theme.title_bar.opacity(0.35));
-            let bot = theme.background;
-            (top, bot, bot, theme.muted, true)
-        }
-        _ => (
+    // A Slack background image sits behind the tiles: the dark stage reads on any of them.
+    let (stage_a, stage_b, stage_solid, tile_bg, stage_is_dark) = if dark_mode || has_image {
+        let top = theme.background.blend(theme.title_bar.opacity(0.35));
+        let bot = theme.background;
+        (top, bot, bot, theme.muted, true)
+    } else {
+        (
             color(0xC2_E6_CE),
             color(0xE1_F4_E8),
             color(0xD2_EE_DC),
             color(0xFF_FF_FF),
             false,
-        ),
+        )
     };
 
     let stage_bg = linear_gradient(

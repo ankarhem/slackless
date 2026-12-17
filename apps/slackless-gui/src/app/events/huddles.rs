@@ -62,6 +62,18 @@ impl App {
                 background_id,
                 thread_root_ts,
             } => {
+                // A background chosen before you joined, or by someone else, shows once Slack's
+                // catalogue names its image: ask for it once.
+                if background_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                    && !cx.has_global::<crate::huddle_state::HuddleBackgrounds>()
+                    && !cx.has_global::<crate::huddle_state::HuddleBackgroundsRequested>()
+                    && let Some(bridge) = self.workspace_bridge(from)
+                {
+                    bridge.send(slackless_core::WorkspaceCommand::LoadHuddleBackgrounds);
+                    cx.set_global(crate::huddle_state::HuddleBackgroundsRequested);
+                }
                 // The sending workspace's sidebar shows who is in its huddles.
                 let (rooms, sidebar) = if from == self.workspace {
                     (&mut self.ws.active_huddles, Some(self.sidebar.clone()))

@@ -382,6 +382,11 @@ impl App {
                 self.ws.usergroups = groups.clone();
                 self.reload_live(window, cx);
             }
+            Event::HuddleBackgrounds(backgrounds) => {
+                cx.set_global(crate::huddle_state::HuddleBackgrounds(
+                    backgrounds.clone().into(),
+                ));
+            }
             Event::UsergroupCreated(group) => {
                 self.announce_usergroup_created(&group.name, &group.handle, window, cx);
             }
@@ -1473,6 +1478,7 @@ mod tests {
             "files.favorites",
             "files.info(canvas)",
             "files.list",
+            "huddles.listBackgrounds",
             "lists.getThreadsForRecord",
             "lists.records.list",
             "media.transcribe",

@@ -22,6 +22,18 @@ use slackless_platform::{
 
 use crate::fixtures::Fixtures;
 
+/// Slack's huddle backgrounds (`huddles.listBackgrounds`), loaded when the theme picker opens
+/// or a huddle names a background; empty when Slack could not be asked.
+pub(crate) struct HuddleBackgrounds(pub(crate) Arc<[slackless_core::api::HuddleBackground]>);
+
+impl gpui_kit::gpui::Global for HuddleBackgrounds {}
+
+/// Set once the backgrounds were asked for because a huddle named one, so a stream of huddle
+/// updates asks only once.
+pub(crate) struct HuddleBackgroundsRequested;
+
+impl gpui_kit::gpui::Global for HuddleBackgroundsRequested {}
+
 pub use crate::huddle_video::{
     DisplayVideoFrame, DrawCursorEntry, DrawStrokeEntry, HuddlePopoutGuard, HuddleVideoStore,
     ReactionEntry, format_elapsed, frame_to_render_image, make_catmull_rom_segment,

@@ -421,7 +421,9 @@ impl PopoutWindow {
                     .text_color(ctrl_fg),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_huddle_popover(HuddlePopover::Theme);
+                if this.toggle_huddle_popover(HuddlePopover::Theme) {
+                    this.request_huddle_backgrounds(cx);
+                }
                 cx.notify();
             }));
 

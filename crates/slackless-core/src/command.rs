@@ -713,6 +713,8 @@ pub enum WorkspaceCommand {
     EnableUsergroup(UsergroupId),
     /// Load member user IDs of a workspace `@handle` user group (`usergroups.users.list`).
     LoadUsergroupUsers(UsergroupId),
+    /// Load the backgrounds a huddle can show (`huddles.listBackgrounds`).
+    LoadHuddleBackgrounds,
     /// Replace the member list of a workspace `@handle` user group (`usergroups.users.update`).
     UpdateUsergroupUsers {
         usergroup: UsergroupId,

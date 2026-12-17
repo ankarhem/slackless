@@ -2088,6 +2088,18 @@ fn popout_later_canvas_files_and_huddle_popovers_and_stage_draw_emit_commands(
         ("theme", HuddlePopover::Theme, "popout-huddle-theme-0"),
         ("invite", HuddlePopover::Invite, "popout-huddle-inv-0"),
     ];
+    // The theme picker lists Slack's catalogue (`huddles.listBackgrounds`).
+    vcx_h.update(|_, cx| {
+        cx.set_global(crate::huddle_state::HuddleBackgrounds(
+            vec![slackless_core::api::HuddleBackground {
+                id: "GRADIENT_03".into(),
+                name: "Midnight".into(),
+                category_name: "Colors".into(),
+                ..Default::default()
+            }]
+            .into(),
+        ));
+    });
     for (label, pop, sel) in popover_clicks {
         vcx_h.update(|window, cx| {
             pop_h.update(cx, |w, cx| {
@@ -2195,8 +2207,11 @@ fn popout_later_canvas_files_and_huddle_popovers_and_stage_draw_emit_commands(
         ))
     )));
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::Huddle(HuddleCommand::SetBackground(_))))
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Huddle(HuddleCommand::SetBackground(id)) if id == "GRADIENT_03"
+        )),
+        "a picked theme sends Slack's own background id"
     );
     assert!(
         cmds.iter()
@@ -3113,6 +3128,9 @@ fn popout_huddle_controls_topic_edit_drawers_and_leave_emit_commands(cx: &mut Te
         "popout-huddle-more-btn",
     ] {
         vcx.update(|window, cx| {
+            // Each control is clicked with no popover open: an open one's click-away layer
+            // takes the click.
+            pop.update(cx, |w, _| w.huddle_popover = None);
             let _ = window.draw(cx);
         });
         let pt = vcx
@@ -3137,6 +3155,13 @@ fn popout_huddle_controls_topic_edit_drawers_and_leave_emit_commands(cx: &mut Te
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, Command::Huddle(HuddleCommand::SetCaptions(true))))
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(slackless_core::WorkspaceCommand::LoadHuddleBackgrounds)
+            )),
+            "opening the theme picker asks Slack for its backgrounds"
         );
     }
 

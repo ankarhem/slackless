@@ -2211,6 +2211,13 @@ impl crate::backend::CollabBackend for FakeBackend {
 }
 
 impl crate::backend::HuddleBackend for FakeBackend {
+    async fn huddle_backgrounds(&self) -> api::Result<Vec<api::HuddleBackground>> {
+        Ok(vec![api::HuddleBackground {
+            id: "GRADIENT_03".into(),
+            name: "Midnight".into(),
+            ..Default::default()
+        }])
+    }
     async fn rooms_join(&self, channel: ChannelId) -> api::Result<api::RoomJoinResponse> {
         let (gate, response) = {
             let mut state = self.state.lock().unwrap();
@@ -8620,6 +8627,29 @@ async fn creating_a_usergroup_announces_it_only_when_slack_accepts() {
                 "{event:?}"
             );
         }
+    }
+}
+
+/// The huddle theme picker lists Slack's own backgrounds, loaded on request.
+#[tokio::test]
+async fn loading_huddle_backgrounds_announces_slacks_catalogue() {
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        FakeBackend::default(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    core.handle(Command::Workspace(WorkspaceCommand::LoadHuddleBackgrounds))
+        .await;
+    match next(&mut rx).await {
+        Event::HuddleBackgrounds(backgrounds) => {
+            let ids: Vec<&str> = backgrounds.iter().map(|b| b.id.as_str()).collect();
+            assert_eq!(ids, ["GRADIENT_03"]);
+        }
+        other => panic!("expected HuddleBackgrounds, got {other:?}"),
     }
 }
 

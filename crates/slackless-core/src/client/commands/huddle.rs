@@ -258,6 +258,20 @@ impl<B: Backend> Core<B> {
         }
     }
 
+    pub(super) fn load_huddle_backgrounds(&self) {
+        let ctx = self.ctx();
+        self.spawn("huddles.listBackgrounds", async move {
+            let backgrounds = ctx.backend.huddle_backgrounds().await;
+            // An empty catalogue tells the theme picker Slack could not be asked.
+            let shown = backgrounds
+                .as_ref()
+                .map_or_else(|_| Vec::new(), Clone::clone);
+            ctx.events.emit(Event::HuddleBackgrounds(shown));
+            backgrounds?;
+            Ok(())
+        });
+    }
+
     pub(super) fn set_huddle_background(&self, background_id: String) {
         let peer_bg = (!background_id.is_empty() && background_id != "default")
             .then(|| background_id.clone());

@@ -121,6 +121,7 @@ pub mod method {
     pub const FILES_UNDELETE: &str = "files.undelete";
     pub const GIF_FEATURED: &str = "gif.featured";
     pub const GIF_SEARCH: &str = "gif.search";
+    pub const HUDDLES_LIST_BACKGROUNDS: &str = "huddles.listBackgrounds";
     pub const HUDDLES_UPDATE: &str = "huddles.update";
     pub const LISTS_ADD_TO_LIST: &str = "lists.addToList";
     pub const LISTS_CELLS_UPDATE: &str = "lists.cells.update";

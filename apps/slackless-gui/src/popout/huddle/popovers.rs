@@ -392,6 +392,7 @@ impl PopoutWindow {
                     .child("Video background")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.huddle_popover = Some(HuddlePopover::Theme);
+                        this.request_huddle_backgrounds(cx);
                         cx.notify();
                     })),
             )
@@ -1246,23 +1247,14 @@ impl PopoutWindow {
         pal: &HuddlePalette,
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Div {
-        const THEMES: [(&str, &str, u32); 7] = [
-            ("default", "Match theme", 0xCBEAD7),
-            ("meadow", "Meadow", 0xBCE3CC),
-            ("sky", "Daylight", 0xC5E5FA),
-            ("midnight", "Midnight", 0x10172A),
-            ("forest", "Forest", 0x11221B),
-            ("sunset", "Sunset", 0x2B1818),
-            ("plum", "Aubergine", 0x24142B),
-        ];
+        let backgrounds = cx
+            .try_global::<crate::huddle_state::HuddleBackgrounds>()
+            .map(|catalogue| catalogue.0.clone());
         let send = self.send.clone();
-        let hover = pal.popover_hover;
-        let surface = pal.drawer_surface;
-        h_flex()
+        let mut panel = v_flex()
             .p_3()
-            .flex_wrap()
             .gap_2()
-            .items_center()
+            .w(px(344.))
             .rounded_2xl()
             .border_1()
             .border_color(pal.popover_border)
@@ -1274,41 +1266,64 @@ impl PopoutWindow {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.popover_muted)
-                    .mr_1()
                     .child("Background"),
-            )
-            .children(THEMES.iter().enumerate().map(|(ix, &(id, label, hex))| {
-                let selected = active_bg == Some(id) || (active_bg.is_none() && id == "default");
-                let bg_id = id.to_owned();
-                let send_bg = send.clone();
-                h_flex()
+            );
+        let Some(backgrounds) = backgrounds.filter(|catalogue| !catalogue.is_empty()) else {
+            // Not here yet, or Slack could not be asked (opening the picker again retries).
+            let note = if cx.has_global::<crate::huddle_state::HuddleBackgrounds>() {
+                "Slack's backgrounds aren't available right now."
+            } else {
+                "Loading backgrounds…"
+            };
+            return panel.child(div().text_xs().text_color(pal.popover_muted).child(note));
+        };
+        // Slack's catalogue, grouped by its categories in Slack's order.
+        let mut category: Option<&str> = None;
+        let mut row = h_flex().flex_wrap().gap_2();
+        for (ix, background) in backgrounds.iter().enumerate() {
+            if category != Some(background.category_name.as_str()) {
+                if category.is_some() {
+                    panel = panel.child(row);
+                    row = h_flex().flex_wrap().gap_2();
+                }
+                category = Some(background.category_name.as_str());
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.popover_muted)
+                        .child(background.category_name.clone()),
+                );
+            }
+            let selected = active_bg == Some(background.id.as_str());
+            let (bg_id, send_bg) = (background.id.clone(), send.clone());
+            let preview = SharedString::from(background.preview_url.clone());
+            row = row.child(
+                v_flex()
                     .id(("popout-huddle-theme", ix))
                     .debug_selector(move || format!("popout-huddle-theme-{ix}"))
-                    .px_2p5()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_full()
+                    .w(px(96.))
+                    .gap_1()
                     .cursor_pointer()
-                    .bg(if selected { hover } else { surface })
-                    .border_1()
-                    .border_color(if selected {
-                        pal.success
-                    } else {
-                        pal.popover_border
-                    })
-                    .hover(move |el| el.bg(hover))
-                    .text_xs()
-                    .text_color(pal.popover_fg)
                     .child(
                         div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(crate::theme::swatch_color(hex))
-                            .border_1()
-                            .border_color(pal.popover_border),
+                            .w(px(96.))
+                            .h(px(56.))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(if selected {
+                                pal.success
+                            } else {
+                                pal.popover_border
+                            })
+                            .child(
+                                crate::media::Picture::new(gpui_kit::gpui::ImageSource::from(
+                                    preview,
+                                ))
+                                .fit(gpui_kit::gpui::ObjectFit::Cover),
+                            ),
                     )
-                    .child(label)
+                    .child(div().text_xs().truncate().child(background.name.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         (send_bg)(HuddleCommand::SetBackground(bg_id.clone()).into());
                         if let Some(dock) = this.huddle_state_entity() {
@@ -1316,8 +1331,10 @@ impl PopoutWindow {
                         }
                         this.close_huddle_popovers();
                         cx.notify();
-                    }))
-            }))
+                    })),
+            );
+        }
+        panel.child(row)
     }
 
     fn render_huddle_invite_panel(

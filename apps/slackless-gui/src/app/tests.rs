@@ -5171,16 +5171,8 @@ fn theme_presets_slack_theme_strings_and_huddle_stage_tokens_work(cx: &mut gpui:
             cx,
         );
         let theme = cx.theme().clone();
-        for bg in [
-            None,
-            Some("aurora"),
-            Some("sunset"),
-            Some("forest"),
-            Some("ocean"),
-            Some("midnight"),
-            Some("minimal"),
-        ] {
-            let tok = huddle_stage_tokens(bg, &theme);
+        for has_image in [false, true] {
+            let tok = huddle_stage_tokens(has_image, &theme);
             assert!(tok.stage_solid.a > 0.0 && tok.tile_bg.a > 0.0);
         }
         for color_name in ["red", "orange", "yellow", "green", "blue", "purple", "pink", "gray", "unknown"] {
