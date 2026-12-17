@@ -30,9 +30,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -77,6 +78,19 @@ const MAX_AUTO_FILL_PAGES: u8 = 3;
 
 /// Reaction items marked unread in fixture mode (the newest ones).
 const UNREAD_REACTIONS: usize = 2;
+
+/// Default name prefilled in the "Save this view" dialog (matching Slack).
+const CUSTOM_VIEW_NAME_DEFAULT: &str = "New view";
+
+/// Character limit enforced by the "Save this view" dialog name field (matching Slack).
+const CUSTOM_VIEW_NAME_MAX_CHARS: usize = 80;
+
+/// Title of the custom view creation dialog (matching Slack).
+const CUSTOM_VIEW_DIALOG_TITLE: &str = "Save this view";
+
+/// Subtitle of the custom view creation dialog (matching Slack).
+const CUSTOM_VIEW_DIALOG_SUBTITLE: &str =
+    "Name it something you'll remember - your future self will thank you";
 
 /// Where a live fetch stands; the rows stay visible across refreshes, so the states only
 /// matter before the first page lands.
@@ -155,6 +169,14 @@ pub(crate) enum AddedView {
         #[serde(default)]
         name: String,
     },
+    Custom {
+        /// Intentionally required (no `#[serde(default)]`) so malformed entries missing `id` or
+        /// `name` are rejected and skipped by `decode_added_views`.
+        id: String,
+        name: String,
+        #[serde(default)]
+        filters: FilterBy,
+    },
 }
 
 /// Decode persisted [`AddedView`] entries one item at a time, skipping unknown or malformed
@@ -176,7 +198,8 @@ impl AddedView {
             (AddedView::Unreads, AddedView::Unreads)
             | (AddedView::Reactions, AddedView::Reactions)
             | (AddedView::Starred, AddedView::Starred) => true,
-            (AddedView::Section { id: a, .. }, AddedView::Section { id: b, .. }) => a == b,
+            (AddedView::Section { id: a, .. }, AddedView::Section { id: b, .. })
+            | (AddedView::Custom { id: a, .. }, AddedView::Custom { id: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -190,6 +213,7 @@ impl AddedView {
                 let resolved = sections.section_name(id, name);
                 if resolved.is_empty() { id } else { resolved }
             }
+            AddedView::Custom { name, .. } => name.as_str(),
         }
     }
 
@@ -199,6 +223,7 @@ impl AddedView {
             AddedView::Reactions => IconName::FaceSlightlySmiling,
             AddedView::Starred => IconName::Star,
             AddedView::Section { .. } => IconName::Folder,
+            AddedView::Custom { .. } => IconName::SlidersHorizontal,
         }
     }
 
@@ -208,6 +233,7 @@ impl AddedView {
             AddedView::Reactions => SharedString::from("activity-tab-reactions"),
             AddedView::Starred => SharedString::from("activity-tab-starred"),
             AddedView::Section { id, .. } => SharedString::from(format!("activity-tab-sec-{id}")),
+            AddedView::Custom { id, .. } => SharedString::from(format!("activity-tab-custom-{id}")),
         }
     }
 
@@ -217,6 +243,7 @@ impl AddedView {
             AddedView::Reactions => item.kind == ActivityKind::Reaction,
             AddedView::Starred => sections.contains_starred(&item.channel),
             AddedView::Section { id, .. } => sections.contains_section(id, &item.channel),
+            AddedView::Custom { .. } => true,
         }
     }
 }
@@ -262,7 +289,10 @@ enum BulkSelectAction {
 }
 
 /// Who notifications may originate from in the "Filter by" popover's "Notifications from" dropdown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum NotificationsFrom {
     #[default]
     Everyone,
@@ -292,7 +322,10 @@ impl NotificationsFrom {
 
 /// Checked kinds, mention sub-filters, sender-origin filter, and VIP filter from the toolbar's
 /// "Filter by" popover.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(default)]
 pub(crate) struct FilterBy {
     pub dms: bool,
     pub at_user: bool,
@@ -410,23 +443,18 @@ impl FilterBy {
     }
 }
 
-/// Number of active filter criteria shown as `(N)` on Slack's "Filter by" button (`ActivityFilterByMenu`
-/// `eE` + `+QVm` `z` / `ActivityFilterBar` `ey` in Slack's web client):
-/// - `Mentions` expands to Slack's 4 mention sub-filters (`at_user`, `at_channel`, `at_user_group`,
-///   `keyword`), yielding `(4)` on the Mentions tab (or the count of checked sub-filters when
-///   narrowed to a subset);
-/// - `Threads` is 1 filter (`(1)`); `DMs` covers DMs + Apps (`(2)`); `Reactions` is 1 (`(1)`);
-/// - `All`, `Unreads` (top-level toggle), `Starred`, and sidebar sections contribute 0 base
-///   filters;
-/// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, mention sub-filters,
-///   `threads`, `channels`, `reactions`, `invitations`, `apps`, `reminders`, `vip`) union with
-///   the active tab's built-in filters, and `notifications_from != Everyone` adds 1.
-fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
+/// Effective filter state produced by folding `tab`'s built-in filter criteria with `filters`.
+/// Shared by `active_filter_count`, "Create Custom View" enablement, and saving a custom view.
+fn effective_filters(tab: &ActivityTab, filters: FilterBy) -> FilterBy {
     let mut eff = filters;
     match tab {
         ActivityTab::Fixed(FixedTab::All)
-        | ActivityTab::Added(AddedView::Unreads | AddedView::Starred | AddedView::Section { .. }) =>
-            {}
+        | ActivityTab::Added(
+            AddedView::Unreads
+            | AddedView::Starred
+            | AddedView::Section { .. }
+            | AddedView::Custom { .. },
+        ) => {}
         ActivityTab::Fixed(FixedTab::Dms) => {
             if !filters.has_kind_filter() {
                 eff.dms = true;
@@ -445,6 +473,50 @@ fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
             eff.reactions = true;
         }
     }
+    eff
+}
+
+/// Default effective filter state for `tab`: built-in tab criteria for fixed/preset tabs, or the
+/// saved filter set for a custom view tab.
+fn tab_default_filters(tab: &ActivityTab) -> FilterBy {
+    match tab {
+        ActivityTab::Added(AddedView::Custom { filters, .. }) => *filters,
+        _ => effective_filters(tab, FilterBy::default()),
+    }
+}
+
+/// Whether the "Filter by" popover's "Create Custom View" button should be enabled: true only when
+/// the current effective filter state differs from the active tab's default state.
+fn can_create_custom_view(tab: &ActivityTab, filters: FilterBy) -> bool {
+    effective_filters(tab, filters) != tab_default_filters(tab)
+}
+
+/// Clamp a custom view name to a single line of at most [`CUSTOM_VIEW_NAME_MAX_CHARS`] characters.
+fn clamp_custom_view_name(raw: &str) -> String {
+    let single_line = if raw.contains(['\n', '\r']) {
+        std::borrow::Cow::Owned(raw.replace(['\r', '\n'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    single_line
+        .chars()
+        .take(CUSTOM_VIEW_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// Number of active filter criteria shown as `(N)` on Slack's "Filter by" button (`ActivityFilterByMenu`
+/// `eE` + `+QVm` `z` / `ActivityFilterBar` `ey` in Slack's web client):
+/// - `Mentions` expands to Slack's 4 mention sub-filters (`at_user`, `at_channel`, `at_user_group`,
+///   `keyword`), yielding `(4)` on the Mentions tab (or the count of checked sub-filters when
+///   narrowed to a subset);
+/// - `Threads` is 1 filter (`(1)`); `DMs` covers DMs + Apps (`(2)`); `Reactions` is 1 (`(1)`);
+/// - `All`, `Unreads` (top-level toggle), `Starred`, and sidebar sections contribute 0 base
+///   filters;
+/// - Any additional checkboxes toggled in the "Filter by" popover (`dms`, mention sub-filters,
+///   `threads`, `channels`, `reactions`, `invitations`, `apps`, `reminders`, `vip`) union with
+///   the active tab's built-in filters, and `notifications_from != Everyone` adds 1.
+fn active_filter_count(tab: &ActivityTab, filters: FilterBy) -> usize {
+    let eff = effective_filters(tab, filters);
     usize::from(eff.dms)
         + eff.mention_count()
         + usize::from(eff.threads)
@@ -990,6 +1062,10 @@ pub struct ActivityFeed {
     added_views: Vec<AddedView>,
     unreads_only: bool,
     filters: FilterBy,
+    /// Saved filter state from before entering an [`AddedView::Custom`] tab, restored when
+    /// leaving custom views for a fixed or non-custom added tab (or when the active custom tab is
+    /// removed / reconciled away).
+    pre_custom_filters: Option<FilterBy>,
     filter_popover_open: bool,
     notifications_from_menu_open: bool,
     mentions_subfilters_open: bool,
@@ -1016,6 +1092,17 @@ pub struct ActivityFeed {
     search_query: String,
     /// Precomputed trimmed/lowercased search query used inside `rebuild_visible`.
     search_needle: String,
+    /// Whether the "Save this view" custom-view creation dialog is open.
+    custom_view_dialog_open: bool,
+    /// Single-line name input for the "Save this view" dialog (created lazily when opened).
+    custom_view_name_input: Option<Entity<InputState>>,
+    /// Subscription observing `custom_view_name_input` edits and Enter submission.
+    _custom_view_name_subscription: Option<Subscription>,
+    /// Current text of the "Save this view" name field (clamped to `CUSTOM_VIEW_NAME_MAX_CHARS`).
+    custom_view_name: String,
+    /// Monotonic counter paired with epoch seconds for unique `AddedView::Custom` ids within this
+    /// workspace's `added_views`.
+    next_custom_view_seq: u64,
     vips: Vips,
     load: Load,
     /// Virtualized list state for the feed (`activity-page`), keeping layout O(visible) up to
@@ -1100,6 +1187,7 @@ impl ActivityFeed {
                 added_views: Vec::new(),
                 unreads_only: false,
                 filters: FilterBy::default(),
+                pre_custom_filters: None,
                 filter_popover_open: false,
                 notifications_from_menu_open: false,
                 mentions_subfilters_open: false,
@@ -1114,6 +1202,11 @@ impl ActivityFeed {
                 _search_subscription: None,
                 search_query: String::new(),
                 search_needle: String::new(),
+                custom_view_dialog_open: false,
+                custom_view_name_input: None,
+                _custom_view_name_subscription: None,
+                custom_view_name: String::new(),
+                next_custom_view_seq: 0,
                 vips: Vips::default(),
                 load: Load::Idle,
                 list,
@@ -1166,7 +1259,12 @@ impl ActivityFeed {
             ActivityTab::Added(active)
                 if !self.added_views.iter().any(|known| known.same_view(active)) =>
             {
+                let leaving_custom = matches!(active, AddedView::Custom { .. });
                 self.active_tab = ActivityTab::Fixed(FixedTab::All);
+                if leaving_custom {
+                    self.filters = self.pre_custom_filters.take().unwrap_or_default();
+                    self.notifications_from_menu_open = false;
+                }
             }
             ActivityTab::Added(AddedView::Section { id, name }) => {
                 let resolved = self.sections.section_name(id, name);
@@ -1252,11 +1350,16 @@ impl ActivityFeed {
     }
 
     /// Handle `Escape` inside Activity:
-    /// 1. When the inline search field is open and focused, close it and clear the query.
-    /// 2. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
-    /// 3. Otherwise close the inline search field if open.
-    /// 4. Otherwise exit bulk-select mode and clear the bulk selection.
+    /// 1. When the "Save this view" dialog is open, close it first (before popovers).
+    /// 2. When the inline search field is open and focused, close it and clear the query.
+    /// 3. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
+    /// 4. Otherwise close the inline search field if open.
+    /// 5. Otherwise exit bulk-select mode and clear the bulk selection.
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.custom_view_dialog_open {
+            self.close_custom_view_dialog(window, cx);
+            return true;
+        }
         if self.search_open && self.is_search_focused(window, cx) {
             self.close_search(window, cx);
             return true;
@@ -1522,8 +1625,160 @@ impl ActivityFeed {
         cx.notify();
     }
 
+    fn ensure_custom_view_name_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(existing) = &self.custom_view_name_input {
+            return existing.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(CUSTOM_VIEW_NAME_DEFAULT));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut ActivityFeed, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = input.read(cx).value().to_string();
+                    let clamped = clamp_custom_view_name(&raw);
+                    if clamped != raw {
+                        let clamped_for_input = clamped.clone();
+                        input.update(cx, |state, cx| {
+                            // Single-line `InputState::set_value` leaves the caret at the end.
+                            state.set_value(clamped_for_input, window, cx);
+                        });
+                    }
+                    if this.custom_view_name != clamped {
+                        this.custom_view_name = clamped;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } => {
+                    this.save_custom_view(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.custom_view_name_input = Some(input.clone());
+        self._custom_view_name_subscription = Some(sub);
+        input
+    }
+
+    /// Open the "Save this view" dialog prefilled with `"New view"`, selected and focused.
+    /// Keeps `filter_popover_open` untouched when opened from the "Filter by" popover so Escape
+    /// closes the dialog first (before the popover), while Save closes both.
+    fn open_custom_view_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications_from_menu_open = false;
+        self.add_menu_open = false;
+        self.select_menu_open = false;
+        self.custom_view_dialog_open = true;
+        self.custom_view_name = CUSTOM_VIEW_NAME_DEFAULT.to_owned();
+        let input = self.ensure_custom_view_name_input(window, cx);
+        input.update(cx, |state, cx| {
+            state.set_value(CUSTOM_VIEW_NAME_DEFAULT, window, cx);
+            state.select_all(window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Close the "Save this view" dialog without creating a custom view.
+    fn close_custom_view_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.custom_view_dialog_open {
+            return;
+        }
+        self.custom_view_dialog_open = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Generate an id unique within this workspace's `added_views` for a new [`AddedView::Custom`].
+    fn next_custom_view_id(&mut self) -> String {
+        let now = now_secs();
+        loop {
+            self.next_custom_view_seq += 1;
+            let candidate = format!("{now}-{}", self.next_custom_view_seq);
+            let exists = self
+                .added_views
+                .iter()
+                .any(|view| matches!(view, AddedView::Custom { id, .. } if id == &candidate));
+            if !exists {
+                return candidate;
+            }
+        }
+    }
+
+    /// Save the current filter combination as a new custom view tab if the trimmed name is
+    /// non-empty, select it, emit [`ActivityEvent::ViewsChanged`], and close the dialog and
+    /// "Filter by" popover.
+    fn save_custom_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.custom_view_dialog_open {
+            return;
+        }
+        let raw = self
+            .custom_view_name_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_else(|| self.custom_view_name.clone());
+        let name = clamp_custom_view_name(raw.trim());
+        if name.is_empty() {
+            return;
+        }
+        let id = self.next_custom_view_id();
+        let filters = effective_filters(&self.active_tab, self.filters);
+        let view = AddedView::Custom { id, name, filters };
+        self.custom_view_dialog_open = false;
+        self.filter_popover_open = false;
+        self.notifications_from_menu_open = false;
+        // When promoting ad-hoc filters from a non-custom tab into a new custom view, leaving the
+        // new custom tab later returns to `FilterBy::default()` rather than re-imposing them.
+        if !matches!(
+            self.active_tab,
+            ActivityTab::Added(AddedView::Custom { .. })
+        ) {
+            self.pre_custom_filters = Some(FilterBy::default());
+        }
+        self.focus.focus(window, cx);
+        self.add_view(view, cx);
+    }
+
+    /// Update `self.filters` across tab transitions involving [`AddedView::Custom`]:
+    /// - Entering a Custom tab saves the outgoing non-custom `self.filters` in `pre_custom_filters`
+    ///   (unless already set, e.g. by `save_custom_view`) and applies the Custom tab's filters.
+    /// - Leaving Custom tab(s) for a fixed or non-custom added tab restores `pre_custom_filters`.
+    /// - Switching between fixed / non-custom added tabs keeps `self.filters` unchanged.
+    fn apply_tab_filter_transition(&mut self, next_tab: &ActivityTab) {
+        let was_custom = matches!(
+            self.active_tab,
+            ActivityTab::Added(AddedView::Custom { .. })
+        );
+        match next_tab {
+            ActivityTab::Added(AddedView::Custom { filters, .. }) => {
+                if !was_custom {
+                    self.pre_custom_filters.get_or_insert(self.filters);
+                }
+                self.filters = *filters;
+                self.notifications_from_menu_open = false;
+            }
+            _ => {
+                if was_custom {
+                    self.filters = self.pre_custom_filters.take().unwrap_or_default();
+                    self.notifications_from_menu_open = false;
+                }
+            }
+        }
+    }
+
     /// Switch the active tab (fixed or user-added view) and refresh visible rows.
+    ///
+    /// Filter rule: selecting a [`AddedView::Custom`] tab applies its saved [`FilterBy`] state so
+    /// the toolbar `Filter (N)` badge and visible rows match the saved view; leaving custom tab(s)
+    /// restores the pre-custom filter state; switching between fixed/non-custom added tabs keeps
+    /// `self.filters` unchanged.
     pub(crate) fn select_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
+        self.apply_tab_filter_transition(&tab);
         self.active_tab = tab;
         self.add_menu_open = false;
         self.clear_bulk_selection();
@@ -1560,7 +1815,9 @@ impl ActivityFeed {
         if changed {
             self.added_views.push(view.clone());
         }
-        self.active_tab = ActivityTab::Added(view);
+        let next_tab = ActivityTab::Added(view);
+        self.apply_tab_filter_transition(&next_tab);
+        self.active_tab = next_tab;
         self.add_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
@@ -1581,7 +1838,9 @@ impl ActivityFeed {
         let reset_scroll =
             matches!(&self.active_tab, ActivityTab::Added(active) if active.same_view(view));
         if reset_scroll {
-            self.active_tab = ActivityTab::Fixed(FixedTab::All);
+            let next_tab = ActivityTab::Fixed(FixedTab::All);
+            self.apply_tab_filter_transition(&next_tab);
+            self.active_tab = next_tab;
             self.clear_bulk_selection();
             self.last_load_scroll_top = None;
             self.auto_fill_pages = 0;
@@ -1840,6 +2099,7 @@ impl ActivityFeed {
         self.added_views.clear();
         self.unreads_only = false;
         self.filters = FilterBy::default();
+        self.pre_custom_filters = None;
         self.filter_popover_open = false;
         self.notifications_from_menu_open = false;
         self.mentions_subfilters_open = false;
@@ -1851,6 +2111,10 @@ impl ActivityFeed {
         self._search_subscription = None;
         self.search_query.clear();
         self.search_needle.clear();
+        self.custom_view_dialog_open = false;
+        self.custom_view_name_input = None;
+        self._custom_view_name_subscription = None;
+        self.custom_view_name.clear();
         self.load = Load::Idle;
         self.more_load = MoreLoad::Idle;
         self.next_cursor = None;
@@ -2592,6 +2856,7 @@ impl ActivityFeed {
             .child(
                 h_flex()
                     .id("activity-add-view")
+                    .debug_selector(|| "activity-add-view".to_owned())
                     .items_center()
                     .justify_center()
                     .size(px(24.))
@@ -2669,9 +2934,12 @@ impl ActivityFeed {
             let select_view = view.clone();
             let remove_view = view.clone();
             let this_for_remove = cx.entity().downgrade();
+            let tab_id = view.tab_id();
+            let tab_selector = tab_id.clone();
             bar = bar.child(
                 h_flex()
-                    .id(view.tab_id())
+                    .id(tab_id)
+                    .debug_selector(move || tab_selector.to_string())
                     .items_center()
                     .gap_1p5()
                     .px_3()
@@ -2702,8 +2970,9 @@ impl ActivityFeed {
         bar.child(add_btn)
     }
 
-    /// Slack's "+" ("Add new view") popover: shows default suggestions (Unreads, Reactions) and
-    /// sidebar sections with each section's own emoji (or star / folder fallback).
+    /// Slack's "+" ("Add new view") popover: shows default suggestions (Unreads, Reactions),
+    /// sidebar sections with each section's own emoji (or star / folder fallback), and
+    /// "+ Create a custom view" at the bottom.
     fn add_view_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (fg, dim, border, popover_bg, hover) = (
@@ -2716,6 +2985,7 @@ impl ActivityFeed {
         let suggestions = add_view_suggestions(&self.sections, &self.added_views);
         let mut panel = v_flex()
             .id("activity-add-view-popover")
+            .debug_selector(|| "activity-add-view-popover".to_owned())
             .w(px(240.))
             .py_1p5()
             .px_1p5()
@@ -2730,7 +3000,7 @@ impl ActivityFeed {
             .on_scroll(|_, _, cx| cx.stop_propagation());
 
         if suggestions.defaults.is_empty() && suggestions.sidebar.is_empty() {
-            return panel.child(
+            panel = panel.child(
                 div()
                     .px_2()
                     .py_1p5()
@@ -2738,15 +3008,80 @@ impl ActivityFeed {
                     .text_color(dim)
                     .child("All suggested views added"),
             );
+        } else {
+            let make_row = |id: SharedString,
+                            view: AddedView,
+                            label: String,
+                            leading: AnyElement,
+                            cx: &mut Context<Self>| {
+                h_flex()
+                    .id(id)
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .size(px(18.))
+                            .items_center()
+                            .justify_center()
+                            .child(leading),
+                    )
+                    .child(div().truncate().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_view(view.clone(), cx);
+                    }))
+            };
+
+            if !suggestions.defaults.is_empty() {
+                panel = panel.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(dim)
+                        .child("Default suggestions"),
+                );
+                for view in &suggestions.defaults {
+                    let label = view.label(&self.sections).to_owned();
+                    let leading =
+                        view_leading_element(view, &self.sections, &self.fixtures, px(15.));
+                    let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
+                    panel = panel.child(make_row(id, view.clone(), label, leading, cx));
+                }
+            }
+            if !suggestions.sidebar.is_empty() {
+                if !suggestions.defaults.is_empty() {
+                    panel = panel.child(div().my_1().h(px(1.)).bg(border));
+                }
+                panel = panel.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(dim)
+                        .child("Suggestions from your sidebar"),
+                );
+                for view in &suggestions.sidebar {
+                    let label = view.label(&self.sections).to_owned();
+                    let leading =
+                        view_leading_element(view, &self.sections, &self.fixtures, px(15.));
+                    let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
+                    panel = panel.child(make_row(id, view.clone(), label, leading, cx));
+                }
+            }
         }
 
-        let make_row = |id: SharedString,
-                        view: AddedView,
-                        label: String,
-                        leading: AnyElement,
-                        cx: &mut Context<Self>| {
+        panel.child(div().my_1().h(px(1.)).bg(border)).child(
             h_flex()
-                .id(id)
+                .id("activity-add-create-custom-view")
+                .debug_selector(|| "activity-add-create-custom-view".to_owned())
                 .items_center()
                 .gap_2()
                 .px_2()
@@ -2762,50 +3097,13 @@ impl ActivityFeed {
                         .size(px(18.))
                         .items_center()
                         .justify_center()
-                        .child(leading),
+                        .child(Icon::new(IconName::Plus).size(px(15.))),
                 )
-                .child(div().truncate().child(label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.add_view(view.clone(), cx);
-                }))
-        };
-
-        if !suggestions.defaults.is_empty() {
-            panel = panel.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(dim)
-                    .child("Default suggestions"),
-            );
-            for view in &suggestions.defaults {
-                let label = view.label(&self.sections).to_owned();
-                let leading = view_leading_element(view, &self.sections, &self.fixtures, px(15.));
-                let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
-                panel = panel.child(make_row(id, view.clone(), label, leading, cx));
-            }
-        }
-        if !suggestions.sidebar.is_empty() {
-            if !suggestions.defaults.is_empty() {
-                panel = panel.child(div().my_1().h(px(1.)).bg(border));
-            }
-            panel = panel.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(dim)
-                    .child("Suggestions from your sidebar"),
-            );
-            for view in &suggestions.sidebar {
-                let label = view.label(&self.sections).to_owned();
-                let leading = view_leading_element(view, &self.sections, &self.fixtures, px(15.));
-                let id = SharedString::from(format!("activity-add-{}", view.tab_id()));
-                panel = panel.child(make_row(id, view.clone(), label, leading, cx));
-            }
-        }
-        panel
+                .child(div().truncate().child("Create a custom view"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_custom_view_dialog(window, cx);
+                })),
+        )
     }
 
     /// The toolbar row under the tabs: Select all + Select options chevron on the left,
@@ -3575,6 +3873,7 @@ impl ActivityFeed {
             ));
         }
 
+        let can_create = can_create_custom_view(&self.active_tab, filters);
         panel
             .child(div().my_1().h(px(1.)).bg(border))
             .child(
@@ -3595,6 +3894,201 @@ impl ActivityFeed {
                 |f| &mut f.vip,
                 cx,
             ))
+            .child(div().my_1().h(px(1.)).bg(border))
+            .child(
+                div().px_1p5().pt_0p5().child(
+                    Button::new("activity-filter-create-custom-view")
+                        .debug_selector(|| "activity-filter-create-custom-view".to_owned())
+                        .outline()
+                        .with_size(Size::Small)
+                        .w_full()
+                        .label("Create Custom View")
+                        .disabled(!can_create)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if can_create_custom_view(&this.active_tab, this.filters) {
+                                this.open_custom_view_dialog(window, cx);
+                            }
+                        })),
+                ),
+            )
+    }
+
+    /// Slack's "Save this view" modal overlay rendered above the Activity page.
+    fn custom_view_dialog(
+        &self,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, dim, border, popover_bg, overlay_bg, input_border) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.popover,
+            theme.overlay,
+            theme.input,
+        );
+        let m = crate::preferences::control_metrics(cx);
+        let counter = format!(
+            "{}/{CUSTOM_VIEW_NAME_MAX_CHARS}",
+            self.custom_view_name.chars().count()
+        );
+        let can_save = !self.custom_view_name.trim().is_empty();
+        let input_el = div().flex_1().min_w_0().child(
+            Input::new(input)
+                .with_size(m.input_size)
+                .appearance(false)
+                .bordered(false),
+        );
+
+        div()
+            .id("activity-custom-view-dialog-backdrop")
+            .debug_selector(|| "activity-custom-view-dialog-backdrop".to_owned())
+            .absolute()
+            .inset_0()
+            .bg(overlay_bg)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_custom_view_dialog(window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("activity-custom-view-dialog")
+                    .debug_selector(|| "activity-custom-view-dialog".to_owned())
+                    .w(px(460.))
+                    .max_w_full()
+                    .p_5()
+                    .gap_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(popover_bg)
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("activity-custom-view-dialog-title")
+                                            .debug_selector(|| {
+                                                "activity-custom-view-dialog-title".to_owned()
+                                            })
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child(CUSTOM_VIEW_DIALOG_TITLE),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("activity-custom-view-dialog-subtitle")
+                                            .debug_selector(|| {
+                                                "activity-custom-view-dialog-subtitle".to_owned()
+                                            })
+                                            .text_sm()
+                                            .text_color(dim)
+                                            .child(CUSTOM_VIEW_DIALOG_SUBTITLE),
+                                    ),
+                            )
+                            .child(
+                                Button::new("activity-custom-view-close")
+                                    .debug_selector(|| "activity-custom-view-close".to_owned())
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::X)
+                                    .accessibility_label("Close")
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_custom_view_dialog(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("activity-custom-view-name-field")
+                            .debug_selector(|| "activity-custom-view-name-field".to_owned())
+                            .items_center()
+                            .gap_1p5()
+                            .pl_2p5()
+                            .pr_2p5()
+                            .h(m.height)
+                            .rounded_md()
+                            .border_1()
+                            .border_color(input_border)
+                            .child(
+                                div()
+                                    .id("activity-custom-view-smiley")
+                                    .debug_selector(|| "activity-custom-view-smiley".to_owned())
+                                    .flex_none()
+                                    .child(
+                                        Icon::new(IconName::FaceSlightlySmiling)
+                                            .size(px(15.))
+                                            .text_color(dim),
+                                    ),
+                            )
+                            .child(input_el)
+                            .child(
+                                div()
+                                    .id("activity-custom-view-counter")
+                                    .debug_selector(|| "activity-custom-view-counter".to_owned())
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(dim)
+                                    .child(counter),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                crate::preferences::form_button(
+                                    Button::new("activity-custom-view-cancel")
+                                        .debug_selector(|| "activity-custom-view-cancel".to_owned())
+                                        .outline()
+                                        .label("Cancel"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.close_custom_view_dialog(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                crate::preferences::form_button(
+                                    Button::new("activity-custom-view-save")
+                                        .debug_selector(|| "activity-custom-view-save".to_owned())
+                                        .primary()
+                                        .label("Save")
+                                        .disabled(!can_save),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.save_custom_view(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -3805,6 +4299,14 @@ impl Render for ActivityFeed {
                                 }),
                             ),
                     )
+                },
+            )
+            .when_some(
+                self.custom_view_dialog_open
+                    .then(|| self.custom_view_name_input.clone())
+                    .flatten(),
+                |root, input| {
+                    root.child(deferred(self.custom_view_dialog(&input, cx)).with_priority(3))
                 },
             )
     }
@@ -9684,6 +10186,771 @@ mod tests {
                 !f.filter_popover_open && !f.notifications_from_menu_open,
                 "close X must dismiss both the popover and its open dropdown"
             );
+        });
+    }
+
+    #[test]
+    fn custom_view_model_enablement_name_limits_and_serde_roundtrip() {
+        let dm_only = FilterBy {
+            dms: true,
+            ..FilterBy::default()
+        };
+        let dm_and_apps = FilterBy {
+            dms: true,
+            apps: true,
+            ..FilterBy::default()
+        };
+        let custom_filters = FilterBy {
+            dms: true,
+            at_channel: true,
+            vip: true,
+            notifications_from: NotificationsFrom::PeopleOnly,
+            ..FilterBy::default()
+        };
+        let custom_view = AddedView::Custom {
+            id: "cv-1".into(),
+            name: "VIP DMs".into(),
+            filters: custom_filters,
+        };
+
+        // 1. "Create Custom View" enablement across fixed and added tabs.
+        let enable_cases: &[(&str, ActivityTab, FilterBy, bool)] = &[
+            (
+                "All tab default -> disabled",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy::default(),
+                false,
+            ),
+            (
+                "All tab + DMs -> enabled",
+                ActivityTab::Fixed(FixedTab::All),
+                dm_only,
+                true,
+            ),
+            (
+                "All tab + NotificationsFrom::PeopleOnly -> enabled",
+                ActivityTab::Fixed(FixedTab::All),
+                FilterBy {
+                    notifications_from: NotificationsFrom::PeopleOnly,
+                    ..FilterBy::default()
+                },
+                true,
+            ),
+            (
+                "DMs tab default -> disabled",
+                ActivityTab::Fixed(FixedTab::Dms),
+                FilterBy::default(),
+                false,
+            ),
+            (
+                "DMs tab matching default (dms+apps) -> disabled",
+                ActivityTab::Fixed(FixedTab::Dms),
+                dm_and_apps,
+                false,
+            ),
+            (
+                "DMs tab narrowed to dms only -> enabled",
+                ActivityTab::Fixed(FixedTab::Dms),
+                dm_only,
+                true,
+            ),
+            (
+                "Mentions tab default -> disabled",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy::default(),
+                false,
+            ),
+            (
+                "Mentions tab all mentions -> disabled",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy::default().with_all_mentions(),
+                false,
+            ),
+            (
+                "Mentions tab narrowed to @channel -> enabled",
+                ActivityTab::Fixed(FixedTab::Mentions),
+                FilterBy {
+                    at_channel: true,
+                    ..FilterBy::default()
+                },
+                true,
+            ),
+            (
+                "Threads tab default -> disabled",
+                ActivityTab::Fixed(FixedTab::Threads),
+                FilterBy::default(),
+                false,
+            ),
+            (
+                "Threads tab + VIP -> enabled",
+                ActivityTab::Fixed(FixedTab::Threads),
+                FilterBy {
+                    vip: true,
+                    ..FilterBy::default()
+                },
+                true,
+            ),
+            (
+                "Reactions added tab default -> disabled",
+                ActivityTab::Added(AddedView::Reactions),
+                FilterBy::default(),
+                false,
+            ),
+            (
+                "Reactions added tab + DMs -> enabled",
+                ActivityTab::Added(AddedView::Reactions),
+                dm_only,
+                true,
+            ),
+            (
+                "Custom tab with its own saved filters -> disabled",
+                ActivityTab::Added(custom_view.clone()),
+                custom_filters,
+                false,
+            ),
+            (
+                "Custom tab with modified filters -> enabled",
+                ActivityTab::Added(custom_view.clone()),
+                FilterBy {
+                    threads: true,
+                    ..custom_filters
+                },
+                true,
+            ),
+        ];
+        for (name, tab, filters, expected) in enable_cases {
+            assert_eq!(
+                can_create_custom_view(tab, *filters),
+                *expected,
+                "case: {name}"
+            );
+        }
+
+        // 2. Custom view metadata helpers & active filter count.
+        let sections = SectionIndex::default();
+        assert_eq!(custom_view.label(&sections), "VIP DMs");
+        assert_eq!(custom_view.tab_id(), "activity-tab-custom-cv-1");
+        assert_eq!(custom_view.icon(), IconName::SlidersHorizontal);
+        assert!(custom_view.same_view(&AddedView::Custom {
+            id: "cv-1".into(),
+            name: "Renamed".into(),
+            filters: FilterBy::default(),
+        }));
+        assert!(!custom_view.same_view(&AddedView::Custom {
+            id: "cv-2".into(),
+            name: "VIP DMs".into(),
+            filters: custom_filters,
+        }));
+        assert_eq!(
+            active_filter_count(&ActivityTab::Added(custom_view.clone()), custom_filters),
+            4
+        );
+
+        // 3. Name clamping (80-char ASCII + Unicode + newlines).
+        assert_eq!(CUSTOM_VIEW_NAME_DEFAULT.chars().count(), 8);
+        let long_ascii = "a".repeat(95);
+        let clamped_ascii = clamp_custom_view_name(&long_ascii);
+        assert_eq!(clamped_ascii.chars().count(), 80);
+        let long_unicode = "🚀".repeat(85);
+        let clamped_unicode = clamp_custom_view_name(&long_unicode);
+        assert_eq!(clamped_unicode.chars().count(), 80);
+        assert_eq!(clamp_custom_view_name("Line 1\nLine 2"), "Line 1 Line 2");
+
+        // 4. Serde round-trip + backward/forward compatibility + malformed skip.
+        let encoded = serde_json::to_string(&[AddedView::Reactions, custom_view.clone()])
+            .expect("serialize added views");
+        let decoded = decode_added_views(&encoded).expect("decode added views");
+        assert_eq!(decoded, vec![AddedView::Reactions, custom_view.clone()]);
+
+        let mixed = r#"[
+            {"kind":"custom","id":"min","name":"Minimal"},
+            {"kind":"custom","id":"partial","name":"Partial","filters":{"dms":true,"unknown_future_flag":true}},
+            {"kind":"custom","name":"Missing id"},
+            {"kind":"custom","id":"no-name"},
+            {"kind":"unreads"}
+        ]"#;
+        let decoded_mixed = decode_added_views(mixed).expect("decode mixed views");
+        assert_eq!(
+            decoded_mixed,
+            vec![
+                AddedView::Custom {
+                    id: "min".into(),
+                    name: "Minimal".into(),
+                    filters: FilterBy::default(),
+                },
+                AddedView::Custom {
+                    id: "partial".into(),
+                    name: "Partial".into(),
+                    filters: dm_only,
+                },
+                AddedView::Unreads,
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn custom_view_dialog_save_cancel_add_menu_tab_filters_and_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U99_ALICE");
+        let bob = UserId::from("U99_BOB");
+        let c_eng = ChannelId::from("C99_ENG");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: bob.clone(),
+            name: "bob".into(),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let views_changed_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let views_changed_sub = views_changed_count.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| {
+                    if matches!(event, ActivityEvent::ViewsChanged) {
+                        views_changed_sub.set(views_changed_sub.get() + 1);
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let mk = |kind, key: &str, actor: &UserId, ts: &str| ActivityItem {
+            kind,
+            unread: true,
+            feed_ts: Ts::from(ts),
+            key: key.into(),
+            channel: c_eng.clone(),
+            thread_ts: (kind == ActivityKind::Thread).then(|| Ts::from(ts)),
+            ts: Ts::from(ts),
+            actor: Some(actor.clone()),
+            message: Some(Message {
+                ts: Ts::from(ts),
+                user: Some(actor.clone()),
+                text: key.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.set_vip_users("alice".into(), cx);
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk(ActivityKind::Dm, "dm-alice", &alice, "1795300040.000100"), // 0: VIP DM
+                            mk(ActivityKind::Dm, "dm-bob", &bob, "1795300030.000100"), // 1: non-VIP DM
+                            mk(
+                                ActivityKind::Mention,
+                                "at_user-alice",
+                                &alice,
+                                "1795300020.000100",
+                            ), // 2: VIP Mention
+                            mk(
+                                ActivityKind::Thread,
+                                "thread_v2-bob",
+                                &bob,
+                                "1795300010.000100",
+                            ), // 3: non-VIP Thread
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let click_id = |vcx: &mut gpui_kit::VisualTestContext, id: &'static str| {
+            let pt = vcx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected debug_bounds for {id}"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        let type_input = |vcx: &mut gpui_kit::VisualTestContext, text: &str| {
+            vcx.simulate_input(text);
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        let select_all_dialog_input = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let input = feed
+                    .read(cx)
+                    .custom_view_name_input
+                    .clone()
+                    .expect("custom_view_name_input");
+                input.update(cx, |state, cx| {
+                    state.select_all(window, cx);
+                    state.focus(window, cx);
+                });
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Open Filter by popover on All tab: "Create Custom View" is disabled on default state.
+        click_id(&mut vcx, "activity-filter-btn");
+        assert!(
+            vcx.debug_bounds("activity-filter-create-custom-view")
+                .is_some(),
+            "Create Custom View button must render at the bottom of the Filter by popover"
+        );
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        vcx.update(|_, cx| {
+            assert!(
+                !feed.read(cx).custom_view_dialog_open,
+                "disabled Create Custom View must not open the dialog on default filters"
+            );
+        });
+
+        // 2. Check DMs + VIP: enables "Create Custom View"; clicking opens "Save this view" dialog
+        //    with "New view" prefilled and fully selected so typing replaces it cleanly.
+        click_id(&mut vcx, "activity-filter-dms");
+        click_id(&mut vcx, "activity-filter-vip");
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.custom_view_dialog_open);
+            assert!(f.filter_popover_open);
+            assert_eq!(f.custom_view_name, "New view");
+            let input = f.custom_view_name_input.as_ref().expect("input");
+            assert_eq!(input.read(cx).value(), "New view");
+            assert_eq!(
+                input.read(cx).selected_range(),
+                0..CUSTOM_VIEW_NAME_DEFAULT.len(),
+                "prefilled 'New view' must be selected so typing replaces it instead of prepending"
+            );
+        });
+        assert!(vcx.debug_bounds("activity-custom-view-dialog").is_some());
+        assert!(
+            vcx.debug_bounds("activity-custom-view-dialog-title")
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds("activity-custom-view-dialog-subtitle")
+                .is_some()
+        );
+        assert!(vcx.debug_bounds("activity-custom-view-smiley").is_some());
+        assert!(vcx.debug_bounds("activity-custom-view-counter").is_some());
+        assert!(vcx.debug_bounds("activity-custom-view-cancel").is_some());
+        assert!(vcx.debug_bounds("activity-custom-view-save").is_some());
+        assert!(vcx.debug_bounds("activity-custom-view-close").is_some());
+
+        // 3. Escape closes the dialog first, leaving Filter by open; second Escape closes Filter by.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.custom_view_dialog_open,
+                "first Escape must close the Save this view dialog"
+            );
+            assert!(
+                f.filter_popover_open,
+                "first Escape must leave the Filter by popover open"
+            );
+            assert!(f.added_views().is_empty());
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                !feed.read(cx).filter_popover_open,
+                "second Escape must close the Filter by popover"
+            );
+        });
+
+        // 4. Cancel, X, and backdrop click all close the dialog without creating a custom view.
+        click_id(&mut vcx, "activity-filter-btn");
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        click_id(&mut vcx, "activity-custom-view-cancel");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.custom_view_dialog_open);
+            assert!(f.added_views().is_empty());
+        });
+        assert_eq!(views_changed_count.get(), 0);
+
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        click_id(&mut vcx, "activity-custom-view-close");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.custom_view_dialog_open);
+            assert!(f.added_views().is_empty());
+        });
+        assert_eq!(views_changed_count.get(), 0);
+
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        let backdrop_bounds = vcx
+            .debug_bounds("activity-custom-view-dialog-backdrop")
+            .expect("backdrop bounds");
+        let backdrop_corner = gpui::point(
+            backdrop_bounds.origin.x + gpui::px(8.),
+            backdrop_bounds.origin.y + gpui::px(8.),
+        );
+        vcx.simulate_click(backdrop_corner, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.custom_view_dialog_open,
+                "clicking outside the dialog card on the backdrop must close the dialog"
+            );
+            assert!(f.added_views().is_empty());
+        });
+        assert_eq!(views_changed_count.get(), 0);
+
+        // 5. Real typing replaces "New view"; whitespace-only names cannot be saved (click or Enter);
+        //    typing past 80 chars clamps to 80 and keeps the caret at the end (no front-teleport).
+        click_id(&mut vcx, "activity-filter-create-custom-view");
+        type_input(&mut vcx, "   ");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(
+                f.custom_view_name, "   ",
+                "typing into selected 'New view' must replace it rather than prepending"
+            );
+        });
+        click_id(&mut vcx, "activity-custom-view-save");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                f.custom_view_dialog_open,
+                "whitespace-only name must keep the dialog open on Save and Enter"
+            );
+            assert!(f.added_views().is_empty());
+        });
+        assert_eq!(views_changed_count.get(), 0);
+
+        select_all_dialog_input(&mut vcx);
+        let seventy_nine = "a".repeat(79);
+        type_input(&mut vcx, &seventy_nine);
+        type_input(&mut vcx, "b");
+        let expected_80 = format!("{seventy_nine}b");
+        // Type past the 80-char limit one char at a time: caret must stay at 80..80 and extra
+        // chars must not be inserted at the front.
+        type_input(&mut vcx, "Z");
+        type_input(&mut vcx, "W");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.custom_view_name, expected_80);
+            assert_eq!(f.custom_view_name.chars().count(), 80);
+            let input = f.custom_view_name_input.as_ref().expect("input").read(cx);
+            assert_eq!(input.value(), expected_80);
+            assert_eq!(
+                input.selected_range(),
+                80..80,
+                "80-char clamp must keep the caret at the end, not teleport it to 0..0"
+            );
+        });
+
+        // 6. Save creates custom tab with entered name + current filters, selects it, emits
+        //    ViewsChanged, closes dialog & filter popover, and persists through ACTIVITY_VIEWS.
+        select_all_dialog_input(&mut vcx);
+        type_input(&mut vcx, "  VIP DMs  ");
+        click_id(&mut vcx, "activity-custom-view-save");
+        let saved_view = vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.custom_view_dialog_open);
+            assert!(!f.filter_popover_open);
+            assert_eq!(f.added_views().len(), 1);
+            let saved = f.added_views()[0].clone();
+            let expected_filters = FilterBy {
+                dms: true,
+                vip: true,
+                ..FilterBy::default()
+            };
+            match &saved {
+                AddedView::Custom { id, name, filters } => {
+                    assert!(!id.is_empty());
+                    assert_eq!(name, "VIP DMs");
+                    assert_eq!(*filters, expected_filters);
+                }
+                other => panic!("expected AddedView::Custom, got {other:?}"),
+            }
+            assert_eq!(f.active_tab, ActivityTab::Added(saved.clone()));
+            assert_eq!(f.filters, expected_filters);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+            assert_eq!(f.visible_cache, vec![0]);
+            saved
+        });
+        assert_eq!(views_changed_count.get(), 1);
+
+        // Round-trip persistence via ACTIVITY_VIEWS + restore_added_views.
+        let mut local = std::collections::HashMap::new();
+        local.insert(
+            crate::bridge::ACTIVITY_VIEWS.name().to_owned(),
+            serde_json::to_string(std::slice::from_ref(&saved_view)).expect("encode custom view"),
+        );
+        let decoded = crate::bridge::ACTIVITY_VIEWS
+            .read(&local)
+            .expect("decode ACTIVITY_VIEWS");
+        assert_eq!(decoded, vec![saved_view.clone()]);
+
+        // 7. Leaving a Custom tab restores pre-custom filters without leaking (both on select_tab
+        //    and on remove_view); selecting a Custom tab reapplies its saved filters and count.
+        let click_custom_view = AddedView::Custom {
+            id: "vip".into(),
+            name: "VIP Click".into(),
+            filters: FilterBy {
+                dms: true,
+                vip: true,
+                ..FilterBy::default()
+            },
+        };
+        let threads_only = FilterBy {
+            threads: true,
+            ..FilterBy::default()
+        };
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                // Leaving the newly created Custom tab for All restores FilterBy::default() directly.
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+                assert_eq!(
+                    f.filters,
+                    FilterBy::default(),
+                    "leaving a newly created custom tab must not leak its filters onto All"
+                );
+                assert_eq!(f.visible_cache, vec![0, 1, 2, 3]);
+                assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+
+                // Re-restore from decoded payload + a static-id custom view so we can click its tab.
+                let mut restored = decoded.clone();
+                restored.push(click_custom_view.clone());
+                f.restore_added_views(restored, cx);
+
+                // Set a non-default filter on All, enter Custom tab, then leave -> pre-custom filter
+                // must be preserved and restored rather than leaked or dropped.
+                f.set_filters(threads_only, cx);
+                assert_eq!(f.visible_cache, vec![3]);
+                f.select_tab(ActivityTab::Added(saved_view.clone()), cx);
+                assert_eq!(f.active_tab, ActivityTab::Added(saved_view.clone()));
+                assert_eq!(
+                    f.filters,
+                    FilterBy {
+                        dms: true,
+                        vip: true,
+                        ..FilterBy::default()
+                    }
+                );
+                assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+                assert_eq!(f.visible_cache, vec![0]);
+
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+                assert_eq!(
+                    f.filters, threads_only,
+                    "leaving a custom tab must restore the pre-custom filters"
+                );
+                assert_eq!(active_filter_count(&f.active_tab, f.filters), 1);
+                assert_eq!(f.visible_cache, vec![3]);
+            });
+            let _ = window.draw(cx);
+        });
+        click_id(&mut vcx, "activity-tab-custom-vip");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.active_tab, ActivityTab::Added(click_custom_view.clone()));
+            assert_eq!(
+                f.filters,
+                FilterBy {
+                    dms: true,
+                    vip: true,
+                    ..FilterBy::default()
+                }
+            );
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 2);
+            assert_eq!(f.visible_cache, vec![0]);
+        });
+
+        // Removing the active custom view falls back to All and restores pre-custom filters.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.remove_view(&click_custom_view, cx);
+                assert_eq!(f.active_tab, ActivityTab::Fixed(FixedTab::All));
+                assert_eq!(
+                    f.filters, threads_only,
+                    "removing an active custom tab must restore pre-custom filters"
+                );
+                assert_eq!(f.visible_cache, vec![3]);
+                f.set_filters(FilterBy::default(), cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 8. "+" menu's "+ Create a custom view" opens the dialog (even when all default
+        //    suggestions have already been added), and pressing Enter submits directly.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.add_view(AddedView::Unreads, cx);
+                f.add_view(AddedView::Reactions, cx);
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let views_before_enter = views_changed_count.get();
+        click_id(&mut vcx, "activity-add-view");
+        assert!(vcx.debug_bounds("activity-add-view-popover").is_some());
+        assert!(
+            vcx.debug_bounds("activity-add-create-custom-view")
+                .is_some(),
+            "+ menu must always show + Create a custom view"
+        );
+        click_id(&mut vcx, "activity-add-create-custom-view");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.add_menu_open);
+            assert!(f.custom_view_dialog_open);
+            assert_eq!(f.custom_view_name, "New view");
+        });
+        type_input(&mut vcx, "Enter Saved");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.custom_view_dialog_open,
+                "pressing Enter in the single-line name input must save and close the dialog"
+            );
+            assert!(matches!(
+                &f.active_tab,
+                ActivityTab::Added(AddedView::Custom { name, filters, .. })
+                    if name == "Enter Saved" && *filters == FilterBy::default()
+            ));
+        });
+        assert_eq!(views_changed_count.get(), views_before_enter + 1);
+
+        // 9. Saving from built-in filtered tabs (DMs, Mentions, Threads) folds their effective
+        //    filters into the saved custom view.
+        let tab_fold_cases: &[(FixedTab, &str, FilterBy, usize)] = &[
+            (
+                FixedTab::Dms,
+                "VIP DMs Fold",
+                FilterBy {
+                    dms: true,
+                    apps: true,
+                    vip: true,
+                    ..FilterBy::default()
+                },
+                3,
+            ),
+            (
+                FixedTab::Mentions,
+                "VIP Mentions Fold",
+                FilterBy {
+                    vip: true,
+                    ..FilterBy::default().with_all_mentions()
+                },
+                5,
+            ),
+            (
+                FixedTab::Threads,
+                "VIP Threads Fold",
+                FilterBy {
+                    threads: true,
+                    vip: true,
+                    ..FilterBy::default()
+                },
+                2,
+            ),
+        ];
+        for (fixed_tab, view_name, expected_filters, expected_count) in tab_fold_cases {
+            vcx.update(|window, cx| {
+                feed.update(cx, |f, cx| {
+                    f.select_tab(ActivityTab::Fixed(*fixed_tab), cx);
+                    f.set_filters(
+                        FilterBy {
+                            vip: true,
+                            ..FilterBy::default()
+                        },
+                        cx,
+                    );
+                });
+                let _ = window.draw(cx);
+            });
+            click_id(&mut vcx, "activity-filter-btn");
+            click_id(&mut vcx, "activity-filter-create-custom-view");
+            type_input(&mut vcx, view_name);
+            vcx.simulate_keystrokes("enter");
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                let f = feed.read(cx);
+                assert!(!f.custom_view_dialog_open);
+                assert_eq!(f.filters, *expected_filters, "tab {fixed_tab:?} fold");
+                assert_eq!(
+                    active_filter_count(&f.active_tab, f.filters),
+                    *expected_count,
+                    "tab {fixed_tab:?} count"
+                );
+                assert!(matches!(
+                    &f.active_tab,
+                    ActivityTab::Added(AddedView::Custom { name, filters, .. })
+                        if name == view_name && filters == expected_filters
+                ));
+            });
+        }
+
+        // 10. clear_for_workspace resets open dialog, input entity, subscription, name, and
+        //     pre-custom filter state.
+        click_id(&mut vcx, "activity-add-view");
+        click_id(&mut vcx, "activity-add-create-custom-view");
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(f.custom_view_dialog_open);
+                assert!(f.custom_view_name_input.is_some());
+                assert!(f._custom_view_name_subscription.is_some());
+                f.clear_for_workspace(Arc::new(crate::fixtures::load()), cx);
+                assert!(!f.custom_view_dialog_open);
+                assert!(f.custom_view_name_input.is_none());
+                assert!(f._custom_view_name_subscription.is_none());
+                assert!(f.custom_view_name.is_empty());
+                assert!(f.pre_custom_filters.is_none());
+            });
+            let _ = window.draw(cx);
         });
     }
 }
