@@ -4788,6 +4788,7 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                 let tag = match ev {
                     ActivityEvent::Open { .. } => "open",
                     ActivityEvent::Mark { .. } => "mark",
+                    ActivityEvent::Archive { .. } => "archive",
                     ActivityEvent::Retry => "retry",
                     ActivityEvent::LoadMore { .. } => "load_more",
                     ActivityEvent::PopOut => "popout",

@@ -19748,3 +19748,171 @@ fn floor_round3_gap_drop_unverified_open_backoff_and_v14_upgrade_wired(
         let _ = std::fs::remove_dir(&dir);
     }
 }
+
+#[gpui::test]
+fn wired_activity_bulk_archive_and_main_window_escape_interceptor(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::{ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
+
+    let ch = ChannelId::from("C0ACTB");
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace("T0ACTB", "ActBulkCo", &[("C0ACTB", "general")], &people, cx)
+    });
+    let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    // Open Activity in the main window and load two remote entries.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+            a.activity.update(cx, |feed, cx| {
+                feed.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: Ts::from("1795200020.000100"),
+                                key: "bulk-k1".into(),
+                                channel: ch.clone(),
+                                thread_ts: None,
+                                ts: Ts::from("1795200020.000100"),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200020.000100"),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "First bulk item".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Dm,
+                                unread: false,
+                                feed_ts: Ts::from("1795200010.000100"),
+                                key: "bulk-k2".into(),
+                                channel: ch.clone(),
+                                thread_ts: None,
+                                ts: Ts::from("1795200010.000100"),
+                                actor: Some(UserId::from("U0ALICE")),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200010.000100"),
+                                    user: Some(UserId::from("U0ALICE")),
+                                    text: "Second bulk item".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    let _ = core.drain_commands();
+
+    // 1. Main-window Escape interceptor exits bulk-select mode without firing MarkRead.
+    let select_all_pt = vcx
+        .debug_bounds("activity-select-all")
+        .expect("select-all checkbox bounds")
+        .center();
+    vcx.simulate_click(select_all_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).activity.read(cx).is_bulk_mode_for_test(),
+            "Select all must enter bulk mode"
+        );
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx).activity.read(cx).is_bulk_mode_for_test(),
+            "main-window Escape interceptor must exit Activity bulk mode"
+        );
+    });
+    let esc_bulk_cmds = core.drain_commands();
+    assert!(
+        !esc_bulk_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "Escape exiting Activity bulk mode must not leak into MarkConversationRead"
+    );
+
+    // 2. Main-window Escape interceptor closes Activity inline search without firing MarkRead.
+    let search_btn_pt = vcx
+        .debug_bounds("activity-search-btn")
+        .expect("activity-search-btn bounds")
+        .center();
+    vcx.simulate_click(search_btn_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("b u l k");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx).activity.read(cx).is_search_open_for_test(),
+            "clicking Search must open Activity inline search"
+        );
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx).activity.read(cx).is_search_open_for_test(),
+            "main-window Escape interceptor must close Activity inline search"
+        );
+    });
+    let esc_search_cmds = core.drain_commands();
+    assert!(
+        !esc_search_cmds
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "Escape closing Activity search must not leak into MarkConversationRead"
+    );
+
+    // 3. Clicking Select all + "Clear Selected" emits MessagingCommand::ArchiveActivity
+    //    to slackless-core with the selected ActivityEntry handles.
+    let select_all_pt = vcx
+        .debug_bounds("activity-select-all")
+        .expect("select-all checkbox bounds")
+        .center();
+    vcx.simulate_click(select_all_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let clear_btn_pt = vcx
+        .debug_bounds("activity-bulk-clear")
+        .expect("activity-bulk-clear bounds")
+        .center();
+    vcx.simulate_click(clear_btn_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let archive_cmds = core.drain_commands();
+    let archived_keys: Vec<String> = archive_cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::Messaging(MessagingCommand::ArchiveActivity { entries }) => {
+                Some(entries.iter().map(|e| e.key.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect(
+            "Clear Selected must dispatch Command::Messaging(MessagingCommand::ArchiveActivity)",
+        );
+    assert_eq!(
+        archived_keys,
+        vec!["bulk-k1".to_owned(), "bulk-k2".to_owned()],
+        "ArchiveActivity must carry every selected entry key"
+    );
+
+    drop(root);
+}

@@ -17,7 +17,8 @@
 //!
 //! `ActivityFeed::new(Arc<Fixtures>, &mut App) -> Entity<ActivityFeed>` emits
 //! `ActivityEvent::Open { channel, thread_ts, ts }` (opens the conversation/thread at `ts`),
-//! `ActivityEvent::Mark { entries, read }` (the read toggles), `ActivityEvent::Retry`,
+//! `ActivityEvent::Mark { entries, read }` (the read toggles),
+//! `ActivityEvent::Archive { entries }` (bulk "Clear Selected"), `ActivityEvent::Retry`,
 //! `ActivityEvent::LoadMore { cursor }` (scroll-driven older-page fetch),
 //! `ActivityEvent::PopOut`, and `ActivityEvent::ViewsChanged` (persisted per workspace).
 
@@ -30,15 +31,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Div, Edges, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListOffset,
-    ListState, MouseButton, ParentElement as _, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, anchored, deferred, div,
-    list, px, relative,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, anchored,
+    deferred, div, list, px, relative,
 };
 use slackless_core::api::{ActivityEntry, ActivityFeed as SlackFeed, ActivityItem, ActivityKind};
 use slackless_core::types::rich_text::{BroadcastRange, ListStyle};
@@ -240,6 +242,22 @@ impl ActivityTab {
             ActivityTab::Added(view) => view.admits(item, sections),
         }
     }
+
+    fn label<'a>(&'a self, sections: &'a SectionIndex) -> &'a str {
+        match self {
+            ActivityTab::Fixed(tab) => tab.label(),
+            ActivityTab::Added(view) => view.label(sections),
+        }
+    }
+}
+
+/// Menu actions in the toolbar's "Select options" chevron popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BulkSelectAction {
+    All,
+    Reads,
+    Unreads,
+    Custom,
 }
 
 /// Checked kinds and VIP filter from the toolbar's "Filter by" popover.
@@ -453,6 +471,8 @@ struct Item {
     base_author: SharedString,
     /// Precomputed row author line (`base_author`, or `"{base_author} +N"` when `extra_actors > 0`).
     author_line: SharedString,
+    /// Precomputed accessible name for the row's bulk-select checkbox (`"Select {author_line}"`).
+    select_label: SharedString,
     /// Additional reactors (reaction rows) or other participants (thread rows), rendered as
     /// `" +N"` after the author name when non-zero.
     extra_actors: u32,
@@ -663,6 +683,11 @@ impl Item {
         } else {
             base.clone()
         };
+        self.select_label = if self.author_line.is_empty() {
+            SharedString::from("Select item")
+        } else {
+            SharedString::from(format!("Select {}", self.author_line))
+        };
         // Slack's `ThreadAppBadge` / `ReactionAppBadge` hides the AGENT badge when "+N" is shown.
         self.is_agent = self.extra_actors == 0
             && self
@@ -765,6 +790,8 @@ pub enum ActivityEvent {
         entries: Vec<ActivityEntry>,
         read: bool,
     },
+    /// Selected rows were cleared/archived in bulk; live mode calls `activity.archive`.
+    Archive { entries: Vec<ActivityEntry> },
     /// The error state's Retry: fetch page one again.
     Retry,
     /// Scrolled near the end of the feed: fetch the next older page using `cursor`.
@@ -826,6 +853,26 @@ pub struct ActivityFeed {
     filters: FilterBy,
     filter_popover_open: bool,
     add_menu_open: bool,
+    select_menu_open: bool,
+    /// Whether bulk-select mode is active (row checkboxes, bulk toolbar actions, selection banner).
+    bulk_mode: bool,
+    /// When set via the banner's "Select everything in <Tab>" link, newly landed rows from
+    /// `show_remote` / `append_remote` that pass the active view are auto-selected while bulk
+    /// mode remains active.
+    select_all_in_view: bool,
+    /// Bulk-selected item identities (`Arc`-backed `ItemId`s so lookup and cloning allocate nothing).
+    bulk_selected: HashSet<ItemId>,
+    /// Whether the inline toolbar search filter field is open.
+    search_open: bool,
+    /// Inline search filter input state (created lazily when opened, since `ActivityFeed::new`
+    /// has no `&mut Window`).
+    search_input: Option<Entity<TextareaState>>,
+    /// Subscription observing `search_input` edits.
+    _search_subscription: Option<Subscription>,
+    /// Raw search query as typed by the user (preserved across tab switches).
+    search_query: String,
+    /// Precomputed trimmed/lowercased search query used inside `rebuild_visible`.
+    search_needle: String,
     vips: Vips,
     load: Load,
     /// Virtualized list state for the feed (`activity-page`), keeping layout O(visible) up to
@@ -911,6 +958,15 @@ impl ActivityFeed {
                 filters: FilterBy::default(),
                 filter_popover_open: false,
                 add_menu_open: false,
+                select_menu_open: false,
+                bulk_mode: false,
+                select_all_in_view: false,
+                bulk_selected: HashSet::new(),
+                search_open: false,
+                search_input: None,
+                _search_subscription: None,
+                search_query: String::new(),
+                search_needle: String::new(),
                 vips: Vips::default(),
                 load: Load::Idle,
                 list,
@@ -1006,22 +1062,299 @@ impl ActivityFeed {
         cx.notify();
     }
 
-    /// Close any open toolbar/tab popover ("Filter by" or "+" add-view menu). Returns `true`
-    /// when a popover was open and dismissed (used by Escape handling).
+    /// Close any open toolbar/tab popover ("Filter by", "+" add-view menu, or "Select options").
+    /// Returns `true` when a popover was open and dismissed (used by Escape handling).
     pub fn dismiss_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.filter_popover_open && !self.add_menu_open {
+        if !self.filter_popover_open && !self.add_menu_open && !self.select_menu_open {
             return false;
         }
         self.filter_popover_open = false;
         self.add_menu_open = false;
+        self.select_menu_open = false;
         cx.notify();
         true
+    }
+
+    fn is_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Handle `Escape` inside Activity:
+    /// 1. When the inline search field is open and focused, close it and clear the query.
+    /// 2. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
+    /// 3. Otherwise close the inline search field if open.
+    /// 4. Otherwise exit bulk-select mode and clear the bulk selection.
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.search_open && self.is_search_focused(window, cx) {
+            self.close_search(window, cx);
+            return true;
+        }
+        if self.dismiss_popover(cx) {
+            return true;
+        }
+        if self.search_open {
+            self.close_search(window, cx);
+            return true;
+        }
+        if self.bulk_mode {
+            self.clear_bulk_selection();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn clear_bulk_selection(&mut self) {
+        self.bulk_mode = false;
+        self.select_all_in_view = false;
+        self.bulk_selected.clear();
+        self.select_menu_open = false;
+    }
+
+    fn selected_visible_count(&self) -> usize {
+        self.visible_cache
+            .iter()
+            .filter(|&&ix| self.bulk_selected.contains(&self.items[ix].id))
+            .count()
+    }
+
+    fn all_visible_selected(&self) -> bool {
+        !self.visible_cache.is_empty()
+            && self
+                .visible_cache
+                .iter()
+                .all(|&ix| self.bulk_selected.contains(&self.items[ix].id))
+    }
+
+    fn extend_bulk_selection_to_visible(&mut self) {
+        for &ix in &self.visible_cache {
+            self.bulk_selected.insert(self.items[ix].id.clone());
+        }
+    }
+
+    /// Apply a "Select options" menu choice (`Select all`, `Select reads`, `Select unreads`,
+    /// `Custom select`) against currently visible rows and enter bulk-select mode.
+    fn apply_bulk_select(&mut self, action: BulkSelectAction, cx: &mut Context<Self>) {
+        self.select_menu_open = false;
+        self.filter_popover_open = false;
+        self.add_menu_open = false;
+        self.bulk_mode = true;
+        self.select_all_in_view = false;
+        self.bulk_selected.clear();
+        match action {
+            BulkSelectAction::All => {
+                self.extend_bulk_selection_to_visible();
+            }
+            BulkSelectAction::Reads => {
+                for &ix in &self.visible_cache {
+                    if !self.items[ix].unread {
+                        self.bulk_selected.insert(self.items[ix].id.clone());
+                    }
+                }
+            }
+            BulkSelectAction::Unreads => {
+                for &ix in &self.visible_cache {
+                    if self.items[ix].unread {
+                        self.bulk_selected.insert(self.items[ix].id.clone());
+                    }
+                }
+            }
+            BulkSelectAction::Custom => {}
+        }
+        cx.notify();
+    }
+
+    /// Toggle the toolbar's "Select all" checkbox: selects every visible row and enters bulk mode,
+    /// or clears selection and leaves bulk mode when everything visible is already selected.
+    fn toggle_select_all(&mut self, cx: &mut Context<Self>) {
+        self.select_menu_open = false;
+        if !self.bulk_mode && self.visible_cache.is_empty() {
+            return;
+        }
+        if self.bulk_mode && (self.all_visible_selected() || self.visible_cache.is_empty()) {
+            self.clear_bulk_selection();
+            cx.notify();
+        } else {
+            self.apply_bulk_select(BulkSelectAction::All, cx);
+        }
+    }
+
+    /// Banner link "Select everything in <Tab>": select every loaded row passing the active tab,
+    /// filters, and search query, and keep newly landed pages in this view auto-selected while
+    /// bulk mode lasts.
+    fn select_everything_in_view(&mut self, cx: &mut Context<Self>) {
+        self.apply_bulk_select(BulkSelectAction::All, cx);
+        self.select_all_in_view = true;
+        cx.notify();
+    }
+
+    fn toggle_bulk_select_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        if self.bulk_selected.remove(target) {
+            self.select_all_in_view = false;
+        } else {
+            self.bulk_selected.insert(target.clone());
+        }
+        cx.notify();
+    }
+
+    /// Bulk toolbar action "Mark Selected as Read": flip selected unread rows to read locally,
+    /// adjust `unread_count` for `from_page_one` rows, emit one `ActivityEvent::Mark { read: true }`
+    /// with their handles, clear selection, and leave bulk mode.
+    fn mark_selected_as_read(&mut self, cx: &mut Context<Self>) {
+        let mut entries = Vec::new();
+        let mut changed = false;
+        for item in &mut self.items {
+            if !self.bulk_selected.contains(&item.id) || !item.unread {
+                continue;
+            }
+            item.unread = false;
+            changed = true;
+            if item.from_page_one {
+                self.unread_count = self.unread_count.saturating_sub(1);
+            }
+            if let Some(entry) = item.entry.clone() {
+                entries.push(entry);
+            }
+        }
+        self.clear_bulk_selection();
+        if !entries.is_empty() {
+            cx.emit(ActivityEvent::Mark {
+                entries,
+                read: true,
+            });
+        }
+        if changed {
+            self.rebuild_visible(false);
+            self.clamp_selection();
+        }
+        cx.notify();
+    }
+
+    /// Bulk toolbar action "Clear Selected": remove selected rows locally, adjust `unread_count`
+    /// for removed unread `from_page_one` rows, emit one `ActivityEvent::Archive` with their
+    /// handles, clear selection, and leave bulk mode.
+    fn clear_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = std::mem::take(&mut self.bulk_selected);
+        let mut entries = Vec::new();
+        let mut removed_any = false;
+        let mut unread_removed: u32 = 0;
+        self.items.retain(|item| {
+            if selected.contains(&item.id) {
+                removed_any = true;
+                if item.unread && item.from_page_one {
+                    unread_removed = unread_removed.saturating_add(1);
+                }
+                if let Some(entry) = item.entry.clone() {
+                    entries.push(entry);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.unread_count = self.unread_count.saturating_sub(unread_removed);
+        self.bulk_mode = false;
+        self.select_all_in_view = false;
+        self.select_menu_open = false;
+        if !entries.is_empty() {
+            cx.emit(ActivityEvent::Archive { entries });
+        }
+        if removed_any {
+            self.rebuild_visible(false);
+            self.clamp_selection();
+            if self.items.is_empty() && self.next_cursor.is_some() {
+                self.request_next_page(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        if let Some(existing) = &self.search_input {
+            return existing.clone();
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Type to filter")
+                .auto_grow(1, 1)
+        });
+        let sub = cx.subscribe(
+            &input,
+            |this: &mut ActivityFeed, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.set_search_query(input.read(cx).value().to_string(), cx);
+                }
+            },
+        );
+        self.search_input = Some(input.clone());
+        self._search_subscription = Some(sub);
+        input
+    }
+
+    /// Open the toolbar's inline search filter field and focus it.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_popover_open = false;
+        self.add_menu_open = false;
+        self.select_menu_open = false;
+        self.search_open = true;
+        let input = self.ensure_search_input(window, cx);
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Update the live search filter query (exits bulk mode and rebuilds visible rows).
+    fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_needle = query.trim().to_lowercase();
+        self.search_query = query;
+        self.clear_bulk_selection();
+        self.last_load_scroll_top = None;
+        self.auto_fill_pages = 0;
+        self.refresh_visible(true, cx);
+    }
+
+    /// Clear the inline search filter text while keeping the field open and focused.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.set_search_query(String::new(), cx);
+    }
+
+    /// Close the inline search filter field, clear the query, and restore the Search button.
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            return;
+        }
+        self.search_open = false;
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        if !self.search_query.is_empty() {
+            self.set_search_query(String::new(), cx);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// Switch the active tab (fixed or user-added view) and refresh visible rows.
     pub(crate) fn select_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
         self.add_menu_open = false;
+        self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
         self.refresh_visible(true, cx);
@@ -1030,6 +1363,7 @@ impl ActivityFeed {
     /// Toggle the toolbar's Unreads filter and refresh visible rows.
     pub(crate) fn toggle_unreads(&mut self, cx: &mut Context<Self>) {
         self.unreads_only = !self.unreads_only;
+        self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
         self.refresh_visible(true, cx);
@@ -1038,6 +1372,7 @@ impl ActivityFeed {
     /// Replace the "Filter by" popover state and refresh visible rows.
     pub(crate) fn set_filters(&mut self, filters: FilterBy, cx: &mut Context<Self>) {
         self.filters = filters;
+        self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
         self.refresh_visible(true, cx);
@@ -1054,6 +1389,7 @@ impl ActivityFeed {
         }
         self.active_tab = ActivityTab::Added(view);
         self.add_menu_open = false;
+        self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
         self.refresh_visible(true, cx);
@@ -1073,6 +1409,7 @@ impl ActivityFeed {
             matches!(&self.active_tab, ActivityTab::Added(active) if active.same_view(view));
         if reset_scroll {
             self.active_tab = ActivityTab::Fixed(FixedTab::All);
+            self.clear_bulk_selection();
             self.last_load_scroll_top = None;
             self.auto_fill_pages = 0;
         }
@@ -1144,6 +1481,7 @@ impl ActivityFeed {
             &self.active_tab,
             self.unreads_only,
             self.filters,
+            &self.search_needle,
             &self.sections,
             &self.vips,
             &self.fixtures,
@@ -1330,6 +1668,12 @@ impl ActivityFeed {
         self.filters = FilterBy::default();
         self.filter_popover_open = false;
         self.add_menu_open = false;
+        self.clear_bulk_selection();
+        self.search_open = false;
+        self.search_input = None;
+        self._search_subscription = None;
+        self.search_query.clear();
+        self.search_needle.clear();
         self.load = Load::Idle;
         self.more_load = MoreLoad::Idle;
         self.next_cursor = None;
@@ -1501,6 +1845,9 @@ impl ActivityFeed {
         self.recompute_unread_count();
         self.load = Load::Idle;
         self.rebuild_visible(was_paged);
+        if self.bulk_mode && self.select_all_in_view {
+            self.extend_bulk_selection_to_visible();
+        }
         self.restore_selected(selected_id);
         cx.notify();
     }
@@ -1540,6 +1887,9 @@ impl ActivityFeed {
             }
             self.recompute_unread_count();
             self.rebuild_visible(false);
+            if self.bulk_mode && self.select_all_in_view {
+                self.extend_bulk_selection_to_visible();
+            }
             self.restore_selected(selected_id);
         } else {
             self.sync_list_footer();
@@ -1642,7 +1992,17 @@ impl ActivityFeed {
 
     #[cfg(test)]
     pub(crate) fn is_popover_open_for_test(&self) -> bool {
-        self.filter_popover_open || self.add_menu_open
+        self.filter_popover_open || self.add_menu_open || self.select_menu_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_bulk_mode_for_test(&self) -> bool {
+        self.bulk_mode
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_search_open_for_test(&self) -> bool {
+        self.search_open
     }
 
     fn retry_next_page(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1873,8 +2233,12 @@ impl ActivityFeed {
                 .into_any_element()
         };
         let is_agent = item.is_agent;
+        let bulk_mode = self.bulk_mode;
+        let bulk_checked = bulk_mode && self.bulk_selected.contains(&item.id);
+        let select_label = item.select_label.clone();
         h_flex()
             .id(("activity-row", ix))
+            .debug_selector(move || format!("activity-row-{ix}"))
             .group(group.clone())
             .items_start()
             .gap_3()
@@ -1886,8 +2250,42 @@ impl ActivityFeed {
             .when(is_selected, |row| {
                 row.bg(hover).border_l_2().border_color(ring)
             })
+            .when(bulk_checked && !is_selected, |row| {
+                row.bg(hover.opacity(0.45))
+            })
             .cursor_pointer()
             .hover(|row| row.bg(hover))
+            .when(bulk_mode, |row| {
+                let cb_id = row_id.clone();
+                let cb_feed = feed.clone();
+                row.child(
+                    h_flex()
+                        .id(("activity-row-select-wrap", ix))
+                        .flex_none()
+                        .items_center()
+                        .pt_2()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Checkbox::new(("activity-row-select", ix))
+                                .debug_selector(move || format!("activity-row-select-{ix}"))
+                                .accessibility_label(select_label)
+                                .checked(bulk_checked)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(entity) = cb_feed.upgrade() {
+                                        entity.update(cx, |this, cx| {
+                                            this.toggle_bulk_select_by_id(&cb_id, cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+            })
             .child(avatar)
             .child(
                 v_flex()
@@ -2022,6 +2420,7 @@ impl ActivityFeed {
                     .child(Icon::new(add_view_button_icon(add_open)).size(px(14.)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.filter_popover_open = false;
+                        this.select_menu_open = false;
                         this.add_menu_open = !this.add_menu_open;
                         if this.add_menu_open {
                             this.focus.focus(window, cx);
@@ -2225,8 +2624,9 @@ impl ActivityFeed {
         panel
     }
 
-    /// The toolbar row under the tabs: the Unreads toggle and Slack's filter button opening
-    /// the "Filter by" popover.
+    /// The toolbar row under the tabs: Select all + Select options chevron on the left,
+    /// Unreads / Filter controls (or Mark Selected as Read / Clear Selected in bulk mode) in
+    /// the middle, and Search button / inline filter field on the right.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (fg, dim, border, accent) = (
@@ -2238,72 +2638,52 @@ impl ActivityFeed {
         let unreads_on = self.unreads_only;
         let filter_on = self.filters.is_active();
         let filter_count = active_filter_count(&self.active_tab, self.filters);
-        let popover = self.filter_popover_open.then(|| self.filter_popover(cx));
-        h_flex()
+        let bulk_mode = self.bulk_mode;
+        let selected_count = self.selected_visible_count();
+        let all_selected = self.all_visible_selected();
+        let partial_selected = bulk_mode && selected_count > 0 && !all_selected;
+        let select_popover = self
+            .select_menu_open
+            .then(|| self.select_options_popover(cx));
+        let filter_popover =
+            (!bulk_mode && self.filter_popover_open).then(|| self.filter_popover(cx));
+
+        let select_controls = h_flex()
             .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
+            .gap_0p5()
             .child(
-                h_flex()
-                    .id("activity-unreads")
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if unreads_on { fg } else { border })
-                    .text_color(if unreads_on { fg } else { dim })
-                    .when(unreads_on, |chip| chip.bg(accent.opacity(0.35)))
-                    .child(Icon::new(IconName::Inbox).size(px(14.)))
-                    .child("Unreads")
+                Checkbox::new("activity-select-all")
+                    .debug_selector(|| "activity-select-all".to_owned())
+                    .accessibility_label("Select all")
+                    .tooltip("Select all")
+                    .checked(all_selected)
+                    .indeterminate(partial_selected)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_unreads(cx);
+                        this.toggle_select_all(cx);
                     })),
             )
             .child(
                 div()
                     .relative()
                     .child(
-                        h_flex()
-                            .id("activity-filter-btn")
-                            .debug_selector(|| "activity-filter-btn".to_owned())
-                            .items_center()
-                            .gap_1()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if filter_on { fg } else { border })
-                            .text_color(if filter_on { fg } else { dim })
-                            .when(filter_on, |chip| chip.bg(accent.opacity(0.35)))
-                            .hover(|chip| chip.text_color(fg))
-                            .child(Icon::new(IconName::ListFilter).size(px(14.)))
-                            .when(filter_count > 0, |chip| {
-                                chip.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(format!("({filter_count})")),
-                                )
-                            })
-                            .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                        Button::new("activity-select-options")
+                            .debug_selector(|| "activity-select-options".to_owned())
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(IconName::ChevronDown)
+                            .accessibility_label("Select options")
+                            .tooltip("Select options")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.filter_popover_open = false;
                                 this.add_menu_open = false;
-                                this.filter_popover_open = !this.filter_popover_open;
-                                if this.filter_popover_open {
+                                this.select_menu_open = !this.select_menu_open;
+                                if this.select_menu_open {
                                     this.focus.focus(window, cx);
                                 }
                                 cx.notify();
                             })),
                     )
-                    .children(popover.map(|panel| {
+                    .children(select_popover.map(|panel| {
                         div().absolute().top(relative(1.)).left_0().mt_1().child(
                             deferred(
                                 anchored()
@@ -2313,7 +2693,288 @@ impl ActivityFeed {
                             .with_priority(1),
                         )
                     })),
+            );
+
+        let middle_controls: AnyElement = if bulk_mode {
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("activity-bulk-mark-read")
+                        .debug_selector(|| "activity-bulk-mark-read".to_owned())
+                        .outline()
+                        .with_size(Size::Small)
+                        .label("Mark Selected as Read")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mark_selected_as_read(cx);
+                        })),
+                )
+                .child(
+                    Button::new("activity-bulk-clear")
+                        .debug_selector(|| "activity-bulk-clear".to_owned())
+                        .outline()
+                        .with_size(Size::Small)
+                        .label("Clear Selected")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_selected(cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .id("activity-unreads")
+                        .debug_selector(|| "activity-unreads".to_owned())
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if unreads_on { fg } else { border })
+                        .text_color(if unreads_on { fg } else { dim })
+                        .when(unreads_on, |chip| chip.bg(accent.opacity(0.35)))
+                        .child(Icon::new(IconName::Inbox).size(px(14.)))
+                        .child("Unreads")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_unreads(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            h_flex()
+                                .id("activity-filter-btn")
+                                .debug_selector(|| "activity-filter-btn".to_owned())
+                                .items_center()
+                                .gap_1()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .text_sm()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if filter_on { fg } else { border })
+                                .text_color(if filter_on { fg } else { dim })
+                                .when(filter_on, |chip| chip.bg(accent.opacity(0.35)))
+                                .hover(|chip| chip.text_color(fg))
+                                .child(Icon::new(IconName::ListFilter).size(px(14.)))
+                                .when(filter_count > 0, |chip| {
+                                    chip.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(format!("({filter_count})")),
+                                    )
+                                })
+                                .child(Icon::new(IconName::ChevronDown).size(px(12.)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_menu_open = false;
+                                    this.select_menu_open = false;
+                                    this.filter_popover_open = !this.filter_popover_open;
+                                    if this.filter_popover_open {
+                                        this.focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .children(filter_popover.map(|panel| {
+                            div().absolute().top(relative(1.)).left_0().mt_1().child(
+                                deferred(
+                                    anchored()
+                                        .snap_to_window_with_margin(Edges::all(px(8.)))
+                                        .child(panel),
+                                )
+                                .with_priority(1),
+                            )
+                        })),
+                )
+                .into_any_element()
+        };
+
+        let search_control: AnyElement = if self.search_open {
+            self.search_field(cx)
+        } else {
+            Button::new("activity-search-btn")
+                .debug_selector(|| "activity-search-btn".to_owned())
+                .ghost()
+                .with_size(Size::Small)
+                .icon(IconName::Search)
+                .accessibility_label("Search")
+                .tooltip("Search")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_search(window, cx);
+                }))
+                .into_any_element()
+        };
+
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(select_controls)
+                    .child(middle_controls),
             )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .child(search_control),
+            )
+    }
+
+    /// Inline toolbar search filter field: reuses `ui::forms::search_input_box` (leading
+    /// magnifier + borderless `"Type to filter"` input) with a trailing clear `X` button.
+    fn search_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(input) = self.search_input.as_ref() else {
+            return div().into_any_element();
+        };
+        crate::ui::forms::search_input_box(input, cx)
+            .id("activity-search-field")
+            .debug_selector(|| "activity-search-field".to_owned())
+            .w_full()
+            .max_w(px(220.))
+            .min_w_0()
+            .flex_shrink(1.)
+            .child(
+                Button::new("activity-search-clear")
+                    .debug_selector(|| "activity-search-clear".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::X)
+                    .accessibility_label("Clear")
+                    .tooltip("Clear")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_search(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Slack's "Select options" chevron popover menu.
+    fn select_options_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, border, popover_bg, hover) =
+            (theme.foreground, theme.border, theme.popover, theme.accent);
+        let options: [(&'static str, &'static str, BulkSelectAction); 4] = [
+            (
+                "activity-select-all-option",
+                "Select all",
+                BulkSelectAction::All,
+            ),
+            (
+                "activity-select-reads-option",
+                "Select reads",
+                BulkSelectAction::Reads,
+            ),
+            (
+                "activity-select-unreads-option",
+                "Select unreads",
+                BulkSelectAction::Unreads,
+            ),
+            (
+                "activity-select-custom-option",
+                "Custom select",
+                BulkSelectAction::Custom,
+            ),
+        ];
+        let mut panel = v_flex()
+            .id("activity-select-options-popover")
+            .debug_selector(|| "activity-select-options-popover".to_owned())
+            .w(px(176.))
+            .py_1p5()
+            .px_1p5()
+            .gap_0p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(popover_bg)
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+
+        for (id, label, action) in options {
+            panel = panel.child(
+                h_flex()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_bulk_select(action, cx);
+                    })),
+            );
+        }
+        panel
+    }
+
+    /// Selection banner shown between the toolbar and the list while in bulk-select mode.
+    fn bulk_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (fg, border, bg, link) = (
+            theme.foreground,
+            theme.border,
+            theme.accent.opacity(0.2),
+            theme.link,
+        );
+        let count = self.selected_visible_count();
+        let tab_label = self.active_tab.label(&self.sections);
+        let select_all_in_view = self.select_all_in_view;
+        let (summary, select_all_label) = bulk_selection_banner_parts(count, tab_label);
+        let noun = if count == 1 { "item" } else { "items" };
+        let all_in_view_summary = format!("All {count} {noun} in {tab_label} selected.");
+        h_flex()
+            .id("activity-bulk-banner")
+            .debug_selector(|| "activity-bulk-banner".to_owned())
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .px_4()
+            .py_1p5()
+            .bg(bg)
+            .border_t_1()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .text_color(fg)
+            .when(select_all_in_view, |bar| bar.child(all_in_view_summary))
+            .when(!select_all_in_view, |bar| {
+                bar.child(summary).child(
+                    div()
+                        .id("activity-bulk-select-everything")
+                        .debug_selector(|| "activity-bulk-select-everything".to_owned())
+                        .text_color(link)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|el| el.underline())
+                        .child(select_all_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_everything_in_view(cx);
+                        })),
+                )
+            })
     }
 
     /// Slack's "Filter by" popover: kind checkboxes (DMs, Mentions, Threads, Reactions, Apps)
@@ -2597,6 +3258,13 @@ impl Render for ActivityFeed {
 
         v_flex()
             .track_focus(&self.focus)
+            // The main window's bootstrap interceptor handles Escape first; this path covers
+            // the popout window (and standalone views).
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.handle_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .text_color(fg)
@@ -2625,23 +3293,27 @@ impl Render for ActivityFeed {
             )
             .child(self.tabs(cx))
             .child(self.toolbar(cx))
+            .when(self.bulk_mode, |root| root.child(self.bulk_banner(cx)))
             .child(page)
-            .when(self.filter_popover_open || self.add_menu_open, |root| {
-                root.child(
-                    div()
-                        .id("activity-filter-scrim")
-                        .occlude()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.dismiss_popover(cx);
-                            }),
-                        ),
-                )
-            })
+            .when(
+                self.filter_popover_open || self.add_menu_open || self.select_menu_open,
+                |root| {
+                    root.child(
+                        div()
+                            .id("activity-filter-scrim")
+                            .occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_popover(cx);
+                                }),
+                            ),
+                    )
+                },
+            )
     }
 }
 
@@ -3354,14 +4026,78 @@ impl Vips {
     }
 }
 
-/// Fills `out` with the indices of rows admitted by `tab`, `unreads_only`, and `filters`,
-/// in `items` order, reusing `out`'s allocation.
+/// Text parts for the bulk-select banner: `"<N> item(s) selected on page."` and
+/// `"Select everything in <Tab label>"`.
+fn bulk_selection_banner_parts(count: usize, tab_label: &str) -> (String, String) {
+    let noun = if count == 1 { "item" } else { "items" };
+    (
+        format!("{count} {noun} selected on page."),
+        format!("Select everything in {tab_label}"),
+    )
+}
+
+/// Case-insensitive substring match against a pre-lowercased `needle_lower`, avoiding allocations
+/// on the common ASCII path.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle_bytes = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Live toolbar search predicate: case-insensitive substring over the row's author line,
+/// snippet lines (and reaction body), context/channel label, and body text.
+fn item_matches_search(item: &Item, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if contains_case_insensitive(item.author_line.as_ref(), needle_lower) {
+        return true;
+    }
+    if item
+        .snippet_lines
+        .iter()
+        .any(|line| contains_case_insensitive(line.as_ref(), needle_lower))
+    {
+        return true;
+    }
+    if item
+        .reaction_body
+        .as_deref()
+        .is_some_and(|body| contains_case_insensitive(body, needle_lower))
+    {
+        return true;
+    }
+    let parts = context_line_parts(&item.context);
+    if contains_case_insensitive(parts.prefix, needle_lower)
+        || contains_case_insensitive(parts.target, needle_lower)
+        || contains_case_insensitive(parts.suffix, needle_lower)
+    {
+        return true;
+    }
+    if contains_case_insensitive(&item.text, needle_lower) {
+        return true;
+    }
+    let body = item.body();
+    body != item.text.as_str() && contains_case_insensitive(body, needle_lower)
+}
+
+/// Fills `out` with the indices of rows admitted by `tab`, `unreads_only`, `filters`, and
+/// `search_needle`, in `items` order, reusing `out`'s allocation.
 #[allow(clippy::too_many_arguments)]
 fn visible_into(
     items: &[Item],
     tab: &ActivityTab,
     unreads_only: bool,
     filters: FilterBy,
+    search_needle: &str,
     sections: &SectionIndex,
     vips: &Vips,
     fixtures: &Fixtures,
@@ -3383,6 +4119,9 @@ fn visible_into(
                 .actor_user()
                 .is_some_and(|user| vips.includes(user, fixtures))
         {
+            continue;
+        }
+        if !item_matches_search(item, search_needle) {
             continue;
         }
         out.push(ix);
@@ -3474,6 +4213,7 @@ fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> 
         actor_label: String::new(),
         base_author: SharedString::default(),
         author_line: SharedString::default(),
+        select_label: SharedString::default(),
         extra_actors: 0,
         is_agent: false,
         reply_users: item.reply_users,
@@ -3539,6 +4279,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     actor_label: name(message),
                     base_author: SharedString::default(),
                     author_line: SharedString::default(),
+                    select_label: SharedString::default(),
                     extra_actors: 0,
                     is_agent: false,
                     reply_users: Vec::new(),
@@ -3599,6 +4340,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     actor_label: fixtures.user_name(first_reactor).to_owned(),
                     base_author: SharedString::default(),
                     author_line: SharedString::default(),
+                    select_label: SharedString::default(),
                     extra_actors: 0,
                     is_agent: false,
                     reply_users: Vec::new(),
@@ -3660,6 +4402,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
             actor_label: name(latest),
             base_author: SharedString::default(),
             author_line: SharedString::default(),
+            select_label: SharedString::default(),
             extra_actors: 0,
             is_agent: false,
             reply_users: Vec::new(),
@@ -3707,6 +4450,7 @@ mod tests {
             actor_label: String::new(),
             base_author: SharedString::default(),
             author_line: SharedString::default(),
+            select_label: SharedString::default(),
             extra_actors: 0,
             is_agent: false,
             reply_users: Vec::new(),
@@ -3961,6 +4705,7 @@ mod tests {
                 tab,
                 *unreads_only,
                 FilterBy::default(),
+                "",
                 &sections,
                 &vips,
                 &fixtures,
@@ -4125,6 +4870,7 @@ mod tests {
                 tab,
                 *unreads_only,
                 *filters,
+                "",
                 &sections,
                 &vips,
                 &fixtures,
@@ -6675,5 +7421,858 @@ mod tests {
             vec!["kb-next".to_owned()],
             "stepping into the last NEAR_END_ROWS must emit LoadMore"
         );
+    }
+
+    #[gpui::test]
+    fn bulk_select_all_options_mark_read_clear_and_banner(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U0ALICE");
+        let bob = UserId::from("U0BOB");
+        let c1 = ChannelId::from("C0GEN");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: bob.clone(),
+            name: "bob".into(),
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        type MarkLog = Vec<(Vec<String>, bool)>;
+        let marks: std::rc::Rc<std::cell::RefCell<MarkLog>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let archives: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let opens: std::rc::Rc<std::cell::RefCell<Vec<Ts>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let load_more_cursors: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let marks_sub = marks.clone();
+        let archives_sub = archives.clone();
+        let opens_sub = opens.clone();
+        let load_more_sub = load_more_cursors.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(600.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| match event {
+                    ActivityEvent::Mark { entries, read } => {
+                        marks_sub
+                            .borrow_mut()
+                            .push((entries.iter().map(|e| e.key.clone()).collect(), *read));
+                    }
+                    ActivityEvent::Archive { entries } => {
+                        archives_sub
+                            .borrow_mut()
+                            .push(entries.iter().map(|e| e.key.clone()).collect());
+                    }
+                    ActivityEvent::Open { ts, .. } => {
+                        opens_sub.borrow_mut().push(ts.clone());
+                    }
+                    ActivityEvent::LoadMore { cursor } => {
+                        load_more_sub.borrow_mut().push(cursor.clone());
+                    }
+                    _ => {}
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let mk = |key: &str,
+                  kind: ActivityKind,
+                  unread: bool,
+                  feed_ts: &str,
+                  actor: &UserId,
+                  text: &str| ActivityItem {
+            kind,
+            unread,
+            feed_ts: Ts::from(feed_ts),
+            key: key.into(),
+            channel: c1.clone(),
+            thread_ts: (kind == ActivityKind::Thread).then(|| Ts::from(feed_ts)),
+            ts: Ts::from(feed_ts),
+            actor: Some(actor.clone()),
+            reaction: None,
+            count: 0,
+            message: Some(Message {
+                ts: Ts::from(feed_ts),
+                user: Some(actor.clone()),
+                text: text.into(),
+                ..Default::default()
+            }),
+            reply_users: Vec::new(),
+        };
+
+        // 0. Empty view: toggle_select_all is a no-op and does not enter bulk mode.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(f.visible_cache.is_empty());
+                f.toggle_select_all(cx);
+                assert!(
+                    !f.bulk_mode,
+                    "toggle_select_all on empty view must be a no-op"
+                );
+            });
+        });
+
+        // Load 3 page-1 items (2 unread, 1 read) + 1 appended page-2 unread item.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk(
+                                "k-1",
+                                ActivityKind::Mention,
+                                true,
+                                "1795200040.000100",
+                                &alice,
+                                "First mention",
+                            ),
+                            mk(
+                                "k-2",
+                                ActivityKind::Dm,
+                                false,
+                                "1795200030.000100",
+                                &bob,
+                                "Second dm read",
+                            ),
+                            mk(
+                                "k-3",
+                                ActivityKind::Thread,
+                                true,
+                                "1795200020.000100",
+                                &alice,
+                                "Third thread",
+                            ),
+                        ],
+                        next_cursor: Some("page-2".into()),
+                    },
+                    cx,
+                );
+                assert!(f.request_next_page(cx));
+                f.append_remote(
+                    "page-2",
+                    SlackFeed {
+                        items: vec![mk(
+                            "k-4",
+                            ActivityKind::Mention,
+                            true,
+                            "1795200010.000100",
+                            &bob,
+                            "Older mention page two",
+                        )],
+                        next_cursor: Some("page-3".into()),
+                    },
+                    cx,
+                );
+                assert_eq!(f.items.len(), 4);
+                // Only page-1 unreads (k-1, k-3) count toward unread_count.
+                assert_eq!(f.unread_count(), 2);
+                assert_eq!(f.items[0].select_label.as_ref(), "Select alice");
+            });
+            let _ = window.draw(cx);
+        });
+        load_more_cursors.borrow_mut().clear();
+
+        // Normal toolbar shows Unreads & Filter, hides bulk buttons & banner.
+        assert!(vcx.debug_bounds("activity-unreads").is_some());
+        assert!(vcx.debug_bounds("activity-filter-btn").is_some());
+        assert!(vcx.debug_bounds("activity-bulk-mark-read").is_none());
+        assert!(vcx.debug_bounds("activity-bulk-clear").is_none());
+        assert!(vcx.debug_bounds("activity-bulk-banner").is_none());
+        assert!(vcx.debug_bounds("activity-row-select-0").is_none());
+
+        // 1. Clicking Select all checkbox enters bulk mode, selects every visible row,
+        //    and swaps toolbar controls for "Mark Selected as Read" / "Clear Selected".
+        let select_all_pt = vcx
+            .debug_bounds("activity-select-all")
+            .expect("select-all checkbox bounds")
+            .center();
+        vcx.simulate_click(select_all_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert_eq!(f.selected_visible_count(), 4);
+            assert!(f.all_visible_selected());
+        });
+        assert!(vcx.debug_bounds("activity-bulk-mark-read").is_some());
+        assert!(vcx.debug_bounds("activity-bulk-clear").is_some());
+        assert!(vcx.debug_bounds("activity-bulk-banner").is_some());
+        assert!(vcx.debug_bounds("activity-unreads").is_none());
+        assert!(vcx.debug_bounds("activity-filter-btn").is_none());
+        assert!(vcx.debug_bounds("activity-row-select-0").is_some());
+
+        // 2. Clicking Select all again when all visible rows are selected clears selection
+        //    and leaves bulk mode.
+        let select_all_pt = vcx
+            .debug_bounds("activity-select-all")
+            .expect("select-all checkbox bounds")
+            .center();
+        vcx.simulate_click(select_all_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.bulk_mode);
+            assert!(f.bulk_selected.is_empty());
+        });
+        assert!(vcx.debug_bounds("activity-unreads").is_some());
+        assert!(vcx.debug_bounds("activity-bulk-banner").is_none());
+
+        // 3. "Select options" chevron menu: test Select reads, Select unreads, Custom select,
+        //    and Select all via real clicks on the chevron + menu items.
+        let click_select_option = |vcx: &mut gpui_kit::VisualTestContext,
+                                   option_id: &'static str| {
+            let chevron_pt = vcx
+                .debug_bounds("activity-select-options")
+                .expect("select options button")
+                .center();
+            vcx.simulate_click(chevron_pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let opt_pt = vcx
+                .debug_bounds(option_id)
+                .expect("select options menu item")
+                .center();
+            vcx.simulate_click(opt_pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        click_select_option(&mut vcx, "activity-select-reads-option");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert_eq!(f.selected_visible_count(), 1);
+            assert!(f.bulk_selected.contains(&f.items[1].id));
+        });
+
+        click_select_option(&mut vcx, "activity-select-unreads-option");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert_eq!(f.selected_visible_count(), 3);
+            assert!(!f.bulk_selected.contains(&f.items[1].id));
+            assert!(f.bulk_selected.contains(&f.items[0].id));
+            assert!(f.bulk_selected.contains(&f.items[2].id));
+            assert!(f.bulk_selected.contains(&f.items[3].id));
+        });
+
+        click_select_option(&mut vcx, "activity-select-custom-option");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert_eq!(f.selected_visible_count(), 0);
+        });
+
+        // 4. Per-row checkbox toggles selection WITHOUT opening the row.
+        let row0_cb = vcx
+            .debug_bounds("activity-row-select-0")
+            .expect("row 0 checkbox")
+            .center();
+        vcx.simulate_click(row0_cb, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            opens.borrow().is_empty(),
+            "clicking per-row checkbox must not emit ActivityEvent::Open"
+        );
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.selected_visible_count(), 1);
+            assert!(f.bulk_selected.contains(&f.items[0].id));
+        });
+
+        // 4b. Selection retention across a page-one refresh: after regular Select all,
+        //     show_remote with the same 4 items plus a 5th new item keeps the old 4 selected,
+        //     leaves the new item unselected, and stays in bulk mode.
+        click_select_option(&mut vcx, "activity-select-all-option");
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(f.bulk_mode);
+                assert!(!f.select_all_in_view);
+                assert_eq!(f.selected_visible_count(), 4);
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk(
+                                "k-new",
+                                ActivityKind::Dm,
+                                true,
+                                "1795200050.000100",
+                                &bob,
+                                "Brand new arrival",
+                            ),
+                            mk(
+                                "k-1",
+                                ActivityKind::Mention,
+                                true,
+                                "1795200040.000100",
+                                &alice,
+                                "First mention",
+                            ),
+                            mk(
+                                "k-2",
+                                ActivityKind::Dm,
+                                false,
+                                "1795200030.000100",
+                                &bob,
+                                "Second dm read",
+                            ),
+                            mk(
+                                "k-3",
+                                ActivityKind::Thread,
+                                true,
+                                "1795200020.000100",
+                                &alice,
+                                "Third thread",
+                            ),
+                            mk(
+                                "k-4",
+                                ActivityKind::Mention,
+                                true,
+                                "1795200010.000100",
+                                &bob,
+                                "Older mention page two",
+                            ),
+                        ],
+                        next_cursor: Some("page-3".into()),
+                    },
+                    cx,
+                );
+                assert!(f.bulk_mode, "page-one refresh must keep bulk_mode active");
+                assert_eq!(f.items.len(), 5);
+                assert_eq!(f.selected_visible_count(), 4);
+                assert!(
+                    !f.bulk_selected.contains(&f.items[0].id),
+                    "newly landed row k-new must not be selected after regular Select all"
+                );
+                for item in &f.items[1..] {
+                    assert!(
+                        f.bulk_selected.contains(&item.id),
+                        "previously selected item {:?} must remain selected after refresh",
+                        item.id.0.entry_key
+                    );
+                }
+                // Restore original 4-row feed (3 page-1 + 1 page-2) for the remaining assertions.
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            mk(
+                                "k-1",
+                                ActivityKind::Mention,
+                                true,
+                                "1795200040.000100",
+                                &alice,
+                                "First mention",
+                            ),
+                            mk(
+                                "k-2",
+                                ActivityKind::Dm,
+                                false,
+                                "1795200030.000100",
+                                &bob,
+                                "Second dm read",
+                            ),
+                            mk(
+                                "k-3",
+                                ActivityKind::Thread,
+                                true,
+                                "1795200020.000100",
+                                &alice,
+                                "Third thread",
+                            ),
+                        ],
+                        next_cursor: Some("page-2".into()),
+                    },
+                    cx,
+                );
+                assert!(f.request_next_page(cx));
+                f.append_remote(
+                    "page-2",
+                    SlackFeed {
+                        items: vec![mk(
+                            "k-4",
+                            ActivityKind::Mention,
+                            true,
+                            "1795200010.000100",
+                            &bob,
+                            "Older mention page two",
+                        )],
+                        next_cursor: Some("page-3".into()),
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        load_more_cursors.borrow_mut().clear();
+
+        // 5. Banner copy parts and "Select everything in <Tab>" link widens selection to
+        //    auto-select newly landed rows from append_remote while bulk mode lasts.
+        assert_eq!(
+            bulk_selection_banner_parts(0, "All"),
+            (
+                "0 items selected on page.".to_owned(),
+                "Select everything in All".to_owned(),
+            )
+        );
+        assert_eq!(
+            bulk_selection_banner_parts(1, "Mentions"),
+            (
+                "1 item selected on page.".to_owned(),
+                "Select everything in Mentions".to_owned(),
+            )
+        );
+        assert_eq!(
+            bulk_selection_banner_parts(4, "Threads"),
+            (
+                "4 items selected on page.".to_owned(),
+                "Select everything in Threads".to_owned(),
+            )
+        );
+        let select_everything_pt = vcx
+            .debug_bounds("activity-bulk-select-everything")
+            .expect("select everything link")
+            .center();
+        vcx.simulate_click(select_everything_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(f.select_all_in_view);
+                assert_eq!(f.selected_visible_count(), 4);
+                assert!(f.all_visible_selected());
+                // Append another page while select_all_in_view is active: the newly landed row
+                // must be auto-selected too. (Auto-fill may already have put page-3 in flight.)
+                if f.in_flight_cursor.as_deref() != Some("page-3") {
+                    assert!(f.request_next_page(cx));
+                }
+                f.append_remote(
+                    "page-3",
+                    SlackFeed {
+                        items: vec![mk(
+                            "k-5",
+                            ActivityKind::Dm,
+                            false,
+                            "1795200005.000100",
+                            &alice,
+                            "Auto-selected page three item",
+                        )],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+                assert_eq!(f.items.len(), 5);
+                assert_eq!(f.selected_visible_count(), 5);
+                assert!(f.bulk_selected.contains(&f.items[4].id));
+            });
+            let _ = window.draw(cx);
+        });
+        load_more_cursors.borrow_mut().clear();
+
+        // 6. Mark Selected as Read: emits ONE ActivityEvent::Mark { read: true } with ONLY the
+        //    unread selected rows (k-1, k-3, k-4), flips them to read locally, adjusts unread_count
+        //    only for page-1 rows (2 -> 0), clears selection, and leaves bulk mode.
+        let mark_btn_pt = vcx
+            .debug_bounds("activity-bulk-mark-read")
+            .expect("mark selected as read button")
+            .center();
+        vcx.simulate_click(mark_btn_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            *marks.borrow(),
+            vec![(
+                vec!["k-1".to_owned(), "k-3".to_owned(), "k-4".to_owned()],
+                true
+            )],
+            "Mark Selected as Read must emit one Mark(read: true) event for selected unread entries"
+        );
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.bulk_mode);
+            assert!(!f.select_all_in_view);
+            assert!(f.bulk_selected.is_empty());
+            assert_eq!(f.unread_count(), 0);
+            assert!(f.items.iter().all(|item| !item.unread));
+        });
+
+        // 7. Re-mark k-1 unread, enter bulk mode via Select all on Mentions tab (k-1 and k-4),
+        //    and click Clear Selected: emits ONE ActivityEvent::Archive with [k-1, k-4], removes
+        //    them from items, decrements unread_count for removed unread page-1 row k-1 (1 -> 0),
+        //    and leaves bulk mode.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.toggle_read(0, cx);
+                assert_eq!(f.unread_count(), 1);
+                f.select_tab(ActivityTab::Fixed(FixedTab::Mentions), cx);
+                assert_eq!(f.visible_cache.len(), 2);
+            });
+            let _ = window.draw(cx);
+        });
+        click_select_option(&mut vcx, "activity-select-all-option");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert_eq!(f.selected_visible_count(), 2);
+        });
+        let clear_btn_pt = vcx
+            .debug_bounds("activity-bulk-clear")
+            .expect("clear selected button")
+            .center();
+        vcx.simulate_click(clear_btn_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            *archives.borrow(),
+            vec![vec!["k-1".to_owned(), "k-4".to_owned()]],
+            "Clear Selected must emit one Archive event with the selected entries"
+        );
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.bulk_mode);
+            assert!(f.bulk_selected.is_empty());
+            assert_eq!(f.unread_count(), 0);
+            assert_eq!(f.items.len(), 3);
+            let remaining_keys: Vec<&str> = f
+                .items
+                .iter()
+                .filter_map(|item| item.id.0.entry_key.as_deref())
+                .collect();
+            assert_eq!(remaining_keys, vec!["k-2", "k-3", "k-5"]);
+        });
+
+        // 8. Clear Selected removing the last loaded items when next_cursor is present triggers
+        //    request_next_page so the feed does not stay stuck empty.
+        load_more_cursors.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+                f.next_cursor = Some("page-4".into());
+                f.more_load = MoreLoad::Idle;
+                f.in_flight_cursor = None;
+                f.apply_bulk_select(BulkSelectAction::All, cx);
+                f.clear_selected(cx);
+                assert!(f.items.is_empty());
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *load_more_cursors.borrow(),
+            vec!["page-4".to_owned()],
+            "clearing all loaded items when next_cursor exists must request the next page"
+        );
+    }
+
+    #[gpui::test]
+    fn toolbar_search_filter_clear_tab_persistence_and_escape(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U99_ALICE");
+        let bob = UserId::from("U99_BOB");
+        let c_eng = ChannelId::from("C99_ENG");
+        let c_ops = ChannelId::from("C99_OPS");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.users_mut().push(User {
+            id: bob.clone(),
+            name: "bob".into(),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng-checkout".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_ops.clone(),
+            name: Some("ops-alerts".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(600.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Mention,
+                                unread: true,
+                                feed_ts: Ts::from("1795200030.000100"),
+                                key: "m-checkout".into(),
+                                channel: c_eng.clone(),
+                                thread_ts: None,
+                                ts: Ts::from("1795200030.000100"),
+                                actor: Some(alice.clone()),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200030.000100"),
+                                    user: Some(alice.clone()),
+                                    text: "Please review Deploy Pipeline".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Thread,
+                                unread: true,
+                                feed_ts: Ts::from("1795200020.000100"),
+                                key: "t-alerts".into(),
+                                channel: c_ops.clone(),
+                                thread_ts: Some(Ts::from("1795200020.000100")),
+                                ts: Ts::from("1795200020.000100"),
+                                actor: Some(bob.clone()),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200020.000100"),
+                                    user: Some(bob.clone()),
+                                    text: "Database latency spike".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Initially Search button is visible and inline field is closed.
+        assert!(vcx.debug_bounds("activity-search-btn").is_some());
+        assert!(vcx.debug_bounds("activity-search-field").is_none());
+
+        // 1. Clicking Search opens the inline filter field and focuses it.
+        let search_btn_pt = vcx
+            .debug_bounds("activity-search-btn")
+            .expect("search button")
+            .center();
+        vcx.simulate_click(search_btn_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(f.search_open);
+            assert!(f.is_search_focused(window, cx));
+        });
+        assert!(vcx.debug_bounds("activity-search-btn").is_none());
+        assert!(vcx.debug_bounds("activity-search-field").is_some());
+
+        // 2. Live typing via keystrokes filters case-insensitively over body text without
+        //    affecting active_filter_count or unread_count.
+        vcx.simulate_keystrokes("d e p l o y");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert_eq!(f.search_query, "deploy");
+            assert_eq!(f.visible_cache, vec![0]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+            assert_eq!(f.unread_count(), 2);
+        });
+
+        let type_query = |vcx: &mut gpui_kit::VisualTestContext, query: &str| {
+            vcx.update(|window, cx| {
+                feed.update(cx, |f, cx| {
+                    f.set_search_query(query.to_owned(), cx);
+                });
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        };
+
+        // Match by body text (case-insensitive)
+        type_query(&mut vcx, "DEPLOY PIPELINE");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.visible_cache, vec![0]);
+            assert_eq!(active_filter_count(&f.active_tab, f.filters), 0);
+            assert_eq!(f.unread_count(), 2);
+        });
+
+        // Match by author_line
+        type_query(&mut vcx, "BOB");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.visible_cache, vec![1]);
+        });
+
+        // Match by channel/context label
+        type_query(&mut vcx, "ENG-CHECKOUT");
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert_eq!(f.visible_cache, vec![0]);
+        });
+
+        // 3. Query and open field persist across tab switches, while leaving bulk mode.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.apply_bulk_select(BulkSelectAction::All, cx);
+                assert!(f.bulk_mode);
+                f.select_tab(ActivityTab::Fixed(FixedTab::Threads), cx);
+                assert!(!f.bulk_mode, "switching tabs must leave bulk mode");
+                assert!(f.search_open, "switching tabs must keep search field open");
+                assert_eq!(f.search_query, "ENG-CHECKOUT");
+                // Threads tab only has ops-alerts, so "ENG-CHECKOUT" filters it to 0 rows.
+                assert!(f.visible_cache.is_empty());
+                f.select_tab(ActivityTab::Fixed(FixedTab::All), cx);
+                assert_eq!(f.visible_cache, vec![0]);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 4. Clear X button empties text while keeping field open and focused.
+        let clear_pt = vcx
+            .debug_bounds("activity-search-clear")
+            .expect("search clear button")
+            .center();
+        vcx.simulate_click(clear_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(f.search_open, "Clear X must keep search field open");
+            assert!(f.search_query.is_empty());
+            assert!(
+                f.is_search_focused(window, cx),
+                "Clear X must keep search field focused"
+            );
+            assert_eq!(f.visible_cache, vec![0, 1]);
+        });
+
+        // 5. Escape while search field is open closes it, clears query, and restores Search button.
+        type_query(&mut vcx, "latency");
+        vcx.update(|_, cx| {
+            assert_eq!(feed.read(cx).visible_cache, vec![1]);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(!f.search_open, "Escape must close the search field");
+            assert!(f.search_query.is_empty(), "Escape must clear search query");
+            assert_eq!(f.visible_cache, vec![0, 1]);
+        });
+        assert!(vcx.debug_bounds("activity-search-btn").is_some());
+        assert!(vcx.debug_bounds("activity-search-field").is_none());
+
+        // 6. Bulk + focused-search Escape precedence: enter bulk mode, open & focus search,
+        //    first Escape closes search while keeping bulk mode active; set_search_query exits
+        //    bulk mode; Escape with popover open in bulk mode dismisses popover then exits bulk.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.apply_bulk_select(BulkSelectAction::All, cx);
+                f.open_search(window, cx);
+                assert!(f.bulk_mode);
+                assert!(f.search_open);
+                assert!(f.is_search_focused(window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(
+                !f.search_open && f.bulk_mode,
+                "Escape while focused in search during bulk mode must close search and keep bulk mode"
+            );
+        });
+
+        // set_search_query must exit bulk mode and clear selection.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                assert!(f.bulk_mode);
+                f.set_search_query("alice".to_owned(), cx);
+                assert!(!f.bulk_mode, "set_search_query must exit bulk mode");
+                assert!(f.bulk_selected.is_empty());
+                f.set_search_query(String::new(), cx);
+            });
+        });
+
+        // Escape in bulk-select mode dismisses open select menu first, then exits bulk mode.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.apply_bulk_select(BulkSelectAction::All, cx);
+                f.select_menu_open = true;
+                f.focus.focus(window, cx);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(!f.select_menu_open, "first Escape dismisses open popover");
+            assert!(f.bulk_mode, "popover dismissal leaves bulk mode active");
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(!f.bulk_mode, "Escape in bulk mode must exit bulk mode");
+            assert!(f.bulk_selected.is_empty());
+        });
     }
 }

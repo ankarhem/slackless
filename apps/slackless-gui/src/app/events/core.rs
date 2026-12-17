@@ -1748,6 +1748,7 @@ pub(crate) fn user_facing_error_title(error: &str) -> Option<&'static str> {
         ("saved.update:", "Could not update saved item"),
         ("saved.delete:", "Could not remove saved item"),
         ("saved.clearCompleted:", "Could not clear completed items"),
+        ("activity.archive:", "Could not clear activity items"),
         ("conversations.create:", "Could not create channel"),
         ("conversations.open:", "Could not open conversation"),
         ("conversations.join:", "Could not join channel"),

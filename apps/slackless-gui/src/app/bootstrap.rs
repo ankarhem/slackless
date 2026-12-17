@@ -377,9 +377,9 @@ fn wire_window_and_input_subscriptions(
                 }
             });
         }),
-        // While an Activity popover ("Filter by" or "+" add-view menu) is open and no text field
-        // or dialog holds focus, Escape closes it (matching Slack's Activity toolbar popovers)
-        // without swallowing Escape for a focused search input.
+        // While Activity has an open search field, popover ("Filter by", "+", or "Select options"),
+        // or active bulk-select mode, Escape closes/exits it without swallowing Escape for
+        // unrelated search inputs or dialogs outside Activity.
         cx.intercept_keystrokes(move |event, window, cx| {
             if event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
@@ -394,7 +394,9 @@ fn wire_window_and_input_subscriptions(
                         .is_none_or(|focused| focused == app.focus);
                 if app.page == MainPage::Activity
                     && focus_in_activity
-                    && app.activity.update(cx, |feed, cx| feed.dismiss_popover(cx))
+                    && app
+                        .activity
+                        .update(cx, |feed, cx| feed.handle_escape(window, cx))
                 {
                     cx.stop_propagation();
                 }
@@ -1044,6 +1046,11 @@ fn wire_feature_view_subscriptions(
                     this.bridge.send(MessagingCommand::MarkActivity {
                         entries: entries.clone(),
                         read: *read,
+                    });
+                }
+                ActivityEvent::Archive { entries } => {
+                    this.bridge.send(MessagingCommand::ArchiveActivity {
+                        entries: entries.clone(),
                     });
                 }
                 ActivityEvent::Retry => this.fetch_activity(cx),
