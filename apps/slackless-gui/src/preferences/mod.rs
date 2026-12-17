@@ -291,6 +291,8 @@ impl RuleEditorState {
 pub struct Preferences {
     pub(super) section: Section,
     pub(super) settings: Settings,
+    /// Active workspace snapshot for resolving custom emoji previews in Preferences.
+    pub(super) fixtures: Option<std::sync::Arc<crate::fixtures::Fixtures>>,
     /// The select whose option list is expanded, by id.
     pub(super) open_select: Option<&'static str>,
     pub(super) keywords: Entity<TextareaState>,
@@ -661,6 +663,7 @@ impl Preferences {
             Preferences {
                 section: Section::Notifications,
                 settings,
+                fixtures: None,
                 open_select: None,
                 keywords,
                 vip_input,
@@ -707,6 +710,16 @@ impl Preferences {
                 _subscriptions: subscriptions,
             }
         })
+    }
+
+    /// Update the active workspace snapshot so custom emoji previews stay in sync.
+    pub fn set_fixtures(
+        &mut self,
+        fixtures: std::sync::Arc<crate::fixtures::Fixtures>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fixtures = Some(fixtures);
+        cx.notify();
     }
 
     /// Update the local SQLite & media cache metrics shown in Preferences -> Advanced.

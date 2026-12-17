@@ -22,7 +22,6 @@ use gpui_kit::gpui::{
 };
 use slackless_core::types::{Presence, Team, UserId};
 
-use crate::emoji::glyph as emoji_glyph;
 use crate::fixtures::Fixtures;
 use crate::messages::{clock, local_offset_now, now_secs};
 use crate::status::SelfState;
@@ -217,7 +216,7 @@ pub(crate) fn derive_user_profile(
             .as_ref()
             .filter(|status| status.expiration.is_none_or(|end| end == 0 || end > now))
             .map(|status| DerivedStatus {
-                emoji: status.emoji.trim_matches(':').to_owned(),
+                emoji: status.emoji.trim().trim_matches(':').trim().to_owned(),
                 text: status.text.clone(),
                 source: status.source,
                 expiration: status.expiration.filter(|&ts| ts > 0),
@@ -231,9 +230,11 @@ pub(crate) fn derive_user_profile(
             let text = profile.status_text.clone().unwrap_or_default();
             let emoji = profile
                 .status_emoji
-                .clone()
+                .as_deref()
                 .unwrap_or_default()
+                .trim()
                 .trim_matches(':')
+                .trim()
                 .to_owned();
             if unexpired && (!text.is_empty() || !emoji.is_empty()) {
                 let source = crate::status::infer_profile_status_source(profile, &emoji, &text);
@@ -478,16 +479,15 @@ impl Render for ProfilePanel {
         );
 
         let status = derived.status.map(|s| {
-            let glyph = if is_self {
-                emoji_glyph(s.emoji.as_str())
-                    .unwrap_or("\u{1F4AC}")
-                    .to_owned()
-            } else {
-                emoji_glyph(s.emoji.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or(s.emoji)
-            };
-            (glyph, s.text, s.source, s.expiration)
+            let emoji = (!s.emoji.is_empty()).then(|| {
+                if is_self {
+                    crate::status::resolve_status_emoji(s.emoji.as_str(), &self.fixtures)
+                        .element(px(14.))
+                } else {
+                    crate::emoji::emoji_element(s.emoji.as_str(), &self.fixtures, px(14.))
+                }
+            });
+            (emoji, s.text, s.source, s.expiration)
         });
         let away = derived.away;
         let is_external = derived.is_external;
@@ -828,7 +828,7 @@ impl Render for ProfilePanel {
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .child(glyph)
+                            .children(glyph)
                             .child(text),
                     )
                     .child(

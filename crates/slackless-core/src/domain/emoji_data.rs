@@ -4,10 +4,10 @@
 //! followed by Slack's additional valid aliases (e.g. `thumbsup` for `+1`, `poop` for
 //! `hankey`, `flag-us` for `us`) and legacy Slack aliases (`simple_smile`, `thumbsup_all`).
 
-pub(super) const PRIMARY_COUNT: usize = 1919;
+pub const PRIMARY_COUNT: usize = 1919;
 
 #[rustfmt::skip]
-pub(super) const SLACK_EMOJIS: &[(&str, &str)] = &[
+pub static SLACK_EMOJIS: &[(&str, &str)] = &[
     ("hash", "\u{23}\u{FE0F}\u{20E3}"),
     ("keycap_star", "\u{2A}\u{FE0F}\u{20E3}"),
     ("zero", "\u{30}\u{FE0F}\u{20E3}"),

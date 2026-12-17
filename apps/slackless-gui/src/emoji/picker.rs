@@ -18,8 +18,8 @@ use slackless_core::api::GifItem;
 use super::catalog::{CATALOG, Category, FREQUENT_SEED, TABS, WORK, lookup, slack_emoji};
 use super::gifs::{GIF_PRESETS, evict_gif_asset};
 use super::resolve::{
-    emoji_element, normalize_emoji_query, record_frequent, search_emoji_choices, toned,
-    toned_choice,
+    ResolvedEmoji, emoji_element, normalize_emoji_query, record_frequent, resolve_with_tone,
+    search_emoji_choices, toned, toned_choice,
 };
 use crate::fixtures::Fixtures;
 
@@ -336,11 +336,8 @@ impl EmojiPicker {
         self.jumped = None;
         self.grid.scroll_to_item_strict(0, ScrollStrategy::Top);
         if !self.query.is_empty() {
-            let found = search_emoji_choices(
-                &self.query,
-                self.tone,
-                self.fixtures.custom_emoji.keys().map(String::as_str),
-            );
+            let found =
+                search_emoji_choices(&self.query, self.tone, self.fixtures.custom_emoji_names());
             self.push_section(Category::Frequent, "Search results", found);
             return;
         }
@@ -390,15 +387,27 @@ impl EmojiPicker {
         if let Some(emoji) = slack_emoji(name) {
             return Some(toned_choice(name, emoji, self.tone));
         }
-        self.fixtures.custom_emoji(name).map(|_| EmojiChoice {
-            name: name.to_owned(),
-            glyph: None,
-        })
+        match resolve_with_tone(name, self.tone, &self.fixtures) {
+            ResolvedEmoji::Glyph(glyph) => Some(EmojiChoice {
+                name: match resolve_with_tone(name, 1, &self.fixtures) {
+                    ResolvedEmoji::Glyph(base) if base != glyph => {
+                        format!("{name}::skin-tone-{}", self.tone)
+                    }
+                    _ => name.to_owned(),
+                },
+                glyph: Some(glyph.to_owned()),
+            }),
+            ResolvedEmoji::Image(_) => Some(EmojiChoice {
+                name: name.to_owned(),
+                glyph: None,
+            }),
+            ResolvedEmoji::Unknown => None,
+        }
     }
 
     fn custom_choices(&self) -> impl Iterator<Item = EmojiChoice> + '_ {
-        self.fixtures.custom_emoji.keys().map(|name| EmojiChoice {
-            name: name.clone(),
+        self.fixtures.custom_emoji_names().map(|name| EmojiChoice {
+            name: name.to_owned(),
             glyph: None,
         })
     }
@@ -690,7 +699,8 @@ impl Render for EmojiPicker {
 
         // Slack's category row: outline icons, the section in view (or the one clicked) boxed.
         let active = self.active_tab();
-        let has_custom = !self.fixtures.custom_emoji.is_empty();
+        let has_custom = !self.fixtures.custom_emoji.is_empty()
+            || !self.fixtures.custom_emoji_aliases.is_empty();
         let tabs = h_flex().justify_between().px_3().pt_3().children(
             TABS.iter()
                 .filter(|(category, _)| *category != Category::Custom || has_custom)

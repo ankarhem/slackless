@@ -454,7 +454,9 @@ pub(in crate::messages) fn text_hash(text: &str) -> u64 {
 /// them, formatting markers dropped, and known `:shortcode:` emoji as their glyphs (custom
 /// emoji stay `:name:`); line breaks kept.
 pub(crate) fn plain_text(text: &str, names: &dyn Directory) -> String {
-    replace_shortcodes_with(&mrkdwn_to_plain_with(text, names), &emoji::display_glyph)
+    replace_shortcodes_with(&mrkdwn_to_plain_with(text, names), &|code| {
+        emoji::display_glyph(code).or_else(|| names.emoji_text(code))
+    })
 }
 
 /// A [`mrkdwn_preview`]'s model: one paragraph with its line breaks flattened. A list that

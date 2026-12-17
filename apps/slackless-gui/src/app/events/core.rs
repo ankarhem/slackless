@@ -354,7 +354,7 @@ impl App {
                         id: Some(m.id.clone()),
                         workspace,
                         channel: m.channel_id.clone(),
-                        thread_ts: None,
+                        thread_ts: m.thread_ts.clone(),
                         label: self.label(&m.channel_id),
                         text: m.text.clone(),
                         at: m.post_at,
@@ -815,7 +815,11 @@ impl App {
                     Ok(raw) => Ok(crate::canvas::CanvasDoc::from_html_with_emoji(
                         title.clone(),
                         raw,
-                        &crate::emoji::display_glyph,
+                        &|code| {
+                            crate::emoji::resolve(code, &self.fixtures)
+                                .glyph()
+                                .map(str::to_owned)
+                        },
                     )),
                     Err(err) => Err(slackless_core::api::format_canvas_error(err)),
                 };

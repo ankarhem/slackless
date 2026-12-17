@@ -2,6 +2,30 @@
 
 use super::*;
 
+pub(in crate::preferences) fn quick_reaction_preview_art(
+    raw: &str,
+    default_shortcode: &str,
+    fixtures: Option<&crate::fixtures::Fixtures>,
+) -> crate::emoji::EmojiArt {
+    let code = raw.trim().trim_matches(':').trim();
+    match fixtures {
+        Some(fixtures) => match crate::emoji::resolve(code, fixtures) {
+            crate::emoji::ResolvedEmoji::Glyph(glyph) => crate::emoji::EmojiArt::Glyph(glyph),
+            crate::emoji::ResolvedEmoji::Image(image) => {
+                crate::emoji::EmojiArt::Image(image.source())
+            }
+            crate::emoji::ResolvedEmoji::Unknown => crate::emoji::EmojiArt::Glyph(
+                crate::emoji::glyph(default_shortcode).unwrap_or("🙂"),
+            ),
+        },
+        None => crate::emoji::EmojiArt::Glyph(
+            crate::emoji::glyph(code)
+                .or_else(|| crate::emoji::glyph(default_shortcode))
+                .unwrap_or("🙂"),
+        ),
+    }
+}
+
 impl Preferences {
     pub(super) fn navigation(&mut self, cx: &mut Context<Self>) -> Div {
         // Normalize corrupted/duplicate nav_order so every slot appears exactly once with unique IDs.
@@ -204,10 +228,13 @@ impl Preferences {
         let quick_editors = self.settings.show_quick_reactions.then(|| {
             let mut row = h_flex().flex_wrap().items_center().gap_2().pl_6().pt_1();
             for ix in 0..3 {
-                let code = self.settings.quick_reaction_emojis[ix].trim();
-                let glyph = crate::emoji::glyph(code)
-                    .or_else(|| crate::emoji::glyph(crate::actions::DEFAULT_QUICK_REACTIONS[ix]))
-                    .unwrap_or("🙂");
+                let preview = quick_reaction_preview_art(
+                    &self.settings.quick_reaction_emojis[ix],
+                    crate::actions::DEFAULT_QUICK_REACTIONS[ix],
+                    self.fixtures.as_deref(),
+                );
+                let is_image = matches!(preview, crate::emoji::EmojiArt::Image(_));
+                let preview_size = if is_image { px(16.) } else { px(14.) };
                 row = row.child(
                     h_flex()
                         .items_center()
@@ -219,7 +246,18 @@ impl Preferences {
                         .bg(bg_card)
                         .border_1()
                         .border_color(border)
-                        .child(div().flex_none().text_sm().child(glyph))
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(move || {
+                                    if is_image {
+                                        format!("quick-reaction-preview-{ix}-image")
+                                    } else {
+                                        format!("quick-reaction-preview-{ix}-glyph")
+                                    }
+                                })
+                                .child(preview.element(preview_size)),
+                        )
                         .child(
                             div().w(px(130.)).child(
                                 Textarea::new(&self.quick_reaction_inputs[ix])

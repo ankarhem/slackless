@@ -4,6 +4,8 @@ mod advanced;
 mod appearance;
 mod audio_video;
 mod general;
+#[cfg(test)]
+pub(super) use general::quick_reaction_preview_art;
 mod notifications;
 mod updates;
 

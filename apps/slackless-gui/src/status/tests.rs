@@ -1195,8 +1195,9 @@ fn status_picker_and_user_menu_drive_status_presence_and_pause_flows(
     let status_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
     let se_sub = status_events.clone();
     let mut picker_slot = None;
+    let picker_fixtures = Arc::new(crate::fixtures::load());
     let win = cx.add_window(|window, cx| {
-        let picker = StatusPicker::new(window, cx);
+        let picker = StatusPicker::new(picker_fixtures, window, cx);
         cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
             let tag = match ev {
                 StatusEvent::Save(Some(_)) => "save_some",
@@ -1374,4 +1375,152 @@ fn a_snooze_end_counts_from_this_macs_clock() {
         ..Default::default()
     };
     assert_eq!(super::snooze_end(&off, 5_000), None);
+}
+
+#[test]
+fn resolve_status_emoji_handles_standard_custom_aliases_tones_and_fallback() {
+    use super::{STATUS_EMOJI_FALLBACK, StatusEmoji, resolve_status_emoji};
+    use crate::fixtures::EmojiImage;
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures.custom_emoji.insert(
+        "pushed".into(),
+        EmojiImage::Url("https://cdn.example/pushed.png".into()),
+    );
+    fixtures
+        .custom_emoji_aliases
+        .insert("vacation".into(), "palm_tree".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("salute_wave".into(), "wave".into());
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Expected {
+        Glyph(&'static str),
+        Image,
+    }
+
+    let cases = [
+        (":palm_tree:", Expected::Glyph("🌴")),
+        ("palm_tree", Expected::Glyph("🌴")),
+        (":pushed:", Expected::Image),
+        ("pushed", Expected::Image),
+        (":vacation:", Expected::Glyph("🌴")),
+        (":salute_wave::skin-tone-3:", Expected::Glyph("👋🏼")),
+        (
+            ":definitely_unknown_status:",
+            Expected::Glyph(STATUS_EMOJI_FALLBACK),
+        ),
+        ("", Expected::Glyph(STATUS_EMOJI_FALLBACK)),
+    ];
+
+    for (shortcode, expected) in cases {
+        let actual = match resolve_status_emoji(shortcode, &fixtures) {
+            StatusEmoji::Glyph(glyph) => Expected::Glyph(glyph),
+            StatusEmoji::Image(_) => Expected::Image,
+        };
+        assert_eq!(actual, expected, "resolve_status_emoji({shortcode:?})");
+
+        let status = UserStatus {
+            emoji: shortcode.to_owned(),
+            text: "Status".into(),
+            clear_after: 0,
+            pause: false,
+            expiration: None,
+            source: StatusSource::Manual,
+        };
+        let via_status = match status.resolve_emoji(&fixtures) {
+            StatusEmoji::Glyph(glyph) => Expected::Glyph(glyph),
+            StatusEmoji::Image(_) => Expected::Image,
+        };
+        assert_eq!(
+            via_status, expected,
+            "UserStatus::resolve_emoji({shortcode:?})"
+        );
+    }
+}
+
+#[gpui::test]
+fn status_picker_renders_custom_emoji_image_instead_of_fallback_glyph(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::StatusPicker;
+    use crate::fixtures::EmojiImage;
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let base_fixtures = Arc::new(crate::fixtures::load());
+    let mut with_custom = crate::fixtures::load();
+    with_custom.custom_emoji.insert(
+        "pushed".into(),
+        EmojiImage::Url("https://cdn.example/pushed.png".into()),
+    );
+    let custom_fixtures = Arc::new(with_custom);
+
+    let mut picker_slot = None;
+    let init_fx = base_fixtures.clone();
+    let win = cx.add_window(|window, cx| {
+        let picker = StatusPicker::new(init_fx, window, cx);
+        picker_slot = Some(picker.clone());
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    let picker = picker_slot.expect("mounted StatusPicker");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let pushed_status = UserStatus {
+        emoji: "pushed".into(),
+        text: "Shipped".into(),
+        clear_after: 0,
+        pause: false,
+        expiration: None,
+        source: StatusSource::Manual,
+    };
+
+    // Without `:pushed:` in Fixtures, the unknown shortcode keeps the 💬 glyph fallback.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.edit(Some(&pushed_status), "Acme".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("status-emoji").is_some());
+    assert!(
+        vcx.debug_bounds("status-emoji-glyph").is_some(),
+        "unknown status emoji must keep the glyph fallback"
+    );
+    assert!(vcx.debug_bounds("status-emoji-image").is_none());
+
+    // Once workspace fixtures include `:pushed:`, the picker draws the custom emoji image.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.set_fixtures(custom_fixtures.clone(), cx));
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("status-emoji-image").is_some(),
+        "custom status emoji must draw its image rather than the 💬 fallback"
+    );
+    assert!(vcx.debug_bounds("status-emoji-glyph").is_none());
+
+    // Switching back to a standard emoji renders a glyph again.
+    let standard_status = UserStatus {
+        emoji: "palm_tree".into(),
+        text: "Vacationing".into(),
+        clear_after: 0,
+        pause: false,
+        expiration: None,
+        source: StatusSource::Manual,
+    };
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.edit(Some(&standard_status), "Acme".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("status-emoji-glyph").is_some());
+    assert!(vcx.debug_bounds("status-emoji-image").is_none());
 }

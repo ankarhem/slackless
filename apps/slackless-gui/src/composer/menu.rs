@@ -273,14 +273,10 @@ fn channels(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
 }
 
 fn emoji_names(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
-    crate::emoji::search_autocomplete_shortcodes(
-        query,
-        fixtures.custom_emoji.keys().map(String::as_str),
-        LIMIT,
-    )
-    .into_iter()
-    .map(Entry::Emoji)
-    .collect()
+    crate::emoji::search_autocomplete_shortcodes(query, fixtures.custom_emoji_names(), LIMIT)
+        .into_iter()
+        .map(Entry::Emoji)
+        .collect()
 }
 
 impl Composer {

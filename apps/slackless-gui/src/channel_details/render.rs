@@ -1196,6 +1196,8 @@ impl ChannelDetails {
         let emoji = row
             .emoji
             .as_deref()
+            .map(|code| code.trim().trim_matches(':').trim())
+            .filter(|code| !code.is_empty())
             .map(|code| crate::emoji::emoji_element(code, &self.fixtures, px(14.)));
         let external_org_name = row
             .team

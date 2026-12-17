@@ -12,7 +12,7 @@ use crate::types::{Block, RichTextBlock, RichTextContainer, RichTextElement, Tex
 
 use super::doc::{Atom, Doc, LineKind, Style};
 use super::parse::{ParsedDoc, Piece};
-use super::spans::{Directory, SOFT_INDENT};
+use super::spans::{Directory, PlainDirectory, SOFT_INDENT};
 
 /// Convert Slack `mrkdwn` directly into a Slack [`RichTextBlock`] (tests only).
 #[cfg(any(test, feature = "test-support"))]
@@ -32,6 +32,30 @@ pub fn message_content_from_mrkdwn(
         blocks: vec![doc.to_rich_text().into()],
         attachments: Vec::new(),
     }
+}
+
+/// Convert Block Kit `rich_text` blocks on a scheduled message or block list to display Slack
+/// `mrkdwn` (strips composer-only `<u>` underline tags).
+/// Returns `None` when `blocks` yields no non-empty document so callers keep the API fallback text.
+pub fn mrkdwn_from_blocks(blocks: &[Block]) -> Option<String> {
+    let doc = from_rich_text(blocks, &PlainDirectory)?;
+    if doc.is_empty() {
+        return None;
+    }
+    let mrkdwn = doc.to_mrkdwn();
+    (!mrkdwn.is_empty()).then_some(mrkdwn)
+}
+
+/// Convert Block Kit `rich_text` blocks on a cloud draft to composer draft format (`mrkdwn` with
+/// `<u>...</u>` underline preserved for [`Doc::to_draft`] / composer reload).
+/// Returns `None` when `blocks` yields no non-empty document so callers keep the API fallback text.
+pub fn draft_from_blocks(blocks: &[Block]) -> Option<String> {
+    let doc = from_rich_text(blocks, &PlainDirectory)?;
+    if doc.is_empty() {
+        return None;
+    }
+    let draft = doc.to_draft();
+    (!draft.is_empty()).then_some(draft)
 }
 
 /// Convert Slack [`Block`]s containing `rich_text` directly into Slack `mrkdwn` (tests only).

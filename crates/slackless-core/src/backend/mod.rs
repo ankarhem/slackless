@@ -16,8 +16,8 @@ use crate::api::{
     ThreadsView, UploadFile, UserBoot,
 };
 use crate::types::{
-    BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team,
-    TeamId, Ts, User, UserId, UserPresence, Usergroup, UsergroupId,
+    Block, BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message,
+    Team, TeamId, Ts, User, UserId, UserPresence, Usergroup, UsergroupId,
 };
 
 /// `conversations.history` page size the core requests (Slack max 999).
@@ -321,7 +321,7 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
     fn drafts_create(
         &self,
         _channel: ChannelId,
-        _text: String,
+        _blocks: Vec<Block>,
     ) -> impl Future<Output = api::Result<Option<api::DraftHandle>>> + Send {
         async { Ok(None) }
     }
@@ -330,7 +330,7 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         &self,
         draft: api::DraftHandle,
         _channel: ChannelId,
-        _text: String,
+        _blocks: Vec<Block>,
     ) -> impl Future<Output = api::Result<api::DraftHandle>> + Send {
         async { Ok(draft) }
     }

@@ -372,6 +372,20 @@ fn messaging_threads_scheduled_drafts_and_gifs_edge_cases() {
 
     // Cloud drafts with missing/null/malformed shapes never panic.
     assert!(parse_cloud_drafts(&json!({})).is_empty());
+    // List items join with one line break, even when an item already ends in one.
+    let list = parse_cloud_drafts(&json!({ "drafts": [{
+        "id": "DrLIST",
+        "destinations": [{ "channel_id": "C1" }],
+        "blocks": [{ "type": "rich_text", "elements": [{
+            "type": "rich_text_list",
+            "style": "bullet",
+            "elements": [
+                { "type": "rich_text_section", "elements": [{ "type": "text", "text": "a\n" }] },
+                { "type": "rich_text_section", "elements": [{ "type": "text", "text": "b" }] }
+            ]
+        }]}]
+    }]}));
+    assert_eq!(list[0].text, "a\nb");
     assert!(parse_cloud_drafts(&json!({ "drafts": null })).is_empty());
     assert!(
         parse_cloud_drafts(&json!({
@@ -1315,6 +1329,117 @@ fn cloud_drafts_preserve_rich_text_list_and_link_only_blocks() {
     assert_eq!(drafts.len(), 2);
     assert_eq!(drafts[0].text, "first\nsecond");
     assert_eq!(drafts[1].text, "https://example.com/runbook");
+}
+
+#[test]
+fn draft_extract_text_separates_block_level_containers_with_newlines() {
+    let blocks = json!([{
+        "type": "rich_text",
+        "elements": [
+            { "type": "rich_text_section", "elements": [{ "type": "text", "text": "Intro" }] },
+            {
+                "type": "rich_text_list",
+                "style": "bullet",
+                "elements": [
+                    { "type": "rich_text_section", "elements": [{ "type": "text", "text": "first" }] },
+                    { "type": "rich_text_section", "elements": [{ "type": "text", "text": "second" }] }
+                ]
+            },
+            { "type": "rich_text_section", "elements": [{ "type": "text", "text": "Outro" }] }
+        ]
+    }]);
+    let raw = json!({
+        "drafts": [
+            {
+                "id": "DrParaListPara",
+                "destinations": [{ "channel_id": "C1" }],
+                "blocks": blocks
+            },
+            {
+                "id": "DrSchedParaListPara",
+                "date_scheduled": 1_760_010_000,
+                "destinations": [{ "channel_id": "C1" }],
+                "blocks": blocks
+            }
+        ]
+    });
+
+    let drafts = parse_cloud_drafts(&raw);
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].text, "Intro\nfirst\nsecond\nOutro");
+    assert_eq!(drafts[0].blocks.len(), 1);
+
+    let scheduled = parse_scheduled_drafts(&raw, None);
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].text, "Intro\nfirst\nsecond\nOutro");
+    assert_eq!(scheduled[0].blocks.len(), 1);
+}
+
+#[test]
+fn parse_cloud_drafts_and_scheduled_drafts_extract_thread_ts() {
+    let raw = json!({
+        "drafts": [
+            {
+                "id": "DrChan",
+                "destinations": [{ "channel_id": "C1" }],
+                "blocks": [{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "channel draft" }] }] }]
+            },
+            {
+                "id": "DrThread",
+                "destinations": [{ "channel_id": "C1", "thread_ts": "1700000000.000100" }],
+                "blocks": [{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "thread draft" }] }] }]
+            },
+            {
+                "id": "DrBlankThread",
+                "destinations": [{ "channel_id": "C2", "thread_ts": "  " }],
+                "blocks": [{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "blank ts is channel" }] }] }]
+            },
+            {
+                "id": "DrSchedThread",
+                "date_scheduled": 1_760_010_000,
+                "destinations": [{ "channel_id": "C1", "thread_ts": "1700000000.000200" }],
+                "blocks": [{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "scheduled reply" }] }] }]
+            },
+            {
+                "id": "DrSchedChan",
+                "date_scheduled": 1_760_020_000,
+                "destinations": [{ "channel_id": "C1", "thread_ts": null }],
+                "blocks": [{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "scheduled channel" }] }] }]
+            }
+        ]
+    });
+
+    let drafts = parse_cloud_drafts(&raw);
+    assert_eq!(drafts.len(), 3);
+    assert_eq!(drafts[0].id, "DrChan");
+    assert_eq!(drafts[0].thread_ts, None);
+    assert_eq!(drafts[1].id, "DrThread");
+    assert_eq!(drafts[1].thread_ts, Some(Ts::from("1700000000.000100")));
+    assert_eq!(drafts[2].id, "DrBlankThread");
+    assert_eq!(drafts[2].thread_ts, None);
+
+    let scheduled = parse_scheduled_drafts(&raw, None);
+    assert_eq!(scheduled.len(), 2);
+    assert_eq!(scheduled[0].id, "DrSchedThread");
+    assert_eq!(scheduled[0].thread_ts, Some(Ts::from("1700000000.000200")));
+    assert_eq!(scheduled[1].id, "DrSchedChan");
+    assert_eq!(scheduled[1].thread_ts, None);
+
+    // `chat.scheduledMessages.list` deserializes `thread_ts` leniently (missing/null/empty -> None).
+    let list: ScheduledMessagesList = serde_json::from_value(json!({
+        "scheduled_messages": [
+            { "id": "Q1", "channel_id": "C1", "post_at": 1760010000, "text": "reply", "thread_ts": "1700000000.000300" },
+            { "id": "Q2", "channel_id": "C1", "post_at": 1760020000, "text": "blank", "thread_ts": "" },
+            { "id": "Q3", "channel_id": "C1", "post_at": 1760030000, "text": "none" }
+        ]
+    }))
+    .expect("scheduled list with thread_ts");
+    assert_eq!(
+        list.scheduled_messages[0].thread_ts,
+        Some(Ts::from("1700000000.000300"))
+    );
+    assert_eq!(list.scheduled_messages[1].thread_ts, None);
+    assert_eq!(list.scheduled_messages[2].thread_ts, None);
 }
 
 #[test]

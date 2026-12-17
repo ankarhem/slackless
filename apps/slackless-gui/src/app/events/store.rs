@@ -203,6 +203,12 @@ impl App {
             .update(cx, |stack, cx| stack.set_fixtures(fixtures.clone(), cx));
         self.emoji_picker
             .update(cx, |picker, cx| picker.set_fixtures(fixtures.clone(), cx));
+        self.status_picker
+            .update(cx, |picker, cx| picker.set_fixtures(fixtures.clone(), cx));
+        self.user_menu
+            .update(cx, |menu, cx| menu.set_fixtures(fixtures.clone(), cx));
+        self.preferences
+            .update(cx, |prefs, cx| prefs.set_fixtures(fixtures.clone(), cx));
         if let Some(viewer) = &self.image_viewer {
             viewer.update(cx, |viewer, cx| viewer.set_fixtures(fixtures.clone(), cx));
         }

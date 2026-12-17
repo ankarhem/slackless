@@ -561,6 +561,7 @@ fn render_thread_message(
     };
     let row_body = message_row_linked(fixtures, msg, Some(&handler), Some(links), grouped, cx);
     let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+    let hover_fixtures = fixtures.clone();
     let menu_handler = handler.clone();
     let row_key = key.clone();
 
@@ -579,8 +580,16 @@ fn render_thread_message(
             .child(row_body)
             .when(revealed, |row| {
                 row.child(
-                    actions::hover_toolbar(&row_key, &quick, set, &handler, &hover, cx)
-                        .when(is_first_in_card, |bar| bar.top(px(3.))),
+                    actions::hover_toolbar(
+                        &row_key,
+                        &quick,
+                        &hover_fixtures,
+                        set,
+                        &handler,
+                        &hover,
+                        cx,
+                    )
+                    .when(is_first_in_card, |bar| bar.top(px(3.))),
                 )
             })
             .on_hover(hover.host_on_hover())

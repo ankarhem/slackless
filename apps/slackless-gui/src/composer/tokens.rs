@@ -58,10 +58,11 @@ impl Directory for Fixtures {
     }
 
     fn emoji_text(&self, shortcode: &str) -> Option<String> {
-        emoji::display_glyph(shortcode).or_else(|| {
-            let name = shortcode.split("::").next()?;
-            self.custom_emoji(name).map(|_| format!(":{shortcode}:"))
-        })
+        match emoji::resolve(shortcode, self) {
+            emoji::ResolvedEmoji::Glyph(glyph) => Some(glyph.to_owned()),
+            emoji::ResolvedEmoji::Image(_) => Some(format!(":{shortcode}:")),
+            emoji::ResolvedEmoji::Unknown => None,
+        }
     }
 }
 

@@ -1650,6 +1650,97 @@ fn mrkdwn_lines_model_references_links_styles_and_emoji() {
 }
 
 #[test]
+fn custom_alias_of_standard_emoji_renders_as_glyph_in_transcript_model() {
+    use slackless_core::types::Block;
+    use slackless_core::types::rich_text::{
+        EmojiElement, RichTextBlock, RichTextContainer, RichTextElement, RichTextSection,
+        TextElement,
+    };
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures
+        .custom_emoji_aliases
+        .insert("black_square".into(), "black_large_square".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("thumbsup_alias".into(), "thumbsup".into());
+
+    // Mrkdwn transcript model: `:black_square:` and toned alias expand to their standard glyphs.
+    let segments = line_segments(
+        &parse_mrkdwn_spans("status :black_square: :thumbsup_alias::skin-tone-3:"),
+        &fixtures,
+        plain(),
+        false,
+    );
+    let [Segment::Text { pieces, .. }] = segments.as_slice() else {
+        panic!("expected one text segment");
+    };
+    assert_eq!(pieces[0].text, "status ⬛ 👍🏼");
+
+    // Emoji-text preference keeps the literal shortcode.
+    let literal = line_segments(
+        &parse_mrkdwn_spans(":black_square:"),
+        &fixtures,
+        TextOpts {
+            emoji_text: true,
+            verbatim: false,
+        },
+        false,
+    );
+    let [Segment::Text { pieces, .. }] = literal.as_slice() else {
+        panic!("expected one text segment");
+    };
+    assert_eq!(pieces[0].text, ":black_square:");
+
+    // RichText transcript model (`BodyModel`): custom aliases without `unicode` still render glyphs.
+    let message = Message {
+        ts: Ts::from("1700000001.000100"),
+        text: ":black_square: :thumbsup_alias::skin-tone-3:".into(),
+        blocks: vec![Block::RichText(RichTextBlock {
+            block_id: None,
+            elements: vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![
+                    RichTextElement::Emoji(EmojiElement {
+                        name: "black_square".into(),
+                        unicode: None,
+                        skin_tone: None,
+                        style: None,
+                    }),
+                    RichTextElement::Text(TextElement {
+                        text: " ".into(),
+                        style: None,
+                    }),
+                    RichTextElement::Emoji(EmojiElement {
+                        name: "thumbsup_alias".into(),
+                        unicode: None,
+                        skin_tone: Some(3),
+                        style: None,
+                    }),
+                ],
+            })],
+        })],
+        ..Default::default()
+    };
+    let model = BodyModel::new(&message, &fixtures, plain());
+    let [BodyPart::Rich(containers)] = model.parts.as_slice() else {
+        panic!("expected one rich_text part");
+    };
+    let [Container::Paragraph(rich_segments)] = containers.as_slice() else {
+        panic!("expected one paragraph container");
+    };
+    let [Segment::Text { pieces, .. }] = rich_segments.as_slice() else {
+        panic!("expected one text segment");
+    };
+    assert_eq!(pieces[0].text, "⬛ 👍🏼");
+
+    // Jumbomoji recognizes a lone aliased standard emoji too.
+    assert_eq!(
+        jumbomoji_elements(":black_square:", &fixtures).map(|els| els.len()),
+        Some(1)
+    );
+}
+
+#[test]
 fn strip_quote_prefix_hex_color_huddle_duration_and_ts_just_before() {
     assert_eq!(strip_quote_prefix("> hello"), Some("hello"));
     assert_eq!(strip_quote_prefix(">hello"), Some("hello"));

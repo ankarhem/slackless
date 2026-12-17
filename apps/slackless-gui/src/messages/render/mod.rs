@@ -23,11 +23,9 @@ pub(super) use blocks::render_mrkdwn;
 pub(super) use blocks::{message_body, message_body_cached};
 pub(crate) use blocks::{mrkdwn, mrkdwn_with_verbatim, render_block};
 pub(in crate::messages) use body::BodyCache;
-#[cfg(test)]
-pub(in crate::messages) use body::BodyModel;
-#[cfg(test)]
-pub(in crate::messages) use body::MrkdwnBlock;
 pub(crate) use body::is_deleted_ghost;
+#[cfg(test)]
+pub(in crate::messages) use body::{BodyModel, BodyPart, Container, MrkdwnBlock};
 #[cfg(test)]
 pub(crate) use cards::format_huddle_duration;
 #[cfg(test)]

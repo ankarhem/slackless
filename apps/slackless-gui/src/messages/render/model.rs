@@ -353,12 +353,13 @@ fn push_span(
     opts: TextOpts,
 ) {
     match span {
-        MrkdwnSpan::Text { text, style } => push_words(builder, text, *style, opts),
+        MrkdwnSpan::Text { text, style } => push_words(builder, text, *style, fixtures, opts),
         MrkdwnSpan::Link { url, label, style } => push_link(
             builder,
             url.clone(),
             label.clone().unwrap_or_else(|| url.clone()),
             flags_of(*style),
+            fixtures,
             opts,
         ),
         MrkdwnSpan::UserMention { id, label, .. } => {
@@ -437,7 +438,13 @@ fn flags_of(style: Style) -> RunFlags {
 /// Plain words in `style`: inline code keeps its wash; otherwise bare `http(s)://` URLs are
 /// auto-linked (Slack auto-links those only, so `www.` hosts, `ftp://` and emails stay text)
 /// unless `opts.verbatim` (Block Kit `verbatim: true`).
-fn push_words(builder: &mut ParagraphBuilder, text: &str, style: Style, opts: TextOpts) {
+fn push_words(
+    builder: &mut ParagraphBuilder,
+    text: &str,
+    style: Style,
+    fixtures: &Fixtures,
+    opts: TextOpts,
+) {
     let run = RunStyle::plain().with_flags(flags_of(style));
     if run.flags.code || opts.verbatim {
         builder.push_text(text, run);
@@ -452,7 +459,14 @@ fn push_words(builder: &mut ParagraphBuilder, text: &str, style: Style, opts: Te
             continue;
         }
         builder.push_text(&text[plain_from..link.start()], run);
-        push_link(builder, url.to_owned(), url.to_owned(), run.flags, opts);
+        push_link(
+            builder,
+            url.to_owned(),
+            url.to_owned(),
+            run.flags,
+            fixtures,
+            opts,
+        );
         plain_from = link.end();
     }
     builder.push_text(&text[plain_from..], run);
@@ -468,6 +482,7 @@ pub(super) fn push_link(
     url: String,
     label: String,
     run: RunFlags,
+    fixtures: &Fixtures,
     opts: TextOpts,
 ) {
     fn address(s: &str) -> &str {
@@ -482,7 +497,7 @@ pub(super) fn push_link(
     let expanded = if opts.emoji_text {
         label
     } else {
-        emoji::replace_shortcodes(&label)
+        emoji::replace_shortcodes_for(&label, fixtures)
     };
     builder.push_link(
         &expanded,
@@ -507,12 +522,12 @@ fn push_emoji(
     let style = RunStyle::plain().with_flags(run);
     if opts.emoji_text {
         builder.push_text(&format!(":{shortcode}:"), style);
-    } else if let Some(glyph) = emoji::display_glyph(shortcode) {
-        builder.push_text(&glyph, style);
-    } else if let Some(image) = fixtures.custom_emoji(shortcode) {
-        builder.push_image(image.source());
-    } else {
-        builder.push_text(&format!(":{shortcode}:"), style);
+        return;
+    }
+    match emoji::resolve(shortcode, fixtures) {
+        emoji::ResolvedEmoji::Glyph(glyph) => builder.push_text(glyph, style),
+        emoji::ResolvedEmoji::Image(image) => builder.push_image(image.source()),
+        emoji::ResolvedEmoji::Unknown => builder.push_text(&format!(":{shortcode}:"), style),
     }
 }
 

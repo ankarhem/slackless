@@ -8,8 +8,8 @@ use crate::api::{
 };
 use crate::rtm::ConnectionState;
 use crate::types::{
-    ChannelCanvas, ChannelSection, Conversation, ConversationProperties, DndStatus, File, FileId,
-    Message, Presence, SectionKind, Team, Ts, User, UserId, UserPresence,
+    Block, ChannelCanvas, ChannelSection, Conversation, ConversationProperties, DndStatus, File,
+    FileId, Message, Presence, RichTextBlock, SectionKind, Team, Ts, User, UserId, UserPresence,
 };
 
 /// History page size of the fake.
@@ -218,11 +218,18 @@ struct FakeState {
     transcription_calls: Vec<(String, bool)>,
     /// Cloud draft hooks & call logs.
     cloud_drafts: Vec<api::CloudDraft>,
-    draft_creates: Vec<(ChannelId, String)>,
-    draft_updates: Vec<(api::DraftHandle, ChannelId, String)>,
+    draft_creates: Vec<(ChannelId, Vec<Block>)>,
+    draft_updates: Vec<(api::DraftHandle, ChannelId, Vec<Block>)>,
     draft_deletes: Vec<api::DraftHandle>,
     fail_draft_delete: bool,
+    /// Every draft write (create, update, delete) fails with this code (see
+    /// [`draft_write_failure`]).
+    draft_write_error: Option<&'static str>,
     draft_create_gate: Option<Arc<tokio::sync::Notify>>,
+    /// `drafts.list` answers with the drafts as of its call, after waiting here when set (a
+    /// list still in flight), and counts its calls.
+    drafts_list_gate: Option<Arc<tokio::sync::Notify>>,
+    drafts_list_calls: usize,
     /// Saved / Later hooks & call logs.
     saved_by_filter: HashMap<&'static str, Vec<api::SavedItem>>,
     fail_saved_filters: HashSet<&'static str>,
@@ -1128,16 +1135,18 @@ impl crate::backend::MessagingBackend for FakeBackend {
         channel: ChannelId,
         post_at: u64,
         content: MessageContent,
-        _thread_ts: Option<Ts>,
+        thread_ts: Option<Ts>,
     ) -> api::Result<api::ScheduledMessageCreated> {
         let mut state = self.state.lock().unwrap();
         let id = format!("Q{}", state.scheduled.len() + 1);
         state.scheduled.push(api::ScheduledMessage {
             id: id.clone(),
             channel_id: channel.clone(),
+            thread_ts,
             post_at,
             date_created: 1_760_000_000,
             text: content.text,
+            blocks: content.blocks,
         });
         Ok(api::ScheduledMessageCreated {
             scheduled_message_id: id,
@@ -1164,50 +1173,95 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn drafts_list(&self) -> api::Result<Vec<api::CloudDraft>> {
-        Ok(self.state.lock().unwrap().cloud_drafts.clone())
+        let (gate, drafts) = {
+            let mut state = self.state.lock().unwrap();
+            state.drafts_list_calls += 1;
+            (state.drafts_list_gate.clone(), state.cloud_drafts.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(drafts)
     }
 
     async fn drafts_create(
         &self,
         channel: ChannelId,
-        text: String,
+        blocks: Vec<Block>,
     ) -> api::Result<Option<api::DraftHandle>> {
         let gate = {
             let mut state = self.state.lock().unwrap();
-            state.draft_creates.push((channel, text));
+            state.draft_creates.push((channel.clone(), blocks.clone()));
             state.draft_create_gate.clone()
         };
         if let Some(gate) = gate {
             gate.notified().await;
         }
-        let n = self.state.lock().unwrap().draft_creates.len();
-        Ok(Some(api::DraftHandle {
+        let mut state = self.state.lock().unwrap();
+        if let Some(code) = state.draft_write_error {
+            return Err(draft_write_failure(code));
+        }
+        let n = state.draft_creates.len();
+        let handle = api::DraftHandle {
             id: format!("Dr{n:02}"),
             last_updated_ts: Some(format!("{n}.0000000")),
-        }))
+        };
+        state
+            .cloud_drafts
+            .retain(|d| !(d.channel == channel && d.thread_ts.is_none()));
+        state.cloud_drafts.push(api::CloudDraft {
+            id: handle.id.clone(),
+            channel,
+            thread_ts: None,
+            text: "flattened fallback".into(),
+            blocks,
+            updated_secs: Some(1_700_000_000 + n as u64),
+            last_updated_ts: handle.last_updated_ts.clone(),
+        });
+        Ok(Some(handle))
     }
 
     async fn drafts_update(
         &self,
         draft: api::DraftHandle,
         channel: ChannelId,
-        text: String,
+        blocks: Vec<Block>,
     ) -> api::Result<api::DraftHandle> {
         let mut state = self.state.lock().unwrap();
-        state.draft_updates.push((draft.clone(), channel, text));
+        state
+            .draft_updates
+            .push((draft.clone(), channel.clone(), blocks.clone()));
+        if let Some(code) = state.draft_write_error {
+            return Err(draft_write_failure(code));
+        }
         let n = state.draft_updates.len();
-        Ok(api::DraftHandle {
+        let updated = api::DraftHandle {
             last_updated_ts: Some(format!("{n}.5000000")),
             ..draft
-        })
+        };
+        state.cloud_drafts.retain(|d| d.id != updated.id);
+        state.cloud_drafts.push(api::CloudDraft {
+            id: updated.id.clone(),
+            channel,
+            thread_ts: None,
+            text: "flattened fallback".into(),
+            blocks,
+            updated_secs: Some(1_700_000_100 + n as u64),
+            last_updated_ts: updated.last_updated_ts.clone(),
+        });
+        Ok(updated)
     }
 
     async fn drafts_delete(&self, draft: api::DraftHandle) -> api::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state.draft_deletes.push(draft);
+        state.draft_deletes.push(draft.clone());
+        if let Some(code) = state.draft_write_error {
+            return Err(draft_write_failure(code));
+        }
         if state.fail_draft_delete {
             return Err(ApiError::Slack("draft_delete_failed".into()));
         }
+        state.cloud_drafts.retain(|d| d.id != draft.id);
         Ok(())
     }
 
@@ -2215,6 +2269,16 @@ impl crate::backend::HuddleBackend for FakeBackend {
             .huddles_bg_calls
             .push((huddle_id, background_id));
         Ok(())
+    }
+}
+
+/// The error a fake draft write fails with: an expired session for `invalid_auth`, else a
+/// Slack error.
+fn draft_write_failure(code: &str) -> ApiError {
+    if code == "invalid_auth" {
+        ApiError::AuthExpired(code.into())
+    } else {
+        ApiError::Slack(code.into())
     }
 }
 
@@ -5310,6 +5374,301 @@ async fn huddle_commands_and_lifecycle_races() {
     }
 }
 
+/// A draft write Slack refuses stays quiet (Slack doesn't alert on background draft syncs) and
+/// forgets the draft's possibly stale token, so the next write looks the current one up; an
+/// expired session is reported instead, so the person is asked to sign in again.
+#[tokio::test]
+async fn a_refused_draft_write_stays_quiet_but_an_expired_session_is_reported() {
+    for (write, first, text) in [
+        ("create", None, "first"),
+        ("update", Some("first"), "second"),
+        ("delete", Some("first"), ""),
+    ] {
+        for code in ["invalid_auth", "draft_write_failed"] {
+            let fake = FakeBackend::default();
+            let (store, events, mut rx) = fake_core_parts();
+            let mut core = Core::new(
+                fake.clone(),
+                store,
+                TeamId::from("T1"),
+                events,
+                test_media_tx(),
+            )
+            .await;
+            if let Some(first) = first {
+                core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+                    channel: c1(),
+                    text: first.into(),
+                }))
+                .await;
+                wait_until("the first draft was written", || {
+                    core.cloud_drafts.lock().unwrap().contains_key(&c1())
+                })
+                .await;
+            }
+            fake.state.lock().unwrap().draft_write_error = Some(code);
+            core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+                channel: c1(),
+                text: text.into(),
+            }))
+            .await;
+            if code == "invalid_auth" {
+                loop {
+                    if let Event::AuthExpired(got) = next(&mut rx).await {
+                        assert_eq!(got, code, "{write}");
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A task leaves the registry only after its error, if any, was reported.
+            wait_until("the refused write finished", || {
+                core.tasks.inner.lock().unwrap().handles.is_empty()
+            })
+            .await;
+            let reported: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| matches!(event, Event::Error(_) | Event::AuthExpired(_)))
+                .collect();
+            assert!(reported.is_empty(), "{write}: {reported:?}");
+            let token = (core.cloud_drafts.lock().unwrap().get(&c1()))
+                .map(|draft| draft.last_updated_ts.clone());
+            assert_eq!(
+                token,
+                first.map(|_| None),
+                "{write}: kept without its token"
+            );
+        }
+    }
+}
+
+/// Fetching cloud drafts keeps the handle of a write that finished while `drafts.list` was in
+/// flight (the next edit updates that draft, never creates a second one), and drops the handle of
+/// a draft deleted on another device (the next edit creates a fresh one).
+#[tokio::test]
+async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_elsewhere() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.state.lock().unwrap().drafts_list_gate = Some(Arc::clone(&gate));
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    wait_until("drafts.list in flight", || {
+        fake.state.lock().unwrap().drafts_list_calls == 1
+    })
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "first".into(),
+    }))
+    .await;
+    wait_until("the first sync stored its handle", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+    })
+    .await;
+    gate.notify_one();
+    while !matches!(next(&mut rx).await, Event::CloudDrafts(_)) {}
+
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "second".into(),
+    }))
+    .await;
+    wait_until("the second sync wrote", || {
+        let state = fake.state.lock().unwrap();
+        state.draft_creates.len() + state.draft_updates.len() == 2
+    })
+    .await;
+    {
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.draft_creates.len(), 1, "no second draft in Slack");
+        assert_eq!(state.draft_updates.len(), 1);
+    }
+
+    let c2 = ChannelId::from("C2");
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c2.clone(),
+        text: "elsewhere".into(),
+    }))
+    .await;
+    wait_until("the C2 draft was created", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c2)
+    })
+    .await;
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.cloud_drafts.retain(|d| d.channel != c2);
+        state.drafts_list_gate = None;
+    }
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    while !matches!(next(&mut rx).await, Event::CloudDrafts(_)) {}
+    assert!(
+        !core.cloud_drafts.lock().unwrap().contains_key(&c2),
+        "a draft deleted elsewhere loses its handle"
+    );
+
+    // A write that began before the fetch and finished while its list was in flight keeps its
+    // handle too: Slack's list was taken before that draft existed.
+    let c3 = ChannelId::from("C3");
+    let (create, list) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (creates, updates, lists) = {
+        let mut state = fake.state.lock().unwrap();
+        state.draft_create_gate = Some(Arc::clone(&create));
+        state.drafts_list_gate = Some(Arc::clone(&list));
+        (
+            state.draft_creates.len(),
+            state.draft_updates.len(),
+            state.drafts_list_calls,
+        )
+    };
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c3.clone(),
+        text: "first".into(),
+    }))
+    .await;
+    wait_until("the C3 write reached drafts.create", || {
+        fake.state.lock().unwrap().draft_creates.len() == creates + 1
+    })
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    wait_until("drafts.list in flight", || {
+        fake.state.lock().unwrap().drafts_list_calls == lists + 1
+    })
+    .await;
+    create.notify_one();
+    wait_until("the C3 write stored its handle", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c3)
+    })
+    .await;
+    list.notify_one();
+    while !matches!(next(&mut rx).await, Event::CloudDrafts(_)) {}
+    fake.state.lock().unwrap().draft_create_gate = None;
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c3.clone(),
+        text: "second".into(),
+    }))
+    .await;
+    wait_until("the second C3 write", || {
+        let state = fake.state.lock().unwrap();
+        state.draft_creates.len() + state.draft_updates.len() == creates + updates + 2
+    })
+    .await;
+    assert_eq!(
+        fake.state.lock().unwrap().draft_creates.len(),
+        creates + 1,
+        "no second C3 draft in Slack"
+    );
+}
+
+/// Pruning the per-conversation draft locks never drops one a write still holds, so the next
+/// write to that conversation waits for it instead of creating a second cloud draft.
+#[tokio::test]
+async fn pruning_draft_locks_keeps_the_one_a_running_write_holds() {
+    let fake = FakeBackend::default();
+    let (store, events, _rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        store,
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.state.lock().unwrap().draft_create_gate = Some(Arc::clone(&gate));
+    let sync = |channel: &str, text: &str| {
+        Command::Messaging(MessagingCommand::SyncDraft {
+            channel: ChannelId::from(channel),
+            text: text.into(),
+        })
+    };
+    let busy = ChannelId::from("C_BUSY");
+    core.handle(sync("C_BUSY", "first")).await;
+    wait_until("the first write reached drafts.create", || {
+        fake.state.lock().unwrap().draft_creates.len() == 1
+    })
+    .await;
+    // More conversations than the lock map keeps (clearing drafts they never had), each write
+    // finished before the next: the idle locks are pruned, the held one is kept.
+    for i in 0..80 {
+        let channel = ChannelId::from(format!("C{i:03}").as_str());
+        core.handle(sync(channel.as_str(), "")).await;
+        wait_until("the empty write finished", || {
+            (core.draft_locks.lock().unwrap().get(&channel))
+                .is_none_or(|lock| Arc::strong_count(lock) == 1)
+        })
+        .await;
+    }
+    {
+        let locks = core.draft_locks.lock().unwrap();
+        assert!(
+            locks.len() <= 66,
+            "idle locks are pruned: {} kept",
+            locks.len()
+        );
+        let held = locks.get(&busy).map(Arc::strong_count);
+        assert!(
+            held.is_some_and(|count| count > 1),
+            "the running write's lock survives pruning: {held:?}"
+        );
+    }
+    // The lock map prunes above 64 entries. Fill it to exactly 64 idle locks (no write ends above
+    // the limit, so nothing prunes yet), start one more write that stays busy, and the next
+    // write's own prune must drop every idle lock and keep both busy ones.
+    const PRUNE_ABOVE: usize = 64;
+    let held_now = core.draft_locks.lock().unwrap().len();
+    for i in held_now..PRUNE_ABOVE {
+        let channel = ChannelId::from(format!("D{i:03}").as_str());
+        core.handle(sync(channel.as_str(), "")).await;
+        wait_until("the empty write finished", || {
+            (core.draft_locks.lock().unwrap().get(&channel))
+                .is_none_or(|lock| Arc::strong_count(lock) == 1)
+        })
+        .await;
+    }
+    assert_eq!(core.draft_locks.lock().unwrap().len(), PRUNE_ABOVE);
+    let second = ChannelId::from("C_BUSY2");
+    core.handle(sync("C_BUSY2", "second")).await;
+    wait_until("the second write reached drafts.create", || {
+        fake.state.lock().unwrap().draft_creates.len() == 2
+    })
+    .await;
+    core.handle(sync("C_LAST", "")).await;
+    {
+        let locks = core.draft_locks.lock().unwrap();
+        assert!(
+            locks.len() <= 3,
+            "idle locks are pruned when a write starts: {} kept",
+            locks.len()
+        );
+        for channel in [&busy, &second] {
+            let held = locks.get(channel).map(Arc::strong_count);
+            assert!(
+                held.is_some_and(|count| count > 1),
+                "{channel:?}'s running write keeps its lock: {held:?}"
+            );
+        }
+    }
+    gate.notify_waiters();
+    wait_until("the held writes finished", || {
+        fake.state.lock().unwrap().cloud_drafts.len() == 2
+    })
+    .await;
+    fake.state.lock().unwrap().draft_create_gate = None;
+}
+
 #[tokio::test]
 async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliation() {
     let fake = FakeBackend::default();
@@ -5359,7 +5718,10 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
             },
             "the update sends the token drafts.create returned"
         );
-        assert_eq!(state.draft_updates[0].2, "second");
+        assert_eq!(
+            state.draft_updates[0].2,
+            vec![Block::from(RichTextBlock::plain_text("second"))]
+        );
     }
 
     // 2. Delete failure retains the channel in cloud_drafts (forgetting its token); a later
@@ -5414,7 +5776,9 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
     fake.state.lock().unwrap().cloud_drafts = vec![api::CloudDraft {
         id: "DrFresh".into(),
         channel: ChannelId::from("C2"),
+        thread_ts: None,
         text: "remote draft".into(),
+        blocks: Vec::new(),
         updated_secs: Some(100),
         last_updated_ts: Some("100.0000000".into()),
     }];
@@ -5436,6 +5800,610 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
             last_updated_ts: Some("100.0000000".into()),
         })
     );
+}
+
+#[tokio::test]
+async fn cloud_drafts_and_scheduled_messages_round_trip_mrkdwn_from_blocks() {
+    use crate::domain::mrkdwn::{PlainDirectory, message_content_from_mrkdwn};
+
+    let cases: &[(&str, &str)] = &[
+        ("user_mention", "Hey <@U1>"),
+        ("channel_mention", "See <#C1>"),
+        ("usergroup_mention", "Ping <!subteam^S1>"),
+        ("broadcast_here", "<!here> heads up"),
+        ("emoji", "Ship it :rocket:"),
+        ("inline_styles", "*bold* _italic_ ~strike~ `code`"),
+        ("labelled_link", "Read <https://example.com|the docs>"),
+        ("para_then_bullet_list", "Intro\n- first\n- second"),
+        ("para_then_ordered_list", "Steps\n1. first\n2. second"),
+        ("quote", "> quoted line"),
+        ("code_block", "```\nlet x = 1;\n```"),
+        ("multi_line", "line one\nline two\nline three"),
+    ];
+
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let mut expected_draft: Vec<(&str, String)> = Vec::with_capacity(cases.len() + 2);
+    let mut expected_sched: Vec<(&str, String)> = Vec::with_capacity(cases.len() + 2);
+    {
+        let mut state = fake.state.lock().unwrap();
+        for (idx, (name, input)) in cases.iter().enumerate() {
+            let content = message_content_from_mrkdwn(input, &PlainDirectory);
+            let channel = ChannelId::from(format!("C{idx}"));
+            state.cloud_drafts.push(api::CloudDraft {
+                id: format!("Dr{idx}"),
+                channel: channel.clone(),
+                thread_ts: None,
+                text: "flattened fallback".into(),
+                blocks: content.blocks.clone(),
+                updated_secs: Some(1_700_000_000 + idx as u64),
+                last_updated_ts: None,
+            });
+            state.scheduled.push(api::ScheduledMessage {
+                id: format!("Q{idx}"),
+                channel_id: channel,
+                thread_ts: None,
+                post_at: 1_800_000_000 + idx as u64,
+                date_created: 1_700_000_000,
+                text: "flattened fallback".into(),
+                blocks: content.blocks,
+            });
+            expected_draft.push((name, content.text.clone()));
+            expected_sched.push((name, content.text));
+        }
+        // Underline: cloud drafts preserve `<u>...</u>` for the composer while scheduled messages
+        // stay in display mrkdwn without raw HTML tags.
+        let underline_content =
+            message_content_from_mrkdwn("Check <u>this</u> out", &PlainDirectory);
+        state.cloud_drafts.push(api::CloudDraft {
+            id: "DrUnderline".into(),
+            channel: ChannelId::from("CUNDERLINE"),
+            thread_ts: None,
+            text: "flattened fallback".into(),
+            blocks: underline_content.blocks.clone(),
+            updated_secs: Some(1_700_000_998),
+            last_updated_ts: None,
+        });
+        state.scheduled.push(api::ScheduledMessage {
+            id: "QUnderline".into(),
+            channel_id: ChannelId::from("CUNDERLINE"),
+            thread_ts: None,
+            post_at: 1_800_000_998,
+            date_created: 1_700_000_000,
+            text: "flattened fallback".into(),
+            blocks: underline_content.blocks,
+        });
+        expected_draft.push(("underline", "Check <u>this</u> out".into()));
+        expected_sched.push(("underline", "Check <u>this</u> out".into()));
+
+        // Empty blocks keep the API plain-text fallback untouched.
+        state.cloud_drafts.push(api::CloudDraft {
+            id: "DrFallback".into(),
+            channel: ChannelId::from("CFALLBACK"),
+            thread_ts: None,
+            text: "plain fallback".into(),
+            blocks: Vec::new(),
+            updated_secs: Some(1_700_000_999),
+            last_updated_ts: None,
+        });
+        state.scheduled.push(api::ScheduledMessage {
+            id: "QFallback".into(),
+            channel_id: ChannelId::from("CFALLBACK"),
+            thread_ts: None,
+            post_at: 1_800_000_999,
+            date_created: 1_700_000_000,
+            text: "plain fallback".into(),
+            blocks: Vec::new(),
+        });
+        expected_draft.push(("empty_blocks_fallback", "plain fallback".into()));
+        expected_sched.push(("empty_blocks_fallback", "plain fallback".into()));
+    }
+
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    let Event::CloudDrafts(drafts) = next(&mut rx).await else {
+        panic!("expected CloudDrafts");
+    };
+    assert_eq!(drafts.len(), expected_draft.len());
+    for (draft, (name, want)) in drafts.iter().zip(&expected_draft) {
+        assert_eq!(
+            &draft.text, want,
+            "cloud draft case `{name}` did not round-trip composer draft text"
+        );
+    }
+
+    core.handle(Command::Messaging(MessagingCommand::LoadScheduledMessages))
+        .await;
+    let Event::ScheduledMessagesLoaded(Ok(scheduled)) = next(&mut rx).await else {
+        panic!("expected ScheduledMessagesLoaded");
+    };
+    assert_eq!(scheduled.len(), expected_sched.len());
+    for (msg, (name, want)) in scheduled.iter().zip(&expected_sched) {
+        assert_eq!(
+            &msg.text, want,
+            "scheduled message case `{name}` did not round-trip display mrkdwn"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_draft_writes_structured_blocks_and_round_trips_through_fetch_cloud_drafts() {
+    use crate::domain::mrkdwn::{PlainDirectory, message_content_from_mrkdwn};
+    use crate::types::rich_text::{RichTextContainer, RichTextElement};
+
+    // Composer draft strings (`Doc::to_draft()` format): `SyncDraft(text)` -> `FetchCloudDrafts`
+    // must return the exact same composer text verbatim, including `<u>underline</u>`.
+    let cases: &[(&str, &str)] = &[
+        ("user_mention", "Hey <@U1>"),
+        ("channel_mention", "See <#C1>"),
+        ("broadcast_here", "<!here> heads up"),
+        ("emoji", "Ship it :rocket:"),
+        ("inline_styles", "*bold* _italic_ ~strike~ `code`"),
+        ("link", "Read <https://example.com|the docs>"),
+        (
+            "list_after_paragraph",
+            "Intro\n\u{2022} first\n\u{2022} second",
+        ),
+        ("ordered_list", "Steps\n1. first\n2. second"),
+        ("quote", "&gt; quoted line"),
+        ("code_block", "```let x = 1;```"),
+        ("underline", "Check <u>this</u> out"),
+        ("styled_underline", "*<u>bold underline</u>*"),
+    ];
+
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. SyncDraft creates a draft per case with structured blocks from message_content_from_mrkdwn.
+    for (idx, (_, input)) in cases.iter().enumerate() {
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: ChannelId::from(format!("C_RT_{idx}")),
+            text: (*input).to_owned(),
+        }))
+        .await;
+    }
+    wait_until("all table SyncDraft creates completed", || {
+        fake.state.lock().unwrap().draft_creates.len() == cases.len()
+            && core.cloud_drafts.lock().unwrap().len() == cases.len()
+    })
+    .await;
+
+    // 2. Also verify drafts_update sends structured blocks when overwriting an existing draft.
+    let updated_input = "Updated <@U2> *now* :tada: <u>done</u>";
+    let update_channel = ChannelId::from("C_RT_0");
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: update_channel.clone(),
+        text: updated_input.into(),
+    }))
+    .await;
+    wait_until("SyncDraft update completed", || {
+        fake.state.lock().unwrap().draft_updates.len() == 1
+    })
+    .await;
+
+    {
+        let state = fake.state.lock().unwrap();
+        for (idx, (name, input)) in cases.iter().enumerate() {
+            let ch = ChannelId::from(format!("C_RT_{idx}"));
+            let want = message_content_from_mrkdwn(input, &PlainDirectory);
+            let (_, sent_blocks) = state
+                .draft_creates
+                .iter()
+                .find(|(c, _)| *c == ch)
+                .expect("recorded create for case");
+            assert_eq!(
+                sent_blocks, &want.blocks,
+                "SyncDraft create case `{name}` did not send structured blocks"
+            );
+            if *name == "underline" {
+                let raw = serde_json::to_string(sent_blocks).expect("serialize blocks");
+                assert!(
+                    !raw.contains("<u>") && !raw.contains("</u>"),
+                    "underline draft must never send literal <u> tags: {raw}"
+                );
+                let has_underline_style = sent_blocks.iter().any(|b| {
+                    let Block::RichText(rt) = b else {
+                        return false;
+                    };
+                    rt.elements.iter().any(|c| {
+                        let RichTextContainer::Section(sec) = c else {
+                            return false;
+                        };
+                        sec.elements.iter().any(|el| {
+                            matches!(
+                                el,
+                                RichTextElement::Text(t)
+                                    if t.text == "this"
+                                        && t.style.is_some_and(|s| s.underline)
+                            )
+                        })
+                    })
+                });
+                assert!(
+                    has_underline_style,
+                    "underline draft must carry Slack rich-text underline style: {sent_blocks:?}"
+                );
+            }
+        }
+        let want_update = message_content_from_mrkdwn(updated_input, &PlainDirectory);
+        assert_eq!(
+            state.draft_updates[0].2, want_update.blocks,
+            "SyncDraft update did not send structured blocks"
+        );
+    }
+
+    // 3. FetchCloudDrafts over what FakeBackend stored round-trips back to the exact composer text.
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    let Event::CloudDrafts(drafts) = next(&mut rx).await else {
+        panic!("expected CloudDrafts");
+    };
+    assert_eq!(drafts.len(), cases.len());
+    for (idx, (name, input)) in cases.iter().enumerate() {
+        let ch = ChannelId::from(format!("C_RT_{idx}"));
+        let effective_input = if idx == 0 { updated_input } else { *input };
+        let fetched = drafts
+            .iter()
+            .find(|d| d.channel == ch)
+            .expect("fetched cloud draft");
+        assert_eq!(
+            fetched.text, effective_input,
+            "SyncDraft -> FetchCloudDrafts round-trip failed for `{name}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_draft_only_converts_known_and_custom_emoji_shortcodes() {
+    use crate::types::rich_text::{RichTextContainer, RichTextElement};
+
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    store
+        .lock()
+        .unwrap()
+        .replace_custom_emoji(
+            &ws,
+            &[
+                (
+                    "party_parrot".to_owned(),
+                    "https://emoji.example/party_parrot.gif".to_owned(),
+                ),
+                ("parrot_alias".to_owned(), "alias:party_parrot".to_owned()),
+                ("dangling_alias".to_owned(), "alias:missing".to_owned()),
+            ],
+        )
+        .expect("seed custom emoji");
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws,
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    type EmojiSpec = (&'static str, Option<u8>);
+    let cases: &[(&str, &str, &[EmojiSpec])] = &[
+        ("timestamp_stays_text", "meet at 12:30:00", &[]),
+        ("unknown_shortcode_stays_text", ":notanemoji:", &[]),
+        ("ratio_stays_text", "ratio 3:2:1", &[]),
+        (
+            "dangling_alias_stays_text",
+            "broken :dangling_alias: here",
+            &[],
+        ),
+        ("standard_emoji", "ship :rocket:", &[("rocket", None)]),
+        (
+            "toned_standard_emoji",
+            "hi :wave::skin-tone-3:",
+            &[("wave", Some(3))],
+        ),
+        (
+            "underscore_skin_tone_swatch",
+            "tone :skin_tone_2:",
+            &[("skin_tone_2", None)],
+        ),
+        (
+            "custom_emoji",
+            "go :party_parrot:",
+            &[("party_parrot", None)],
+        ),
+        (
+            "two_different_custom_emoji",
+            "go :party_parrot: :parrot_alias:",
+            &[("party_parrot", None), ("parrot_alias", None)],
+        ),
+        (
+            "custom_alias_emoji",
+            "yay :parrot_alias:",
+            &[("parrot_alias", None)],
+        ),
+        (
+            "unknown_adjacent_to_known",
+            ":notanemoji:rocket:",
+            &[("rocket", None)],
+        ),
+    ];
+
+    for (idx, (_, input, _)) in cases.iter().enumerate() {
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: ChannelId::from(format!("C_EMOJI_{idx}")),
+            text: (*input).to_owned(),
+        }))
+        .await;
+    }
+    wait_until("all emoji table SyncDraft creates completed", || {
+        fake.state.lock().unwrap().draft_creates.len() == cases.len()
+    })
+    .await;
+
+    {
+        let state = fake.state.lock().unwrap();
+        for (idx, (name, input, want_emojis)) in cases.iter().enumerate() {
+            let ch = ChannelId::from(format!("C_EMOJI_{idx}"));
+            let (_, blocks) = state
+                .draft_creates
+                .iter()
+                .find(|(c, _)| *c == ch)
+                .expect("recorded create for case");
+            let mut got_emojis: Vec<(String, Option<u8>)> = Vec::new();
+            let mut text_concat = String::new();
+            for block in blocks {
+                if let Block::RichText(rt) = block {
+                    for container in &rt.elements {
+                        if let RichTextContainer::Section(sec) = container {
+                            for el in &sec.elements {
+                                match el {
+                                    RichTextElement::Emoji(e) => {
+                                        got_emojis.push((e.name.clone(), e.skin_tone));
+                                    }
+                                    RichTextElement::Text(t) => text_concat.push_str(&t.text),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let want: Vec<(String, Option<u8>)> = want_emojis
+                .iter()
+                .map(|(n, tone)| ((*n).to_owned(), *tone))
+                .collect();
+            assert_eq!(
+                got_emojis, want,
+                "emoji elements mismatch for case `{name}` (`{input}`)"
+            );
+            if want_emojis.is_empty() {
+                assert_eq!(
+                    text_concat, *input,
+                    "plain text mutated for case `{name}` (`{input}`)"
+                );
+            }
+        }
+    }
+
+    // Every case also round-trips verbatim through FetchCloudDrafts.
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    let Event::CloudDrafts(drafts) = next(&mut rx).await else {
+        panic!("expected CloudDrafts");
+    };
+    for (idx, (name, input, _)) in cases.iter().enumerate() {
+        let ch = ChannelId::from(format!("C_EMOJI_{idx}"));
+        let fetched = drafts
+            .iter()
+            .find(|d| d.channel == ch)
+            .expect("fetched draft");
+        assert_eq!(
+            fetched.text, *input,
+            "FetchCloudDrafts round-trip failed for `{name}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fetch_cloud_drafts_keeps_thread_drafts_from_colliding_with_channel_drafts() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let c1 = ChannelId::from("C1");
+    let c2 = ChannelId::from("C2");
+    let c3 = ChannelId::from("C3");
+    let t1 = Ts::from("1700000000.000100");
+    let t2 = Ts::from("1700000000.000200");
+    let t3 = Ts::from("1700000000.000300");
+
+    {
+        let mut state = fake.state.lock().unwrap();
+        // Cover both list orderings (channel-then-thread on C1, thread-then-channel on C2)
+        // plus a channel with ONLY a thread draft (C3).
+        state.cloud_drafts = vec![
+            api::CloudDraft {
+                id: "DrC1Chan".into(),
+                channel: c1.clone(),
+                thread_ts: None,
+                text: "c1 channel draft".into(),
+                blocks: Vec::new(),
+                updated_secs: Some(100),
+                last_updated_ts: Some("100.0000000".into()),
+            },
+            api::CloudDraft {
+                id: "DrC1Thread".into(),
+                channel: c1.clone(),
+                thread_ts: Some(t1.clone()),
+                text: "c1 thread draft".into(),
+                blocks: Vec::new(),
+                updated_secs: Some(200),
+                last_updated_ts: Some("200.0000000".into()),
+            },
+            api::CloudDraft {
+                id: "DrC2Thread".into(),
+                channel: c2.clone(),
+                thread_ts: Some(t2.clone()),
+                text: "c2 thread draft".into(),
+                blocks: Vec::new(),
+                updated_secs: Some(300),
+                last_updated_ts: Some("300.0000000".into()),
+            },
+            api::CloudDraft {
+                id: "DrC2Chan".into(),
+                channel: c2.clone(),
+                thread_ts: None,
+                text: "c2 channel draft".into(),
+                blocks: Vec::new(),
+                updated_secs: Some(400),
+                last_updated_ts: Some("400.0000000".into()),
+            },
+            api::CloudDraft {
+                id: "DrC3Thread".into(),
+                channel: c3.clone(),
+                thread_ts: Some(t3.clone()),
+                text: "c3 thread only".into(),
+                blocks: Vec::new(),
+                updated_secs: Some(500),
+                last_updated_ts: Some("500.0000000".into()),
+            },
+        ];
+        // Scheduled thread replies keep their thread_ts.
+        state.scheduled = vec![api::ScheduledMessage {
+            id: "QThread".into(),
+            channel_id: c1.clone(),
+            thread_ts: Some(t1.clone()),
+            post_at: 1_900_000_000,
+            date_created: 1_700_000_000,
+            text: "scheduled thread reply".into(),
+            blocks: Vec::new(),
+        }];
+    }
+
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    let Event::CloudDrafts(drafts) = next(&mut rx).await else {
+        panic!("expected CloudDrafts");
+    };
+    assert_eq!(
+        drafts.len(),
+        2,
+        "thread drafts must not appear in channel Event::CloudDrafts: {drafts:?}"
+    );
+    assert!(drafts.iter().all(|d| d.thread_ts.is_none()));
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.channel == c1)
+            .map(|d| (d.id.as_str(), d.text.as_str())),
+        Some(("DrC1Chan", "c1 channel draft"))
+    );
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.channel == c2)
+            .map(|d| (d.id.as_str(), d.text.as_str())),
+        Some(("DrC2Chan", "c2 channel draft"))
+    );
+
+    // Next channel SyncDraft updates C1/C2 channel handles (never thread handles) and creates a
+    // brand-new draft for C3 (never overwriting C3's thread draft).
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1.clone(),
+        text: "c1 channel edited".into(),
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c2.clone(),
+        text: "c2 channel edited".into(),
+    }))
+    .await;
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c3.clone(),
+        text: "c3 new channel draft".into(),
+    }))
+    .await;
+    wait_until("channel draft syncs completed", || {
+        let s = fake.state.lock().unwrap();
+        s.draft_updates.len() == 2 && s.draft_creates.len() == 1
+    })
+    .await;
+
+    {
+        let state = fake.state.lock().unwrap();
+        assert_eq!(
+            state
+                .draft_updates
+                .iter()
+                .find(|(_, ch, _)| *ch == c1)
+                .map(|(h, _, _)| h.clone()),
+            Some(api::DraftHandle {
+                id: "DrC1Chan".into(),
+                last_updated_ts: Some("100.0000000".into()),
+            }),
+            "C1 sync must update channel draft handle, never thread draft"
+        );
+        assert_eq!(
+            state
+                .draft_updates
+                .iter()
+                .find(|(_, ch, _)| *ch == c2)
+                .map(|(h, _, _)| h.clone()),
+            Some(api::DraftHandle {
+                id: "DrC2Chan".into(),
+                last_updated_ts: Some("400.0000000".into()),
+            }),
+            "C2 sync must update channel draft handle, never thread draft"
+        );
+        assert_eq!(state.draft_creates[0].0, c3);
+        // All three thread drafts remain completely untouched on the server.
+        for (id, ts) in [
+            ("DrC1Thread", &t1),
+            ("DrC2Thread", &t2),
+            ("DrC3Thread", &t3),
+        ] {
+            assert!(
+                state
+                    .cloud_drafts
+                    .iter()
+                    .any(|d| d.id == id && d.thread_ts.as_ref() == Some(ts)),
+                "thread draft {id} was overwritten or removed"
+            );
+        }
+    }
+
+    // Scheduled thread replies keep their thread_ts through LoadScheduledMessages.
+    core.handle(Command::Messaging(MessagingCommand::LoadScheduledMessages))
+        .await;
+    let Event::ScheduledMessagesLoaded(Ok(scheduled)) = next(&mut rx).await else {
+        panic!("expected ScheduledMessagesLoaded");
+    };
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].thread_ts, Some(t1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

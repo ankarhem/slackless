@@ -246,6 +246,87 @@ fn emoji_art_resolves_glyph_custom_image_and_literal_fallback() {
 }
 
 #[test]
+fn resolve_covers_standard_custom_aliases_tones_and_unknown() {
+    let mut fixtures = crate::fixtures::load();
+    fixtures
+        .custom_emoji_aliases
+        .insert("black_square".into(), "black_large_square".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("dark_box".into(), "black_square".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("thumbsup_alias".into(), "thumbsup".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("thumbsup_alias_2".into(), "thumbsup_alias".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("loop_a".into(), "loop_b".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("loop_b".into(), "loop_a".into());
+    fixtures
+        .custom_emoji_aliases
+        .insert("dangling".into(), "not_a_real_emoji".into());
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Expected {
+        Glyph(&'static str),
+        Image,
+        Text(&'static str),
+    }
+
+    let cases = [
+        ("rocket", Expected::Glyph("🚀")),
+        ("shipit", Expected::Image),
+        ("shipit::skin-tone-3", Expected::Image),
+        ("black_square", Expected::Glyph("⬛")),
+        ("black_square::skin-tone-2", Expected::Glyph("⬛")),
+        ("dark_box", Expected::Glyph("⬛")),
+        ("thumbsup_alias::skin-tone-3", Expected::Glyph("👍🏼")),
+        ("thumbsup_alias_2::skin-tone-4", Expected::Glyph("👍🏽")),
+        ("loop_a", Expected::Text(":loop_a:")),
+        ("dangling", Expected::Text(":dangling:")),
+        (
+            "definitely_missing_emoji",
+            Expected::Text(":definitely_missing_emoji:"),
+        ),
+    ];
+
+    for (shortcode, expected) in cases {
+        let resolved = match resolve(shortcode, &fixtures) {
+            ResolvedEmoji::Glyph(glyph) => Expected::Glyph(glyph),
+            ResolvedEmoji::Image(_) => Expected::Image,
+            ResolvedEmoji::Unknown => Expected::Text(match expected {
+                Expected::Text(literal) => literal,
+                _ => "",
+            }),
+        };
+        assert_eq!(resolved, expected, "resolve({shortcode:?})");
+
+        let art = EmojiArt::of(shortcode, &fixtures);
+        match expected {
+            Expected::Glyph(want) => {
+                assert!(
+                    matches!(art, EmojiArt::Glyph(got) if got == want),
+                    "{shortcode}"
+                );
+            }
+            Expected::Image => {
+                assert!(matches!(art, EmojiArt::Image(_)), "{shortcode}");
+            }
+            Expected::Text(want) => {
+                assert!(
+                    matches!(art, EmojiArt::Text(ref got) if got == want),
+                    "{shortcode}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn search_ranking_query_normalization_and_frequent_tracking() {
     assert_eq!(normalize_emoji_query("  Thumbs Up  "), "thumbs_up");
 

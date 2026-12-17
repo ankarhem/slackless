@@ -198,10 +198,9 @@ impl SlackApi {
     pub async fn drafts_create(
         &self,
         channel: &ChannelId,
-        text: &str,
+        blocks: &[Block],
     ) -> Result<Option<DraftHandle>> {
-        let blocks =
-            serde_json::to_string(&[Block::from(RichTextBlock::plain_text(text.to_owned()))])?;
+        let blocks = serde_json::to_string(blocks)?;
         let destinations = serde_json::json!([{ "channel_id": channel.as_str() }]);
         let params = vec![
             ("blocks", blocks),
@@ -215,16 +214,15 @@ impl SlackApi {
         Ok(parse_draft_handle(&raw))
     }
 
-    /// `drafts.update`: replace a cloud draft's text. Returns the draft with the token Slack
+    /// `drafts.update`: replace a cloud draft's blocks. Returns the draft with the token Slack
     /// answers with, for its next write.
     pub async fn drafts_update(
         &self,
         draft: &DraftHandle,
         channel: &ChannelId,
-        text: &str,
+        blocks: &[Block],
     ) -> Result<DraftHandle> {
-        let blocks =
-            serde_json::to_string(&[Block::from(RichTextBlock::plain_text(text.to_owned()))])?;
+        let blocks = serde_json::to_string(blocks)?;
         let destinations = serde_json::json!([{ "channel_id": channel.as_str() }]);
         let mut params = vec![
             ("draft_id", draft.id.clone()),

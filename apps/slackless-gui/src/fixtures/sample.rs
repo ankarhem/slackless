@@ -817,6 +817,7 @@ pub fn load() -> Fixtures {
             file_transcript_cues: HashMap::new(),
             profile_extras,
             custom_emoji,
+            custom_emoji_aliases: std::collections::BTreeMap::new(),
             block_images,
             sample: true,
             sections: Vec::new(),

@@ -115,6 +115,9 @@ pub struct WorkspaceData {
     pub profile_extras: HashMap<UserId, ProfileExtras>,
     /// The workspace's custom emoji by name.
     pub custom_emoji: BTreeMap<String, EmojiImage>,
+    /// Workspace custom emoji that alias a standard Slack emoji (`black_square` ->
+    /// `black_large_square`).
+    pub custom_emoji_aliases: BTreeMap<String, String>,
     /// Decoded Block Kit / attachment images keyed by their `image_url`.
     pub block_images: HashMap<String, Arc<Image>>,
     /// The bundled sample workspace. Demo-only data (the fixture huddle, channel bookmarks) is
@@ -532,6 +535,19 @@ impl Fixtures {
     /// The image of the workspace custom emoji `name` (no colons).
     pub fn custom_emoji(&self, name: &str) -> Option<&EmojiImage> {
         self.custom_emoji.get(name)
+    }
+
+    /// The standard Slack shortcode that workspace custom emoji `name` aliases, if any.
+    pub fn custom_emoji_alias(&self, name: &str) -> Option<&str> {
+        self.custom_emoji_aliases.get(name).map(String::as_str)
+    }
+
+    /// Every custom emoji name in the workspace (real images and aliases of standard emoji).
+    pub fn custom_emoji_names(&self) -> impl Iterator<Item = &str> {
+        self.custom_emoji
+            .keys()
+            .chain(self.custom_emoji_aliases.keys())
+            .map(String::as_str)
     }
 
     /// The other parties of a DM (the peer of an IM, the members of an MPIM minus the

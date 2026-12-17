@@ -33,12 +33,12 @@ pub use semantic::{
 #[cfg(test)]
 pub use store::WorkspaceHuddleTranscriptSegment;
 pub use store::{
-    ConversationSummary, DigestChannel, HuddleTranscriptSegment, HuddleTranscriptSession,
-    IntegrityMode, IntegrityReport, MemberCounts, NewHuddleTranscriptSegment, NewOutboxItem,
-    OutboxItem, OutboxKind, OutboxStatus, RecentFileTranscript, Revision, StorageBreakdown, Store,
-    StoreFileInfo, StoreStats, StoredFileTranscript, StoredMessage, UserSummary,
-    WorkspaceFileTranscript, WorkspaceStoredMessage, extract_inline_file_body,
-    extract_inline_file_transcript,
+    ConversationSummary, CustomEmoji, DigestChannel, HuddleTranscriptSegment,
+    HuddleTranscriptSession, IntegrityMode, IntegrityReport, MemberCounts,
+    NewHuddleTranscriptSegment, NewOutboxItem, OutboxItem, OutboxKind, OutboxStatus,
+    RecentFileTranscript, Revision, StorageBreakdown, Store, StoreFileInfo, StoreStats,
+    StoredFileTranscript, StoredMessage, UserSummary, WorkspaceFileTranscript,
+    WorkspaceStoredMessage, extract_inline_file_body, extract_inline_file_transcript,
 };
 
 /// Store errors.

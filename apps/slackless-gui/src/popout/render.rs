@@ -266,6 +266,7 @@ impl PopoutWindow {
             };
             let quick =
                 crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
+            let hover_fixtures = self.fixtures.clone();
             let menu_handler = handler.clone();
             let row_key = key.clone();
             let keep_inside = ix == 0;
@@ -285,8 +286,16 @@ impl PopoutWindow {
                     .children(reply_bar_el)
                     .when(revealed, |row| {
                         row.child(
-                            actions::hover_toolbar(&row_key, &quick, set, &handler, &hover, cx)
-                                .when(keep_inside, |bar| bar.top(px(3.))),
+                            actions::hover_toolbar(
+                                &row_key,
+                                &quick,
+                                &hover_fixtures,
+                                set,
+                                &handler,
+                                &hover,
+                                cx,
+                            )
+                            .when(keep_inside, |bar| bar.top(px(3.))),
                         )
                     })
                     .on_hover(hover.host_on_hover())

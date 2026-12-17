@@ -34,10 +34,7 @@ impl App {
                 .iter()
                 .find(|section| !section.emoji.is_empty() && section.channel_ids.contains(&c.id))
                 .map(|section| section.emoji.as_str())
-                .filter(|emoji| {
-                    crate::emoji::display_glyph(emoji).is_some()
-                        || self.fixtures.custom_emoji(emoji).is_some()
-                })
+                .filter(|emoji| crate::emoji::resolve(emoji, &self.fixtures).is_known())
         });
         // Slack's tile beside the name shows the emoji of the channel's sidebar section.
         let channel_tile = section_emoji.map(|emoji| {

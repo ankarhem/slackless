@@ -9,12 +9,13 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, px,
+    Styled as _, Window, div, px,
 };
 
 use super::menu::{MenuOrigin, actions_menu};
 use super::{ActionHandler, ActionSet, MessageAction};
 use crate::emoji;
+use crate::fixtures::Fixtures;
 
 /// Slack's hover-bar buttons: 32px squares.
 const BAR_BUTTON: Size = Size::Medium;
@@ -151,6 +152,7 @@ impl RenderOnce for HoverOverlay {
 pub fn hover_toolbar(
     key: &str,
     quick: &[String],
+    fixtures: &Fixtures,
     set: ActionSet,
     handler: &ActionHandler,
     hover: &HoverHandle,
@@ -175,18 +177,33 @@ pub fn hover_toolbar(
         .block_mouse_except_scroll()
         .on_hover(hover.overlay_on_hover());
     for name in quick {
-        let Some(glyph) = emoji::glyph(name) else {
-            continue;
+        let code = name.trim().trim_matches(':').trim();
+        let art = match emoji::resolve(code, fixtures) {
+            emoji::ResolvedEmoji::Glyph(glyph) => emoji::EmojiArt::Glyph(glyph),
+            emoji::ResolvedEmoji::Image(image) => emoji::EmojiArt::Image(image.source()),
+            emoji::ResolvedEmoji::Unknown => continue,
         };
-        bar = bar.child(
-            toolbar_button(
-                format!("{key}-quick-{name}"),
-                handler,
-                MessageAction::React(name.clone()),
-            )
-            .label(glyph)
-            .tooltip(format!(":{name}:")),
-        );
+        let btn_id = format!("{key}-quick-{code}");
+        let selector = btn_id.clone();
+        let button = toolbar_button(btn_id, handler, MessageAction::React(code.to_owned()))
+            .debug_selector(move || selector.clone())
+            .tooltip(format!(":{code}:"));
+        let button = match art {
+            emoji::EmojiArt::Glyph(glyph) => button.label(glyph),
+            emoji::EmojiArt::Image(_) => {
+                let image_selector = format!("{key}-quick-{code}-image");
+                button.size(px(32.)).p_0().child(
+                    div()
+                        .debug_selector(move || image_selector.clone())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(art.element(px(18.))),
+                )
+            }
+            emoji::EmojiArt::Text(_) => continue,
+        };
+        bar = bar.child(button);
     }
     let pick = handler.clone();
     bar = bar.child(
@@ -244,9 +261,10 @@ mod tests {
     use gpui_kit::component::v_flex;
     use gpui_kit::gpui::prelude::FluentBuilder as _;
     use gpui_kit::gpui::{
-        self, Bounds, Context, Modifiers, MouseButton, Pixels, Render, canvas, div, point,
+        self, Bounds, Context, Modifiers, MouseButton, Pixels, Render, canvas, point,
     };
     use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
 
     #[gpui::test]
     fn hover_toolbar_stays_open_and_clickable_in_overhanging_top_half(
@@ -258,6 +276,7 @@ mod tests {
         });
 
         struct Harness {
+            fixtures: Arc<Fixtures>,
             above_clicks: Rc<Cell<u32>>,
             picked: Rc<Cell<u32>>,
             scroll_events: Rc<Cell<u32>>,
@@ -268,6 +287,7 @@ mod tests {
 
         impl Render for Harness {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fixtures = self.fixtures.clone();
                 let above_clicks = self.above_clicks.clone();
                 let picked = self.picked.clone();
                 let scroll_events = self.scroll_events.clone();
@@ -322,7 +342,16 @@ mod tests {
                             )
                             .when(revealed, |row| {
                                 row.child(
-                                    hover_toolbar("msg-b", &[], set, &handler, &hover, cx).child(
+                                    hover_toolbar(
+                                        "msg-b",
+                                        &[],
+                                        &fixtures,
+                                        set,
+                                        &handler,
+                                        &hover,
+                                        cx,
+                                    )
+                                    .child(
                                         canvas(
                                             move |bounds, _, _| {
                                                 *bb.borrow_mut() = Some(bounds);
@@ -340,6 +369,7 @@ mod tests {
             }
         }
 
+        let fixtures = Arc::new(crate::fixtures::load());
         let above_clicks = Rc::new(Cell::new(0));
         let picked = Rc::new(Cell::new(0));
         let scroll_events = Rc::new(Cell::new(0));
@@ -357,6 +387,7 @@ mod tests {
                 bar_bounds.clone(),
             );
             move |_, _| Harness {
+                fixtures,
                 above_clicks,
                 picked,
                 scroll_events,
@@ -446,5 +477,164 @@ mod tests {
             !revealed_now.get(),
             "leaving both row and toolbar must close toolbar"
         );
+    }
+
+    #[gpui::test]
+    fn hover_toolbar_renders_custom_and_aliased_quick_reactions_and_emits_name(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::fixtures::EmojiImage;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        fixtures.custom_emoji.insert(
+            "shipit".into(),
+            EmojiImage::Url("https://cdn.example/shipit.png".into()),
+        );
+        fixtures
+            .custom_emoji_aliases
+            .insert("ship_rocket".into(), "rocket".into());
+        let fixtures = Arc::new(fixtures);
+        let quick = vec![
+            "white_check_mark".to_owned(),
+            "ship_rocket".to_owned(),
+            "shipit".to_owned(),
+            "deleted_custom".to_owned(),
+        ];
+
+        struct QuickHarness {
+            fixtures: Arc<Fixtures>,
+            quick: Vec<String>,
+            reacted: Rc<RefCell<Vec<String>>>,
+            row_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl Render for QuickHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fixtures = self.fixtures.clone();
+                let quick = self.quick.clone();
+                let reacted = self.reacted.clone();
+                let row_bounds = self.row_bounds.clone();
+                let handler: ActionHandler = Rc::new(move |action, _, _| {
+                    if let MessageAction::React(name) = action {
+                        reacted.borrow_mut().push(name);
+                    }
+                });
+                let set = ActionSet {
+                    own: false,
+                    reply: true,
+                    saved: false,
+                    pinned: false,
+                    in_thread: false,
+                };
+                v_flex()
+                    .w(px(600.))
+                    .h(px(200.))
+                    .pt(px(40.))
+                    .child(HoverOverlay::new("msg-q", move |hover, _, cx| {
+                        let revealed = hover.revealed(cx);
+                        let rb = row_bounds.clone();
+                        div()
+                            .id("msg-q")
+                            .relative()
+                            .w_full()
+                            .h(px(60.))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| *rb.borrow_mut() = Some(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(revealed, |row| {
+                                row.child(hover_toolbar(
+                                    "msg-q", &quick, &fixtures, set, &handler, &hover, cx,
+                                ))
+                            })
+                            .on_hover(hover.host_on_hover())
+                            .into_any_element()
+                    }))
+            }
+        }
+
+        let reacted = Rc::new(RefCell::new(Vec::new()));
+        let row_bounds = Rc::new(RefCell::new(None));
+        let (_view, vcx) = cx.add_window_view({
+            let (reacted, row_bounds) = (reacted.clone(), row_bounds.clone());
+            move |_, _| QuickHarness {
+                fixtures,
+                quick,
+                reacted,
+                row_bounds,
+            }
+        });
+        vcx.run_until_parked();
+
+        // Hover the message row so the toolbar mounts.
+        let rb = row_bounds.borrow().expect("row bounds recorded");
+        vcx.simulate_mouse_move(
+            point(rb.origin.x + px(40.), rb.origin.y + px(30.)),
+            None,
+            Modifiers::none(),
+        );
+        vcx.run_until_parked();
+
+        for (name, btn_sel, img_sel, expect_button, expect_image) in [
+            (
+                "white_check_mark",
+                "msg-q-quick-white_check_mark",
+                "msg-q-quick-white_check_mark-image",
+                true,
+                false,
+            ),
+            (
+                "ship_rocket",
+                "msg-q-quick-ship_rocket",
+                "msg-q-quick-ship_rocket-image",
+                true,
+                false,
+            ),
+            (
+                "shipit",
+                "msg-q-quick-shipit",
+                "msg-q-quick-shipit-image",
+                true,
+                true,
+            ),
+            (
+                "deleted_custom",
+                "msg-q-quick-deleted_custom",
+                "msg-q-quick-deleted_custom-image",
+                false,
+                false,
+            ),
+        ] {
+            let btn = vcx.debug_bounds(btn_sel);
+            assert_eq!(
+                btn.is_some(),
+                expect_button,
+                "quick reaction {name:?} button presence mismatch"
+            );
+            assert_eq!(
+                vcx.debug_bounds(img_sel).is_some(),
+                expect_image,
+                "quick reaction {name:?} custom image presence mismatch"
+            );
+            if let Some(bounds) = btn {
+                reacted.borrow_mut().clear();
+                vcx.simulate_click(bounds.center(), Modifiers::none());
+                vcx.run_until_parked();
+                assert_eq!(
+                    *reacted.borrow(),
+                    vec![name.to_owned()],
+                    "clicking quick reaction {name:?} must emit MessageAction::React({name:?})"
+                );
+            }
+        }
     }
 }

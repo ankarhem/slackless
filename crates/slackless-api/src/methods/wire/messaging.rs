@@ -10,7 +10,9 @@ use crate::client::Params;
 use crate::de::{
     lenient_bool, lenient_u32, lenient_u64, lenient_vec, null_default, or_default, value_as_u64,
 };
-use crate::types::{Attachment, Block, ChannelId, Message, RichTextBlock, Ts};
+use crate::types::{
+    Attachment, Block, ChannelId, Message, RichTextBlock, RichTextContainer, RichTextElement, Ts,
+};
 
 /// Window and page size for `conversations.history` / `conversations.replies`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,16 +106,33 @@ pub struct ScheduledMessageCreated {
 
 /// One pending scheduled message returned by `chat.scheduledMessages.list` or `drafts.list`
 /// (`date_scheduled > 0`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ScheduledMessage {
     pub id: String,
     pub channel_id: ChannelId,
+    #[serde(default, deserialize_with = "opt_non_empty_ts")]
+    pub thread_ts: Option<Ts>,
     #[serde(default, deserialize_with = "lenient_u64")]
     pub post_at: u64,
     #[serde(default, deserialize_with = "lenient_u64")]
     pub date_created: u64,
     #[serde(default, deserialize_with = "null_default")]
     pub text: String,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub blocks: Vec<Block>,
+}
+
+fn opt_non_empty_ts<'de, D>(de: D) -> Result<Option<Ts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(de)?;
+    Ok(raw
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Ts::from))
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,11 +330,14 @@ pub struct DraftHandle {
 }
 
 /// One cloud-synced draft returned by `drafts.list` (`F-CORE-089`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CloudDraft {
     pub id: String,
     pub channel: ChannelId,
+    /// Parent thread timestamp when the draft is a thread reply (`destinations[0].thread_ts`).
+    pub thread_ts: Option<Ts>,
     pub text: String,
+    pub blocks: Vec<Block>,
     pub updated_secs: Option<u64>,
     /// The draft's conflict token (see [`DraftHandle`]).
     pub last_updated_ts: Option<String>,
@@ -331,6 +353,43 @@ impl CloudDraft {
     }
 }
 
+fn parse_draft_blocks(value: &Value) -> Vec<Block> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter(|v| v.is_object())
+            .filter_map(|v| Block::deserialize(v).ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn container_has_content(container: &RichTextContainer) -> bool {
+    let has_inline = |elems: &[RichTextElement]| {
+        elems.iter().any(|el| match el {
+            RichTextElement::Text(t) => !t.text.trim().is_empty(),
+            RichTextElement::Canvas(_) | RichTextElement::Unknown { .. } => false,
+            _ => true,
+        })
+    };
+    match container {
+        RichTextContainer::Section(s) => has_inline(&s.elements),
+        RichTextContainer::Header(h) => has_inline(&h.elements),
+        RichTextContainer::Quote(q) => has_inline(&q.elements),
+        RichTextContainer::Preformatted(p) => has_inline(&p.elements),
+        RichTextContainer::List(l) => l.elements.iter().any(container_has_content),
+        RichTextContainer::Divider(_) => true,
+        RichTextContainer::Unknown { .. } => false,
+    }
+}
+
+fn blocks_have_rich_content(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::RichText(rt) => rt.elements.iter().any(container_has_content),
+        Block::Unknown { .. } => false,
+    })
+}
+
 fn draft_extract_text(blocks: &Value) -> String {
     fn walk(value: &Value, out: &mut String) {
         match value {
@@ -340,22 +399,27 @@ fn draft_extract_text(blocks: &Value) -> String {
                 }
             }
             Value::Object(map) => {
+                if matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some(
+                        "rich_text_section"
+                            | "rich_text_list"
+                            | "rich_text_quote"
+                            | "rich_text_preformatted"
+                            | "rich_text_header"
+                    )
+                ) && !out.is_empty()
+                    && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
                 if let Some(t) = map.get("text").and_then(Value::as_str) {
                     out.push_str(t);
                 } else if let Some(u) = map.get("url").and_then(Value::as_str) {
                     out.push_str(u);
                 }
                 if let Some(elems) = map.get("elements") {
-                    if map.get("type").and_then(Value::as_str) == Some("rich_text_list") {
-                        for (idx, child) in elems.as_array().into_iter().flatten().enumerate() {
-                            if idx > 0 && !out.is_empty() && !out.ends_with('\n') {
-                                out.push('\n');
-                            }
-                            walk(child, out);
-                        }
-                    } else {
-                        walk(elems, out);
-                    }
+                    walk(elems, out);
                 }
             }
             _ => {}
@@ -385,6 +449,17 @@ pub(in crate::methods) fn pad_draft_ts(ts: &str) -> String {
     }
 }
 
+fn parse_draft_destination(draft: &Value) -> Option<(ChannelId, Option<Ts>)> {
+    let dest = draft["destinations"].as_array()?.first()?;
+    let channel = dest["channel_id"].as_str().map(ChannelId::from)?;
+    let thread_ts = dest["thread_ts"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Ts::from);
+    Some((channel, thread_ts))
+}
+
 pub(in crate::methods) fn parse_cloud_drafts(raw: &Value) -> Vec<CloudDraft> {
     raw["drafts"]
         .as_array()
@@ -400,13 +475,10 @@ pub(in crate::methods) fn parse_cloud_drafts(raw: &Value) -> Vec<CloudDraft> {
                 return None;
             }
             let id = d["id"].as_str()?.to_owned();
-            let channel = d["destinations"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|dest| dest["channel_id"].as_str())
-                .map(ChannelId::from)?;
+            let (channel, thread_ts) = parse_draft_destination(d)?;
+            let blocks = parse_draft_blocks(&d["blocks"]);
             let text = draft_extract_text(&d["blocks"]);
-            if text.trim().is_empty() {
+            if text.trim().is_empty() && !blocks_have_rich_content(&blocks) {
                 return None;
             }
             let updated_secs = value_as_u64(&d["date_last_updated"])
@@ -415,7 +487,9 @@ pub(in crate::methods) fn parse_cloud_drafts(raw: &Value) -> Vec<CloudDraft> {
             Some(CloudDraft {
                 id,
                 channel,
+                thread_ts,
                 text,
+                blocks,
                 updated_secs,
                 last_updated_ts: draft_last_updated_ts(d),
             })
@@ -439,24 +513,23 @@ pub(in crate::methods) fn parse_scheduled_drafts(
             }
             let post_at = value_as_u64(&d["date_scheduled"]).filter(|&ts| ts > 0)?;
             let id = d["id"].as_str()?.to_owned();
-            let channel_id = d["destinations"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|dest| dest["channel_id"].as_str())
-                .map(ChannelId::from)?;
+            let (channel_id, thread_ts) = parse_draft_destination(d)?;
             if let Some(filter) = channel
                 && &channel_id != filter
             {
                 return None;
             }
             let date_created = value_as_u64(&d["date_created"]).unwrap_or(0);
+            let blocks = parse_draft_blocks(&d["blocks"]);
             let text = draft_extract_text(&d["blocks"]);
             Some(ScheduledMessage {
                 id,
                 channel_id,
+                thread_ts,
                 post_at,
                 date_created,
                 text,
+                blocks,
             })
         })
         .collect()

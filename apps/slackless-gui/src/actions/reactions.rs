@@ -43,6 +43,12 @@ pub fn reaction_chips(
         .pb(REACTIONS_BOTTOM);
     for reaction in reactions {
         let mine = reaction.users.contains(&fixtures.self_user);
+        let art = emoji::EmojiArt::of(&reaction.name, fixtures);
+        let emoji_size = if matches!(art, emoji::EmojiArt::Glyph(_)) {
+            px(13.)
+        } else {
+            px(16.)
+        };
         // Slack's `.c-reaction`: a 24px capsule, filled blue and bold when it includes you.
         let chip = h_flex()
             .id(SharedString::from(format!(
@@ -67,22 +73,14 @@ pub fn reaction_chips(
             })
             // Slack's reaction emoji fills a 16px box. A glyph inks about a quarter past its
             // font size (20px of ink at 16px), so it is set at 13px; an image takes the box.
-            .child(emoji::emoji_element(
-                &reaction.name,
-                fixtures,
-                if emoji::glyph(&reaction.name).is_some() {
-                    px(13.)
-                } else {
-                    px(16.)
-                },
-            ))
+            .child(art.element(emoji_size))
             .child(
                 div()
                     .text_color(if mine { reacted_fg } else { foreground })
                     .child(reaction.count.to_string()),
             )
             .tooltip(reaction_tooltip(
-                emoji::EmojiArt::of(&reaction.name, fixtures),
+                art,
                 reaction_tip(reaction, fixtures, handler.is_some()),
             ))
             .when_some(handler.cloned(), |chip, handler| {
@@ -164,8 +162,7 @@ fn reaction_tip(
             }
         }
     };
-    let is_external_emoji =
-        emoji::glyph(&reaction.name).is_none() && fixtures.custom_emoji(&reaction.name).is_none();
+    let is_external_emoji = !emoji::resolve(&reaction.name, fixtures).is_known();
     let what = if is_external_emoji {
         format!(
             "reacted with :{}: · External workspace emoji",

@@ -97,6 +97,15 @@ pub struct MemberCounts {
     pub apps: u32,
 }
 
+/// Resolved target of one workspace `custom_emoji` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomEmoji {
+    /// Image URL (stored directly, or reached by following custom-emoji aliases).
+    Image(String),
+    /// Standard emoji shortcode reached when an `alias:<name>` chain leaves the custom table.
+    Alias(String),
+}
+
 /// One entry of a message's append-only revision log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Revision {
@@ -682,8 +691,26 @@ impl Store {
     }
 
     /// Custom emoji as `(name, image_url)` pairs, by name; `alias:<name>` values are resolved
-    /// to their target's URL and unresolvable aliases are dropped.
+    /// to their target's URL and non-image or unresolvable aliases are dropped.
     pub fn custom_emoji(&self, workspace: &TeamId) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .custom_emoji_entries(workspace, |_| false)?
+            .into_iter()
+            .filter_map(|(name, target)| match target {
+                CustomEmoji::Image(url) => Some((name, url)),
+                CustomEmoji::Alias(_) => None,
+            })
+            .collect())
+    }
+
+    /// Custom emoji for `workspace` in name order, resolving `alias:<target>` chains to either
+    /// a custom image URL or a standard emoji accepted by `is_standard` (matching
+    /// [`Self::has_custom_emoji`]); dangling and cyclic aliases are dropped.
+    pub fn custom_emoji_entries(
+        &self,
+        workspace: &TeamId,
+        is_standard: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, CustomEmoji)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT name, url FROM custom_emoji WHERE workspace_id = ?1 ORDER BY name",
         )?;
@@ -698,9 +725,50 @@ impl Store {
         Ok(raw
             .iter()
             .filter_map(|(name, url)| {
-                resolve_alias(&by_name, url).map(|url| (name.clone(), url.to_owned()))
+                resolve_alias(&by_name, name, url, &is_standard).map(|resolved| {
+                    let target = match resolved {
+                        ResolvedEmoji::Image(url) => CustomEmoji::Image(url.to_owned()),
+                        ResolvedEmoji::Alias(alias) => CustomEmoji::Alias(alias.to_owned()),
+                    };
+                    (name.clone(), target)
+                })
             })
             .collect())
+    }
+
+    /// Whether `name` is an emoji `workspace` shows: a custom emoji, or an `alias:<target>` chain
+    /// (followed by primary-key lookups, without loading the table) ending at one or at a standard
+    /// emoji (`is_standard`, the caller's table; the store has none). Dangling and cyclic aliases
+    /// are not; [`Self::custom_emoji_entries`] resolves the same way.
+    pub fn has_custom_emoji(
+        &self,
+        workspace: &TeamId,
+        name: &str,
+        is_standard: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT url FROM custom_emoji WHERE workspace_id = ?1 AND name = ?2")?;
+        let mut current = std::borrow::Cow::Borrowed(name);
+        let mut visited: HashSet<String> = HashSet::new();
+        loop {
+            let url: Option<String> = stmt
+                .query_row(params![workspace.as_str(), current.as_ref()], |r| r.get(0))
+                .optional()?;
+            let Some(url) = url else {
+                return Ok(current.as_ref() != name && is_standard(current.as_ref()));
+            };
+            let Some(target) = url.strip_prefix("alias:") else {
+                return Ok(true);
+            };
+            if target.is_empty()
+                || target == current.as_ref()
+                || !visited.insert(current.into_owned())
+            {
+                return Ok(false);
+            }
+            current = std::borrow::Cow::Owned(target.to_owned());
+        }
     }
 
     /// Stores the signed-in user's prefs blob (`client.userBoot.prefs`).
@@ -974,16 +1042,36 @@ fn display_order(stored: Vec<ChannelSection>) -> Vec<ChannelSection> {
         .collect()
 }
 
-/// Follows an `alias:<name>` chain to its target's URL; `None` when the chain dangles or
-/// cycles. A plain URL passes through unchanged.
-fn resolve_alias<'a>(by_name: &HashMap<&'a str, &'a str>, url: &'a str) -> Option<&'a str> {
-    let mut url = url;
+enum ResolvedEmoji<'a> {
+    Image(&'a str),
+    Alias(&'a str),
+}
+
+/// Follows an `alias:<name>` chain starting from `name -> url`: a plain URL or custom target
+/// resolves to [`ResolvedEmoji::Image`], a chain ending at a non-empty target accepted by
+/// `is_standard` resolves to [`ResolvedEmoji::Alias`], and empty, dangling, or cyclic aliases
+/// return `None`.
+fn resolve_alias<'a>(
+    by_name: &HashMap<&'a str, &'a str>,
+    name: &'a str,
+    url: &'a str,
+    is_standard: &impl Fn(&str) -> bool,
+) -> Option<ResolvedEmoji<'a>> {
+    let Some(mut target) = url.strip_prefix("alias:") else {
+        return Some(ResolvedEmoji::Image(url));
+    };
     let mut visited: HashSet<&str> = HashSet::new();
-    while let Some(target) = url.strip_prefix("alias:") {
-        if !visited.insert(target) {
-            return None; // alias cycle
+    visited.insert(name);
+    loop {
+        if target.is_empty() || !visited.insert(target) {
+            return None; // empty target or alias cycle
         }
-        url = *by_name.get(target)?;
+        match by_name.get(target) {
+            Some(&next) => match next.strip_prefix("alias:") {
+                Some(next_target) => target = next_target,
+                None => return Some(ResolvedEmoji::Image(next)),
+            },
+            None => return is_standard(target).then_some(ResolvedEmoji::Alias(target)),
+        }
     }
-    Some(url)
 }

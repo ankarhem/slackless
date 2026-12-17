@@ -3039,7 +3039,9 @@ fn wired_cloud_draft_hydration_scheduled_send_now_and_broadcast_escape(
             Event::CloudDrafts(vec![slackless_core::api::CloudDraft {
                 id: "Dr0PHONE".into(),
                 channel: eng.clone(),
+                thread_ts: None,
                 text: "draft typed on phone".into(),
+                blocks: Vec::new(),
                 last_updated_ts: None,
                 updated_secs: Some(1_700_000_500),
             }]),
@@ -5255,9 +5257,11 @@ fn wired_core_events_and_chrome_banners_sync_ui_state(cx: &mut gpui::TestAppCont
             Event::ScheduledMessagesLoaded(Ok(vec![ScheduledMessage {
                 id: "Q01".into(),
                 channel_id: eng.clone(),
+                thread_ts: None,
                 post_at: 1_900_000_000,
                 date_created: 1_700_000_000,
                 text: "Scheduled standup reminder".into(),
+                blocks: Vec::new(),
             }])),
             cx,
         );
@@ -8800,9 +8804,11 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
             Event::ScheduledMessagesLoaded(Ok(vec![ScheduledMessage {
                 id: "Q01".into(),
                 channel_id: ch.clone(),
+                thread_ts: None,
                 post_at: 2_000_000_000,
                 date_created: 1_700_000_000,
                 text: "morning standup".into(),
+                blocks: Vec::new(),
             }])),
             cx,
         );

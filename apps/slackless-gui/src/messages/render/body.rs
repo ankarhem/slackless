@@ -254,7 +254,7 @@ fn push_element(
             if run.code {
                 builder.push_text(&label, RunStyle::plain().with_flags(run));
             } else {
-                push_link(builder, el.url.clone(), label, run, opts);
+                push_link(builder, el.url.clone(), label, run, fixtures, opts);
             }
         }
         RichTextElement::User(el) => {
@@ -292,18 +292,23 @@ fn push_element(
             let run = style(el.style.as_ref());
             if opts.emoji_text {
                 builder.push_text(&format!(":{}:", el.name), run);
+            } else if let Some(glyph) = el.unicode.as_deref().and_then(unicode_glyph) {
+                builder.push_text(&glyph, run);
             } else {
-                let glyph = el.unicode.as_deref().and_then(unicode_glyph).or_else(|| {
-                    el.skin_tone
-                        .and_then(|tone| {
-                            crate::emoji::display_glyph(&format!("{}::skin-tone-{tone}", el.name))
-                        })
-                        .or_else(|| crate::emoji::display_glyph(&el.name))
-                });
-                match (glyph, fixtures.custom_emoji(&el.name)) {
-                    (Some(glyph), _) => builder.push_text(&glyph, run),
-                    (None, Some(image)) => builder.push_image(image.source()),
-                    (None, None) => builder.push_text(&format!(":{}:", el.name), run),
+                let resolved = match el.skin_tone.filter(|t| (2..=6).contains(t)) {
+                    Some(tone) => crate::emoji::resolve_with_tone(
+                        crate::emoji::base_name(&el.name),
+                        tone,
+                        fixtures,
+                    ),
+                    None => crate::emoji::resolve(&el.name, fixtures),
+                };
+                match resolved {
+                    crate::emoji::ResolvedEmoji::Glyph(glyph) => builder.push_text(glyph, run),
+                    crate::emoji::ResolvedEmoji::Image(image) => builder.push_image(image.source()),
+                    crate::emoji::ResolvedEmoji::Unknown => {
+                        builder.push_text(&format!(":{}:", el.name), run);
+                    }
                 }
             }
         }

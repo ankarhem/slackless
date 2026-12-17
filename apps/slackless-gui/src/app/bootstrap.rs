@@ -158,7 +158,7 @@ pub(super) fn bind_app_keybindings(cx: &mut gpui_kit::gpui::App) {
 }
 
 fn restore_initial_preferences(
-    fixtures: &Fixtures,
+    fixtures: &Arc<Fixtures>,
     bridge: &CoreBridge,
     local: &HashMap<String, String>,
     window: &mut Window,
@@ -170,6 +170,7 @@ fn restore_initial_preferences(
     Option<crate::preferences::Settings>,
 ) {
     let preferences = Preferences::new(window, cx);
+    preferences.update(cx, |prefs, cx| prefs.set_fixtures(fixtures.clone(), cx));
     // Restore persisted Preferences settings first, then overlay the zoom/font/color_mode
     // values `main` installed before the first frame.
     let mut restored_settings = SETTINGS.read(local);
@@ -1864,7 +1865,7 @@ impl App {
                 .collect();
             let (preferences, applied_theme, color_mode, saved_settings) =
                 restore_initial_preferences(&fixtures, &bridge, &local, window, cx);
-            let status_picker = StatusPicker::new(window, cx);
+            let status_picker = StatusPicker::new(fixtures.clone(), window, cx);
             let user_menu = UserMenu::new(fixtures.clone(), cx);
             let emoji_picker = EmojiPicker::new(fixtures.clone(), window, cx);
             let persisted_freq = FREQUENT_EMOJI.read(&local);

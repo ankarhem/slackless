@@ -9,8 +9,8 @@ use crate::api::{
     ThreadsView, UploadFile, UserBoot,
 };
 use crate::types::{
-    BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team,
-    TeamId, Ts, User, UserId, UserPresence, Usergroup, UsergroupId,
+    Block, BotId, BotProfile, ChannelId, ChannelSection, Conversation, DndStatus, File, Message,
+    Team, TeamId, Ts, User, UserId, UserPresence, Usergroup, UsergroupId,
 };
 
 use super::slack_api_helpers as helpers;
@@ -430,17 +430,17 @@ impl MessagingBackend for SlackApi {
     async fn drafts_create(
         &self,
         channel: ChannelId,
-        text: String,
+        blocks: Vec<Block>,
     ) -> api::Result<Option<api::DraftHandle>> {
-        SlackApi::drafts_create(self, &channel, &text).await
+        SlackApi::drafts_create(self, &channel, &blocks).await
     }
     async fn drafts_update(
         &self,
         draft: api::DraftHandle,
         channel: ChannelId,
-        text: String,
+        blocks: Vec<Block>,
     ) -> api::Result<api::DraftHandle> {
-        SlackApi::drafts_update(self, &draft, &channel, &text).await
+        SlackApi::drafts_update(self, &draft, &channel, &blocks).await
     }
     async fn drafts_delete(&self, draft: api::DraftHandle) -> api::Result<()> {
         SlackApi::drafts_delete(self, &draft).await

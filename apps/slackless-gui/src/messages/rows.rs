@@ -387,6 +387,7 @@ pub(super) fn transcript_row(
     let thread_bg = crate::theme::thread_root(cx);
     let editing_bg = crate::theme::editing_row(cx);
     let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+    let hover_fixtures = store.fixtures.clone();
     let menu_handler = handler.clone();
     let row_key = key.clone();
     let card = actions::HoverOverlay::new(SharedString::from(key.clone()), move |hover, _, cx| {
@@ -452,7 +453,13 @@ pub(super) fn transcript_row(
             )
             .when(!editing && revealed, |card| {
                 card.child(actions::hover_toolbar(
-                    &row_key, &quick, set, &handler, &hover, cx,
+                    &row_key,
+                    &quick,
+                    &hover_fixtures,
+                    set,
+                    &handler,
+                    &hover,
+                    cx,
                 ))
             })
             .on_hover(hover.host_on_hover())

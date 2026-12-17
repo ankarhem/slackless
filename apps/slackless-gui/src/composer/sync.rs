@@ -169,18 +169,34 @@ impl Composer {
         if open + len != caret {
             return false;
         }
-        // Custom workspace emoji keep their exact name; otherwise normalize GitHub/CLDR aliases
-        // (e.g. `:thinking:` -> `:thinking_face:`, `:rofl:` -> `:rolling_on_the_floor_laughing:`)
-        // to Slack's canonical shortcode so colleagues on official Slack see the real emoji.
-        let base = raw_shortcode.split("::").next().unwrap_or(&raw_shortcode);
-        let (shortcode, shown) = if self.fixtures.custom_emoji(base).is_some() {
-            (raw_shortcode.clone(), format!(":{raw_shortcode}:"))
-        } else if let Some(canonical) = crate::emoji::canonical_slack_shortcode(&raw_shortcode)
-            && let Some(glyph) = crate::emoji::display_glyph(&canonical)
-        {
-            (canonical, glyph)
-        } else {
-            return false;
+        // Custom workspace emoji (images or aliases of standard emoji) keep their exact name;
+        // otherwise normalize GitHub/CLDR aliases (e.g. `:thinking:` -> `:thinking_face:`,
+        // `:rofl:` -> `:rolling_on_the_floor_laughing:`) to Slack's canonical shortcode so
+        // colleagues on official Slack see the real emoji.
+        let base = crate::emoji::base_name(&raw_shortcode);
+        let (shortcode, shown) = match crate::emoji::resolve(&raw_shortcode, &self.fixtures) {
+            crate::emoji::ResolvedEmoji::Glyph(glyph) => {
+                let code = if self.fixtures.custom_emoji_alias(base).is_some() {
+                    raw_shortcode.clone()
+                } else {
+                    crate::emoji::canonical_slack_shortcode(&raw_shortcode)
+                        .unwrap_or_else(|| raw_shortcode.clone())
+                };
+                (code, glyph.to_owned())
+            }
+            crate::emoji::ResolvedEmoji::Image(_) => {
+                (raw_shortcode.clone(), format!(":{raw_shortcode}:"))
+            }
+            crate::emoji::ResolvedEmoji::Unknown => {
+                let Some(canonical) = crate::emoji::canonical_slack_shortcode(&raw_shortcode)
+                else {
+                    return false;
+                };
+                let Some(glyph) = crate::emoji::display_glyph(&canonical) else {
+                    return false;
+                };
+                (canonical, glyph)
+            }
         };
         self.editor
             .place_atom(open..caret, Atom::Emoji(shortcode.into()), &shown);

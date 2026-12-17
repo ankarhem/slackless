@@ -4,7 +4,9 @@
 
 use futures::TryStreamExt;
 use serde_json::json;
-use slackless_api::types::{Block, ChannelId, MessageSubtype, SectionKind, Ts, UserId};
+use slackless_api::types::{
+    Block, ChannelId, MessageSubtype, RichTextBlock, SectionKind, Ts, UserId,
+};
 use slackless_api::{
     ApiError, DownloadError, FilesFilter, HistoryOpts, MessageContent, SlackApi, paginate,
 };
@@ -3634,8 +3636,19 @@ async fn drafts_writes_carry_the_token_of_the_previous_write() {
         .await;
 
     let channel = ChannelId::from("C1");
-    let draft = api.drafts_create(&channel, "first").await.unwrap().unwrap();
-    let draft = api.drafts_update(&draft, &channel, "second").await.unwrap();
+    let draft = api
+        .drafts_create(&channel, &[Block::from(RichTextBlock::plain_text("first"))])
+        .await
+        .unwrap()
+        .unwrap();
+    let draft = api
+        .drafts_update(
+            &draft,
+            &channel,
+            &[Block::from(RichTextBlock::plain_text("second"))],
+        )
+        .await
+        .unwrap();
     api.drafts_delete(&draft).await.unwrap();
 }
 

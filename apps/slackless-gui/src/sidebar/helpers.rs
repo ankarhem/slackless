@@ -303,7 +303,7 @@ pub(super) fn section_title(
 ) -> (String, Option<AnyElement>) {
     let icon = |name: IconName| Some(Icon::new(name).size(px(15.)).into_any_element());
     let emoji = &section.emoji;
-    let resolves = emoji::display_glyph(emoji).is_some() || fixtures.custom_emoji(emoji).is_some();
+    let resolves = emoji::resolve(emoji, fixtures).is_known();
     let (builtin_name, leading) = match section.kind {
         SectionKind::Channels => (Some("Channels"), None),
         SectionKind::DirectMessages => (Some("Direct messages"), None),

@@ -435,22 +435,30 @@ pub(crate) fn card(
                     )
                 })
                 .children(profile.status.map(|status| {
+                    let emoji = status.emoji.trim().trim_matches(':').trim();
                     h_flex()
+                        .debug_selector(|| "member-hover-status-row".to_owned())
                         .items_center()
                         .gap_1p5()
-                        .child(crate::emoji::emoji_element(
-                            &status.emoji,
-                            fixtures,
-                            px(20.),
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(13.))
-                                .child(status.text),
-                        )
+                        .when(!emoji.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "member-hover-status-emoji".to_owned())
+                                    .flex_none()
+                                    .child(crate::emoji::emoji_element(emoji, fixtures, px(20.))),
+                            )
+                        })
+                        .when(!status.text.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "member-hover-status-text".to_owned())
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .child(status.text),
+                            )
+                        })
                 }))
                 .children(profile.local_time.map(|time| {
                     h_flex()
@@ -961,6 +969,120 @@ mod tests {
                 "clicking View full profile must fire open_profile callback; got {:?}",
                 fired.borrow()
             );
+        }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn hover_card_text_only_status_draws_no_emoji(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render, Window};
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let cases = [
+            ("U0HC_EMOJI", Some(":books:"), "Reading", Some("books")),
+            ("U0HC_TEXT_NONE", None, "In focus", None),
+            ("U0HC_TEXT_EMPTY", Some(""), "Heads down", None),
+            ("U0HC_TEXT_COLONS", Some("::"), "Deep work", None),
+        ];
+        let mut fixtures = crate::fixtures::load();
+        for (id, emoji, text, _) in cases {
+            fixtures.users_mut().push(User {
+                id: UserId::from(id),
+                name: id.to_ascii_lowercase(),
+                profile: UserProfile {
+                    status_emoji: emoji.map(str::to_owned),
+                    status_text: Some(text.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+
+        struct StatusCardHost {
+            fixtures: Fixtures,
+            self_state: SelfState,
+            active_member: UserId,
+        }
+        impl Render for StatusCardHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let noop: CardAction = Rc::new(|_, _| {});
+                let actions = CardActions {
+                    open_profile: noop.clone(),
+                    message: noop.clone(),
+                    set_status: noop.clone(),
+                    hovered: Rc::new(|_, _, _| {}),
+                    dismiss: noop,
+                };
+                card(
+                    &self.fixtures,
+                    &self.self_state,
+                    &self.active_member,
+                    &actions,
+                    cx,
+                )
+            }
+        }
+
+        let host_slot: Rc<RefCell<Option<gpui_kit::Entity<StatusCardHost>>>> =
+            Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let initial = UserId::from(cases[0].0);
+        let win = cx.open_window(size(px(500.), px(500.)), move |window, cx| {
+            let host = cx.new(|_| StatusCardHost {
+                fixtures,
+                self_state: SelfState::default(),
+                active_member: initial,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let host = host_slot.borrow_mut().take().expect("StatusCardHost");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        for (id, _, text, expected_emoji) in cases {
+            let uid = UserId::from(id);
+            vcx.update(|window, cx| {
+                host.update(cx, |h, cx| {
+                    let derived = derive(&h.fixtures, &h.self_state, &uid);
+                    let status = derived.status.expect("peer status must derive");
+                    assert_eq!(status.text, text, "{id}");
+                    assert_eq!(status.emoji, expected_emoji.unwrap_or(""), "{id}");
+                    h.active_member = uid.clone();
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            let row = vcx
+                .debug_bounds("member-hover-status-row")
+                .unwrap_or_else(|| panic!("{id}: status row must render"));
+            let text_bounds = vcx
+                .debug_bounds("member-hover-status-text")
+                .unwrap_or_else(|| panic!("{id}: status text must render"));
+            let emoji_bounds = vcx.debug_bounds("member-hover-status-emoji");
+            if expected_emoji.is_some() {
+                assert!(
+                    emoji_bounds.is_some(),
+                    "{id}: status with emoji must render its emoji"
+                );
+                assert!(
+                    text_bounds.origin.x > row.origin.x,
+                    "{id}: status text must follow the rendered emoji"
+                );
+            } else {
+                assert!(
+                    emoji_bounds.is_none(),
+                    "{id}: text-only status must draw no emoji (no literal \"::\")"
+                );
+                assert_eq!(
+                    text_bounds.origin.x, row.origin.x,
+                    "{id}: text-only status must start flush at the row's left edge with no emoji slot"
+                );
+            }
         }
     }
 }

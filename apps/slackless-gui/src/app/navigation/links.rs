@@ -485,9 +485,12 @@ impl App {
             if ix == self.workspace
                 && let Some(activated) = activated
             {
+                let emoji = activated
+                    .resolve_emoji(&self.fixtures)
+                    .text(activated.emoji.as_str());
                 notify(
                     "Scheduled status active",
-                    format!("{} {}", activated.glyph(), activated.text),
+                    format!("{emoji} {}", activated.text),
                     window,
                     cx,
                 );

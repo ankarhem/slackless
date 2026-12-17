@@ -1,5 +1,7 @@
 //! Two-step custom status picker and scheduled-status editor dialog.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,11 +15,12 @@ use gpui_kit::gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::emoji::glyph as emoji_glyph;
+use crate::fixtures::Fixtures;
 use crate::messages::clock;
 
 use super::{
-    CLEAR_AFTER, EMOJI_CHOICES, PauseLength, SUGGESTED, ScheduledStatus, StatusSource, UserStatus,
+    CLEAR_AFTER, EMOJI_CHOICES, PauseLength, SUGGESTED, ScheduledStatus, StatusEmoji, StatusSource,
+    UserStatus, resolve_status_emoji, resolve_status_emoji_or,
 };
 
 pub enum StatusEvent {
@@ -34,6 +37,7 @@ pub enum StatusEvent {
 /// workspace's suggestions, then (once a suggestion is picked or text typed) the status with
 /// its Duration select and the pause checkbox.
 pub struct StatusPicker {
+    fixtures: Arc<Fixtures>,
     emoji: String,
     /// An emoji was chosen (or loaded): until then the field shows Slack's smiley outline.
     emoji_set: bool,
@@ -59,7 +63,7 @@ pub struct StatusPicker {
 impl EventEmitter<StatusEvent> for StatusPicker {}
 
 impl StatusPicker {
-    pub fn new(window: &mut Window, cx: &mut App) -> Entity<StatusPicker> {
+    pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<StatusPicker> {
         cx.new(|cx| {
             let text = cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -79,6 +83,7 @@ impl StatusPicker {
                 },
             )];
             StatusPicker {
+                fixtures,
                 emoji: EMOJI_CHOICES[0].to_owned(),
                 emoji_set: false,
                 text,
@@ -95,6 +100,12 @@ impl StatusPicker {
                 _subscriptions: subscriptions,
             }
         })
+    }
+
+    /// Update workspace fixtures (custom emoji and aliases) when snapshots reload or workspaces switch.
+    pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        self.fixtures = fixtures;
+        cx.notify();
     }
 
     /// Install workspace-configured suggested statuses (`team.prefs.custom_status_default_suggestions`).
@@ -226,7 +237,8 @@ impl Render for StatusPicker {
             theme.sidebar_accent,
         );
         let foreground = theme.foreground;
-        let glyph = emoji_glyph(self.emoji.as_str()).unwrap_or("\u{1F4AC}");
+        let current_emoji = resolve_status_emoji(self.emoji.as_str(), &self.fixtures);
+        let current_is_image = matches!(current_emoji, StatusEmoji::Image(_));
         let show_glyph = self.emoji_set || self.has_text;
 
         let field = h_flex()
@@ -249,7 +261,19 @@ impl Render for StatusPicker {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|el| el.bg(hover))
-                    .when(show_glyph, |button| button.child(glyph))
+                    .when(show_glyph, |button| {
+                        button.child(
+                            div()
+                                .debug_selector(move || {
+                                    if current_is_image {
+                                        "status-emoji-image".to_owned()
+                                    } else {
+                                        "status-emoji-glyph".to_owned()
+                                    }
+                                })
+                                .child(current_emoji.element(px(16.))),
+                        )
+                    })
                     .when(!show_glyph, |button| {
                         button.child(
                             Icon::new(IconName::FaceSlightlySmiling)
@@ -314,7 +338,7 @@ impl Render for StatusPicker {
                         .cursor_pointer()
                         .text_lg()
                         .hover(|el| el.bg(hover))
-                        .child(emoji_glyph(code).unwrap_or("?"))
+                        .child(resolve_status_emoji_or(code, &self.fixtures, "?").element(px(18.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.emoji = code.to_owned();
                             this.emoji_set = true;
@@ -354,7 +378,7 @@ impl Render for StatusPicker {
                                 .cursor_pointer()
                                 .text_sm()
                                 .hover(|el| el.bg(hover))
-                                .child(emoji_glyph(&code).unwrap_or("\u{1F4AC}"))
+                                .child(resolve_status_emoji(&code, &self.fixtures).element(px(14.)))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
                                 .child(
                                     div()
@@ -397,7 +421,7 @@ impl Render for StatusPicker {
                             .cursor_pointer()
                             .text_sm()
                             .hover(|el| el.bg(hover))
-                            .child(emoji_glyph(&code).unwrap_or("\u{1F4AC}"))
+                            .child(resolve_status_emoji(&code, &self.fixtures).element(px(14.)))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
                             .child(
                                 div()
@@ -616,7 +640,7 @@ impl Render for StatusPicker {
                         .child("Scheduled statuses"),
                 )
                 .children(self.scheduled.iter().enumerate().map(|(ix, sched)| {
-                    let glyph = emoji_glyph(&sched.emoji).unwrap_or("\u{1F4AC}");
+                    let emoji = resolve_status_emoji(&sched.emoji, &self.fixtures).element(px(14.));
                     let when = clock(sched.starts_at, None);
                     h_flex()
                         .items_center()
@@ -631,7 +655,7 @@ impl Render for StatusPicker {
                                 .items_center()
                                 .gap_1p5()
                                 .min_w_0()
-                                .child(glyph)
+                                .child(emoji)
                                 .child(
                                     div()
                                         .text_xs()

@@ -227,7 +227,7 @@ impl ThreadPanel {
         cx: &mut gpui_kit::gpui::App,
     ) -> Entity<ThreadPanel> {
         cx.new(|cx| {
-            let composer = Composer::new("Reply...".into(), fixtures.clone(), window, cx);
+            let composer = Composer::new("Reply to thread…".into(), fixtures.clone(), window, cx);
             composer.update(cx, |composer, cx| composer.set_scheduling(true, cx));
             let edit_composer = Composer::new_edit(fixtures.clone(), window, cx);
             let subscriptions = vec![
@@ -1270,6 +1270,7 @@ impl ThreadPanel {
         // Straddling the row's top edge would cut the root's bar off at the panel's top, so
         // Slack keeps it inside the row, 3pt down.
         let quick = crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
+        let hover_fixtures = self.fixtures.clone();
         let menu_handler = handler.clone();
         let row_key = key.clone();
         actions::HoverOverlay::new(SharedString::from(key), move |hover, _, cx| {
@@ -1288,8 +1289,16 @@ impl ThreadPanel {
                 .child(card)
                 .when(revealed, |row| {
                     row.child(
-                        actions::hover_toolbar(&row_key, &quick, set, &handler, &hover, cx)
-                            .when(is_root, |bar| bar.top(px(3.))),
+                        actions::hover_toolbar(
+                            &row_key,
+                            &quick,
+                            &hover_fixtures,
+                            set,
+                            &handler,
+                            &hover,
+                            cx,
+                        )
+                        .when(is_root, |bar| bar.top(px(3.))),
                     )
                 })
                 .on_hover(hover.host_on_hover())

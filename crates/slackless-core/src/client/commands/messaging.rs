@@ -473,7 +473,16 @@ impl<B: Backend> Core<B> {
         let draft_dirty_seq = Arc::clone(&self.draft_dirty_seq);
         self.spawn("drafts.list", async move {
             let start_seq = draft_sync_seq.load(Ordering::Acquire);
-            let drafts = ctx.backend.drafts_list().await?;
+            let mut drafts = ctx.backend.drafts_list().await?;
+            // Slackless syncs channel-level drafts only (`SyncDraft` carries a channel only):
+            // keep thread-reply drafts out of the channel handle map and `Event::CloudDrafts` so
+            // they can never surface as a channel draft or be overwritten by a channel update.
+            drafts.retain(|d| d.thread_ts.is_none());
+            for draft in &mut drafts {
+                if let Some(text) = crate::domain::mrkdwn::draft_from_blocks(&draft.blocks) {
+                    draft.text = text;
+                }
+            }
             {
                 let dirty = draft_dirty_seq
                     .lock()
@@ -517,7 +526,7 @@ impl<B: Backend> Core<B> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if locks.len() > DRAFT_LOCKS_PRUNE_THRESHOLD {
-                locks.retain(|k, v| k == &channel || Arc::strong_count(v) > 1);
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
             }
             Arc::clone(
                 locks
@@ -571,36 +580,67 @@ impl<B: Backend> Core<B> {
                 } else {
                     Ok(())
                 }
-            } else if let Some(draft) = existing {
-                match ctx
-                    .backend
-                    .drafts_update(draft, channel.clone(), text)
-                    .await
-                {
-                    Ok(updated) => {
-                        mark_dirty(&channel);
-                        drafts().insert(channel.clone(), updated);
-                        Ok(())
-                    }
-                    Err(e) if e.is_auth_expired() => Err(e),
-                    Err(e) => {
-                        tracing::debug!(%channel, %e, "drafts.update failed");
-                        forget_token(&channel);
-                        Ok(())
-                    }
-                }
             } else {
-                match ctx.backend.drafts_create(channel.clone(), text).await {
-                    Ok(Some(created)) => {
-                        mark_dirty(&channel);
-                        drafts().insert(channel.clone(), created);
-                        Ok(())
+                let candidates = candidate_custom_emoji(&text);
+                let custom = if candidates.is_empty() {
+                    HashSet::new()
+                } else {
+                    let ws = ctx.workspace.clone();
+                    match with_store(&ctx.store, move |s| {
+                        let mut known = HashSet::new();
+                        for name in candidates {
+                            if s.has_custom_emoji(
+                                &ws,
+                                &name,
+                                crate::domain::emoji::is_standard_emoji,
+                            )? {
+                                known.insert(name);
+                            }
+                        }
+                        Ok(known)
+                    })
+                    .await
+                    {
+                        Ok(known) => known,
+                        Err(err) => {
+                            tracing::debug!(%channel, %err, "custom emoji lookup for draft failed");
+                            HashSet::new()
+                        }
                     }
-                    Ok(None) => Ok(()),
-                    Err(e) if e.is_auth_expired() => Err(e),
-                    Err(e) => {
-                        tracing::debug!(%channel, %e, "drafts.create failed");
-                        Ok(())
+                };
+                let dir = KnownEmojiDirectory { custom: &custom };
+                let blocks = crate::domain::mrkdwn::message_content_from_mrkdwn(&text, &dir).blocks;
+                if let Some(draft) = existing {
+                    match ctx
+                        .backend
+                        .drafts_update(draft, channel.clone(), blocks)
+                        .await
+                    {
+                        Ok(updated) => {
+                            mark_dirty(&channel);
+                            drafts().insert(channel.clone(), updated);
+                            Ok(())
+                        }
+                        Err(e) if e.is_auth_expired() => Err(e),
+                        Err(e) => {
+                            tracing::debug!(%channel, %e, "drafts.update failed");
+                            forget_token(&channel);
+                            Ok(())
+                        }
+                    }
+                } else {
+                    match ctx.backend.drafts_create(channel.clone(), blocks).await {
+                        Ok(Some(created)) => {
+                            mark_dirty(&channel);
+                            drafts().insert(channel.clone(), created);
+                            Ok(())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(e) if e.is_auth_expired() => Err(e),
+                        Err(e) => {
+                            tracing::debug!(%channel, %e, "drafts.create failed");
+                            Ok(())
+                        }
                     }
                 }
             };
@@ -755,11 +795,65 @@ async fn reload_scheduled_messages<B: Backend>(
     backend: &B,
     events: &Emitter,
 ) -> Result<(), CoreError> {
-    let list = backend.scheduled_messages().await;
+    let list = backend.scheduled_messages().await.map(|mut items| {
+        for item in &mut items {
+            // The composer's form (underline kept): the scheduled list renders it and "Send now"
+            // re-posts it.
+            if let Some(text) = crate::domain::mrkdwn::draft_from_blocks(&item.blocks) {
+                item.text = text;
+            }
+        }
+        items
+    });
     answer_load(events, list, Event::ScheduledMessagesLoaded)
 }
 
 async fn reload_saved<B: Backend>(backend: &B, events: &Emitter) -> Result<(), CoreError> {
     let loaded = load_saved_items(backend, events).await;
     answer_load(events, loaded, Event::SavedLoaded)
+}
+
+/// Unique base shortcode names appearing in `text` that are not standard Slack emoji, so
+/// `sync_draft` only queries the store for those specific candidates.
+fn candidate_custom_emoji(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(':') {
+        rest = &rest[pos..];
+        if let Some((_, code)) = crate::domain::mrkdwn::parse_shortcode(rest) {
+            let base = crate::domain::emoji::base_name(&code);
+            if !crate::domain::emoji::is_standard_emoji(base)
+                && !out.iter().any(|existing| existing == base)
+            {
+                out.push(base.to_owned());
+            }
+        }
+        rest = &rest[1..];
+    }
+    out
+}
+
+/// [`crate::domain::mrkdwn::Directory`] for draft writes: echoes raw IDs like `PlainDirectory`
+/// while accepting only known standard Slack emoji and the workspace's resolved custom emoji.
+struct KnownEmojiDirectory<'a> {
+    custom: &'a HashSet<String>,
+}
+
+impl crate::domain::mrkdwn::Directory for KnownEmojiDirectory<'_> {
+    fn mention(&self, id: &UserId) -> String {
+        id.as_str().to_owned()
+    }
+
+    fn channel_name(&self, id: &ChannelId) -> String {
+        id.as_str().to_owned()
+    }
+
+    fn emoji_text(&self, shortcode: &str) -> Option<String> {
+        let base = crate::domain::emoji::base_name(shortcode);
+        if crate::domain::emoji::is_standard_emoji(base) || self.custom.contains(base) {
+            Some(format!(":{shortcode}:"))
+        } else {
+            None
+        }
+    }
 }

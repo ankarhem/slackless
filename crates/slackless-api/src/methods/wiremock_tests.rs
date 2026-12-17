@@ -322,7 +322,7 @@ async fn fallbacks_draft_token_recovery_and_list_record_threads() {
                 last_updated_ts: Some(String::new()),
             },
             &ch,
-            "edited",
+            &[Block::from(RichTextBlock::plain_text("edited"))],
         )
         .await
         .expect("drafts_update with empty token fallback");
@@ -1474,6 +1474,94 @@ async fn scheduled_messages_move_to_drafts_on_not_allowed_token_type() {
     assert_eq!(unreported.post_at, 1_900_000_000);
 }
 
+/// A write carries only what it was given: a scheduled draft keeps its blocks' formatting, a file
+/// share sends its comment as blocks or else as non-blank text, and a canvas gets only the title
+/// and body it was given, on the public API and on the web client's fallback.
+#[tokio::test]
+async fn writes_carry_only_the_optional_fields_they_were_given() {
+    let ch = ChannelId::from("C1");
+    let bold: Block = serde_json::from_value(json!({
+        "type": "rich_text",
+        "elements": [{ "type": "rich_text_section", "elements": [
+            { "type": "text", "text": "later", "style": { "bold": true } }
+        ]}]
+    }))
+    .expect("block");
+    let formatted = MessageContent {
+        text: "later".into(),
+        blocks: vec![bold],
+        ..MessageContent::plain("")
+    };
+    let text_only = |text: &str| MessageContent {
+        text: text.into(),
+        blocks: Vec::new(),
+        ..MessageContent::plain("")
+    };
+
+    let (server, api) = mock_api().await;
+    let rejected = json!({ "ok": false, "error": "not_allowed_token_type" });
+    mount_post(&server, method::CHAT_SCHEDULE_MESSAGE, rejected.clone()).await;
+    let draft = json!({ "ok": true, "draft": { "id": "DrB", "date_scheduled": 1_800_000_000 } });
+    mount_post(&server, method::DRAFTS_CREATE, draft).await;
+    api.chat_schedule_message(&ch, 1_800_000_000, &formatted, None)
+        .await
+        .expect("scheduled");
+    let form = last_form(&server, method::DRAFTS_CREATE).await;
+    assert!(form["blocks"].contains(r#""bold":true"#), "{form:?}");
+
+    let (server, api) = mock_api().await;
+    let shared = json!({ "ok": true, "files": [] });
+    mount_post(&server, method::FILES_COMPLETE_UPLOAD_EXTERNAL, shared).await;
+    let files = [("F1".to_owned(), "a.txt".to_owned())];
+    for (content, blocks, comment) in [
+        (formatted.clone(), true, None),
+        (text_only("see attached"), false, Some("see attached")),
+        (text_only("  "), false, None),
+    ] {
+        api.files_complete_upload_external(&files, &ch, None, Some(&content))
+            .await
+            .expect("shared");
+        let form = last_form(&server, method::FILES_COMPLETE_UPLOAD_EXTERNAL).await;
+        assert_eq!(form.contains_key("blocks"), blocks, "{form:?}");
+        assert_eq!(
+            form.get("initial_comment").map(String::as_str),
+            comment,
+            "{form:?}"
+        );
+    }
+
+    for fallback in [false, true] {
+        let (server, api) = mock_api().await;
+        let created = json!({ "ok": true, "canvas_id": "F0CANVAS" });
+        let (endpoint, body_key) = if fallback {
+            mount_post(&server, method::CANVASES_CREATE, rejected.clone()).await;
+            mount_post(&server, method::FILES_CREATE_CANVAS, created).await;
+            (method::FILES_CREATE_CANVAS, "markdown")
+        } else {
+            mount_post(&server, method::CANVASES_CREATE, created).await;
+            (method::CANVASES_CREATE, "document_content")
+        };
+        api.canvases_create(Some(""), Some(""), None)
+            .await
+            .expect("blank canvas");
+        let form = last_form(&server, endpoint).await;
+        assert!(
+            !form.contains_key("title") && !form.contains_key(body_key),
+            "{form:?}"
+        );
+        api.canvases_create(Some("Plan"), Some("# Plan"), None)
+            .await
+            .expect("canvas");
+        let form = last_form(&server, endpoint).await;
+        assert_eq!(
+            form.get("title").map(String::as_str),
+            Some("Plan"),
+            "{form:?}"
+        );
+        assert!(form[body_key].contains("# Plan"), "{form:?}");
+    }
+}
+
 /// An expired session always surfaces, while other failures of a best-effort lookup degrade: a
 /// draft's token lookup, a canvas body without an export URL, a List record's fallback thread.
 #[tokio::test]
@@ -1628,4 +1716,166 @@ async fn connect_invites_follow_new_cursors_until_one_repeats() {
         .expect("invites");
     let ids: Vec<&str> = invites.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids, ["I1", "I2"]);
+}
+
+/// `drafts.create` and `drafts.update` serialize the structured `Block` slice they are given into
+/// the `blocks` form field verbatim instead of flattening into a single plain-text run.
+#[tokio::test]
+async fn drafts_create_and_update_post_structured_rich_text_blocks() {
+    use slackless_types::rich_text::{
+        EmojiElement, RichTextContainer, RichTextElement, RichTextSection, TextElement, TextStyle,
+        UserElement,
+    };
+
+    let (server, api) = mock_api().await;
+    let ch = ChannelId::from("C1");
+
+    mount_post(
+        &server,
+        method::DRAFTS_CREATE,
+        json!({ "ok": true, "draft": { "id": "Dr01", "last_updated_ts": "100.0000000" } }),
+    )
+    .await;
+    mount_post(
+        &server,
+        method::DRAFTS_UPDATE,
+        json!({ "ok": true, "draft": { "id": "Dr01", "last_updated_ts": "101.0000000" } }),
+    )
+    .await;
+
+    let create_blocks = vec![Block::from(RichTextBlock {
+        block_id: None,
+        elements: vec![RichTextContainer::Section(RichTextSection {
+            elements: vec![
+                RichTextElement::Text(TextElement {
+                    text: "Hey ".into(),
+                    style: None,
+                }),
+                RichTextElement::User(UserElement {
+                    user_id: UserId::from("U1"),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: "ship it".into(),
+                    style: Some(TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }),
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Emoji(EmojiElement {
+                    name: "rocket".into(),
+                    unicode: None,
+                    skin_tone: None,
+                    style: None,
+                }),
+            ],
+        })],
+    })];
+
+    let handle = api
+        .drafts_create(&ch, &create_blocks)
+        .await
+        .expect("drafts_create")
+        .expect("draft handle");
+
+    let create_form = last_form(&server, method::DRAFTS_CREATE).await;
+    let posted_create: Vec<Block> =
+        serde_json::from_str(&create_form["blocks"]).expect("parse posted create blocks");
+    assert_eq!(posted_create, create_blocks);
+    let create_raw: Value =
+        serde_json::from_str(&create_form["blocks"]).expect("parse create blocks JSON");
+    let create_elems = create_raw[0]["elements"][0]["elements"]
+        .as_array()
+        .expect("section elements");
+    assert!(
+        create_elems
+            .iter()
+            .any(|el| el["type"] == "user" && el["user_id"] == "U1"),
+        "expected user mention element: {create_raw}"
+    );
+    assert!(
+        create_elems
+            .iter()
+            .any(|el| el["type"] == "emoji" && el["name"] == "rocket"),
+        "expected emoji element: {create_raw}"
+    );
+    assert!(
+        create_elems.iter().any(|el| {
+            el["type"] == "text" && el["text"] == "ship it" && el["style"]["bold"] == true
+        }),
+        "expected bold text element: {create_raw}"
+    );
+
+    let update_blocks = vec![Block::from(RichTextBlock {
+        block_id: None,
+        elements: vec![RichTextContainer::Section(RichTextSection {
+            elements: vec![
+                RichTextElement::User(UserElement {
+                    user_id: UserId::from("U2"),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: "updated".into(),
+                    style: Some(TextStyle {
+                        underline: true,
+                        ..TextStyle::default()
+                    }),
+                }),
+                RichTextElement::Emoji(EmojiElement {
+                    name: "tada".into(),
+                    unicode: None,
+                    skin_tone: None,
+                    style: None,
+                }),
+            ],
+        })],
+    })];
+
+    let updated = api
+        .drafts_update(&handle, &ch, &update_blocks)
+        .await
+        .expect("drafts_update");
+    assert_eq!(updated.last_updated_ts.as_deref(), Some("101.0000000"));
+
+    let update_form = last_form(&server, method::DRAFTS_UPDATE).await;
+    assert_eq!(update_form["draft_id"], "Dr01");
+    assert_eq!(update_form["client_last_updated_ts"], "100.0000000");
+    let posted_update: Vec<Block> =
+        serde_json::from_str(&update_form["blocks"]).expect("parse posted update blocks");
+    assert_eq!(posted_update, update_blocks);
+    let update_raw: Value =
+        serde_json::from_str(&update_form["blocks"]).expect("parse update blocks JSON");
+    let update_elems = update_raw[0]["elements"][0]["elements"]
+        .as_array()
+        .expect("section elements");
+    assert!(
+        update_elems
+            .iter()
+            .any(|el| el["type"] == "user" && el["user_id"] == "U2"),
+        "expected user mention element on update: {update_raw}"
+    );
+    assert!(
+        update_elems.iter().any(|el| {
+            el["type"] == "text" && el["text"] == "updated" && el["style"]["underline"] == true
+        }),
+        "expected underlined text element on update: {update_raw}"
+    );
+    assert!(
+        update_elems
+            .iter()
+            .any(|el| el["type"] == "emoji" && el["name"] == "tada"),
+        "expected emoji element on update: {update_raw}"
+    );
 }

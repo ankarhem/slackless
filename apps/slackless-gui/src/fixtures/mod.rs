@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde_json::{Map, Value};
 use slackless_core::api::ConversationCounts;
 use slackless_core::auth::Session;
-use slackless_core::store::Store;
+use slackless_core::store::{CustomEmoji, Store};
 use slackless_core::types::{ChannelId, Conversation, ConversationKind, Team};
 
 /// Slack's one-click reactions from the user's prefs: none when turned off, the three
@@ -232,15 +232,25 @@ pub fn live(
         tracing::warn!(error = %e, "could not read sidebar sections from the local store");
         Vec::new()
     });
-    let custom_emoji: BTreeMap<String, EmojiImage> = store
-        .custom_emoji(team)
+    let mut custom_emoji = BTreeMap::new();
+    let mut custom_emoji_aliases = BTreeMap::new();
+    for (name, entry) in store
+        .custom_emoji_entries(team, slackless_core::domain::emoji::is_standard_emoji)
         .unwrap_or_default()
-        .into_iter()
-        .map(|(name, url)| (name, EmojiImage::Url(url.into())))
-        .collect();
+    {
+        match entry {
+            CustomEmoji::Image(url) => {
+                custom_emoji.insert(name, EmojiImage::Url(url.into()));
+            }
+            CustomEmoji::Alias(target) => {
+                custom_emoji_aliases.insert(name, target);
+            }
+        }
+    }
     let prefs = store.prefs(team).ok().flatten().unwrap_or_default();
-    let frequent_emoji =
-        crate::emoji::frequent_from_prefs(&prefs, |name| custom_emoji.contains_key(name));
+    let frequent_emoji = crate::emoji::frequent_from_prefs(&prefs, |name| {
+        custom_emoji.contains_key(name) || custom_emoji_aliases.contains_key(name)
+    });
     // Per-section sidebar state, kept as JSON text in the `channel_sections` pref:
     // `"c": "1"` marks a collapsed section.
     let collapsed_sections = prefs
@@ -308,6 +318,7 @@ pub fn live(
             file_transcript_cues,
             profile_extras: HashMap::new(),
             custom_emoji,
+            custom_emoji_aliases,
             block_images: HashMap::new(),
             sample: false,
             sections,

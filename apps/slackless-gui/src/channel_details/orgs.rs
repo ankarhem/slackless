@@ -164,7 +164,9 @@ pub(super) fn current_status_emoji(profile: &Profile, now: u64) -> Option<String
     {
         return None;
     }
-    non_empty(&profile.status_emoji).map(|code| code.trim_matches(':').to_owned())
+    non_empty(&profile.status_emoji)
+        .map(|code| code.trim_matches(':').trim().to_owned())
+        .filter(|code| !code.is_empty())
 }
 
 /// Slack's presence glyph beside a member's name: a green dot when active, a hollow ring

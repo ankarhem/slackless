@@ -70,6 +70,11 @@ impl UserMenu {
         })
     }
 
+    pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        self.fixtures = fixtures;
+        cx.notify();
+    }
+
     pub fn set_state(&mut self, state: SelfState, schedule: String, cx: &mut Context<Self>) {
         self.state = state;
         self.schedule = schedule;
@@ -232,7 +237,7 @@ impl Render for UserMenu {
             .hover(|boxel| boxel.bg(accent))
             .map(|boxel| match &state.status {
                 Some(status) => boxel
-                    .child(status.glyph())
+                    .child(status.resolve_emoji(&self.fixtures).element(px(16.)))
                     .child(div().flex_1().truncate().child(status.text.clone()))
                     .when_some(status.source.short_label(), |row, tag| {
                         row.child(

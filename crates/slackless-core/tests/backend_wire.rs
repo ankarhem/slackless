@@ -12,7 +12,7 @@
 
 use serde_json::json;
 use slackless_core::api::{FilesFilter, SlackApi};
-use slackless_core::types::{ChannelId, TeamId, Ts, UserId};
+use slackless_core::types::{Block, ChannelId, RichTextBlock, TeamId, Ts, UserId};
 use slackless_core::{
     ChannelsBackend, CollabBackend, FilesBackend, HuddleBackend, MessagingBackend, WorkspaceBackend,
 };
@@ -1567,15 +1567,24 @@ async fn slack_api_backend_forwards_parameters_and_decodes_responses() {
             .unwrap()
             .is_empty()
     );
-    let created_draft = MessagingBackend::drafts_create(&api, ch.clone(), "hi".into())
+    let created_draft = MessagingBackend::drafts_create(
+        &api,
+        ch.clone(),
+        vec![Block::from(RichTextBlock::plain_text("hi"))],
+    )
+    .await
+    .unwrap()
+    .expect("draft");
+    assert_eq!(
+        MessagingBackend::drafts_update(
+            &api,
+            created_draft,
+            ch.clone(),
+            vec![Block::from(RichTextBlock::plain_text("hi2"))],
+        )
         .await
         .unwrap()
-        .expect("draft");
-    assert_eq!(
-        MessagingBackend::drafts_update(&api, created_draft, ch.clone(), "hi2".into())
-            .await
-            .unwrap()
-            .id,
+        .id,
         "Dr1"
     );
     MessagingBackend::drafts_delete(

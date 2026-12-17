@@ -5,13 +5,16 @@
 //! request per invocation, no websocket session to keep alive. Without a stored session they
 //! print a clear "not signed in" message instead of failing hard.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use slackless_core::api::{MessageContent, UploadFile};
-use slackless_core::domain::mrkdwn::{PlainDirectory, message_content_from_mrkdwn};
+use slackless_core::domain::mrkdwn::{
+    PlainDirectory, message_content_from_mrkdwn, mrkdwn_from_blocks,
+};
 use slackless_core::types::time::now_epoch_secs;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
 
@@ -797,18 +800,21 @@ pub async fn run_scheduled(
                 .get(m.channel_id.as_str())
                 .cloned()
                 .unwrap_or_else(|| m.channel_id.to_string());
+            let text =
+                mrkdwn_from_blocks(&m.blocks).map_or(Cow::Borrowed(m.text.as_str()), Cow::Owned);
             human.push_str(&format!(
                 "{}\t{ch_label}\t{}\t{}\n",
                 m.id,
                 m.post_at,
-                m.text.replace('\n', " ")
+                text.replace('\n', " ")
             ));
             serde_json::json!({
                 "id": m.id,
                 "channel": m.channel_id.as_str(),
+                "thread_ts": m.thread_ts.as_ref().map(Ts::as_str),
                 "post_at": m.post_at,
                 "date_created": m.date_created,
-                "text": m.text,
+                "text": text,
             })
         })
         .collect();

@@ -4420,10 +4420,11 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
     let s_sub = s_events.clone();
     let s_slot: Rc<RefCell<Option<Entity<StatusPicker>>>> = Rc::new(RefCell::new(None));
     let s_in = s_slot.clone();
+    let s_fx = fx.clone();
     let s_win = cx.open_window(
         gpui::size(gpui::px(560.), gpui::px(640.)),
         move |window, cx| {
-            let picker = StatusPicker::new(window, cx);
+            let picker = StatusPicker::new(s_fx, window, cx);
             cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
                 let tag = match ev {
                     StatusEvent::Save(_) => "save",
@@ -4737,10 +4738,11 @@ fn status_picker_emoji_grid_clear_after_and_schedule_buttons_emit_events(
     let ev_sub = events.clone();
     let slot = Rc::new(RefCell::new(None));
     let slot_in = slot.clone();
+    let fx = Arc::new(crate::fixtures::load());
     let win = cx.open_window(
         gpui::size(gpui::px(520.), gpui::px(760.)),
         move |window, cx| {
-            let picker = StatusPicker::new(window, cx);
+            let picker = StatusPicker::new(fx, window, cx);
             cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
                 let tag = match ev {
                     StatusEvent::Save(_) => "save",

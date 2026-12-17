@@ -166,6 +166,44 @@ fn quick_reactions_setting_normalizes_and_toggles() {
 }
 
 #[test]
+fn quick_reaction_preview_resolves_custom_images_and_aliases() {
+    use crate::emoji::EmojiArt;
+    use crate::fixtures::EmojiImage;
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures.custom_emoji.insert(
+        "shipit".into(),
+        EmojiImage::Url("https://cdn.example/shipit.png".into()),
+    );
+    fixtures
+        .custom_emoji_aliases
+        .insert("ship_rocket".into(), "rocket".into());
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Expected {
+        Glyph(&'static str),
+        Image,
+    }
+
+    for (raw, expected) in [
+        ("rocket", Expected::Glyph("🚀")),
+        (":rocket:", Expected::Glyph("🚀")),
+        ("ship_rocket", Expected::Glyph("🚀")),
+        ("shipit", Expected::Image),
+        (":shipit:", Expected::Image),
+        ("missing_emoji", Expected::Glyph("✅")),
+    ] {
+        let got =
+            match sections::quick_reaction_preview_art(raw, "white_check_mark", Some(&fixtures)) {
+                EmojiArt::Glyph(g) => Expected::Glyph(g),
+                EmojiArt::Image(_) => Expected::Image,
+                EmojiArt::Text(t) => panic!("unexpected literal fallback {t:?} for {raw:?}"),
+            };
+        assert_eq!(got, expected, "quick_reaction_preview_art({raw:?})");
+    }
+}
+
+#[test]
 fn accessible_message_verbosity_and_cross_workspace_summary_format_cleanly() {
     // Default verbosity is 0 (Standard) and survives partial JSON deserialization.
     let s: Settings = serde_json::from_str("{}").unwrap();

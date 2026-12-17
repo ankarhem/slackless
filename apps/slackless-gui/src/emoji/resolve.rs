@@ -13,10 +13,10 @@ use super::catalog::{
 };
 use super::picker::EmojiChoice;
 use crate::blockkit::{Json, serde_json};
-use crate::fixtures::Fixtures;
+use crate::fixtures::{EmojiImage, Fixtures};
 
 /// `wave` from `wave::skin-tone-3`.
-pub(super) fn base_name(shortcode: &str) -> &str {
+pub(crate) fn base_name(shortcode: &str) -> &str {
     shortcode.split("::").next().unwrap_or(shortcode)
 }
 
@@ -58,17 +58,91 @@ pub(crate) fn glyph(shortcode: &str) -> Option<&'static str> {
     slack_glyph(base_name(shortcode))
 }
 
+/// Apply Slack skin `tone` (1 = default, 2..=6 = Fitzpatrick) to a valid Slack standard base name.
+fn standard_glyph_for(base: &str, tone: u8) -> Option<&'static str> {
+    let glyph = slack_glyph(base)?;
+    if tone == 1 {
+        return Some(glyph);
+    }
+    Some(emoji_for_glyph(glyph).map_or(glyph, |emoji| toned(emoji, tone)))
+}
+
 /// The glyph a valid Slack shortcode displays as, with its `::skin-tone-N` suffix applied.
 /// Non-Slack GitHub shortcodes (like `thinking` or `rofl`) return `None` so displayed messages
 /// match official Slack 1:1.
 pub(crate) fn display_glyph(shortcode: &str) -> Option<String> {
-    let base = slack_glyph(base_name(shortcode))?;
-    let tone = tone_of(shortcode);
-    if tone == 1 {
-        return Some(base.to_owned());
+    standard_glyph_for(base_name(shortcode), tone_of(shortcode)).map(str::to_owned)
+}
+
+/// Borrowed resolution of a Slack `:shortcode:` against the standard table and a workspace's
+/// custom emoji (including custom aliases of standard emoji). Zero heap allocation.
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedEmoji<'a> {
+    Glyph(&'static str),
+    Image(&'a EmojiImage),
+    Unknown,
+}
+
+impl ResolvedEmoji<'_> {
+    /// Whether this shortcode resolved to a standard/aliased glyph or a workspace custom image.
+    pub(crate) fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
     }
-    let rendered = emoji_for_glyph(base).map_or(base, |emoji| toned(emoji, tone));
-    Some(rendered.to_owned())
+
+    /// The resolved Unicode glyph, if this shortcode maps to a standard emoji (directly or
+    /// through a workspace custom alias).
+    pub(crate) fn glyph(self) -> Option<&'static str> {
+        match self {
+            Self::Glyph(glyph) => Some(glyph),
+            Self::Image(_) | Self::Unknown => None,
+        }
+    }
+}
+
+/// Follow a custom-emoji alias chain in `fixtures` without allocating.
+/// Bounded to guard against cycles if `custom_emoji_aliases` was populated directly.
+fn resolve_alias_target<'a>(name: &'a str, fixtures: &'a Fixtures) -> Option<&'a str> {
+    let mut current = fixtures.custom_emoji_alias(name)?;
+    for _ in 0..16 {
+        if current == name {
+            return None;
+        }
+        match fixtures.custom_emoji_alias(current) {
+            Some(next) => current = next,
+            None => return Some(current),
+        }
+    }
+    None
+}
+
+/// Resolve a Slack base emoji `name` (without `::skin-tone-N`) with an explicit skin `tone`
+/// (1 = default, 2..=6 = Fitzpatrick) against the standard table, then workspace custom aliases
+/// of standard emoji, then workspace custom images.
+pub(crate) fn resolve_with_tone<'a>(
+    name: &str,
+    tone: u8,
+    fixtures: &'a Fixtures,
+) -> ResolvedEmoji<'a> {
+    if let Some(glyph) = standard_glyph_for(name, tone) {
+        return ResolvedEmoji::Glyph(glyph);
+    }
+    if let Some(target) = resolve_alias_target(name, fixtures) {
+        let target_tone = if tone != 1 { tone } else { tone_of(target) };
+        if let Some(glyph) = standard_glyph_for(base_name(target), target_tone) {
+            return ResolvedEmoji::Glyph(glyph);
+        }
+    }
+    if let Some(image) = fixtures.custom_emoji(name) {
+        return ResolvedEmoji::Image(image);
+    }
+    ResolvedEmoji::Unknown
+}
+
+/// Single resolution point for a Slack shortcode (`name` or `name::skin-tone-N`, no colons)
+/// against the standard table, workspace custom aliases of standard emoji, and workspace custom
+/// images. Zero heap allocation.
+pub(crate) fn resolve<'a>(shortcode: &str, fixtures: &'a Fixtures) -> ResolvedEmoji<'a> {
+    resolve_with_tone(base_name(shortcode), tone_of(shortcode), fixtures)
 }
 
 /// Normalize a standard emoji shortcode (preserving any `::skin-tone-N` suffix) into a valid
@@ -161,29 +235,24 @@ pub(crate) fn emoji_element(shortcode: &str, fixtures: &Fixtures, size: Pixels) 
 /// (a tooltip builder): a glyph, a workspace emoji image, or its `:shortcode:` text.
 #[derive(Clone)]
 pub(crate) enum EmojiArt {
-    Glyph(String),
+    Glyph(&'static str),
     Image(ImageSource),
     Text(String),
 }
 
 impl EmojiArt {
     pub(crate) fn of(shortcode: &str, fixtures: &Fixtures) -> Self {
-        if let Some(glyph) = display_glyph(shortcode) {
-            Self::Glyph(glyph)
-        } else if let Some(image) = fixtures.custom_emoji(base_name(shortcode)) {
-            Self::Image(image.source())
-        } else {
-            Self::Text(format!(":{shortcode}:"))
+        match resolve(shortcode, fixtures) {
+            ResolvedEmoji::Glyph(glyph) => Self::Glyph(glyph),
+            ResolvedEmoji::Image(image) => Self::Image(image.source()),
+            ResolvedEmoji::Unknown => Self::Text(format!(":{shortcode}:")),
         }
     }
 
     /// The emoji at `size`: a glyph's font size, an image's side.
     pub(crate) fn element(&self, size: Pixels) -> AnyElement {
         match self {
-            Self::Glyph(glyph) => div()
-                .text_size(size)
-                .child(glyph.clone())
-                .into_any_element(),
+            Self::Glyph(glyph) => div().text_size(size).child(*glyph).into_any_element(),
             // A Picture: animated custom emoji play, as in Slack.
             Self::Image(source) => div()
                 .flex_none()
@@ -203,6 +272,13 @@ pub(crate) use slackless_core::domain::mrkdwn::parse_shortcode;
 /// `text` with known `:shortcode:`s replaced by their glyphs (plain_text with `emoji: true`).
 pub(crate) fn replace_shortcodes(text: &str) -> String {
     replace_shortcodes_with(text, &display_glyph)
+}
+
+/// `text` with standard and workspace-aliased `:shortcode:`s replaced by their glyphs.
+pub(crate) fn replace_shortcodes_for(text: &str, fixtures: &Fixtures) -> String {
+    replace_shortcodes_with(text, &|code| {
+        resolve(code, fixtures).glyph().map(str::to_owned)
+    })
 }
 
 /// Slack's Frequently Used from the user's prefs: the `emoji_use` counts (a JSON object, sent

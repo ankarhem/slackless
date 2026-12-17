@@ -10,14 +10,18 @@ mod picker;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
+
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::gpui::{App, Div, FontWeight, Hsla, ParentElement as _, Styled as _, div, px};
+use gpui_kit::gpui::{
+    AnyElement, App, Div, FontWeight, Hsla, ParentElement as _, Pixels, Styled as _, div, px,
+};
 use serde::{Deserialize, Serialize};
 use slackless_core::domain::mrkdwn::unescape_mrkdwn;
 
 use crate::avatars::user_chip;
-use crate::emoji::glyph as emoji_glyph;
-use crate::fixtures::Fixtures;
+use crate::emoji::{EmojiArt, ResolvedEmoji};
+use crate::fixtures::{EmojiImage, Fixtures};
 use crate::messages::{clock, local_offset_now, now_secs};
 
 pub use dnd::{DndReport, DndState, Outgoing, SavedSelf, snooze_end};
@@ -175,9 +179,61 @@ pub struct UserStatus {
     pub source: StatusSource,
 }
 
+/// Default fallback glyph for a status whose emoji shortcode is empty or unknown (`💬`).
+pub const STATUS_EMOJI_FALLBACK: &str = "\u{1F4AC}";
+
+/// Resolved status emoji artwork: a Unicode glyph (standard, custom alias, or fallback)
+/// or a workspace custom emoji image. Zero heap allocation.
+#[derive(Clone, Copy)]
+pub(crate) enum StatusEmoji<'a> {
+    Glyph(&'static str),
+    Image(&'a EmojiImage),
+}
+
+impl StatusEmoji<'_> {
+    /// Render this status emoji at `size`: a glyph's font size or a custom image's side.
+    pub(crate) fn element(self, size: Pixels) -> AnyElement {
+        match self {
+            Self::Glyph(glyph) => EmojiArt::Glyph(glyph).element(size),
+            Self::Image(image) => EmojiArt::Image(image.source()).element(size),
+        }
+    }
+
+    /// Plain-text representation for non-graphical surfaces (such as toast notifications):
+    /// the resolved Unicode glyph, or the `:shortcode:` literal when it is a custom image.
+    pub(crate) fn text(self, shortcode: &str) -> Cow<'static, str> {
+        match self {
+            Self::Glyph(glyph) => Cow::Borrowed(glyph),
+            Self::Image(_) => Cow::Owned(format!(":{}:", shortcode.trim_matches(':'))),
+        }
+    }
+}
+
+/// Resolve a status emoji shortcode (with or without surrounding `:`) against the standard
+/// table, workspace custom aliases, and workspace custom images. Unknown names fall back to
+/// `fallback` as a glyph. Zero heap allocation.
+pub(crate) fn resolve_status_emoji_or<'a>(
+    shortcode: &str,
+    fixtures: &'a Fixtures,
+    fallback: &'static str,
+) -> StatusEmoji<'a> {
+    let trimmed = shortcode.trim_matches(':');
+    match crate::emoji::resolve(trimmed, fixtures) {
+        ResolvedEmoji::Glyph(glyph) => StatusEmoji::Glyph(glyph),
+        ResolvedEmoji::Image(image) => StatusEmoji::Image(image),
+        ResolvedEmoji::Unknown => StatusEmoji::Glyph(fallback),
+    }
+}
+
+/// Resolve a status emoji shortcode with the default 💬 fallback for unknown names.
+pub(crate) fn resolve_status_emoji<'a>(shortcode: &str, fixtures: &'a Fixtures) -> StatusEmoji<'a> {
+    resolve_status_emoji_or(shortcode, fixtures, STATUS_EMOJI_FALLBACK)
+}
+
 impl UserStatus {
-    pub fn glyph(&self) -> &'static str {
-        emoji_glyph(self.emoji.as_str()).unwrap_or("\u{1F4AC}")
+    /// Resolve this status's emoji against `fixtures`, falling back to 💬 if unknown.
+    pub(crate) fn resolve_emoji<'a>(&self, fixtures: &'a Fixtures) -> StatusEmoji<'a> {
+        resolve_status_emoji(self.emoji.as_str(), fixtures)
     }
 
     /// Hydrate a [`UserStatus`] from a Slack [`Profile`], dropping expired or empty ones and

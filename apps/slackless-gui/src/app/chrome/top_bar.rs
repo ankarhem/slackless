@@ -419,12 +419,10 @@ impl App {
 
         // Slack's top-right status button: the status emoji (a plain face while none is set)
         // and a chevron, opening the status picker. The avatar lives at the rail's foot.
-        let status_glyph = self
-            .ws
-            .self_state
-            .status
-            .as_ref()
-            .map_or("\u{1F642}", |status| status.glyph());
+        let status_art = match self.ws.self_state.status.as_ref() {
+            Some(status) => status.resolve_emoji(&self.fixtures).element(px(14.)),
+            None => div().text_sm().child("\u{1F642}").into_any_element(),
+        };
         let status_button = h_flex()
             .id("status-button")
             .flex_none()
@@ -438,7 +436,7 @@ impl App {
             .bg(chrome_fg.opacity(0.06))
             .cursor_pointer()
             .hover(move |el| el.bg(chrome_hover))
-            .child(div().text_sm().child(status_glyph))
+            .child(status_art)
             .child(
                 Icon::new(IconName::ChevronDown)
                     .text_color(chrome_muted)

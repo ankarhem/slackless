@@ -186,14 +186,19 @@ fn custom_emoji_resolves_aliases_and_drops_unresolvable() {
                 ("yay".to_owned(), "alias:party".to_owned()),
                 ("party".to_owned(), url.to_owned()),
                 ("meh".to_owned(), "alias:gone".to_owned()),
+                ("empty".to_owned(), "alias:".to_owned()),
                 ("loop".to_owned(), "alias:loop".to_owned()),
+                ("ping".to_owned(), "alias:pong".to_owned()),
+                ("pong".to_owned(), "alias:ping".to_owned()),
                 ("chain".to_owned(), "alias:yay".to_owned()),
+                ("plusone".to_owned(), "alias:thumbsup".to_owned()),
+                ("plusone_chain".to_owned(), "alias:plusone".to_owned()),
             ],
         )
         .unwrap();
 
-    // Name order; `chain` resolves through `yay` to `party`; dangling and cyclic aliases
-    // are dropped.
+    // `custom_emoji` keeps only real image URLs (in name order); `chain` resolves through `yay`
+    // to `party`; aliases of standard emoji, dangling and cyclic aliases are omitted.
     assert_eq!(
         store.custom_emoji(&ws()).unwrap(),
         vec![
@@ -203,6 +208,58 @@ fn custom_emoji_resolves_aliases_and_drops_unresolvable() {
         ]
     );
     assert!(store.custom_emoji(&TeamId::from("T2")).unwrap().is_empty());
+
+    // `custom_emoji_entries` also reports aliases whose chain ends at a standard emoji
+    // (including alias-of-alias), while dangling-to-nothing and cyclic aliases still drop.
+    let standard = |name: &str| name == "thumbsup";
+    assert_eq!(
+        store.custom_emoji_entries(&ws(), standard).unwrap(),
+        vec![
+            ("chain".to_owned(), CustomEmoji::Image(url.to_owned())),
+            ("party".to_owned(), CustomEmoji::Image(url.to_owned())),
+            (
+                "plusone".to_owned(),
+                CustomEmoji::Alias("thumbsup".to_owned()),
+            ),
+            (
+                "plusone_chain".to_owned(),
+                CustomEmoji::Alias("thumbsup".to_owned()),
+            ),
+            ("yay".to_owned(), CustomEmoji::Image(url.to_owned())),
+        ]
+    );
+    assert!(
+        store
+            .custom_emoji_entries(&TeamId::from("T2"), standard)
+            .unwrap()
+            .is_empty()
+    );
+    // An alias of a standard emoji is an emoji too (the caller knows the standard table).
+    for (name, known) in [
+        ("party", true),
+        ("yay", true),
+        ("chain", true),
+        ("plusone", true),
+        ("plusone_chain", true),
+        ("meh", false),
+        ("empty", false),
+        ("loop", false),
+        ("ping", false),
+        ("pong", false),
+        ("unknown", false),
+        ("thumbsup", false),
+    ] {
+        assert_eq!(
+            store.has_custom_emoji(&ws(), name, standard).unwrap(),
+            known,
+            "{name}"
+        );
+    }
+    assert!(
+        !store
+            .has_custom_emoji(&TeamId::from("T2"), "party", standard)
+            .unwrap()
+    );
 }
 
 #[test]

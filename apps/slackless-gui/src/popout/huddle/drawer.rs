@@ -357,6 +357,7 @@ impl PopoutWindow {
                 cx,
             );
             let menu_handler = handler.clone();
+            let hover_fixtures = self.fixtures.clone();
             let row_key = key.clone();
             let quick = quick.clone();
             let keep_inside = ix == 0;
@@ -376,8 +377,16 @@ impl PopoutWindow {
                     .child(row_body)
                     .when(revealed, |row| {
                         row.child(
-                            actions::hover_toolbar(&row_key, &quick, set, &handler, &ov, cx)
-                                .when(keep_inside, |bar| bar.top(px(3.))),
+                            actions::hover_toolbar(
+                                &row_key,
+                                &quick,
+                                &hover_fixtures,
+                                set,
+                                &handler,
+                                &ov,
+                                cx,
+                            )
+                            .when(keep_inside, |bar| bar.top(px(3.))),
                         )
                     })
                     .on_hover(ov.host_on_hover())

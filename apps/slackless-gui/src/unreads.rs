@@ -1141,6 +1141,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
             // Align flush with `message_row_linked`'s body (36px avatar + 12px gap).
             .map(|bar| div().pl(px(48.)).child(bar));
             let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+            let hover_fixtures = fixtures.clone();
             let menu_handler = handler.clone();
             let row_key = key.clone();
             let keep_inside = m_ix == 0 && !date_break;
@@ -1163,9 +1164,17 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                     .children(reply_bar_el)
                     .when(revealed, |row| {
                         row.child(
-                            actions::hover_toolbar(&row_key, &quick, set, &handler, &hover, cx)
-                                // Keep the first row's bar inside the row so the section header never clips it.
-                                .when(keep_inside, |bar| bar.top(px(3.))),
+                            actions::hover_toolbar(
+                                &row_key,
+                                &quick,
+                                &hover_fixtures,
+                                set,
+                                &handler,
+                                &hover,
+                                cx,
+                            )
+                            // Keep the first row's bar inside the row so the section header never clips it.
+                            .when(keep_inside, |bar| bar.top(px(3.))),
                         )
                     })
                     .on_hover(hover.host_on_hover())
