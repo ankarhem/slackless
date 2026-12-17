@@ -972,9 +972,9 @@ fn avatar_gutter(spec: AvatarGutterSpec<'_>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Slack's `.c-app_badge` after an app's name: 10px bold "APP" in the secondary text
-/// color on a 14px tile with 2px corners.
-fn app_badge(cx: &App) -> Div {
+/// Slack's `.c-app_badge` after an app's name: 10px bold "APP" ("AGENT" for an AI-agent app,
+/// see [`app_badge_label`]) in the secondary text colour on a 14px tile with 2px corners.
+fn app_badge(cx: &App, label: &'static str) -> Div {
     let theme = cx.theme();
     h_flex()
         .flex_none()
@@ -986,7 +986,22 @@ fn app_badge(cx: &App) -> Div {
         .text_size(px(10.))
         .line_height(px(12.))
         .font_weight(FontWeight::BOLD)
-        .child("APP")
+        .child(label)
+}
+
+/// Slack's badge text for an app-authored message: "AGENT" when the author is an AI agent
+/// (`User::is_agent`), "APP" for every other app.
+pub(crate) fn app_badge_label(message: &Message, fixtures: &Fixtures) -> &'static str {
+    if message
+        .user
+        .as_ref()
+        .and_then(|id| fixtures.user(id))
+        .is_some_and(slackless_core::types::User::is_agent)
+    {
+        "AGENT"
+    } else {
+        "APP"
+    }
 }
 
 /// Slack's external-app ownership chip (`F-COLLAB-804`): displays the external workspace's icon
@@ -1124,7 +1139,9 @@ fn message_header(
                     message.user.as_ref(),
                     handler,
                 ))
-                .when(is_app_post, |name| name.child(app_badge(cx)))
+                .when(is_app_post, |name| {
+                    name.child(app_badge(cx, app_badge_label(message, fixtures)))
+                })
                 .when_some(
                     match badge {
                         AuthorBadge::ViaApp(app_name) => Some(app_name),

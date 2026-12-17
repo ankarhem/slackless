@@ -2022,6 +2022,33 @@ fn classify_author_badge_distinguishes_human_bot_and_via_app() {
 }
 
 #[test]
+fn agent_apps_get_the_agent_badge_and_other_apps_the_app_badge() {
+    use slackless_core::types::{Message, User, UserId};
+
+    let mut fixtures = crate::fixtures::load();
+    let agent = UserId::from("U_AGENT");
+    let bot = UserId::from("U_BOT");
+    fixtures.users_mut().push(User {
+        id: agent.clone(),
+        is_bot: true,
+        agent_status: Some("consistently_an_agent".into()),
+        ..Default::default()
+    });
+    fixtures.users_mut().push(User {
+        id: bot.clone(),
+        is_bot: true,
+        agent_status: Some("not_an_agent".into()),
+        ..Default::default()
+    });
+    let from = |user: &UserId| Message {
+        user: Some(user.clone()),
+        ..Default::default()
+    };
+    assert_eq!(app_badge_label(&from(&agent), &fixtures), "AGENT");
+    assert_eq!(app_badge_label(&from(&bot), &fixtures), "APP");
+}
+
+#[test]
 #[ignore = "benchmark; run with --release -- --ignored --nocapture"]
 fn benchmark_highlight_mrkdwn_and_time_1000_messages() {
     use std::hint::black_box;

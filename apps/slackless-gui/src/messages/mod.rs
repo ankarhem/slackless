@@ -68,7 +68,7 @@ pub(crate) use render::{
 };
 use rows::transcript_row;
 #[cfg(test)]
-pub(crate) use rows::{AuthorBadge, classify_author_badge};
+pub(crate) use rows::{AuthorBadge, app_badge_label, classify_author_badge};
 pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
 pub use rows::{message_row, message_row_in_thread, message_row_linked};
 pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
