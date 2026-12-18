@@ -4,7 +4,8 @@
 //! user-added views (Unreads, Reactions, sidebar sections, Starred) and a "+" menu, the
 //! Unreads toggle and "Filter by" popover (Notifications from, DMs, Mentions + sub-filters,
 //! Threads, Channels, Reactions, Invitations, Apps, Reminders, VIP),
-//! and rows with rose unread pills and a hover action bar, newest first.
+//! and Detailed (multi-line, rose unread pills) or Dense (single-line, unread dots) rows with a
+//! hover action bar, newest first, chosen from the Dense / Detailed toggle in the title bar.
 //!
 //! Data: live mode asks the core for Slack's feed ([`slackless_core::Command::FetchActivity`],
 //! answered by [`slackless_core::Event::ActivityView`]); the boot fetch fills the rail and
@@ -1149,6 +1150,7 @@ pub struct ActivityFeed {
     cached_now_day: i64,
     active_tab: ActivityTab,
     added_views: Vec<AddedView>,
+    /// Row layout: Detailed (multi-line) or Dense (single-line), toggled from the title bar.
     density: ActivityDensity,
     unreads_only: bool,
     filters: FilterBy,
@@ -3227,12 +3229,11 @@ impl ActivityFeed {
     ) -> impl IntoElement + use<> {
         let item = &self.items[ix];
         let theme = cx.theme();
-        let (dim, hover, fg, border, ring) = (
+        let (dim, hover, fg, border) = (
             theme.muted_foreground,
             theme.accent,
             theme.foreground,
             theme.border,
-            theme.ring,
         );
         let (badge_bg, _) = crate::theme::mention_badge(cx);
         let unread = item.unread;
@@ -3305,9 +3306,7 @@ impl ActivityFeed {
             .px_4()
             .border_b_1()
             .border_color(border)
-            .when(is_selected, |row| {
-                row.bg(hover).border_l_2().border_color(ring)
-            })
+            .when(is_selected, |row| row.bg(theme.warning.opacity(0.16)))
             .when(bulk_checked && !is_selected, |row| {
                 row.bg(hover.opacity(0.45))
             })
@@ -3361,6 +3360,7 @@ impl ActivityFeed {
                     .debug_selector(move || format!("activity-row-dense-{ix}"))
                     .flex_1()
                     .min_w_0()
+                    .line_height(px(20.))
                     .max_h(px(20.))
                     .overflow_hidden()
                     .child(snippet_el),
@@ -3460,7 +3460,7 @@ impl ActivityFeed {
                     .icon(IconName::Menu)
                     .selected(is_dense)
                     .toggled(is_dense)
-                    .accessibility_label("View as dense")
+                    .accessibility_label("Dense")
                     .tooltip("View as dense")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_density(ActivityDensity::Dense, cx);
@@ -3474,7 +3474,7 @@ impl ActivityFeed {
                     .icon(IconName::Table)
                     .selected(is_detailed)
                     .toggled(is_detailed)
-                    .accessibility_label("View as detailed")
+                    .accessibility_label("Detailed")
                     .tooltip("View as detailed")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_density(ActivityDensity::Detailed, cx);
@@ -13111,11 +13111,24 @@ mod tests {
         // 3. Bulk-select checkbox works in dense mode without emitting Open.
         click_id(&mut vcx, "activity-select-all");
         assert!(vcx.debug_bounds("activity-row-select-0").is_some());
+        let mut dense_visible_selected = 0;
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(f.bulk_mode);
+            assert!(f.all_visible_selected());
+            dense_visible_selected = f.selected_visible_count();
+        });
+        assert!(dense_visible_selected >= 2);
         click_id(&mut vcx, "activity-row-select-0");
         assert!(
             opened.borrow().is_empty(),
             "clicking per-row checkbox in dense mode must not emit ActivityEvent::Open"
         );
+        vcx.update(|_, cx| {
+            let f = feed.read(cx);
+            assert!(!f.all_visible_selected());
+            assert_eq!(f.selected_visible_count(), dense_visible_selected - 1);
+        });
         // Exit bulk mode cleanly.
         vcx.update(|window, cx| {
             feed.update(cx, |f, cx| {
