@@ -380,7 +380,7 @@ fn wire_window_and_input_subscriptions(
         // While Activity has an open search field, popover ("Filter by", "+", or "Select options"),
         // or active bulk-select mode, Escape closes/exits it without swallowing Escape for
         // unrelated search inputs or dialogs outside Activity. When none of those are open and
-        // the Activity split conversation pane is showing, Escape closes the split pane.
+        // the Activity split conversation or thread pane is showing, Escape closes the split pane.
         cx.intercept_keystrokes(move |event, window, cx| {
             if event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
@@ -406,7 +406,7 @@ fn wire_window_and_input_subscriptions(
                     cx.stop_propagation();
                     return;
                 }
-                if app.activity_split
+                if app.activity_split.is_open()
                     && !window.has_active_dialog(cx)
                     && !app.search_menu_open
                     && app.picker.is_none()
@@ -2156,7 +2156,7 @@ impl App {
                 results,
                 browser,
                 page: MainPage::Channel,
-                activity_split: false,
+                activity_split: ActivitySplit::Closed,
                 later_from_saved: false,
                 right_pane: RightPane::None,
                 tab: ConversationTab::Messages,

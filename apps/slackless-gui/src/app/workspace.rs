@@ -470,8 +470,12 @@ pub(super) fn subscribe_workspace(
                     this.open_picker(PickerTarget::ThreadEdit, *position, window, cx);
                 }
                 ThreadPanelEvent::Close => {
-                    this.close_thread(cx);
-                    cx.notify();
+                    if this.activity_split_thread_open() {
+                        this.close_activity_split_in(window, cx);
+                    } else {
+                        this.close_thread(cx);
+                        cx.notify();
+                    }
                 }
                 ThreadPanelEvent::OpenProfile(user) => this.open_profile(user.clone(), cx),
                 ThreadPanelEvent::Typing => {
@@ -635,14 +639,20 @@ pub(super) fn subscribe_workspace(
             &views.profile,
             window,
             |this: &mut App, _, event: &ProfileEvent, window, cx| match event {
-                // Slack's close shuts the whole pane, the thread under the profile too.
+                // Slack's close shuts the whole pane, the thread under the profile too — unless
+                // the thread lives in the Activity split rather than the right-hand flexpane.
                 ProfileEvent::Close => {
+                    let was_over_thread =
+                        matches!(this.right_pane, RightPane::Profile { over_thread: true });
                     this.set_right_pane(RightPane::None, cx);
-                    this.close_thread(cx);
+                    if was_over_thread || !this.activity_split_thread_open() {
+                        this.close_thread(cx);
+                    }
                     cx.notify();
                 }
                 ProfileEvent::Back => {
-                    if matches!(this.right_pane, RightPane::Profile { over_thread: true })
+                    if !this.activity_split_thread_open()
+                        && matches!(this.right_pane, RightPane::Profile { over_thread: true })
                         && let Some((ch, ts)) = this.thread.read(cx).open_thread()
                         && (ch == this.channel || this.page == MainPage::Unreads)
                     {

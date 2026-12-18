@@ -44,10 +44,11 @@ impl App {
         let Some(ts) = huddle_ts else {
             return;
         };
-        if self.right_pane.is_thread()
+        if self.thread_visible()
             && self.thread.read(cx).open_thread() == Some((huddle_channel.clone(), ts.clone()))
         {
             self.close_thread(cx);
+            cx.notify();
         } else {
             self.open_thread(huddle_channel, ts, cx);
         }

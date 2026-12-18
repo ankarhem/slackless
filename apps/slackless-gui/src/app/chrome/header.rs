@@ -545,7 +545,7 @@ impl App {
                             })),
                     )
                     .child(self.conversation_menu(conversation, cx))
-                    .when(self.activity_split_open(), |actions| {
+                    .when(self.activity_split_channel_open(), |actions| {
                         actions.child(
                             Button::new("activity-split-close")
                                 .debug_selector(|| "activity-split-close".to_owned())

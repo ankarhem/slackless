@@ -939,9 +939,36 @@ impl App {
             MainPage::Directory => page(cached_pane(self.directory.clone())),
             MainPage::Tools => page(cached_pane(self.tools_page.clone())),
             MainPage::Compose => page(cached_pane(self.compose.clone())),
-            MainPage::Activity => {
-                if self.activity_split {
+            MainPage::Activity => match self.activity_split {
+                ActivitySplit::Closed => page(cached_pane(self.activity.clone())),
+                ActivitySplit::Channel | ActivitySplit::Thread => {
                     let divider = cx.theme().border;
+                    let right_pane: AnyElement = match self.activity_split {
+                        ActivitySplit::Channel => div()
+                            .size_full()
+                            .debug_selector(|| "activity-split-conversation".to_owned())
+                            .border_l_1()
+                            .border_color(divider)
+                            .child(self.render_channel_column(
+                                title,
+                                topic,
+                                conversation,
+                                window,
+                                cx,
+                            ))
+                            .into_any_element(),
+                        ActivitySplit::Thread => crate::messages::with_selection_pane(
+                            self.side_selection_pane,
+                            div()
+                                .size_full()
+                                .debug_selector(|| "activity-split-thread".to_owned())
+                                .border_l_1()
+                                .border_color(divider)
+                                .child(media_pane(self.thread.clone(), cx)),
+                        )
+                        .into_any_element(),
+                        ActivitySplit::Closed => unreachable!(),
+                    };
                     let split = h_resizable("activity-split")
                         .with_handle_appearance(Rc::new(
                             |_: &gpui_kit::base::ResizeHandleContext,
@@ -964,30 +991,13 @@ impl App {
                                         .child(cached_pane(self.activity.clone())),
                                 ),
                         )
-                        .child(
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .debug_selector(|| "activity-split-conversation".to_owned())
-                                    .border_l_1()
-                                    .border_color(divider)
-                                    .child(self.render_channel_column(
-                                        title,
-                                        topic,
-                                        conversation,
-                                        window,
-                                        cx,
-                                    )),
-                            ),
-                        );
+                        .child(resizable_panel().child(right_pane));
                     div()
                         .size_full()
                         .debug_selector(|| "activity-split".to_owned())
                         .child(split)
-                } else {
-                    page(cached_pane(self.activity.clone()))
                 }
-            }
+            },
             MainPage::Files => page(cached_pane(self.files_page.clone())),
             MainPage::Channel => {
                 if self.sidebar.read(cx).active_nav() == NavItem::Files {
@@ -1020,7 +1030,10 @@ impl App {
         match self.right_pane {
             RightPane::None => None,
             RightPane::Profile { .. } => Some(wrap(cached_pane(self.profile.clone()))),
-            RightPane::Thread => Some(wrap(media_pane(self.thread.clone(), cx))),
+            RightPane::Thread if !self.activity_split_thread_open() => {
+                Some(wrap(media_pane(self.thread.clone(), cx)))
+            }
+            RightPane::Thread => None,
             RightPane::Pins => {
                 let this = cx.weak_entity();
                 let close = move |_: &mut Window, cx: &mut gpui::App| {
@@ -1289,7 +1302,9 @@ impl App {
             if this.image_viewer.is_some() {
                 return;
             }
-            if this.right_pane.is_thread() {
+            if this.activity_split_thread_open() {
+                this.close_activity_split_in(window, cx);
+            } else if this.right_pane.is_thread() {
                 this.close_thread(cx);
                 this.focus.focus(window, cx);
                 cx.notify();

@@ -207,6 +207,12 @@ pub struct ThreadPanel {
     scroll: ScrollHandle,
     /// A reply permalink's message, scrolled into view once it is loaded.
     reveal: Option<Ts>,
+    /// Target message persistently highlighted with Slack's yellow wash (e.g. opened from an
+    /// Activity thread row).
+    highlighted: Option<Ts>,
+    /// Show the parent channel/DM beside `"Thread"` in the header (true when rendered standalone
+    /// in the Activity split pane, where no channel column sits beside the thread).
+    show_channel_context: bool,
     /// Durable V13 outbox items for the active workspace (filtered to this thread on render).
     outbox: Vec<slackless_core::store::OutboxItem>,
     /// True when the live workspace RTM connection is offline (skips optimistic local echo so
@@ -320,6 +326,8 @@ impl ThreadPanel {
                 composer,
                 scroll: ScrollHandle::new(),
                 reveal: None,
+                highlighted: None,
+                show_channel_context: false,
                 outbox: Vec::new(),
                 offline: false,
                 pending_optimistic: Vec::new(),
@@ -478,6 +486,7 @@ impl ThreadPanel {
         self.editing = None;
         self.unread_after = None;
         self.reveal = None;
+        self.highlighted = None;
         cx.notify();
     }
 
@@ -486,6 +495,39 @@ impl ThreadPanel {
     pub fn reveal(&mut self, ts: Ts, cx: &mut Context<Self>) {
         self.reveal = Some(ts);
         cx.notify();
+    }
+
+    /// Scroll `ts` into view and keep Slack's yellow jump-highlight behind it (Activity thread
+    /// split target).
+    pub fn reveal_persistent(&mut self, ts: Ts, cx: &mut Context<Self>) {
+        self.highlighted = Some(ts.clone());
+        self.reveal = Some(ts);
+        cx.notify();
+    }
+
+    /// Clear any persistent jump highlight on the open thread.
+    pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.highlighted.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Control whether the header shows the parent channel/DM beside `"Thread"` (Activity split).
+    pub fn set_show_channel_context(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_channel_context != show {
+            self.show_channel_context = show;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn highlighted_for_test(&self) -> Option<Ts> {
+        self.highlighted.clone()
+    }
+
+    #[cfg(test)]
+    pub fn shows_channel_context_for_test(&self) -> bool {
+        self.show_channel_context
     }
 
     /// `(channel, root ts)` of the open thread.
@@ -1232,6 +1274,8 @@ impl ThreadPanel {
         };
         let row_group = SharedString::from(format!("thread-row-group-{}", ts.as_str()));
         let hover_bg = cx.theme().secondary.opacity(0.5);
+        let highlighted = self.highlighted.as_ref() == Some(&ts);
+        let thread_bg = crate::theme::thread_root(cx);
 
         // Like Slack, a reply continuing the previous author's run drops its avatar and name.
         let card = message_row_in_thread(
@@ -1284,7 +1328,8 @@ impl ThreadPanel {
                 .px_2()
                 .when(!grouped, |row| row.pt_1())
                 .pb_1()
-                .when(revealed, |row| row.bg(hover_bg))
+                .when(highlighted, |row| row.bg(thread_bg))
+                .when(!highlighted && revealed, |row| row.bg(hover_bg))
                 .when(saved, |row| row.child(actions::saved_banner(cx)))
                 .child(card)
                 .when(revealed, |row| {
@@ -1407,20 +1452,74 @@ impl Render for ThreadPanel {
                     menu
                 })
         });
-        // Slack's header is just the bold title; the conversation is not repeated under it.
+        // Slack's normal right-pane header is just the bold title; in the Activity split (where no
+        // channel column sits beside the thread) Slack shows `"Thread"` followed by `# channel`.
+        let channel_context = self
+            .show_channel_context
+            .then(|| {
+                let (ch, _) = self.thread.as_ref()?;
+                let conv = self.fixtures.conversation(ch);
+                let is_private = conv.is_some_and(|c| {
+                    c.kind() == slackless_core::types::ConversationKind::PrivateChannel
+                });
+                let raw_label = conv
+                    .map(|c| self.fixtures.conversation_label(c))
+                    .unwrap_or_else(|| ch.to_string());
+                let display_label = if is_private {
+                    raw_label
+                        .strip_prefix("# ")
+                        .unwrap_or(&raw_label)
+                        .to_owned()
+                } else {
+                    raw_label
+                };
+                let ch_click = ch.clone();
+                Some(
+                    h_flex()
+                        .id("thread-header-channel")
+                        .debug_selector(|| "thread-header-channel".to_owned())
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(muted)
+                        .hover(move |el| el.underline())
+                        .when(is_private, |el| {
+                            el.child(Icon::new(IconName::Lock).size(px(12.)).flex_none())
+                        })
+                        .child(div().min_w_0().truncate().child(display_label))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(ThreadPanelEvent::OpenLink(LinkTarget::Channel(
+                                ch_click.clone(),
+                            )));
+                        })),
+                )
+            })
+            .flatten();
         let header = h_flex()
             .justify_between()
             .items_center()
+            .gap_2()
             .px_4()
             .py_2()
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Thread"),
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Thread"),
+                    )
+                    .children(channel_context),
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .gap_1()
                     .when_some(self.thread.clone(), |bar, (ch, ts)| {
@@ -1455,6 +1554,7 @@ impl Render for ThreadPanel {
                     .children(more)
                     .child(
                         Button::new("close-thread")
+                            .debug_selector(|| "close-thread".to_owned())
                             .ghost()
                             .with_size(Size::Small)
                             .icon(IconName::X)

@@ -729,6 +729,31 @@ impl RightPane {
     }
 }
 
+/// Which target pane is open beside the Activity feed when `page == MainPage::Activity`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ActivitySplit {
+    #[default]
+    Closed,
+    /// Full channel / DM transcript column (non-thread Activity rows).
+    Channel,
+    /// Thread-only pane (thread Activity rows; 2 columns total, matching Slack).
+    Thread,
+}
+
+impl ActivitySplit {
+    pub(super) fn is_open(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    pub(super) fn is_channel(self) -> bool {
+        matches!(self, Self::Channel)
+    }
+
+    pub(super) fn is_thread(self) -> bool {
+        matches!(self, Self::Thread)
+    }
+}
+
 pub struct App {
     /// The shown workspace's fixtures.
     fixtures: Arc<Fixtures>,
@@ -761,9 +786,9 @@ pub struct App {
     browser: Entity<ChannelBrowser>,
     /// Which top-level page currently owns the main column.
     page: MainPage,
-    /// Whether an Activity row's target conversation is currently open in a split panel beside
-    /// the Activity feed (valid only while `page == MainPage::Activity`).
-    activity_split: bool,
+    /// Whether an Activity row's target conversation or thread is currently open in a split panel
+    /// beside the Activity feed (valid only while `page == MainPage::Activity`).
+    activity_split: ActivitySplit,
     /// Whether the Later page was opened from the Home sidebar's "Saved" row (Slack titles
     /// that page "Saved") rather than the rail's "To-dos" destination ("To-dos").
     later_from_saved: bool,

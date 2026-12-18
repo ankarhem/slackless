@@ -1129,7 +1129,7 @@ impl App {
             self.refresh_unreads(cx);
         }
         // The open thread: a fetched replies page landed, or a live reply arrived.
-        if self.right_pane.is_thread() {
+        if self.thread_visible() {
             let open = self.thread.read(cx).open_thread();
             if let Some((thread_channel, thread_ts)) = open
                 && thread_channel == *channel

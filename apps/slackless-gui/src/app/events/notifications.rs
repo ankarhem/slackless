@@ -567,7 +567,7 @@ impl App {
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
         let on_screen = if reply {
-            self.right_pane.is_thread()
+            self.thread_visible()
                 && self
                     .thread
                     .read(cx)

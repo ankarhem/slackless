@@ -19031,8 +19031,8 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
             "opening a non-thread Activity row must keep the rail on Activity"
         );
         assert!(
-            app.read(cx).activity_split,
-            "opening a non-thread Activity row must open the Activity split panel"
+            app.read(cx).activity_split.is_channel(),
+            "opening a non-thread Activity row must open the Activity channel split panel"
         );
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
@@ -19090,13 +19090,21 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
             "opening a thread Activity row must stay on the Activity page in split mode"
         );
         assert!(
-            app.read(cx).activity_split,
-            "opening a thread Activity row must keep the Activity split panel open"
+            app.read(cx).activity_split.is_thread(),
+            "opening a thread Activity row must open the Activity thread-only split panel"
+        );
+        assert!(
+            !app.read(cx).right_pane.is_thread(),
+            "Activity thread split must render 2 columns (feed | thread), not a 3rd right_pane thread"
         );
         assert_eq!(
-            app.read(cx).messages.read(cx).highlighted_for_test(cx),
-            Some(ts_root.clone()),
-            "opening a thread Activity row must reveal the thread root in the channel"
+            app.read(cx).thread.read(cx).highlighted_for_test(),
+            Some(ts_reply.clone()),
+            "opening a thread Activity row must persistently highlight its target reply in the thread"
+        );
+        assert!(
+            app.read(cx).thread.read(cx).shows_channel_context_for_test(),
+            "Activity thread split header must display the parent channel context"
         );
         assert_eq!(
             app.read(cx).thread.read(cx).open_thread(),
@@ -19104,6 +19112,13 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
             "opening a thread Activity row must open its thread panel"
         );
     });
+    assert!(vcx.debug_bounds("activity-split-feed").is_some());
+    assert!(vcx.debug_bounds("activity-split-thread").is_some());
+    assert!(vcx.debug_bounds("thread-header-channel").is_some());
+    assert!(
+        vcx.debug_bounds("activity-split-conversation").is_none(),
+        "thread Activity split must not render the channel conversation column"
+    );
     let revealed_bounds = vcx
         .debug_bounds(target_selector)
         .expect("revealed target reply code block bounds");
@@ -20408,7 +20423,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
         assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         assert_eq!(a.channel, c_design);
         assert_eq!(
             a.messages.read(cx).highlighted_for_test(cx),
@@ -20455,7 +20470,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let _ = window.draw(cx);
         assert!(!app.read(cx).activity.read(cx).is_search_open_for_test());
         assert!(
-            app.read(cx).activity_split,
+            app.read(cx).activity_split.is_channel(),
             "Escape closing Activity search must keep the split panel open"
         );
     });
@@ -20471,7 +20486,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
         assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         assert_eq!(a.channel, c_home);
         assert_eq!(
             a.messages.read(cx).highlighted_for_test(cx),
@@ -20503,7 +20518,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).page, MainPage::Activity);
-        assert!(app.read(cx).activity_split);
+        assert!(app.read(cx).activity_split.is_channel());
         assert!(app.read(cx).messages.read(cx).is_loading_jump(cx));
     });
     let detached_window = vec![Message {
@@ -20531,7 +20546,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let _ = window.draw(cx);
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         let list = a.messages.read(cx);
         assert_eq!(
             list.detached_source(&c_design),
@@ -20570,15 +20585,14 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
         assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Activity);
-        assert!(!a.activity_split);
+        assert!(!a.activity_split.is_open());
         assert_eq!(a.messages.read(cx).highlighted_for_test(cx), None);
     });
     assert!(vcx.debug_bounds("activity-split").is_none());
     assert!(vcx.debug_bounds("activity-split-close").is_none());
     assert!(vcx.debug_bounds("activity-filter-btn").is_some());
 
-    // 6. Escape priority: popovers/pickers/focused search win over split; plain Escape closes
-    //    both the split and any thread opened with it without emitting MarkRead.
+    // 6. Thread-only split (2 columns: feed | thread) + close X + Escape priority.
     vcx.update(|_, cx| {
         app.read(cx).activity.clone().update(cx, |_, cx| {
             cx.emit(ActivityEvent::Open {
@@ -20592,8 +20606,176 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         let a = app.read(cx);
-        assert!(a.activity_split);
-        assert!(a.right_pane.is_thread());
+        assert!(a.activity_split.is_thread());
+        assert!(!a.right_pane.is_thread());
+        assert!(a.thread.read(cx).shows_channel_context_for_test());
+        assert_eq!(
+            a.thread.read(cx).highlighted_for_test(),
+            Some(ts_design_reply.clone())
+        );
+    });
+    let thread_feed_bounds = vcx
+        .debug_bounds("activity-split-feed")
+        .expect("activity-split-feed bounds in thread split");
+    let thread_pane_bounds = vcx
+        .debug_bounds("activity-split-thread")
+        .expect("activity-split-thread bounds");
+    assert!(
+        vcx.debug_bounds("activity-split-conversation").is_none(),
+        "thread-only split must not mount the channel pane"
+    );
+    assert!(
+        thread_feed_bounds.right() <= thread_pane_bounds.left() + px(2.),
+        "feed must sit left of thread pane (feed={thread_feed_bounds:?}, thread={thread_pane_bounds:?})"
+    );
+    assert!(vcx.debug_bounds("thread-header-channel").is_some());
+
+    // Opening and closing a Profile from inside ActivitySplit::Thread must leave the thread split
+    // intact, and toggle_right_pane must never open RightPane::Thread alongside it.
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.open_profile(UserId::from("U0ALICE"), cx);
+            a.last_right_pane = Some(RightPane::Thread);
+        });
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split.is_thread());
+        assert!(a.right_pane.is_profile());
+        a.profile
+            .clone()
+            .update(cx, |_, cx| cx.emit(crate::profile::ProfileEvent::Close));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(
+            a.activity_split.is_thread(),
+            "closing a Profile opened from Activity thread split must keep the thread split open"
+        );
+        assert!(!a.right_pane.is_open());
+        app.update(cx, |a, cx| {
+            a.last_right_pane = Some(RightPane::Thread);
+            a.toggle_right_pane(cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx).right_pane.is_thread(),
+            "toggle_right_pane must not open RightPane::Thread while Activity thread split is open"
+        );
+        app.update(cx, |a, cx| a.set_right_pane(RightPane::None, cx));
+        let _ = window.draw(cx);
+    });
+
+    // Swapping Thread -> Channel -> Thread clears each side's highlight and channel context cleanly.
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_home.clone(),
+                thread_ts: None,
+                ts: ts_home_1.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split.is_channel());
+        assert_eq!(
+            a.messages.read(cx).highlighted_for_test(cx),
+            Some(ts_home_1.clone())
+        );
+        assert!(!a.thread.read(cx).shows_channel_context_for_test());
+        assert_eq!(a.thread.read(cx).highlighted_for_test(), None);
+        a.activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_design.clone(),
+                thread_ts: Some(ts_design_root.clone()),
+                ts: ts_design_reply.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split.is_thread());
+        assert_eq!(a.messages.read(cx).highlighted_for_test(cx), None);
+        assert!(a.thread.read(cx).shows_channel_context_for_test());
+        assert_eq!(
+            a.thread.read(cx).highlighted_for_test(),
+            Some(ts_design_reply.clone())
+        );
+    });
+
+    // Clicking `# channel` in the thread split header navigates directly to that channel.
+    let header_channel_pt = vcx
+        .debug_bounds("thread-header-channel")
+        .expect("thread-header-channel bounds")
+        .center();
+    vcx.simulate_click(header_channel_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Channel);
+        assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Home);
+        assert_eq!(a.channel, c_design);
+        assert!(!a.activity_split.is_open());
+        assert!(!a.thread.read(cx).shows_channel_context_for_test());
+        assert_eq!(a.thread.read(cx).highlighted_for_test(), None);
+        app.update(cx, |a, cx| a.show_activity(window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_design.clone(),
+                thread_ts: Some(ts_design_root.clone()),
+                ts: ts_design_reply.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Clicking the thread pane's close X returns to full-width Activity and clears its highlight.
+    let close_thread_pt = vcx
+        .debug_bounds("close-thread")
+        .expect("close-thread button bounds")
+        .center();
+    vcx.simulate_click(close_thread_pt, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert_eq!(a.page, MainPage::Activity);
+        assert!(!a.activity_split.is_open());
+        assert!(!a.thread.read(cx).shows_channel_context_for_test());
+        assert_eq!(a.thread.read(cx).highlighted_for_test(), None);
+    });
+    assert!(vcx.debug_bounds("activity-split").is_none());
+
+    // Reopen the thread split to verify Escape priority: popovers/pickers/focused search win over
+    // split; plain Escape closes the thread split without emitting MarkRead.
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: c_design.clone(),
+                thread_ts: Some(ts_design_root.clone()),
+                ts: ts_design_reply.clone(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(a.activity_split.is_thread());
+        assert!(!a.right_pane.is_thread());
     });
     let filter_btn = vcx
         .debug_bounds("activity-filter-btn")
@@ -20609,7 +20791,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
     vcx.update(|_, cx| {
         assert!(!app.read(cx).activity.read(cx).is_popover_open_for_test());
         assert!(
-            app.read(cx).activity_split,
+            app.read(cx).activity_split.is_thread(),
             "Escape closing an Activity popover must not close the split panel"
         );
     });
@@ -20623,7 +20805,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
     vcx.run_until_parked();
     vcx.update(|_, cx| {
         assert!(
-            app.read(cx).activity_split,
+            app.read(cx).activity_split.is_thread(),
             "Escape while emoji picker is open must not close the Activity split"
         );
         app.update(cx, |a, _| a.picker = None);
@@ -20640,7 +20822,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         assert!(
-            app.read(cx).activity_split,
+            app.read(cx).activity_split.is_thread(),
             "Escape while global search is focused must not close the Activity split"
         );
         app.read(cx)
@@ -20656,12 +20838,16 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let _ = window.draw(cx);
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
-        assert!(!a.activity_split, "Escape must close the Activity split");
+        assert!(
+            !a.activity_split.is_open(),
+            "Escape must close the Activity split"
+        );
         assert!(
             !a.right_pane.is_open(),
-            "closing the Activity split must also close the thread panel opened with it"
+            "closing the Activity split must leave no right-hand thread panel open"
         );
         assert_eq!(a.messages.read(cx).highlighted_for_test(cx), None);
+        assert_eq!(a.thread.read(cx).highlighted_for_test(), None);
     });
     let esc_cmds = core1.drain_commands();
     assert!(
@@ -20691,7 +20877,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
-            assert!(app.read(cx).activity_split);
+            assert!(app.read(cx).activity_split.is_channel());
             assert_eq!(
                 app.read(cx).messages.read(cx).highlighted_for_test(cx),
                 Some(ts_design_1.clone())
@@ -20705,7 +20891,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         app.update(cx, |a, cx| a.show_activity(window, cx));
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).page, MainPage::Activity);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20719,7 +20905,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).page, MainPage::Channel);
         assert_eq!(app.read(cx).sidebar.read(cx).active_nav(), NavItem::Home);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20732,7 +20918,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         app.update(cx, |a, cx| a.open_home(cx));
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).page, MainPage::Channel);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20753,7 +20939,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
             NavItem::Activity
         );
         assert_ne!(app.read(cx).page, MainPage::Activity);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20768,7 +20954,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         assert_eq!(app.read(cx).page, MainPage::Channel);
         assert_eq!(app.read(cx).sidebar.read(cx).active_nav(), NavItem::Home);
         assert_eq!(app.read(cx).channel, c_home);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20782,11 +20968,11 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).workspace, 1);
         assert_eq!(app.read(cx).page, MainPage::Channel);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         app.update(cx, |a, cx| a.switch_workspace(0, window, cx));
         let _ = window.draw(cx);
         assert_eq!(app.read(cx).workspace, 0);
-        assert!(!app.read(cx).activity_split);
+        assert!(!app.read(cx).activity_split.is_open());
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             None
@@ -20946,7 +21132,7 @@ fn wired_activity_density_toggle_dense_split_panel_and_restore(cx: &mut gpui::Te
         let _ = window.draw(cx);
         let a = app.read(cx);
         assert_eq!(a.page, MainPage::Activity);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         assert_eq!(a.channel, c_design);
         assert_eq!(
             a.messages.read(cx).highlighted_for_test(cx),
@@ -20970,7 +21156,7 @@ fn wired_activity_density_toggle_dense_split_panel_and_restore(cx: &mut gpui::Te
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         let a = app.read(cx);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         assert_eq!(a.channel, c_home);
         assert_eq!(
             a.messages.read(cx).highlighted_for_test(cx),
@@ -20987,7 +21173,7 @@ fn wired_activity_density_toggle_dense_split_panel_and_restore(cx: &mut gpui::Te
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         let a = app.read(cx);
-        assert!(a.activity_split);
+        assert!(a.activity_split.is_channel());
         assert_eq!(
             a.activity.read(cx).density_for_test(),
             ActivityDensity::Detailed

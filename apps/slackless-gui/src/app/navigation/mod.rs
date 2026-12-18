@@ -33,7 +33,11 @@ impl App {
 
     /// Transition the right-hand flexpane, always clearing open-thread tint when leaving
     /// `RightPane::Thread` and resetting `ConversationTab::Pins` when leaving `RightPane::Pins`.
-    pub(super) fn set_right_pane(&mut self, next: RightPane, cx: &mut Context<Self>) {
+    pub(super) fn set_right_pane(&mut self, mut next: RightPane, cx: &mut Context<Self>) {
+        // Never allow `RightPane::Thread` while the Activity split already mounts `self.thread`.
+        if next.is_thread() && self.activity_split_thread_open() {
+            next = RightPane::None;
+        }
         let prev = self.right_pane;
         if prev.is_thread() && !next.is_thread() {
             self.messages
@@ -59,12 +63,9 @@ impl App {
         }
     }
 
-    pub(super) fn open_thread(
-        &mut self,
-        channel: ChannelId,
-        thread_ts: Ts,
-        cx: &mut Context<Self>,
-    ) {
+    /// Load `(channel, thread_ts)` into `self.thread` (warm LRU or synchronous WAL seed, then
+    /// background store read + Slack `conversations.replies` refresh). Does not touch `right_pane`.
+    fn load_thread_panel(&mut self, channel: ChannelId, thread_ts: Ts, cx: &mut Context<Self>) {
         let seed_root = self
             .messages
             .read(cx)
@@ -92,11 +93,26 @@ impl App {
         self.load_thread(&channel, &thread_ts, cx);
         self.bridge
             .send(MessagingCommand::OpenThread { channel, thread_ts });
-        self.set_right_pane(RightPane::Thread, cx);
-        if self.tab == ConversationTab::Pins {
-            self.tab = ConversationTab::Messages;
-        }
         self.show_typing(cx);
+    }
+
+    pub(super) fn open_thread(
+        &mut self,
+        channel: ChannelId,
+        thread_ts: Ts,
+        cx: &mut Context<Self>,
+    ) {
+        let in_activity_thread_split = self.activity_split_thread_open();
+        self.load_thread_panel(channel, thread_ts, cx);
+        self.thread.update(cx, |panel, cx| {
+            panel.set_show_channel_context(in_activity_thread_split, cx)
+        });
+        if !in_activity_thread_split {
+            self.set_right_pane(RightPane::Thread, cx);
+            if self.tab == ConversationTab::Pins {
+                self.tab = ConversationTab::Messages;
+            }
+        }
         cx.notify();
     }
 
@@ -109,6 +125,9 @@ impl App {
                 .update(cx, |list, cx| list.set_open_thread(None, cx));
             self.unreads
                 .update(cx, |unreads, cx| unreads.set_open_thread(None, cx));
+        }
+        if self.activity_split.is_thread() {
+            self.clear_activity_split(cx);
         }
     }
 
@@ -142,7 +161,8 @@ impl App {
         } else {
             match self.last_right_pane {
                 Some(RightPane::Thread) => {
-                    if let Some((channel, thread_ts)) = self.thread.read(cx).open_thread()
+                    if !self.activity_split_thread_open()
+                        && let Some((channel, thread_ts)) = self.thread.read(cx).open_thread()
                         && (channel == self.channel || self.page == MainPage::Unreads)
                     {
                         self.set_right_pane(RightPane::Thread, cx);
@@ -289,11 +309,12 @@ impl App {
     }
 
     /// Whether the main column is currently showing `self.channel`'s transcript (either on the
-    /// Channel page or in the Activity split pane, as opposed to a full-column overlay).
+    /// Channel page or in the Activity channel split pane, as opposed to a full-column overlay or
+    /// thread-only Activity split).
     pub(super) fn transcript_visible(&self, cx: &gpui::App) -> bool {
         (self.page == MainPage::Channel
             && self.sidebar.read(cx).active_nav() != crate::sidebar::NavItem::Files)
-            || self.activity_split_open()
+            || self.activity_split_channel_open()
     }
 
     /// Show `channel` as the user's choice, leaving any full-column view (search, drafts,
@@ -398,7 +419,7 @@ impl App {
     /// "Search in #channel".
     /// Whether the main center column is currently showing the conversation transcript.
     pub(super) fn showing_transcript(&self) -> bool {
-        self.page == MainPage::Channel || self.activity_split_open()
+        self.page == MainPage::Channel || self.activity_split_channel_open()
     }
 
     pub(super) fn search_in_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1829,7 +1850,7 @@ impl App {
 
     pub(super) fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_draft(cx);
-        if self.activity_split {
+        if self.activity_split.is_open() {
             self.close_activity_split(cx);
         }
         self.close_full_column_views(cx);
@@ -1846,25 +1867,40 @@ impl App {
         cx.notify();
     }
 
-    /// Whether the Activity page is currently displaying a target conversation in its split panel.
-    pub(super) fn activity_split_open(&self) -> bool {
-        self.page == MainPage::Activity && self.activity_split
+    /// Whether the Activity page is currently displaying a channel split panel beside the feed.
+    pub(super) fn activity_split_channel_open(&self) -> bool {
+        self.page == MainPage::Activity && self.activity_split.is_channel()
     }
 
-    /// Clear the Activity split flag and its persistent target-message outline when leaving the
+    /// Whether the Activity page is currently displaying a thread-only split panel beside the feed.
+    pub(super) fn activity_split_thread_open(&self) -> bool {
+        self.page == MainPage::Activity && self.activity_split.is_thread()
+    }
+
+    /// Whether `self.thread` is currently visible anywhere (right-hand flexpane or Activity
+    /// thread-only split).
+    pub(super) fn thread_visible(&self) -> bool {
+        self.right_pane.is_thread() || self.activity_split_thread_open()
+    }
+
+    /// Clear the Activity split state and its persistent target-message highlight when leaving the
     /// Activity page (navigating to a channel, another page, or another workspace).
     pub(super) fn clear_activity_split(&mut self, cx: &mut Context<Self>) {
-        if self.activity_split {
-            self.activity_split = false;
+        if self.activity_split.is_open() {
+            self.activity_split = ActivitySplit::Closed;
             self.messages
                 .update(cx, |list, cx| list.clear_highlight(cx));
+            self.thread.update(cx, |panel, cx| {
+                panel.set_show_channel_context(false, cx);
+                panel.clear_highlight(cx);
+            });
         }
     }
 
     /// Close the Activity split panel while staying on the Activity page, returning to the
-    /// full-width feed and dismissing any right-hand pane (such as a thread) opened with it.
+    /// full-width feed and dismissing any right-hand thread pane opened with it.
     pub(super) fn close_activity_split(&mut self, cx: &mut Context<Self>) {
-        if !self.activity_split {
+        if !self.activity_split.is_open() {
             return;
         }
         self.save_draft(cx);
@@ -1877,16 +1913,17 @@ impl App {
 
     /// Close the Activity split panel and hand keyboard focus back to the Activity feed.
     pub(super) fn close_activity_split_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.activity_split {
+        if !self.activity_split.is_open() {
             return;
         }
         self.close_activity_split(cx);
         self.activity.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    /// Open an Activity feed row: while on the Activity page, display the target conversation in
-    /// a split panel beside the feed (keeping `MainPage::Activity` and `NavItem::Activity`) and
-    /// persistently outline the target message. Outside Activity, navigate directly to the channel.
+    /// Open an Activity feed row: while on the Activity page, thread rows open a 2-column
+    /// feed | thread-only split and non-thread rows open a 2-column feed | conversation split
+    /// (keeping `MainPage::Activity` and `NavItem::Activity`), persistently highlighting the
+    /// target message. Outside Activity, navigate directly to the channel.
     pub(super) fn open_activity_row(
         &mut self,
         channel: ChannelId,
@@ -1894,13 +1931,12 @@ impl App {
         ts: Ts,
         cx: &mut Context<Self>,
     ) {
+        let non_empty_thread = thread_ts.filter(|t| !t.as_str().is_empty());
         if self.page != MainPage::Activity {
             self.select(channel.clone(), cx);
-            if let Some(thread_ts) = thread_ts {
-                if !thread_ts.as_str().is_empty() {
-                    self.messages
-                        .update(cx, |list, cx| list.reveal(&thread_ts, cx));
-                }
+            if let Some(thread_ts) = non_empty_thread {
+                self.messages
+                    .update(cx, |list, cx| list.reveal(&thread_ts, cx));
                 self.open_thread(channel, thread_ts, cx);
                 if !ts.as_str().is_empty() {
                     self.thread.update(cx, |panel, cx| panel.reveal(ts, cx));
@@ -1911,32 +1947,48 @@ impl App {
             return;
         }
 
-        let was_covered = !self.transcript_visible(cx);
         self.ws.chosen = true;
-        self.activity_split = true;
         self.close_hover_card(cx);
-        if channel == self.channel {
-            self.tab = ConversationTab::Messages;
-            if was_covered {
-                self.maybe_mark_open_read(cx);
+        if let Some(thread_ts) = non_empty_thread {
+            if self.activity_split.is_channel() {
+                self.save_draft(cx);
             }
+            self.activity_split = ActivitySplit::Thread;
+            if self.right_pane.is_thread() {
+                self.set_right_pane(RightPane::None, cx);
+            } else if matches!(self.right_pane, RightPane::Profile { over_thread: true }) {
+                self.right_pane = RightPane::Profile { over_thread: false };
+            }
+            if self.last_right_pane == Some(RightPane::Thread) {
+                self.last_right_pane = None;
+            }
+            self.messages
+                .update(cx, |list, cx| list.clear_highlight(cx));
+            self.load_thread_panel(channel, thread_ts, cx);
+            self.thread.update(cx, |panel, cx| {
+                panel.set_show_channel_context(true, cx);
+                if !ts.as_str().is_empty() {
+                    panel.reveal_persistent(ts, cx);
+                }
+            });
         } else {
-            self.show_conversation(channel.clone(), cx);
-        }
-        if let Some(thread_ts) = thread_ts {
-            if !thread_ts.as_str().is_empty() {
-                self.messages
-                    .update(cx, |list, cx| list.reveal_persistent(&thread_ts, cx));
+            let was_covered = !self.transcript_visible(cx);
+            self.activity_split = ActivitySplit::Channel;
+            if self.right_pane.is_thread() {
+                self.set_right_pane(RightPane::None, cx);
+            }
+            self.thread.update(cx, |panel, cx| {
+                panel.set_show_channel_context(false, cx);
+                panel.clear_highlight(cx);
+            });
+            if channel == self.channel {
+                self.tab = ConversationTab::Messages;
+                if was_covered {
+                    self.maybe_mark_open_read(cx);
+                }
             } else {
-                self.messages
-                    .update(cx, |list, cx| list.clear_highlight(cx));
+                self.show_conversation(channel, cx);
             }
-            self.open_thread(channel, thread_ts, cx);
-            if !ts.as_str().is_empty() {
-                self.thread.update(cx, |panel, cx| panel.reveal(ts, cx));
-            }
-        } else {
-            self.close_thread(cx);
             if !ts.as_str().is_empty() {
                 self.messages
                     .update(cx, |list, cx| list.reveal_persistent(&ts, cx));

@@ -1511,7 +1511,7 @@ impl App {
                     app.thread.update(cx, |panel, cx| {
                         panel.set_thread(channel.clone(), thread_ts.clone(), messages, cx)
                     });
-                    if app.right_pane.is_thread() {
+                    if app.thread_visible() {
                         let settings = app.preferences.read(cx).settings();
                         let allow_mark = settings.mark_read != 2
                             && (!settings.no_bg_mark_read || app.window_active);
