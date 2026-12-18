@@ -30,6 +30,10 @@ const ERROR_INVALID_AUTH: i64 = 401;
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 /// Maximum time to wait for a post-wake liveness pong before declaring the socket dead.
 const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Duplicate OS wake notifications arriving within this window (e.g. macOS firing both
+/// `NSWorkspaceDidWakeNotification` and `NSWorkspaceScreensDidWakeNotification`) are ignored so
+/// they cannot abort a fresh post-wake dial or reset an active wake probe.
+const WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub(crate) enum Command {
     Send(Outgoing),
@@ -98,6 +102,16 @@ fn remember(presence_sub: &mut Option<Vec<UserId>>, frame: &Outgoing) {
     }
 }
 
+/// Returns `true` for a fresh wake notification and records its timestamp; returns `false` for a
+/// duplicate OS wake arriving within [`WAKE_DEBOUNCE`].
+fn accept_wake(last_wake: &mut Option<Instant>) -> bool {
+    if last_wake.is_some_and(|t| t.elapsed() < WAKE_DEBOUNCE) {
+        return false;
+    }
+    *last_wake = Some(Instant::now());
+    true
+}
+
 impl Driver {
     /// True once `RtmClient::close()` has been called OR all `RtmClient` handles were dropped.
     fn is_client_closed(&mut self) -> bool {
@@ -106,6 +120,7 @@ impl Driver {
 
     pub(crate) async fn run(mut self) {
         let mut attempt: u32 = 0;
+        let mut last_wake: Option<Instant> = None;
         loop {
             if self.is_client_closed() {
                 self.emit_terminal("closed by client".into()).await;
@@ -120,8 +135,11 @@ impl Driver {
                 }
                 return;
             }
-            let (reason, healthy) = match self.dial().await {
-                Ok((socket, used_reconnect_url)) => self.session(socket, used_reconnect_url).await,
+            let (reason, healthy) = match self.dial(&mut last_wake).await {
+                Ok((socket, used_reconnect_url)) => {
+                    self.session(socket, used_reconnect_url, &mut last_wake)
+                        .await
+                }
                 Err(end) => (end, false),
             };
             let reason = match reason {
@@ -158,7 +176,7 @@ impl Driver {
                 }
                 return;
             }
-            match self.wait(delay).await {
+            match self.wait(delay, &mut last_wake).await {
                 Ok(WaitOutcome::Elapsed) => {}
                 Ok(WaitOutcome::ResetBackoff) => attempt = 0,
                 Err(End::Stop(reason)) => {
@@ -173,7 +191,11 @@ impl Driver {
 
     /// Sleeps for the backoff delay while still honoring `close`, immediate reconnect/wake, and
     /// dropped receivers. Outgoing sends are dropped (`presence_sub` is remembered for next hello).
-    async fn wait(&mut self, delay: Duration) -> Result<WaitOutcome, End> {
+    async fn wait(
+        &mut self,
+        delay: Duration,
+        last_wake: &mut Option<Instant>,
+    ) -> Result<WaitOutcome, End> {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
@@ -188,8 +210,17 @@ impl Driver {
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed by client".into())),
                     Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
-                    Some(Command::ReconnectNow | Command::Wake) => {
+                    Some(Command::ReconnectNow) => {
                         tracing::info!("rtm backoff interrupted for immediate reconnect");
+                        self.reconnect_url = None;
+                        return Ok(WaitOutcome::ResetBackoff);
+                    }
+                    Some(Command::Wake) => {
+                        if !accept_wake(last_wake) {
+                            tracing::debug!("ignoring duplicate wake during backoff");
+                            continue;
+                        }
+                        tracing::info!("rtm backoff interrupted after wake");
                         self.reconnect_url = None;
                         return Ok(WaitOutcome::ResetBackoff);
                     }
@@ -198,7 +229,7 @@ impl Driver {
         }
     }
 
-    async fn dial(&mut self) -> Result<(Socket, bool), End> {
+    async fn dial(&mut self, last_wake: &mut Option<Instant>) -> Result<(Socket, bool), End> {
         // A server-provided reconnect URL is tried once; a failure or untrusted host falls back to a fresh URL.
         let (url, used_reconnect_url) = match self.reconnect_url.take() {
             Some(url) if is_trusted_cookie_host(&self.config.base_url, &url) => (url, true),
@@ -247,8 +278,17 @@ impl Driver {
                 cmd = self.commands.recv() => match cmd {
                     None => return Err(End::Stop("closed during dial".into())),
                     Some(Command::Send(frame)) => remember(&mut self.presence_sub, &frame),
-                    Some(Command::ReconnectNow | Command::Wake) => {
+                    Some(Command::ReconnectNow) => {
                         tracing::info!("rtm in-flight dial cancelled for immediate reconnect");
+                        self.reconnect_url = None;
+                        return Err(End::RetryNow);
+                    }
+                    Some(Command::Wake) => {
+                        if !accept_wake(last_wake) {
+                            tracing::debug!("ignoring duplicate wake during in-flight dial");
+                            continue;
+                        }
+                        tracing::info!("rtm in-flight dial cancelled after wake");
                         self.reconnect_url = None;
                         return Err(End::RetryNow);
                     }
@@ -301,7 +341,12 @@ impl Driver {
         Ok(request)
     }
 
-    async fn session(&mut self, socket: Socket, used_reconnect_url: bool) -> (End, bool) {
+    async fn session(
+        &mut self,
+        socket: Socket,
+        used_reconnect_url: bool,
+        last_wake: &mut Option<Instant>,
+    ) -> (End, bool) {
         let (mut sink, mut stream) = socket.split();
         let period = self.config.ping_interval.max(Duration::from_millis(1));
         let max_missed_pongs = self.config.max_missed_pongs.max(1);
@@ -469,6 +514,12 @@ impl Driver {
                         return (End::RetryNow, true);
                     }
                     Some(Command::Wake) => {
+                        if wake_probing || !accept_wake(last_wake) {
+                            tracing::debug!(
+                                "ignoring duplicate wake while liveness probe or debounce is active"
+                            );
+                            continue;
+                        }
                         if hello_at.is_none() {
                             tracing::info!("rtm woke before hello; reconnecting immediately");
                             self.reconnect_url = None;

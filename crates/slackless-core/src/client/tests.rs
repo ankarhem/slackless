@@ -105,6 +105,7 @@ struct FakeState {
     mark_calls: Vec<(ChannelId, Ts)>,
     /// `subscriptions.thread.mark` asks, in order.
     thread_mark_calls: Vec<(ChannelId, Ts, Ts)>,
+    thread_mark_error: Option<&'static str>,
     /// `chat.postMessage` asks, in order.
     posted_messages: Vec<(ChannelId, String)>,
     /// `chat.postMessage` thread replies: `(channel, thread_ts, text, broadcast)`.
@@ -136,8 +137,11 @@ struct FakeState {
     dnd: HashMap<UserId, DndStatus>,
     presence: HashMap<UserId, UserPresence>,
     dnd_calls: Vec<UserId>,
+    dnd_errors: HashMap<UserId, &'static str>,
     presence_calls: Vec<UserId>,
+    presence_errors: HashMap<UserId, &'static str>,
     user_info_calls: Vec<UserId>,
+    user_info_errors: HashMap<UserId, &'static str>,
     /// `users.info` answers' organizations by user; others answer without one.
     user_teams: HashMap<UserId, TeamId>,
     /// `users.info` answers' `profile.team` overrides (for testing `effective_team_id`).
@@ -210,6 +214,7 @@ struct FakeState {
     /// `bots.info` responses and call log.
     bots: HashMap<BotId, BotProfile>,
     bot_info_calls: Vec<BotId>,
+    bot_info_errors: HashMap<BotId, &'static str>,
     fail_bots: HashSet<BotId>,
     bot_info_gate: Option<Arc<tokio::sync::Notify>>,
     /// When true, remote search / app home / list / files extras return `ApiError::AuthExpired`.
@@ -240,7 +245,9 @@ struct FakeState {
     /// Every draft write (create, update, delete) fails with this code (see
     /// [`draft_write_failure`]).
     draft_write_error: Option<&'static str>,
+    draft_update_error: Option<&'static str>,
     draft_create_gate: Option<Arc<tokio::sync::Notify>>,
+    draft_delete_gate: Option<Arc<tokio::sync::Notify>>,
     /// `drafts.list` answers with the drafts as of its call, after waiting here when set (a
     /// list still in flight), and counts its calls.
     drafts_list_gate: Option<Arc<tokio::sync::Notify>>,
@@ -1207,11 +1214,11 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn mark_thread_read(&self, channel: ChannelId, thread_ts: Ts, ts: Ts) -> api::Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .thread_mark_calls
-            .push((channel, thread_ts, ts));
+        let mut state = self.state.lock().unwrap();
+        state.thread_mark_calls.push((channel, thread_ts, ts));
+        if let Some(code) = state.thread_mark_error {
+            return Err(ApiError::Slack(code.into()));
+        }
         Ok(())
     }
 
@@ -1377,7 +1384,7 @@ impl crate::backend::MessagingBackend for FakeBackend {
         state
             .draft_updates
             .push((draft.clone(), channel.clone(), blocks.clone()));
-        if let Some(code) = state.draft_write_error {
+        if let Some(code) = state.draft_update_error.or(state.draft_write_error) {
             return Err(draft_write_failure(code));
         }
         let n = state.draft_updates.len();
@@ -1399,8 +1406,15 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn drafts_delete(&self, draft: api::DraftHandle) -> api::Result<()> {
+        let gate = {
+            let mut state = self.state.lock().unwrap();
+            state.draft_deletes.push(draft.clone());
+            state.draft_delete_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
-        state.draft_deletes.push(draft.clone());
         if let Some(code) = state.draft_write_error {
             return Err(draft_write_failure(code));
         }
@@ -1738,6 +1752,9 @@ impl crate::backend::UsersBackend for FakeBackend {
     async fn user_info(&self, user: UserId) -> api::Result<User> {
         let mut state = self.state.lock().unwrap();
         state.user_info_calls.push(user.clone());
+        if let Some(code) = state.user_info_errors.get(&user).copied() {
+            return Err(ApiError::Slack(code.into()));
+        }
         let profile_team = state.user_profile_teams.get(&user).cloned();
         Ok(User {
             name: format!("ext-{}", user.as_str()),
@@ -1761,8 +1778,11 @@ impl crate::backend::UsersBackend for FakeBackend {
             gate.notified().await;
         }
         let state = self.state.lock().unwrap();
+        if let Some(code) = state.bot_info_errors.get(&bot).copied() {
+            return Err(ApiError::Slack(code.into()));
+        }
         if state.fail_bots.contains(&bot) {
-            return Err(ApiError::Slack("bot_not_found".into()));
+            return Err(ApiError::Slack("missing_scope".into()));
         }
         Ok(state.bots.get(&bot).cloned().unwrap_or(BotProfile {
             id: bot.clone(),
@@ -1774,8 +1794,11 @@ impl crate::backend::UsersBackend for FakeBackend {
     async fn user_presence(&self, user: UserId) -> api::Result<UserPresence> {
         let mut state = self.state.lock().unwrap();
         state.presence_calls.push(user.clone());
+        if let Some(code) = state.presence_errors.get(&user).copied() {
+            return Err(ApiError::Slack(code.into()));
+        }
         if state.fail_presence {
-            return Err(ApiError::Slack("transient_presence_error".into()));
+            return Err(ApiError::Slack("internal_error".into()));
         }
         Ok(state.presence.get(&user).cloned().unwrap_or(UserPresence {
             presence: Presence::Away,
@@ -1852,6 +1875,9 @@ impl crate::backend::UsersBackend for FakeBackend {
     async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
         let mut state = self.state.lock().unwrap();
         state.dnd_calls.push(user.clone());
+        if let Some(code) = state.dnd_errors.get(&user).copied() {
+            return Err(ApiError::Slack(code.into()));
+        }
         Ok(state.dnd.get(&user).cloned().unwrap_or_default())
     }
 
@@ -7194,6 +7220,267 @@ async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_
     );
 }
 
+/// A `drafts.list` response taken before a local clear (`SyncDraft(ch, "")`) must never emit that
+/// channel back in `Event::CloudDrafts` or re-insert its handle, whether the clear already
+/// completed or is still in flight when `drafts.list` finishes.
+#[tokio::test]
+async fn fetch_cloud_drafts_never_resurrects_completed_or_in_flight_cleared_drafts() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let c2 = ChannelId::from("C2");
+    let c3 = ChannelId::from("C3");
+    fake.state.lock().unwrap().cloud_drafts = vec![
+        api::CloudDraft {
+            id: "Dr1".into(),
+            channel: c1(),
+            thread_ts: None,
+            text: "to be cleared before list finishes".into(),
+            blocks: Vec::new(),
+            updated_secs: Some(100),
+            last_updated_ts: Some("100.0000000".into()),
+        },
+        api::CloudDraft {
+            id: "Dr2".into(),
+            channel: c2.clone(),
+            thread_ts: None,
+            text: "clear still in flight when list finishes".into(),
+            blocks: Vec::new(),
+            updated_secs: Some(101),
+            last_updated_ts: Some("101.0000000".into()),
+        },
+        api::CloudDraft {
+            id: "Dr3".into(),
+            channel: c3.clone(),
+            thread_ts: None,
+            text: "untouched remote draft".into(),
+            blocks: Vec::new(),
+            updated_secs: Some(102),
+            last_updated_ts: Some("102.0000000".into()),
+        },
+    ];
+
+    // Seed handles for C1, C2, C3 via an initial fetch.
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    let Event::CloudDrafts(initial) = next(&mut rx).await else {
+        panic!("expected initial CloudDrafts");
+    };
+    assert_eq!(initial.len(), 3);
+
+    // Start a second FetchCloudDrafts that snapshots [C1, C2, C3] and pauses in flight.
+    let list_gate = Arc::new(tokio::sync::Notify::new());
+    fake.state.lock().unwrap().drafts_list_gate = Some(Arc::clone(&list_gate));
+    core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+        .await;
+    wait_until("second drafts.list in flight", || {
+        fake.state.lock().unwrap().drafts_list_calls == 2
+    })
+    .await;
+
+    // 1. Completed clear on C1 while drafts.list is in flight.
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: String::new(),
+    }))
+    .await;
+    wait_until("C1 clear completed", || {
+        !core.cloud_drafts.lock().unwrap().contains_key(&c1())
+    })
+    .await;
+
+    // 2. In-flight clear on C2 while drafts.list is still in flight (pending_seq bumped,
+    //    dirty_seq NOT yet bumped).
+    let delete_gate = Arc::new(tokio::sync::Notify::new());
+    fake.state.lock().unwrap().draft_delete_gate = Some(Arc::clone(&delete_gate));
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c2.clone(),
+        text: String::new(),
+    }))
+    .await;
+    wait_until("C2 clear entered drafts.delete", || {
+        fake.state.lock().unwrap().draft_deletes.len() == 2
+    })
+    .await;
+
+    // Release the stale drafts.list snapshot: neither C1 nor C2 may be emitted back.
+    list_gate.notify_one();
+    let Event::CloudDrafts(emitted) = next(&mut rx).await else {
+        panic!("expected filtered CloudDrafts");
+    };
+    let emitted_channels: Vec<ChannelId> = emitted.into_iter().map(|d| d.channel).collect();
+    assert_eq!(
+        emitted_channels,
+        vec![c3.clone()],
+        "cleared/in-flight-cleared channels must not be resurrected in Event::CloudDrafts"
+    );
+    assert!(
+        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        "completed clear handle must not be re-inserted by stale drafts.list"
+    );
+    assert!(core.cloud_drafts.lock().unwrap().contains_key(&c3));
+
+    // Finish the in-flight C2 delete cleanly.
+    delete_gate.notify_one();
+    wait_until("C2 clear finished", || {
+        !core.cloud_drafts.lock().unwrap().contains_key(&c2)
+    })
+    .await;
+}
+
+/// When Slack rejects `drafts.delete` or `drafts.update` with `draft_not_found`, the dead handle
+/// is evicted from `cloud_drafts` (instead of sticking around with `last_updated_ts: None`):
+/// delete completes quietly and marks dirty, while update evicts and recreates via `drafts.create`.
+#[tokio::test]
+async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Seed a draft on C1, then fail `drafts.delete` with `draft_not_found`.
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "first".into(),
+    }))
+    .await;
+    wait_until("initial draft created", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+            && core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+
+    fake.state.lock().unwrap().draft_write_error = Some("draft_not_found");
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: String::new(),
+    }))
+    .await;
+    wait_until("draft_not_found delete finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert!(
+        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        "draft_not_found on delete must evict stale handle"
+    );
+    let reported: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|e| matches!(e, Event::Error(_) | Event::AuthExpired(_)))
+        .collect();
+    assert!(
+        reported.is_empty(),
+        "delete draft_not_found stays quiet: {reported:?}"
+    );
+
+    // 2. Seed a new draft on C1, then fail `drafts.update` with `draft_not_found` while
+    //    `drafts.create` succeeds: stale handle is evicted and recreated immediately.
+    fake.state.lock().unwrap().draft_write_error = None;
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "second".into(),
+    }))
+    .await;
+    wait_until("second draft created", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+            && core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    let stale_id = core
+        .cloud_drafts
+        .lock()
+        .unwrap()
+        .get(&c1())
+        .unwrap()
+        .id
+        .clone();
+
+    fake.state.lock().unwrap().draft_update_error = Some("draft_not_found");
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "edited after remote delete".into(),
+    }))
+    .await;
+    wait_until("update draft_not_found recovered via create", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    let fresh_id = core
+        .cloud_drafts
+        .lock()
+        .unwrap()
+        .get(&c1())
+        .expect("fresh draft handle stored after create retry")
+        .id
+        .clone();
+    assert_ne!(
+        fresh_id, stale_id,
+        "draft_not_found on update must replace the dead handle with a newly created draft"
+    );
+
+    // 3. If both `drafts.update` and the retry `drafts.create` fail, the dead handle is STILL
+    //    evicted so the next edit calls `drafts.create` instead of looping on `drafts.update`.
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.draft_update_error = None;
+        state.draft_write_error = Some("draft_not_found");
+    }
+    let creates_before = fake.state.lock().unwrap().draft_creates.len();
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "both fail".into(),
+    }))
+    .await;
+    wait_until("failed update+retry finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert!(
+        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        "dead handle must remain evicted even when immediate create retry fails"
+    );
+
+    fake.state.lock().unwrap().draft_write_error = None;
+    let updates_before = fake.state.lock().unwrap().draft_updates.len();
+    core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+        channel: c1(),
+        text: "next edit creates fresh".into(),
+    }))
+    .await;
+    wait_until("next edit created fresh draft", || {
+        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+            && core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    let state = fake.state.lock().unwrap();
+    assert_eq!(
+        state.draft_updates.len(),
+        updates_before,
+        "next edit must call drafts.create, not drafts.update on a dead id"
+    );
+    assert!(state.draft_creates.len() > creates_before + 1);
+    let reported: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|e| matches!(e, Event::Error(_) | Event::AuthExpired(_)))
+        .collect();
+    assert!(
+        reported.is_empty(),
+        "draft_not_found recovery stays quiet: {reported:?}"
+    );
+}
+
 /// Pruning the per-conversation draft locks never drops one a write still holds, so the next
 /// write to that conversation waits for it instead of creating a second cloud draft.
 #[tokio::test]
@@ -7617,6 +7904,7 @@ async fn sync_draft_writes_structured_blocks_and_round_trips_through_fetch_cloud
     .await;
     wait_until("SyncDraft update completed", || {
         fake.state.lock().unwrap().draft_updates.len() == 1
+            && core.tasks.inner.lock().unwrap().handles.is_empty()
     })
     .await;
 
@@ -14685,6 +14973,266 @@ async fn history_error_events_carry_typed_network_flag_not_body_substring() {
             }
         ),
         "503 HistoryRangeLoaded must have network=true; got {ev:?}"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn permanent_not_found_lookups_stay_quiet_and_suppress_retries() {
+    let fake = FakeBackend::default();
+    let missing_user = UserId::from("U_MISSING");
+    let ok_user = UserId::from("U_OK");
+    let missing_bot = BotId::from("B_MISSING");
+    {
+        let mut state = fake.state.lock().unwrap();
+        state
+            .user_info_errors
+            .insert(missing_user.clone(), "user_not_found");
+        state
+            .bot_info_errors
+            .insert(missing_bot.clone(), "bot_not_found");
+        state.thread_mark_error = Some("message_not_found");
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. `users.info` returning `user_not_found` stays quiet, keeps the id in `users_asked`,
+    //    and still resolves remaining users in the same batch.
+    core.handle(Command::Workspace(WorkspaceCommand::ResolveUsers(vec![
+        missing_user.clone(),
+        ok_user.clone(),
+    ])))
+    .await;
+    assert_eq!(
+        next(&mut rx).await,
+        Event::UsersChanged(vec![ok_user.clone()])
+    );
+    wait_until("first ResolveUsers finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    // Second request for the same missing user must not call `users.info` again.
+    core.handle(Command::Workspace(WorkspaceCommand::ResolveUsers(vec![
+        missing_user.clone(),
+    ])))
+    .await;
+    wait_until("second ResolveUsers finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.user_info_calls()
+            .iter()
+            .filter(|id| **id == missing_user)
+            .count(),
+        1,
+        "user_not_found must remain cached in users_asked"
+    );
+
+    // 2. `bots.info` returning `bot_not_found` stays quiet and never retries.
+    core.handle(Command::Workspace(WorkspaceCommand::ResolveBots(vec![
+        missing_bot.clone(),
+    ])))
+    .await;
+    wait_until("first ResolveBots finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    core.handle(Command::Workspace(WorkspaceCommand::ResolveBots(vec![
+        missing_bot.clone(),
+    ])))
+    .await;
+    wait_until("second ResolveBots finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.state
+            .lock()
+            .unwrap()
+            .bot_info_calls
+            .iter()
+            .filter(|id| **id == missing_bot)
+            .count(),
+        1,
+        "bot_not_found must remain cached in bots_asked"
+    );
+
+    // 3. `subscriptions.thread.mark` returning `message_not_found` stays quiet.
+    core.handle(Command::Messaging(MessagingCommand::MarkThreadRead {
+        channel: c1(),
+        thread_ts: Ts::from("1.0"),
+        ts: Ts::from("1.1"),
+    }))
+    .await;
+    wait_until("mark_thread_read message_not_found finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(fake.state.lock().unwrap().thread_mark_calls.len(), 1);
+
+    let errors: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|e| matches!(e, Event::Error(_)))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "permanent *_not_found lookups must not emit Event::Error: {errors:?}"
+    );
+
+    // Non-`message_not_found` errors on `mark_thread_read` still report Event::Error.
+    fake.state.lock().unwrap().thread_mark_error = Some("channel_not_found");
+    core.handle(Command::Messaging(MessagingCommand::MarkThreadRead {
+        channel: c1(),
+        thread_ts: Ts::from("2.0"),
+        ts: Ts::from("2.1"),
+    }))
+    .await;
+    assert!(
+        matches!(next(&mut rx).await, Event::Error(msg) if msg.contains("subscriptions.thread.mark"))
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_dnd_and_presence_skip_slackbot_bots_and_quiet_user_not_found() {
+    let fake = FakeBackend::default();
+    let d_slackbot = ChannelId::from("D_SLACKBOT");
+    let d_bot = ChannelId::from("D_BOT");
+    let d_missing = ChannelId::from("D_MISSING");
+    let d_perm = ChannelId::from("D_PERM");
+    let u_bot = UserId::from("U_APP_BOT");
+    let u_gone = UserId::from("U_GONE");
+    let u_perm = UserId::from("U_PERM");
+
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.dnd_errors.insert(u_gone.clone(), "user_not_found");
+        state
+            .presence_errors
+            .insert(u_gone.clone(), "user_not_found");
+        state
+            .presence_errors
+            .insert(u_perm.clone(), "not_allowed_token_type");
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    {
+        let mut s = store.lock().unwrap();
+        for (ch, peer) in [
+            (&d_slackbot, UserId::from("USLACKBOT")),
+            (&d_bot, u_bot.clone()),
+            (&d_missing, u_gone.clone()),
+            (&d_perm, u_perm.clone()),
+        ] {
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    is_im: true,
+                    is_open: true,
+                    user: Some(peer),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        s.upsert_user(
+            &ws,
+            &User {
+                id: u_bot.clone(),
+                is_bot: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws,
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. USLACKBOT skips both `dnd.info` and `users.getPresence`.
+    core.fetch_peer_dnd(d_slackbot.clone());
+    core.watch_peer_presence(d_slackbot);
+    // 2. Bot users in store skip `dnd.info`.
+    core.fetch_peer_dnd(d_bot);
+    wait_until("slackbot and bot peer tasks finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert!(
+        fake.dnd_calls().is_empty(),
+        "must skip dnd.info for USLACKBOT and bots"
+    );
+    assert!(
+        fake.presence_calls().is_empty(),
+        "must skip users.getPresence for USLACKBOT"
+    );
+
+    // 3. `user_not_found` on `dnd.info` and `users.getPresence` stays quiet, and `presence_peers`
+    //    keeps `u_gone` so revisiting the DM never loops on `users.getPresence`.
+    core.fetch_peer_dnd(d_missing.clone());
+    core.watch_peer_presence(d_missing.clone());
+    wait_until("first missing-peer dnd/presence finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    core.fetch_peer_dnd(d_missing.clone());
+    core.watch_peer_presence(d_missing);
+    wait_until("second missing-peer dnd/presence finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(fake.dnd_calls(), vec![u_gone.clone(), u_gone.clone()]);
+    assert_eq!(
+        fake.presence_calls(),
+        vec![u_gone],
+        "user_not_found must keep peer in watched set so revisiting never loops"
+    );
+    let quiet_errors: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|e| matches!(e, Event::Error(_)))
+        .collect();
+    assert!(
+        quiet_errors.is_empty(),
+        "skipped/user_not_found peer checks must stay quiet: {quiet_errors:?}"
+    );
+
+    // 4. Other non-transient `users.getPresence` errors emit Event::Error once but also keep
+    //    the peer in `watched` so revisiting does not retry permanently failing lookups.
+    core.watch_peer_presence(d_perm.clone());
+    assert!(matches!(next(&mut rx).await, Event::Error(msg) if msg.contains("users.getPresence")));
+    wait_until("first perm-error presence finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    core.watch_peer_presence(d_perm);
+    wait_until("second perm-error presence finished", || {
+        core.tasks.inner.lock().unwrap().handles.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.presence_calls()
+            .iter()
+            .filter(|id| **id == u_perm)
+            .count(),
+        1,
+        "non-transient presence error must not remove peer from watched set"
     );
 
     core.shutdown().await;

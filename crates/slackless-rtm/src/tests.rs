@@ -2114,3 +2114,198 @@ async fn invalid_handshake_request_stops_on_base_url_but_recovers_on_reconnect_u
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn duplicate_wake_during_probe_is_ignored_and_does_not_extend_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Session 1: accept, send hello, count all pings received until disconnect, ignore pongs.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+
+        let mut pings_on_s1 = 0usize;
+        // Read frames on s1 concurrently with accepting s2 so we capture any duplicate pings
+        // without blocking session 2's handshake.
+        let s1_reader = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws1.next().await {
+                if let Ok(text) = msg.to_text()
+                    && text.contains(r#""type":"ping""#)
+                {
+                    pings_on_s1 += 1;
+                }
+            }
+            pings_on_s1
+        });
+
+        // Session 2: fresh connection after the single wake probe times out.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws2.next().await;
+        s1_reader.await.unwrap()
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-dup-wake"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.ping_interval = Duration::from_millis(200);
+    cfg.max_missed_pongs = 3;
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            break;
+        }
+    }
+
+    // Send an initial wake followed by rapid duplicate macOS wake notifications while the first
+    // liveness probe is still awaiting its 200ms deadline.
+    let wake_started = Instant::now();
+    client.on_system_wake().unwrap();
+    let dup_sender = client.clone();
+    let dup_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = dup_sender.on_system_wake();
+        }
+    });
+
+    let mut saw_wake_reason = false;
+    let mut reconnected = false;
+    let mut drop_elapsed = None;
+    for _ in 0..10 {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Reconnecting {
+                attempt, reason, ..
+            }) => {
+                dup_task.abort();
+                assert_eq!(attempt, 1);
+                assert!(reason.contains("wake"), "unexpected reason: {reason}");
+                drop_elapsed = Some(wake_started.elapsed());
+                saw_wake_reason = true;
+            }
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                reconnected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = dup_task.await;
+    assert!(saw_wake_reason);
+    assert!(reconnected);
+    // If duplicate wakes pushed the 200ms deadline forward at 120ms, drop would happen >= 320ms.
+    assert!(
+        drop_elapsed.is_some_and(|d| d < Duration::from_millis(300)),
+        "duplicate wake must not extend the probe deadline: {drop_elapsed:?}"
+    );
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    let pings_on_s1 = server.await.unwrap();
+    assert_eq!(
+        pings_on_s1, 1,
+        "duplicate wakes during an active probe must not send extra pings"
+    );
+}
+
+#[tokio::test]
+async fn wake_during_fresh_dial_is_ignored_while_stale_dial_and_reconnect_now_cancel() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (s1_tcp_tx, s1_tcp_rx) = oneshot::channel();
+    let (s2_tcp_tx, s2_tcp_rx) = oneshot::channel();
+    let (s3_tcp_tx, s3_tcp_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        // 1. Stalled initial dial + first Wake: first Wake cancels TCP #1 immediately and starts
+        //    TCP #2; a duplicate Wake arriving right after during TCP #2's dial must be ignored.
+        let (s1, _) = listener.accept().await.unwrap();
+        let _ = s1_tcp_tx.send(());
+
+        let (s2, _) = listener.accept().await.unwrap();
+        let _ = s2_tcp_tx.send(());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ws2.send(Message::text(r#"{"type":"goodbye"}"#))
+            .await
+            .unwrap();
+        let _ = ws2.close(None).await;
+        drop(s1);
+
+        // 2. Fresh post-wake dial + explicit ReconnectNow (still inside 2s wake debounce):
+        //    ReconnectNow must still cancel stalled TCP #3 immediately and connect on TCP #4.
+        let (s3, _) = listener.accept().await.unwrap();
+        let _ = s3_tcp_tx.send(());
+        let (s4, _) = listener.accept().await.unwrap();
+        let mut ws4 = tokio_tungstenite::accept_async(s4).await.unwrap();
+        ws4.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .unwrap();
+        let _ = ws4.next().await;
+        drop(s3);
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-dial-grace"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.dial_timeout = Duration::from_secs(10);
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).unwrap();
+    let drv = tokio::spawn(driver);
+
+    // Part 1: First Wake cancels stalled TCP #1; duplicate Wake during fresh TCP #2 dial is ignored.
+    s1_tcp_rx.await.unwrap();
+    client.on_system_wake().unwrap();
+    s2_tcp_rx.await.unwrap();
+    client.on_system_wake().unwrap();
+    let mut connecting_before_first_connect = 0usize;
+    loop {
+        match next_event(&mut rx).await {
+            RtmEvent::State(ConnectionState::Connecting) => connecting_before_first_connect += 1,
+            RtmEvent::State(ConnectionState::Connected { .. }) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        connecting_before_first_connect, 2,
+        "first Wake must cancel TCP #1, and duplicate Wake during TCP #2 must not trigger a 3rd dial"
+    );
+
+    // Part 2: Explicit ReconnectNow cancels stalled TCP #3 immediately even inside the wake debounce.
+    s3_tcp_rx.await.unwrap();
+    client.reconnect_now().unwrap();
+    loop {
+        if matches!(
+            next_event(&mut rx).await,
+            RtmEvent::State(ConnectionState::Connected { .. })
+        ) {
+            break;
+        }
+    }
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    server.await.unwrap();
+}

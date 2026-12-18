@@ -4,6 +4,8 @@ use super::*;
 
 /// Slack's recommended ceiling for one `presence_sub` frame.
 const PRESENCE_SUB_MAX: usize = 500;
+/// Built-in Slackbot user id (`dnd.info` and `users.getPresence` reject it with `user_not_found`).
+const SLACKBOT_USER_ID: &str = "USLACKBOT";
 
 impl<B: Backend> Core<B> {
     /// Starts (or restarts) the backfill of `channel`, newest page first.
@@ -617,7 +619,29 @@ impl<B: Backend> Core<B> {
             let Some(peer) = im_peer(&ctx.store, &ctx.workspace, &channel).await? else {
                 return Ok(());
             };
-            let status = ctx.backend.dnd_info(peer.clone()).await?;
+            if peer.as_str() == SLACKBOT_USER_ID {
+                return Ok(());
+            }
+            let (ws, peer_check) = (ctx.workspace.clone(), peer.clone());
+            let is_bot = with_store(&ctx.store, move |s| {
+                Ok(s.user(&ws, &peer_check)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.is_bot || u.is_app_user))
+            })
+            .await
+            .unwrap_or(false);
+            if is_bot {
+                return Ok(());
+            }
+            let status = match ctx.backend.dnd_info(peer.clone()).await {
+                Ok(status) => status,
+                Err(ApiError::Slack(code)) if code == "user_not_found" => {
+                    tracing::debug!(user = %peer, "dnd.info: user_not_found; ignoring");
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
             ctx.events.emit(Event::DndPaused {
                 user: peer,
                 paused: status.paused(now_epoch_secs()),
@@ -683,6 +707,9 @@ impl<B: Backend> Core<B> {
                         }
                         ctx.events.report("users.info", e.into());
                         break;
+                    }
+                    Err(ApiError::Slack(code)) if code == "user_not_found" => {
+                        tracing::debug!(user = %id, "users.info: user_not_found; suppressing retries");
                     }
                     Err(e) => {
                         if crate::outbox::is_transient_send_error(&e) {
@@ -757,6 +784,9 @@ impl<B: Backend> Core<B> {
             let Some(peer) = im_peer(&ctx.store, &ctx.workspace, &channel).await? else {
                 return Ok(());
             };
+            if peer.as_str() == SLACKBOT_USER_ID {
+                return Ok(());
+            }
             let newly_watched = {
                 let mut watched = watched.lock().unwrap_or_else(PoisonError::into_inner);
                 if watched.contains(&peer) {
@@ -783,11 +813,20 @@ impl<B: Backend> Core<B> {
             }
             let presence = match ctx.backend.user_presence(peer.clone()).await {
                 Ok(presence) => presence,
+                Err(ApiError::Slack(code)) if code == "user_not_found" => {
+                    tracing::debug!(
+                        user = %peer,
+                        "users.getPresence: user_not_found; suppressing retries"
+                    );
+                    return Ok(());
+                }
                 Err(e) => {
-                    watched
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .retain(|u| u != &peer);
+                    if crate::outbox::is_transient_send_error(&e) || e.is_auth_expired() {
+                        watched
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .retain(|u| u != &peer);
+                    }
                     return Err(e.into());
                 }
             };

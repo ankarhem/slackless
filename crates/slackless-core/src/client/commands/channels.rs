@@ -534,6 +534,10 @@ impl<B: Backend> Core<B> {
         self.spawn("bots.info", async move {
             let profile = match ctx.backend.bot_info(bot.clone()).await {
                 Ok(profile) => profile,
+                Err(ApiError::Slack(code)) if code == "bot_not_found" => {
+                    tracing::debug!(%bot, "bots.info: bot_not_found; suppressing retries");
+                    return Ok(());
+                }
                 Err(e) => {
                     if crate::outbox::is_transient_send_error(&e) || e.is_auth_expired() {
                         bots_asked

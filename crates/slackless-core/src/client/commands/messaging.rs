@@ -284,7 +284,22 @@ impl<B: Backend> Core<B> {
         }
         let ctx = self.ctx();
         self.spawn("subscriptions.thread.mark", async move {
-            Ok(ctx.backend.mark_thread_read(channel, thread_ts, ts).await?)
+            match ctx
+                .backend
+                .mark_thread_read(channel.clone(), thread_ts.clone(), ts)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(ApiError::Slack(code)) if code == "message_not_found" => {
+                    tracing::debug!(
+                        %channel,
+                        %thread_ts,
+                        "subscriptions.thread.mark: message_not_found; ignoring"
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
         });
     }
 
@@ -479,6 +494,7 @@ impl<B: Backend> Core<B> {
         let cloud_drafts = Arc::clone(&self.cloud_drafts);
         let draft_sync_seq = Arc::clone(&self.draft_sync_seq);
         let draft_dirty_seq = Arc::clone(&self.draft_dirty_seq);
+        let draft_pending_seq = Arc::clone(&self.draft_pending_seq);
         self.spawn("drafts.list", async move {
             let start_seq = draft_sync_seq.load(Ordering::Acquire);
             let mut drafts = ctx.backend.drafts_list().await?;
@@ -495,14 +511,22 @@ impl<B: Backend> Core<B> {
                 let dirty = draft_dirty_seq
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let pending = draft_pending_seq
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let is_locally_modified = |ch: &ChannelId| {
+                    let dirty_seq = dirty.get(ch).copied().unwrap_or(0);
+                    let pending_seq = pending.get(ch).copied().unwrap_or(0);
+                    dirty_seq > start_seq || pending_seq > start_seq || pending_seq > dirty_seq
+                };
                 let mut guard = cloud_drafts.lock().unwrap_or_else(PoisonError::into_inner);
-                // Keep any channel modified by a concurrent `sync_draft` while `drafts.list` was
-                // in flight so we never wipe a freshly created/updated DraftHandle.
-                guard.retain(|ch, _| dirty.get(ch).copied().unwrap_or(0) > start_seq);
+                // Keep any channel modified or queued by a concurrent `sync_draft` while
+                // `drafts.list` was in flight so we never wipe a fresh DraftHandle or
+                // resurrect a locally cleared/sent draft via `Event::CloudDrafts`.
+                guard.retain(|ch, _| is_locally_modified(ch));
+                drafts.retain(|d| !is_locally_modified(&d.channel));
                 for d in &drafts {
-                    if dirty.get(&d.channel).copied().unwrap_or(0) <= start_seq {
-                        guard.insert(d.channel.clone(), d.handle());
-                    }
+                    guard.insert(d.channel.clone(), d.handle());
                 }
             }
             ctx.events.emit(Event::CloudDrafts(drafts));
@@ -578,6 +602,15 @@ impl<B: Backend> Core<B> {
                             drafts().remove(&channel);
                             Ok(())
                         }
+                        Err(ApiError::Slack(ref code)) if code == "draft_not_found" => {
+                            tracing::debug!(
+                                %channel,
+                                "drafts.delete failed with draft_not_found; evicting stale handle"
+                            );
+                            mark_dirty(&channel);
+                            drafts().remove(&channel);
+                            Ok(())
+                        }
                         Err(e) if e.is_auth_expired() => Err(e),
                         Err(e) => {
                             tracing::debug!(%channel, %e, "drafts.delete failed");
@@ -621,13 +654,48 @@ impl<B: Backend> Core<B> {
                 if let Some(draft) = existing {
                     match ctx
                         .backend
-                        .drafts_update(draft, channel.clone(), blocks)
+                        .drafts_update(draft, channel.clone(), blocks.clone())
                         .await
                     {
                         Ok(updated) => {
                             mark_dirty(&channel);
                             drafts().insert(channel.clone(), updated);
                             Ok(())
+                        }
+                        Err(ApiError::Slack(ref code)) if code == "draft_not_found" => {
+                            tracing::debug!(
+                                %channel,
+                                "drafts.update failed with draft_not_found; evicting stale handle"
+                            );
+                            mark_dirty(&channel);
+                            drafts().remove(&channel);
+                            let superseded = draft_pending_seq
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .get(&channel)
+                                .copied()
+                                .is_some_and(|latest| latest > my_seq);
+                            if superseded {
+                                Ok(())
+                            } else {
+                                match ctx.backend.drafts_create(channel.clone(), blocks).await {
+                                    Ok(Some(created)) => {
+                                        mark_dirty(&channel);
+                                        drafts().insert(channel.clone(), created);
+                                        Ok(())
+                                    }
+                                    Ok(None) => Ok(()),
+                                    Err(e) if e.is_auth_expired() => Err(e),
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            %channel,
+                                            %e,
+                                            "drafts.create retry after draft_not_found failed"
+                                        );
+                                        Ok(())
+                                    }
+                                }
+                            }
                         }
                         Err(e) if e.is_auth_expired() => Err(e),
                         Err(e) => {
