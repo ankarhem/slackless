@@ -10,10 +10,16 @@ impl Sidebar {
     /// The dock badge count: unread Activity items plus unread DM messages.
     pub fn badge_count(&self) -> u32 {
         let watermark = self.read_watermark();
-        self.activity_unread
-            + self
-                .total_unread(&self.fixtures.dms, watermark.as_ref())
-                .count
+        let dm_unreads: u32 = self
+            .fixtures
+            .dms
+            .iter()
+            .map(|dm| {
+                let unread = self.unread_in(dm, watermark.as_ref());
+                unread.mentions.max(unread.count)
+            })
+            .sum();
+        self.activity_unread + dm_unreads
     }
 
     /// Whether any channel or DM in this workspace currently has unread messages.

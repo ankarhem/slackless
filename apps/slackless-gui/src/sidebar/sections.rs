@@ -182,32 +182,42 @@ impl Sidebar {
     /// Star or unstar `channel` (`F-CORE-019`). Uses Slack's `Stars` channel section when
     /// present on the workspace, otherwise toggles the local Starred section at the top of Home.
     pub(crate) fn toggle_star(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
-        let sections = self.section_set();
-        let stars_section = sections
+        let stars_id = self
+            .section_set()
             .iter()
-            .find(|section| section.kind == SectionKind::Stars);
-        if let Some(stars) = stars_section {
-            let currently_in_stars = stars.channel_ids.contains(&channel);
-            let stars_id = stars.id.clone();
-            if self.fixtures.sample {
-                let mut updated = sections.to_vec();
-                if let Some(target) = updated.iter_mut().find(|s| s.id == stars_id) {
-                    if currently_in_stars {
-                        target.channel_ids.retain(|id| *id != channel);
-                    } else {
-                        target.channel_ids.push(channel.clone());
-                    }
+            .find(|section| section.kind == SectionKind::Stars)
+            .map(|section| section.id.clone());
+        if !self.fixtures.sample {
+            // Like Slack's client, star through `stars.add` / `stars.remove` (Slack refuses
+            // section moves into Starred); the choice shows until Slack's sections reload.
+            // When the workspace has no server `Stars` section yet, mirror into `local_starred`
+            // so the channel still renders under Starred until Slack returns one.
+            let starred = !self.is_starred(&channel);
+            self.ask_star(&channel, starred);
+            if stars_id.is_none() {
+                if starred {
+                    self.local_starred.insert(channel.clone());
+                } else {
+                    self.local_starred.remove(&channel);
                 }
-                self.local_sections = Some(updated);
-                cx.notify();
             } else {
-                // Like Slack's client, star through `stars.add` / `stars.remove` (Slack refuses
-                // section moves into Starred); the choice shows until Slack's sections reload.
-                let starred = !self.is_starred(&channel);
-                self.ask_star(&channel, starred);
-                cx.emit(SidebarEvent::SetStarred { channel, starred });
-                cx.notify();
+                self.local_starred.remove(&channel);
             }
+            cx.emit(SidebarEvent::SetStarred { channel, starred });
+            cx.notify();
+            return;
+        }
+        if let Some(stars_id) = stars_id {
+            let mut updated = self.section_set().to_vec();
+            if let Some(target) = updated.iter_mut().find(|s| s.id == stars_id) {
+                if target.channel_ids.contains(&channel) {
+                    target.channel_ids.retain(|id| *id != channel);
+                } else {
+                    target.channel_ids.push(channel.clone());
+                }
+            }
+            self.local_sections = Some(updated);
+            cx.notify();
             return;
         }
         if !self.local_starred.remove(&channel) {

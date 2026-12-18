@@ -11,6 +11,8 @@ use super::*;
 pub(super) use self::connect::joinable;
 #[cfg(test)]
 pub(super) use self::connect::{channel_people, includes_line};
+#[cfg(test)]
+pub(super) use self::top_bar::can_leave_channel;
 
 /// A black box shadow (Slack's `box-shadow: <offset> <offset> <blur> rgba(0,0,0,<alpha>)`).
 pub(super) fn shadow(offset: f32, alpha: f32, blur: f32) -> BoxShadow {

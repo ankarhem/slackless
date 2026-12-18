@@ -396,8 +396,20 @@ impl FilesPage {
 
     /// Clear cached live files, favorites, collections, and deleted items when switching
     /// workspaces so the outgoing workspace's files and Lists never leak into the incoming one.
-    pub fn clear_for_workspace(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+    pub fn clear_for_workspace(
+        &mut self,
+        fixtures: Arc<Fixtures>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.fixtures = fixtures;
+        self.section = FilesSection::All;
+        self.chip = FilesChip::All;
+        self.query.clear();
+        self.search.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.set_placeholder(FilesSection::All.placeholder(), window, cx);
+        });
         self.rows = [Rows::default(), Rows::default()];
         self.shown.clear();
         self.favorites.clear();
@@ -420,6 +432,7 @@ impl FilesPage {
         }
         self.section = section;
         self.chip = FilesChip::All;
+        self.active_collection = None;
         self.query.clear();
         self.search.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -1856,5 +1869,59 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn files_page_clear_for_workspace_and_show_section_reset_filters_and_search(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let fx_init = fx.clone();
+        let page_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilesPage>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let page_in = page_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = FilesPage::new(fx_init, window, cx);
+            *page_in.borrow_mut() = Some(page.clone());
+            gpui_kit::base::Root::new(page, window, cx)
+        });
+        let page = page_slot.borrow_mut().take().expect("mounted FilesPage");
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.show_section(FilesSection::Canvases, window, cx);
+                p.chip = FilesChip::CreatedByYou;
+                p.active_collection = Some("COL1".into());
+                p.query = "spec".into();
+                p.search
+                    .update(cx, |state, cx| state.set_value("spec", window, cx));
+
+                // Switching section clears active_collection, chip, query, and search input.
+                p.show_section(FilesSection::Lists, window, cx);
+                assert_eq!(p.section, FilesSection::Lists);
+                assert_eq!(p.chip, FilesChip::All);
+                assert_eq!(p.active_collection, None);
+                assert!(p.query.is_empty());
+                assert!(p.search.read(cx).value().is_empty());
+
+                // Dirty state again, then switch workspace: everything resets to All / empty.
+                p.chip = FilesChip::SharedWithYou;
+                p.active_collection = Some("COL2".into());
+                p.query = "roadmap".into();
+                p.search
+                    .update(cx, |state, cx| state.set_value("roadmap", window, cx));
+                p.clear_for_workspace(fx.clone(), window, cx);
+                assert_eq!(p.section, FilesSection::All);
+                assert_eq!(p.chip, FilesChip::All);
+                assert_eq!(p.active_collection, None);
+                assert!(p.query.is_empty());
+                assert!(p.search.read(cx).value().is_empty());
+            });
+        });
     }
 }

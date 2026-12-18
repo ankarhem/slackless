@@ -699,6 +699,52 @@ fn a_drag_over_a_link_selects_without_activating_it(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn dragging_or_double_clicking_inside_a_url_does_not_open_it_while_clean_click_does(
+    cx: &mut TestAppContext,
+) {
+    // "dashboard" is a single URL link spanning indices 40..49.
+    let section = "Deploy of api v2.4 is green on staging: dashboard";
+    with_transcript("C0ENG", cx, |harness, cx| {
+        harness.update(cx, |harness, cx| {
+            harness
+                .list
+                .update(cx, |list, cx| list.jump(Jump::Beginning, cx));
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // 1. Drag-selecting strictly inside the URL span must NOT fire OpenLink.
+        press_at(section, 40, 1, cx);
+        let end = drag_to(section, 46, cx);
+        release_at(end, 1, cx);
+        assert_eq!(selected_text(cx), &section[40..46]);
+        assert!(
+            harness.update(cx, |harness, _| harness.links.borrow().is_empty()),
+            "drag-selecting inside a URL must not activate the link"
+        );
+
+        // 2. Double-clicking inside the URL span must NOT fire OpenLink.
+        let at = press_at(section, 43, 2, cx);
+        release_at(at, 2, cx);
+        assert!(
+            harness.update(cx, |harness, _| harness.links.borrow().is_empty()),
+            "double-clicking inside a URL must not activate the link"
+        );
+
+        // 3. A clean single click inside the URL span DOES fire OpenLink.
+        let at = press_at(section, 43, 1, cx);
+        release_at(at, 1, cx);
+        let opened = harness.update(cx, |harness, _| harness.links.borrow().clone());
+        assert!(
+            matches!(opened.as_slice(), [LinkTarget::Url(_)]),
+            "clean click inside a URL must open the link, got {opened:?}"
+        );
+    });
+}
+
 /// The ts of the first C0ENG message whose text contains `needle`.
 fn message_ts(harness: &Entity<TranscriptHarness>, cx: &mut VisualTestContext, needle: &str) -> Ts {
     harness.update(cx, |harness, cx| {

@@ -163,6 +163,7 @@ pub enum DraftsEvent {
 }
 
 pub struct DraftsView {
+    workspace: usize,
     tab: DraftsTab,
     drafts: Vec<Entry>,
     scheduled: Vec<Entry>,
@@ -174,11 +175,20 @@ impl EventEmitter<DraftsEvent> for DraftsView {}
 impl DraftsView {
     pub fn new(cx: &mut App) -> Entity<DraftsView> {
         cx.new(|_| DraftsView {
+            workspace: 0,
             tab: DraftsTab::Drafts,
             drafts: Vec::new(),
             scheduled: Vec::new(),
             sent: Vec::new(),
         })
+    }
+
+    /// Scope rendered tabs, entries, and `draft_count()` to the active `workspace`.
+    pub fn set_workspace(&mut self, workspace: usize, cx: &mut Context<Self>) {
+        if self.workspace != workspace {
+            self.workspace = workspace;
+            cx.notify();
+        }
     }
 
     /// Save the draft of one conversation; blank text removes it.
@@ -199,8 +209,18 @@ impl DraftsView {
             .map(|d| d.text.clone())
     }
 
+    /// Count of saved drafts in the currently active workspace.
+    #[cfg(test)]
     pub fn draft_count(&self) -> usize {
-        self.drafts.len()
+        self.draft_count_for(self.workspace)
+    }
+
+    /// Count of saved drafts in `workspace`.
+    pub fn draft_count_for(&self, workspace: usize) -> usize {
+        self.drafts
+            .iter()
+            .filter(|d| d.workspace == workspace)
+            .count()
     }
 
     /// All saved drafts for `workspace`, newest first.
@@ -236,8 +256,9 @@ impl DraftsView {
         cx.notify();
     }
 
-    /// Pending scheduled messages for one conversation, paired with their index in `scheduled`
-    /// (earliest first), for the inline banner above the composer.
+    /// Pending scheduled top-level messages for one conversation, paired with their index in
+    /// `scheduled` (earliest first), excluding scheduled thread replies so they never appear in
+    /// the main channel banner above the composer.
     pub fn scheduled_for_channel(
         &self,
         workspace: usize,
@@ -246,7 +267,9 @@ impl DraftsView {
         self.scheduled
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.workspace == workspace && e.channel == *channel)
+            .filter(|(_, e)| {
+                e.workspace == workspace && e.channel == *channel && e.thread_ts.is_none()
+            })
             .map(|(ix, e)| (ix, e.clone()))
             .collect()
     }
@@ -269,7 +292,8 @@ impl DraftsView {
         }
     }
 
-    /// Remove and return the scheduled entry at `index` (used by inline Send now / Cancel).
+    /// Remove and return the scheduled entry at `index`.
+    #[cfg(test)]
     pub fn take_scheduled(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entry> {
         if index < self.scheduled.len() {
             let entry = self.scheduled.remove(index);
@@ -376,7 +400,10 @@ impl DraftsView {
         }
     }
 
-    fn take_matching_scheduled(
+    /// Remove and return the scheduled entry matching its identity so stale `Vec` indices from an
+    /// earlier frame can never send or cancel the wrong message after list mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_matching_scheduled(
         &mut self,
         workspace: usize,
         channel: &ChannelId,
@@ -384,16 +411,35 @@ impl DraftsView {
         id: Option<&str>,
         thread_ts: Option<&slackless_core::types::Ts>,
         text: &str,
+        cx: &mut Context<Self>,
     ) -> Option<Entry> {
-        let pos = self.scheduled.iter().position(|e| {
-            e.workspace == workspace
-                && e.channel == *channel
-                && e.at == at
-                && e.id.as_deref() == id
-                && e.thread_ts.as_ref() == thread_ts
-                && e.text == text
-        })?;
-        Some(self.scheduled.remove(pos))
+        let pos = self
+            .scheduled
+            .iter()
+            .position(|e| {
+                e.workspace == workspace
+                    && e.channel == *channel
+                    && e.at == at
+                    && e.id.as_deref() == id
+                    && e.thread_ts.as_ref() == thread_ts
+                    && e.text == text
+            })
+            .or_else(|| {
+                // If an optimistic entry (`id: None`) was confirmed by Slack before the click
+                // arrived, locate it by its remaining identity fields.
+                id.is_none().then(|| {
+                    self.scheduled.iter().position(|e| {
+                        e.workspace == workspace
+                            && e.channel == *channel
+                            && e.at == at
+                            && e.thread_ts.as_ref() == thread_ts
+                            && e.text == text
+                    })
+                })?
+            })?;
+        let entry = self.scheduled.remove(pos);
+        cx.notify();
+        Some(entry)
     }
 
     fn send_scheduled_now(&mut self, target: &Entry, cx: &mut Context<Self>) -> bool {
@@ -404,9 +450,9 @@ impl DraftsView {
             target.id.as_deref(),
             target.thread_ts.as_ref(),
             &target.text,
+            cx,
         ) {
             cx.emit(DraftsEvent::SendNow(entry));
-            cx.notify();
             true
         } else {
             false
@@ -421,9 +467,9 @@ impl DraftsView {
             target.id.as_deref(),
             target.thread_ts.as_ref(),
             &target.text,
+            cx,
         ) {
             cx.emit(DraftsEvent::CancelScheduled(entry));
-            cx.notify();
             true
         } else {
             false
@@ -435,12 +481,16 @@ impl DraftsView {
         cx.notify();
     }
 
-    fn entries(&self) -> &[Entry] {
-        match self.tab {
+    fn entries(&self) -> Vec<&Entry> {
+        let slice = match self.tab {
             DraftsTab::Drafts => &self.drafts,
             DraftsTab::Scheduled => &self.scheduled,
             DraftsTab::Sent => &self.sent,
-        }
+        };
+        slice
+            .iter()
+            .filter(|e| e.workspace == self.workspace)
+            .collect()
     }
 }
 
@@ -456,10 +506,23 @@ impl Render for DraftsView {
         );
         let now = now_secs();
 
+        let ws = self.workspace;
         let tabs = [
-            (DraftsTab::Drafts, "Drafts", self.drafts.len()),
-            (DraftsTab::Scheduled, "Scheduled", self.scheduled.len()),
-            (DraftsTab::Sent, "Sent", self.sent.len()),
+            (
+                DraftsTab::Drafts,
+                "Drafts",
+                self.drafts.iter().filter(|e| e.workspace == ws).count(),
+            ),
+            (
+                DraftsTab::Scheduled,
+                "Scheduled",
+                self.scheduled.iter().filter(|e| e.workspace == ws).count(),
+            ),
+            (
+                DraftsTab::Sent,
+                "Sent",
+                self.sent.iter().filter(|e| e.workspace == ws).count(),
+            ),
         ];
         let tab_row = h_flex()
             .flex_none()
@@ -496,7 +559,7 @@ impl Render for DraftsView {
         let tab = self.tab;
         let rows: Vec<_> = self
             .entries()
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(ix, entry)| {
                 let stamp = match tab {
@@ -765,7 +828,9 @@ mod tests {
             v.set_draft(entry(0, &c2, "   ", 40), cx);
         });
         view.read_with(cx, |v, _| {
-            assert_eq!(v.draft_count(), 2);
+            assert_eq!(v.draft_count(), 1);
+            assert_eq!(v.draft_count_for(0), 1);
+            assert_eq!(v.draft_count_for(1), 1);
             assert_eq!(v.draft(0, &c1).as_deref(), Some("updated"));
             assert_eq!(v.draft(0, &c2), None);
             assert_eq!(v.drafts_for(0).len(), 1);
@@ -774,7 +839,8 @@ mod tests {
         view.update(cx, |v, cx| v.set_draft(entry(0, &c1, "", 50), cx));
         view.read_with(cx, |v, _| {
             assert_eq!(v.draft(0, &c1), None);
-            assert_eq!(v.draft_count(), 1);
+            assert_eq!(v.draft_count(), 0);
+            assert_eq!(v.draft_count_for(1), 1);
         });
 
         // Scheduled entries stay ordered earliest-first across `schedule` and `set_remote_scheduled`.
@@ -941,5 +1007,114 @@ mod tests {
         let _ = SendLater::NextMonday.at_with_offset(u64::MAX, -18_000);
         let label = when_label_with_offset(u64::MAX, 0, 3_600);
         assert!(!label.is_empty());
+    }
+
+    #[gpui::test]
+    fn drafts_view_scopes_entries_and_counts_by_workspace_and_filters_thread_scheduled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(DraftsView::new);
+        let c1 = ChannelId::from("C1");
+        let ts = slackless_core::types::Ts::from("1760000001.000100");
+        let mk = |ws, text: &str, at, thread_ts: Option<slackless_core::types::Ts>| Entry {
+            id: None,
+            workspace: ws,
+            channel: c1.clone(),
+            thread_ts,
+            label: "# general".into(),
+            text: text.into(),
+            at,
+        };
+
+        view.update(cx, |v, cx| {
+            v.set_draft(mk(0, "ws0 draft", 10, None), cx);
+            v.set_draft(mk(1, "ws1 draft", 20, None), cx);
+            v.schedule(mk(0, "ws0 channel sched", 100, None), cx);
+            v.schedule(mk(0, "ws0 thread sched", 110, Some(ts.clone())), cx);
+            v.schedule(mk(1, "ws1 channel sched", 120, None), cx);
+            v.record_sent(mk(0, "ws0 sent", 200, None), cx);
+            v.record_sent(mk(1, "ws1 sent", 210, None), cx);
+        });
+
+        // Workspace 0 sees only workspace 0 across Drafts, Scheduled, and Sent.
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.draft_count(), 1);
+            assert_eq!(
+                v.entries()
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ws0 draft"]
+            );
+            // Main channel banner excludes scheduled thread replies.
+            let banner = v.scheduled_for_channel(0, &c1);
+            assert_eq!(banner.len(), 1);
+            assert_eq!(banner[0].1.text, "ws0 channel sched");
+        });
+
+        view.update(cx, |v, cx| v.show(DraftsTab::Scheduled, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.entries()
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ws0 channel sched", "ws0 thread sched"]
+            );
+        });
+
+        view.update(cx, |v, cx| v.show(DraftsTab::Sent, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.entries()
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ws0 sent"]
+            );
+        });
+
+        // Switching to Workspace 1 isolates all three tabs and `draft_count()` to workspace 1.
+        view.update(cx, |v, cx| {
+            v.set_workspace(1, cx);
+            v.show(DraftsTab::Drafts, cx);
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.draft_count(), 1);
+            assert_eq!(
+                v.entries()
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ws1 draft"]
+            );
+        });
+        view.update(cx, |v, cx| v.show(DraftsTab::Scheduled, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.entries()
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ws1 channel sched"]
+            );
+        });
+
+        // `take_matching_scheduled` removes the exact entry even after earlier items shift indices.
+        view.update(cx, |v, cx| {
+            v.schedule(mk(0, "earlier ws0", 50, None), cx);
+            let taken = v.take_matching_scheduled(0, &c1, 100, None, None, "ws0 channel sched", cx);
+            assert_eq!(taken.map(|e| e.text), Some("ws0 channel sched".to_owned()));
+            assert!(
+                v.scheduled
+                    .iter()
+                    .any(|e| e.workspace == 0 && e.text == "earlier ws0")
+            );
+            assert!(
+                v.scheduled
+                    .iter()
+                    .any(|e| e.workspace == 1 && e.text == "ws1 channel sched")
+            );
+        });
     }
 }

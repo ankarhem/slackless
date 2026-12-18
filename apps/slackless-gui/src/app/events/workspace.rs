@@ -227,7 +227,18 @@ impl App {
                     slot.state.connection,
                     Some(slackless_core::rtm::ConnectionState::Connected { .. })
                 );
-                slot.state.connection = Some(state.clone());
+                let was_offline = matches!(
+                    slot.state.connection,
+                    Some(
+                        slackless_core::rtm::ConnectionState::Reconnecting { .. }
+                            | slackless_core::rtm::ConnectionState::Disconnected { .. }
+                    )
+                );
+                if !(was_offline
+                    && matches!(state, slackless_core::rtm::ConnectionState::Connecting))
+                {
+                    slot.state.connection = Some(state.clone());
+                }
                 if became_connected {
                     self.dnd_connected(ws_index, cx);
                 }

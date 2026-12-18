@@ -222,6 +222,7 @@ impl App {
         self.later.update(cx, |later, cx| {
             later.save(request.clone(), workspace, label, cx)
         });
+        self.sync_saved(cx);
         if request.saved {
             self.bridge.send(MessagingCommand::SaveItem {
                 channel: request.channel.clone(),
@@ -349,7 +350,8 @@ impl App {
             MainPage::Search => Some("Search Results"),
             MainPage::Tools => Some("Agents & tools"),
             MainPage::Directory => Some("Home"),
-            MainPage::Channel | MainPage::CatchUp => None,
+            MainPage::CatchUp => Some("Catch up"),
+            MainPage::Channel => None,
         };
         if let Some(page) = page {
             parts.push(page.to_owned());

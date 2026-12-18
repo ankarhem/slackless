@@ -638,12 +638,15 @@ impl App {
                     Some(slackless_core::rtm::ConnectionState::Connected { .. })
                 );
                 let was_offline = self.is_connection_offline();
-                let offline = matches!(
-                    state,
-                    slackless_core::rtm::ConnectionState::Reconnecting { .. }
-                        | slackless_core::rtm::ConnectionState::Disconnected { .. }
-                );
-                self.ws.connection = Some(state.clone());
+                // Keep the workspace visibly offline across repeated RTM dial retries so
+                // `is_connection_offline()`, `ThreadPanel`, and the connection banner never flip
+                // online or flash "Reconnected" before a socket actually connects.
+                if !(was_offline
+                    && matches!(state, slackless_core::rtm::ConnectionState::Connecting))
+                {
+                    self.ws.connection = Some(state.clone());
+                }
+                let offline = self.is_connection_offline();
                 self.thread
                     .update(cx, |panel, cx| panel.set_offline(offline, cx));
                 if became_connected && !self.fixtures.sample {
@@ -1247,7 +1250,7 @@ impl App {
             }
         }
         if added {
-            let count = self.drafts.read(cx).draft_count();
+            let count = self.drafts.read(cx).draft_count_for(self.workspace);
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
             self.persist_drafts(cx);

@@ -629,7 +629,7 @@ impl App {
         };
         self.drafts
             .update(cx, |drafts, cx| drafts.set_draft(entry, cx));
-        let count = self.drafts.read(cx).draft_count();
+        let count = self.drafts.read(cx).draft_count_for(self.workspace);
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
         self.persist_drafts(cx);
@@ -673,7 +673,7 @@ impl App {
         let text = drafts
             .draft(self.workspace, &self.channel)
             .unwrap_or_default();
-        let count = drafts.draft_count();
+        let count = drafts.draft_count_for(self.workspace);
         self.composer
             .update(cx, |composer, cx| composer.load_draft(&text, cx));
         self.sidebar
@@ -2045,13 +2045,25 @@ impl App {
                 }),
             },
             MessageAction::CopyLink => {
-                actions::copy_link(&self.fixtures, &channel, &ts, window, cx);
+                if let Some(root_ts) = thread_ts.as_ref().or(message.thread_ts.as_ref()) {
+                    let team = self.fixtures.own_team().unwrap_or_else(|| self.team());
+                    let link = actions::thread_permalink(team, &channel, root_ts, &ts);
+                    actions::copy_url(&link, window, cx);
+                } else {
+                    actions::copy_link(&self.fixtures, &channel, &ts, window, cx);
+                }
             }
             MessageAction::CopyText => {
                 actions::copy_message_text(&self.fixtures, &message, window, cx);
             }
             MessageAction::Forward => {
-                let link = actions::permalink(&self.fixtures, &channel, &ts);
+                let link = if let Some(root_ts) = thread_ts.as_ref().or(message.thread_ts.as_ref())
+                {
+                    let team = self.fixtures.own_team().unwrap_or_else(|| self.team());
+                    actions::thread_permalink(team, &channel, root_ts, &ts)
+                } else {
+                    actions::permalink(&self.fixtures, &channel, &ts)
+                };
                 self.open_compose(&link, window, cx);
             }
             MessageAction::SaveForLater => {

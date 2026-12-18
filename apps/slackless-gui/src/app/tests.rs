@@ -834,7 +834,7 @@ fn dm_unread_clears_when_viewed_and_stays_read(cx: &mut gpui::TestAppContext) {
                 app.sidebar.read(cx).unread_ids().contains(&dm_id),
                 "DM with dm_count > 0 must show unread in sidebar"
             );
-            assert_eq!(app.sidebar.read(cx).badge_count(), 1);
+            assert_eq!(app.sidebar.read(cx).badge_count(), 2);
             assert!(
                 crate::unreads::local_groups(&app.fixtures, std::slice::from_ref(&dm_id))
                     .iter()
@@ -5496,4 +5496,215 @@ fn a_workspace_reads_slacks_snooze_at_launch() {
     let mut ws = WorkspaceState::default().with_self(None);
     let (out, _) = ws.self_state.tick(false, 1_800_000_000, 0);
     assert!(out.contains(&Outgoing::ReadDnd));
+}
+
+/// Repeated RTM `Connecting` dial attempts during an outage must keep both active and background
+/// workspaces offline (never flashing "Reconnected") until `Connected` actually lands.
+#[gpui::test]
+fn connection_connecting_during_outage_preserves_offline_until_connected(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::rtm::ConnectionState;
+
+    let (_root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+    let reconnecting = |attempt| ConnectionState::Reconnecting {
+        attempt,
+        delay: Duration::from_secs(5),
+        reason: "network unreachable".into(),
+    };
+    let connected = ConnectionState::Connected {
+        fast_reconnect: false,
+    };
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // Active workspace: Connected -> Reconnecting -> Connecting -> Reconnecting -> Connected.
+            app.on_core_event(&Event::Connection(connected.clone()), window, cx);
+            assert!(!app.is_connection_offline());
+
+            app.on_core_event(&Event::Connection(reconnecting(1)), window, cx);
+            assert!(app.is_connection_offline());
+
+            app.on_core_event(&Event::Connection(ConnectionState::Connecting), window, cx);
+            assert!(
+                app.is_connection_offline(),
+                "Connecting dial during outage must keep active workspace offline"
+            );
+            assert!(matches!(
+                app.ws.connection,
+                Some(ConnectionState::Reconnecting { attempt: 1, .. })
+            ));
+
+            app.on_core_event(&Event::Connection(reconnecting(2)), window, cx);
+            assert!(app.is_connection_offline());
+            assert!(matches!(
+                app.ws.connection,
+                Some(ConnectionState::Reconnecting { attempt: 2, .. })
+            ));
+
+            app.on_core_event(&Event::Connection(connected.clone()), window, cx);
+            assert!(!app.is_connection_offline());
+
+            // Disconnected -> Connecting must also stay offline.
+            app.on_core_event(
+                &Event::Connection(ConnectionState::Disconnected {
+                    reason: "auth".into(),
+                }),
+                window,
+                cx,
+            );
+            assert!(app.is_connection_offline());
+            app.on_core_event(&Event::Connection(ConnectionState::Connecting), window, cx);
+            assert!(app.is_connection_offline());
+
+            // Background workspace (slot 1): same offline preservation across Connecting retries.
+            if app.slots.len() > 1 {
+                app.on_workspace_event(1, &Event::Connection(connected.clone()), window, cx);
+                app.on_workspace_event(1, &Event::Connection(reconnecting(1)), window, cx);
+                app.on_workspace_event(
+                    1,
+                    &Event::Connection(ConnectionState::Connecting),
+                    window,
+                    cx,
+                );
+                assert!(
+                    matches!(
+                        app.slots[1].state.connection,
+                        Some(ConnectionState::Reconnecting { attempt: 1, .. })
+                    ),
+                    "Connecting dial during outage must keep background workspace offline"
+                );
+                app.on_workspace_event(1, &Event::Connection(connected), window, cx);
+                assert!(matches!(
+                    app.slots[1].state.connection,
+                    Some(ConnectionState::Connected { .. })
+                ));
+            }
+        });
+    });
+}
+
+/// Leaving `Files`, `To-dos`, or `Agents & tools` by switching the rail to `Home` or `DMs`
+/// returns the main pane to the conversation transcript instead of leaving it stuck.
+#[gpui::test]
+fn leaving_rail_pages_via_home_or_dms_returns_to_channel(cx: &mut gpui::TestAppContext) {
+    let (_root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+
+    // 1. Files -> Home
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_files(cx)));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Files);
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |s, cx| s.show_nav(NavItem::Home, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Channel);
+
+    // 2. To-dos -> DMs
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_later(cx)));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Later);
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |s, cx| s.show_nav(NavItem::Dms, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Channel);
+
+    // 3. Agents & tools -> Home
+    cx.update(|_, cx| app.update(cx, |app, cx| app.open_tools(cx)));
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Tools);
+    cx.update(|_, cx| {
+        let sb = app.read(cx).sidebar.clone();
+        sb.update(cx, |s, cx| s.show_nav(NavItem::Home, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(app.read_with(cx, |a, _| a.page), MainPage::Channel);
+}
+
+/// Catch-Up uses its own window title, `save_for_later` syncs saved state to `ThreadPanel`,
+/// `sync_thread_bar` builds the Slack Connect bar for the thread's own channel even when viewing a
+/// different channel, and `"Leave channel"` is gated on joined, non-general, non-archived channels.
+#[gpui::test]
+fn catchup_title_save_for_later_sync_thread_connect_bar_and_leave_guard(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_root, app, cx) = mount_test_app(crate::fixtures::load(), cx);
+
+    // 1. `can_leave_channel` guard.
+    let base = Conversation {
+        id: ChannelId::from("C0TEST"),
+        name: Some("eng".into()),
+        is_channel: true,
+        is_member: true,
+        ..Default::default()
+    };
+    assert!(!chrome::can_leave_channel(None));
+    assert!(chrome::can_leave_channel(Some(&base)));
+    assert!(!chrome::can_leave_channel(Some(&Conversation {
+        is_member: false,
+        ..base.clone()
+    })));
+    assert!(!chrome::can_leave_channel(Some(&Conversation {
+        is_general: true,
+        ..base.clone()
+    })));
+    assert!(!chrome::can_leave_channel(Some(&Conversation {
+        is_archived: true,
+        ..base
+    })));
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // 2. MainPage::CatchUp titles the window "Catch up - ..." instead of the prior channel.
+            app.open_catchup(window, cx);
+            assert!(
+                app.window_title.starts_with("Catch up - "),
+                "CatchUp window title must start with 'Catch up - ', got {:?}",
+                app.window_title
+            );
+
+            // 3. save_for_later syncs saved state immediately to ThreadPanel.
+            let ch = app.channel.clone();
+            let ts = Ts::from("1760099999.000100");
+            app.save_for_later(
+                &crate::later::SaveRequest {
+                    channel: ch.clone(),
+                    ts: ts.clone(),
+                    author: "Alice".into(),
+                    text: "remember this".into(),
+                    saved: true,
+                    due: None,
+                },
+                cx,
+            );
+            assert!(
+                app.thread.read(cx).is_saved_for_test(&ts),
+                "save_for_later must sync saved state to ThreadPanel"
+            );
+
+            // 4. Slack Connect warning bar is built for an externally shared thread's OWN channel
+            //    even while `self.channel` is a non-Connect channel.
+            if let Some(ext) = app
+                .fixtures
+                .channels
+                .iter()
+                .find(|c| c.is_ext_shared)
+                .map(|c| c.id.clone())
+                && let Some(normal) = app
+                    .fixtures
+                    .channels
+                    .iter()
+                    .find(|c| !c.is_ext_shared)
+                    .map(|c| c.id.clone())
+            {
+                app.select(normal, cx);
+                assert!(app.connect_bar(cx).is_none());
+                let orgs = app.external_orgs_for(&ext);
+                assert!(
+                    app.connect_bar_for(&ext, &orgs, cx).is_some(),
+                    "Slack Connect bar must be built for the thread's own external channel"
+                );
+            }
+        });
+    });
 }

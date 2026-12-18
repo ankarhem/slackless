@@ -737,7 +737,7 @@ fn wire_feature_view_subscriptions(
                     }
                 }
                 DraftsEvent::Deleted { workspace, channel } => {
-                    let count = this.drafts.read(cx).draft_count();
+                    let count = this.drafts.read(cx).draft_count_for(this.workspace);
                     this.sidebar
                         .update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
                     if *workspace == this.workspace && *channel == this.channel {

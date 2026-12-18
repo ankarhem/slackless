@@ -1558,10 +1558,7 @@ impl App {
     /// `<@U…>` / `<@U…|name>` mentions.
     pub(in crate::app) fn resolve_named_users(&self, messages: &[Message]) {
         self.resolve_users(messages.iter().flat_map(|message| {
-            let mentions = message.text.split("<@").skip(1).filter_map(|rest| {
-                let end = rest.find(['>', '|'])?;
-                Some(UserId::from(&rest[..end]))
-            });
+            let mentions = extract_mentioned_user_ids(&message.text);
             message
                 .user
                 .iter()
@@ -1580,5 +1577,50 @@ impl App {
         if !bots.is_empty() {
             self.bridge.send(WorkspaceCommand::ResolveBots(bots));
         }
+    }
+}
+
+/// Extract valid Slack user IDs from `<@U…>` / `<@W…|name>` mention tokens in `text`.
+///
+/// Rejects empty or 1-char tokens, non-`U`/`W` prefixes, lowercase or punctuation garbage (e.g.
+/// code snippets like `<@foo>`), and the built-in `"USLACKBOT"` sentinel so invalid tokens never
+/// trigger doomed `users.info` requests.
+pub(in crate::app) fn extract_mentioned_user_ids(text: &str) -> Vec<UserId> {
+    text.split("<@")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find(['>', '|'])?;
+            let token = &rest[..end];
+            is_valid_slack_user_id(token).then(|| UserId::from(token))
+        })
+        .collect()
+}
+
+fn is_valid_slack_user_id(token: &str) -> bool {
+    token.len() >= 2
+        && token != "USLACKBOT"
+        && matches!(token.as_bytes().first(), Some(b'U' | b'W'))
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_mentioned_user_ids_filters_invalid_and_slackbot_tokens() {
+        let text = concat!(
+            "Hi <@U0123ABC> and <@W99XYZ|Alice>, ",
+            "ignore <@USLACKBOT>, <@USLACKBOT|Slackbot>, <@>, <@U>, <@W>, ",
+            "<@Ulower1>, <@B01234>, <@C01234>, <@U01-23>, <@U01 23>, <@UNCLOSED, ",
+            "and keep <@U1>."
+        );
+        let ids: Vec<String> = extract_mentioned_user_ids(text)
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        assert_eq!(ids, vec!["U0123ABC", "W99XYZ", "U1"]);
     }
 }

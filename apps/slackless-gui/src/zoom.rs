@@ -175,6 +175,15 @@ struct ZoomWindow {
     inner: Box<dyn PlatformWindow>,
     zoom: Factor,
     restoring_state: Rc<Cell<bool>>,
+    closed: Rc<Cell<bool>>,
+}
+
+impl Drop for ZoomWindow {
+    fn drop(&mut self) {
+        // Runs before `self.inner` drops, suppressing synchronous AppKit teardown callbacks
+        // (such as `windowDidResignKey:`) fired while the window is already being removed.
+        self.closed.set(true);
+    }
 }
 
 /// Map an input event from native points into the zoomed logical space.
@@ -311,6 +320,7 @@ impl Platform for ZoomPlatform {
             inner,
             zoom: self.zoom.clone(),
             restoring_state: Rc::new(Cell::new(false)),
+            closed: Rc::new(Cell::new(false)),
         }))
     }
     fn window_appearance(&self) -> WindowAppearance {
@@ -656,13 +666,34 @@ impl PlatformWindow for ZoomWindow {
             .on_input(Box::new(move |event| callback(unzoom(event, zoom.get()))))
     }
     fn on_active_status_change(&self, a0: Box<dyn FnMut(bool)>) {
-        self.inner.on_active_status_change(a0)
+        let closed = self.closed.clone();
+        let mut callback = a0;
+        self.inner.on_active_status_change(Box::new(move |active| {
+            if closed.get() {
+                return;
+            }
+            callback(active);
+        }))
     }
     fn on_visibility_change(&self, a0: Box<dyn FnMut(WindowVisibility)>) {
-        self.inner.on_visibility_change(a0)
+        let closed = self.closed.clone();
+        let mut callback = a0;
+        self.inner.on_visibility_change(Box::new(move |visibility| {
+            if closed.get() {
+                return;
+            }
+            callback(visibility);
+        }))
     }
     fn on_hover_status_change(&self, a0: Box<dyn FnMut(bool)>) {
-        self.inner.on_hover_status_change(a0)
+        let closed = self.closed.clone();
+        let mut callback = a0;
+        self.inner.on_hover_status_change(Box::new(move |hovered| {
+            if closed.get() {
+                return;
+            }
+            callback(hovered);
+        }))
     }
     fn on_resize(&self, a0: Box<dyn FnMut(Size<Pixels>, f32)>) {
         let zoom = self.zoom.clone();
@@ -692,7 +723,11 @@ impl PlatformWindow for ZoomWindow {
         self.inner.on_hit_test_window_control(a0)
     }
     fn on_close(&self, a0: Box<dyn FnOnce()>) {
-        self.inner.on_close(a0)
+        let closed = self.closed.clone();
+        self.inner.on_close(Box::new(move || {
+            closed.set(true);
+            a0();
+        }))
     }
     fn on_appearance_changed(&self, a0: Box<dyn FnMut()>) {
         self.inner.on_appearance_changed(a0)
@@ -1000,5 +1035,237 @@ mod tests {
         assert_eq!(factor_for_level(FACTORS.len() - 1), 1.5);
         assert_eq!(factor_for_level(FACTORS.len()), 1.0);
         assert_eq!(factor_for_level(usize::MAX), 1.0);
+    }
+
+    #[test]
+    fn teardown_suppresses_status_callbacks_during_drop_and_after_on_close() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use futures::channel::oneshot;
+        use gpui_kit::*;
+        use raw_window_handle::{
+            DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+        };
+
+        use super::ZoomWindow;
+
+        #[derive(Default)]
+        struct StubCallbacks {
+            active: Option<Box<dyn FnMut(bool)>>,
+            visibility: Option<Box<dyn FnMut(WindowVisibility)>>,
+            hover: Option<Box<dyn FnMut(bool)>>,
+            close: Option<Box<dyn FnOnce()>>,
+        }
+
+        struct StubWindow {
+            callbacks: Rc<RefCell<StubCallbacks>>,
+            fire_active_on_drop: bool,
+        }
+
+        impl Drop for StubWindow {
+            fn drop(&mut self) {
+                if self.fire_active_on_drop
+                    && let Some(cb) = self.callbacks.borrow_mut().active.as_mut()
+                {
+                    cb(false);
+                }
+            }
+        }
+
+        impl HasWindowHandle for StubWindow {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl HasDisplayHandle for StubWindow {
+            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl PlatformWindow for StubWindow {
+            fn bounds(&self) -> Bounds<Pixels> {
+                Bounds::default()
+            }
+            fn is_maximized(&self) -> bool {
+                false
+            }
+            fn window_bounds(&self) -> WindowBounds {
+                WindowBounds::Windowed(Bounds::default())
+            }
+            fn content_size(&self) -> Size<Pixels> {
+                Size::default()
+            }
+            fn resize(&mut self, _: Size<Pixels>) {}
+            fn scale_factor(&self) -> f32 {
+                1.0
+            }
+            fn appearance(&self) -> WindowAppearance {
+                WindowAppearance::Light
+            }
+            fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+                None
+            }
+            fn mouse_position(&self) -> Point<Pixels> {
+                Point::default()
+            }
+            fn modifiers(&self) -> Modifiers {
+                Modifiers::default()
+            }
+            fn capslock(&self) -> Capslock {
+                Capslock::default()
+            }
+            fn set_input_handler(&mut self, _: PlatformInputHandler) {}
+            fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+                None
+            }
+            fn prompt(
+                &self,
+                _: PromptLevel,
+                _: &str,
+                _: Option<&str>,
+                _: &[PromptButton],
+            ) -> Option<oneshot::Receiver<usize>> {
+                None
+            }
+            fn activate(&self) {}
+            fn is_active(&self) -> bool {
+                true
+            }
+            fn visibility(&self) -> WindowVisibility {
+                WindowVisibility::Visible
+            }
+            fn is_hovered(&self) -> bool {
+                false
+            }
+            fn background_appearance(&self) -> WindowBackgroundAppearance {
+                WindowBackgroundAppearance::Opaque
+            }
+            fn set_title(&mut self, _: &str) {}
+            fn set_background_appearance(&self, _: WindowBackgroundAppearance) {}
+            fn minimize(&self) {}
+            fn zoom(&self) {}
+            fn toggle_fullscreen(&self) {}
+            fn is_fullscreen(&self) -> bool {
+                false
+            }
+            fn on_request_frame(&self, _: Box<dyn FnMut(RequestFrameOptions)>) {}
+            fn on_input(&self, _: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
+            fn on_active_status_change(&self, cb: Box<dyn FnMut(bool)>) {
+                self.callbacks.borrow_mut().active = Some(cb);
+            }
+            fn on_visibility_change(&self, cb: Box<dyn FnMut(WindowVisibility)>) {
+                self.callbacks.borrow_mut().visibility = Some(cb);
+            }
+            fn on_hover_status_change(&self, cb: Box<dyn FnMut(bool)>) {
+                self.callbacks.borrow_mut().hover = Some(cb);
+            }
+            fn on_resize(&self, _: Box<dyn FnMut(Size<Pixels>, f32)>) {}
+            fn on_moved(&self, _: Box<dyn FnMut()>) {}
+            fn on_display_changed(&self, _: Box<dyn FnMut()>) {}
+            fn on_should_close(&self, _: Box<dyn FnMut() -> bool>) {}
+            fn on_hit_test_window_control(&self, _: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+            }
+            fn on_close(&self, cb: Box<dyn FnOnce()>) {
+                self.callbacks.borrow_mut().close = Some(cb);
+            }
+            fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
+            fn draw(&self, _: &Scene) {}
+            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+                Arc::new(gpui::HeadlessAtlas::default())
+            }
+            fn is_subpixel_rendering_supported(&self) -> bool {
+                false
+            }
+            #[cfg(target_os = "windows")]
+            fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
+                windows::Win32::Foundation::HWND::default()
+            }
+            fn gpu_specs(&self) -> Option<GpuSpecs> {
+                None
+            }
+            fn update_ime_position(&self, _: Bounds<Pixels>) {}
+        }
+
+        let make_window = |fire_active_on_drop: bool| {
+            let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
+            let zoom_win = ZoomWindow {
+                inner: Box::new(StubWindow {
+                    callbacks: callbacks.clone(),
+                    fire_active_on_drop,
+                }),
+                zoom: Rc::new(Cell::new(1.0)),
+                restoring_state: Rc::new(Cell::new(false)),
+                closed: Rc::new(Cell::new(false)),
+            };
+            (zoom_win, callbacks)
+        };
+
+        // 1. Synchronous active-status callback fired while inner drops is suppressed.
+        let (zoom_win, callbacks) = make_window(true);
+        let active_calls = Rc::new(Cell::new(0usize));
+        let active_calls_c = active_calls.clone();
+        zoom_win.on_active_status_change(Box::new(move |_| {
+            active_calls_c.set(active_calls_c.get() + 1);
+        }));
+        if let Some(cb) = callbacks.borrow_mut().active.as_mut() {
+            cb(true);
+        }
+        assert_eq!(active_calls.get(), 1, "callback fires while window is live");
+        drop(zoom_win);
+        assert_eq!(
+            active_calls.get(),
+            1,
+            "active status callback during inner drop must be suppressed"
+        );
+        if let Some(cb) = callbacks.borrow_mut().active.as_mut() {
+            cb(false);
+        }
+        assert_eq!(
+            active_calls.get(),
+            1,
+            "active status callback after drop must stay suppressed"
+        );
+
+        // 2. Firing `on_close` marks the window closed before forwarding and blocks subsequent
+        //    active/visibility/hover callbacks.
+        let (zoom_win, callbacks) = make_window(false);
+        let active_calls = Rc::new(Cell::new(0usize));
+        let visibility_calls = Rc::new(Cell::new(0usize));
+        let hover_calls = Rc::new(Cell::new(0usize));
+        let close_calls = Rc::new(Cell::new(0usize));
+        {
+            let a = active_calls.clone();
+            zoom_win.on_active_status_change(Box::new(move |_| a.set(a.get() + 1)));
+            let v = visibility_calls.clone();
+            zoom_win.on_visibility_change(Box::new(move |_| v.set(v.get() + 1)));
+            let h = hover_calls.clone();
+            zoom_win.on_hover_status_change(Box::new(move |_| h.set(h.get() + 1)));
+            let c = close_calls.clone();
+            zoom_win.on_close(Box::new(move || c.set(c.get() + 1)));
+        }
+        let close_cb = callbacks
+            .borrow_mut()
+            .close
+            .take()
+            .expect("on_close registered");
+        close_cb();
+        assert_eq!(close_calls.get(), 1);
+        if let Some(cb) = callbacks.borrow_mut().active.as_mut() {
+            cb(false);
+        }
+        if let Some(cb) = callbacks.borrow_mut().visibility.as_mut() {
+            cb(WindowVisibility::Hidden);
+        }
+        if let Some(cb) = callbacks.borrow_mut().hover.as_mut() {
+            cb(false);
+        }
+        assert_eq!(active_calls.get(), 0);
+        assert_eq!(visibility_calls.get(), 0);
+        assert_eq!(hover_calls.get(), 0);
+        drop(zoom_win);
     }
 }

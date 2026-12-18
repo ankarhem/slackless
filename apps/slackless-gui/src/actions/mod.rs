@@ -36,7 +36,7 @@ pub use self::menu::{
 pub use self::reactions::{REACTIONS_BOTTOM, add_reaction, reaction_chips, toggle_reaction};
 pub use self::toast::{
     confirm_delete, copy_link, copy_message_text, copy_url, ephemeral_banner, link_url_tooltip,
-    notify, notify_pin_toggled, notify_saved_toggled, permalink, saved_banner,
+    notify, notify_pin_toggled, notify_saved_toggled, permalink, saved_banner, thread_permalink,
 };
 
 /// What the user asked to do with a message.

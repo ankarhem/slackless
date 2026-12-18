@@ -309,16 +309,23 @@ impl Composer {
         self.editor.user_edit(range, replacement, end..end);
         self.refresh_spellcheck();
         self.push(window, cx);
+        self.focus_input(window, cx);
         self.changed(cx);
     }
 
     /// Teach the OS spellchecker `word` and clear its underline.
-    pub(super) fn learn_spelling_word(&mut self, word: &str, cx: &mut Context<Self>) {
+    pub(super) fn learn_spelling_word(
+        &mut self,
+        word: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let checker = slackless_platform::current();
         checker.learn_word(word);
         self.spell_typing_end = None;
         self.refresh_spellcheck();
         self.sync_presentation(cx);
+        self.focus_input(window, cx);
         cx.notify();
     }
 

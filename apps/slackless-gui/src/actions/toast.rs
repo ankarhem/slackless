@@ -13,7 +13,7 @@ use gpui_kit::gpui::{
     AnyView, App, ClipboardItem, Div, FontWeight, InteractiveElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use slackless_core::types::{ChannelId, Message, Ts};
+use slackless_core::types::{ChannelId, Message, Team, Ts};
 
 use super::{ActionHandler, MessageAction};
 use crate::fixtures::Fixtures;
@@ -172,17 +172,34 @@ pub fn notify_saved_toggled(
     );
 }
 
+fn team_domain(team: Option<&Team>) -> &str {
+    team.map(|t| t.domain.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("app")
+}
+
 /// Slack's permalink to the message `ts` in `channel`.
 pub fn permalink(fixtures: &Fixtures, channel: &ChannelId, ts: &Ts) -> String {
-    let domain = fixtures
-        .own_team()
-        .map(|team| team.domain.as_str())
-        .filter(|d| !d.is_empty())
-        .unwrap_or("app");
+    let domain = team_domain(fixtures.own_team());
     format!(
         "https://{domain}.slack.com/archives/{channel}/p{}",
         ts.as_str().replace('.', "")
     )
+}
+
+/// Slack's permalink to `ts` in `channel`, appending `?thread_ts={thread_ts}&cid={channel}` when
+/// `ts != thread_ts` so thread replies open inside their thread (matching `parse_permalink`).
+pub fn thread_permalink(team: &Team, channel: &ChannelId, thread_ts: &Ts, ts: &Ts) -> String {
+    let domain = team_domain(Some(team));
+    let base = format!(
+        "https://{domain}.slack.com/archives/{channel}/p{}",
+        ts.as_str().replace('.', "")
+    );
+    if ts == thread_ts {
+        base
+    } else {
+        format!("{base}?thread_ts={thread_ts}&cid={channel}")
+    }
 }
 
 /// Slack's "Delete message" confirmation, previewing `message`; `delete` runs only when the
@@ -222,4 +239,72 @@ pub fn confirm_delete(
                 true
             })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse a Slack permalink using the same path/query grammar as `app::helpers::parse_permalink`.
+    fn parse_like_app(url: &str) -> Option<(ChannelId, Ts, Option<Ts>)> {
+        let (base, query) = url.split_once('?').unwrap_or((url, ""));
+        let mut path = base.strip_prefix("https://")?.split('/');
+        let host = path.next()?;
+        if !host.ends_with(".slack.com") || path.next()? != "archives" {
+            return None;
+        }
+        let mut channel = ChannelId::from(path.next()?.trim());
+        let digits = path.next()?.trim().strip_prefix('p')?;
+        if digits.len() < 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (secs, frac) = digits.split_at(digits.len() - 6);
+        let ts = Ts::new(format!("{secs}.{frac}"));
+        let mut thread_ts = None;
+        for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            match key {
+                "thread_ts" => thread_ts = Some(Ts::new(value)),
+                "cid" => channel = ChannelId::from(value),
+                _ => {}
+            }
+        }
+        Some((channel, ts, thread_ts))
+    }
+
+    #[test]
+    fn thread_permalink_formats_and_round_trips_root_and_reply() {
+        let team = Team {
+            domain: "acme".into(),
+            ..Default::default()
+        };
+        let channel = ChannelId::from("D0ALICE");
+        let root_ts = Ts::new("17600000000.123456");
+        let reply_ts = Ts::new("17600000000.654321");
+
+        let root_url = thread_permalink(&team, &channel, &root_ts, &root_ts);
+        assert_eq!(
+            root_url,
+            "https://acme.slack.com/archives/D0ALICE/p17600000000123456"
+        );
+        assert_eq!(
+            parse_like_app(&root_url),
+            Some((channel.clone(), root_ts.clone(), None))
+        );
+
+        let reply_url = thread_permalink(&team, &channel, &root_ts, &reply_ts);
+        assert_eq!(
+            reply_url,
+            "https://acme.slack.com/archives/D0ALICE/p17600000000654321?thread_ts=17600000000.123456&cid=D0ALICE"
+        );
+        assert_eq!(
+            parse_like_app(&reply_url),
+            Some((channel.clone(), reply_ts.clone(), Some(root_ts.clone())))
+        );
+
+        let empty_domain_team = Team::default();
+        assert_eq!(
+            thread_permalink(&empty_domain_team, &channel, &root_ts, &root_ts),
+            "https://app.slack.com/archives/D0ALICE/p17600000000123456"
+        );
+    }
 }

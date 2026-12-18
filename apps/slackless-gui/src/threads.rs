@@ -191,6 +191,8 @@ pub struct ThreadPanel {
     /// Bounded LRU cache of `(root, replies)` per `(channel, thread_ts)`.
     cache: std::collections::HashMap<(ChannelId, Ts), (Option<Message>, Vec<Message>)>,
     cache_lru: Vec<(ChannelId, Ts)>,
+    /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
+    drafts: std::collections::HashMap<(ChannelId, Ts), String>,
     /// Whether the "Replying in thread" hint above the composer shows (Reply in thread action).
     reply_hint: bool,
     /// Message currently edited in place; its WYSIWYG draft lives in `edit_composer`.
@@ -244,6 +246,7 @@ impl ThreadPanel {
                         ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
                         ComposerEvent::SubmitWithFiles { content, files } => {
                             if let Some((channel, thread_ts)) = this.thread.clone() {
+                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
                                 cx.emit(ThreadPanelEvent::ReplyWithFiles {
                                     channel,
                                     thread_ts,
@@ -269,6 +272,7 @@ impl ThreadPanel {
                         }
                         ComposerEvent::Schedule { text, when } => {
                             if let Some((channel, thread_ts)) = this.thread.clone() {
+                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
                                 cx.emit(ThreadPanelEvent::Schedule {
                                     channel,
                                     thread_ts,
@@ -317,6 +321,7 @@ impl ThreadPanel {
                 loading: false,
                 cache: std::collections::HashMap::new(),
                 cache_lru: Vec::new(),
+                drafts: std::collections::HashMap::new(),
                 reply_hint: false,
                 editing: None,
                 edit_composer,
@@ -365,6 +370,11 @@ impl ThreadPanel {
             self.toggled_deleted.insert(ts.clone());
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_saved_for_test(&self, ts: &Ts) -> bool {
+        self.saved.contains(ts)
     }
 
     #[cfg(test)]
@@ -421,6 +431,9 @@ impl ThreadPanel {
 
     /// Clear the reply composer's draft (e.g. after confirming a Custom Schedule Send).
     pub fn clear_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = &self.thread {
+            self.drafts.remove(key);
+        }
         self.composer
             .update(cx, |composer, cx| composer.load_draft("", cx));
     }
@@ -462,6 +475,20 @@ impl ThreadPanel {
         cx: &mut Context<Self>,
     ) {
         let key = (channel.clone(), thread_ts.clone());
+        let switching = self.thread.as_ref() != Some(&key);
+        if switching {
+            if let Some(prev) = self.thread.clone() {
+                let prev_text = self.composer.read(cx).text();
+                if prev_text.trim().is_empty() {
+                    self.drafts.remove(&prev);
+                } else {
+                    self.drafts.insert(prev, prev_text);
+                }
+            }
+            let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
+        }
         let cached = self.cache.get(&key).cloned();
         let fixture_root = self
             .fixtures
@@ -584,6 +611,8 @@ impl ThreadPanel {
         }
         if !loaded_replies.is_empty() || !self.loading {
             self.replies = loaded_replies;
+            self.pending_optimistic
+                .retain(|(c, t, _)| !(c == &key.0 && t == &key.1));
         }
         self.loading = false;
         self.cache_put(key, self.root.clone(), self.replies.clone());
@@ -695,6 +724,7 @@ impl ThreadPanel {
         let Some((channel, thread_ts)) = self.thread.clone() else {
             return;
         };
+        self.drafts.remove(&(channel.clone(), thread_ts.clone()));
         // Skip synthetic optimistic echo while offline in live mode so the durable V13 inline
         // outbox card renders cleanly without duplicating the reply.
         if self.fixtures.sample || !self.offline {
@@ -822,8 +852,11 @@ impl ThreadPanel {
             }
             MessageAction::ReplyInThread => self.prompt_reply(cx),
             MessageAction::CopyLink => {
-                if let Some((channel, _)) = &self.thread {
-                    actions::copy_link(&self.fixtures, channel, ts, window, cx);
+                if let Some((channel, thread_ts)) = &self.thread {
+                    let fallback = slackless_core::types::Team::default();
+                    let team = self.fixtures.own_team().unwrap_or(&fallback);
+                    let link = actions::thread_permalink(team, channel, thread_ts, ts);
+                    actions::copy_url(&link, window, cx);
                 }
             }
             MessageAction::CopyText => {
@@ -832,8 +865,10 @@ impl ThreadPanel {
                 }
             }
             MessageAction::Forward => {
-                if let Some((channel, _)) = &self.thread {
-                    let link = actions::permalink(&self.fixtures, channel, ts);
+                if let Some((channel, thread_ts)) = &self.thread {
+                    let fallback = slackless_core::types::Team::default();
+                    let team = self.fixtures.own_team().unwrap_or(&fallback);
+                    let link = actions::thread_permalink(team, channel, thread_ts, ts);
                     cx.emit(ThreadPanelEvent::Forward(link));
                 }
             }
@@ -1109,7 +1144,10 @@ impl ThreadPanel {
             if let Some(key) = self.thread.take() {
                 self.cache.remove(&key);
                 self.cache_lru.retain(|k| k != &key);
+                self.drafts.remove(&key);
             }
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft("", cx));
             self.root = None;
             self.replies.clear();
             self.editing = None;
@@ -2739,6 +2777,147 @@ mod tests {
             panel.read_with(&vcx, |p, _| p.root.as_ref().and_then(|r| r.subscribed)),
             Some(true),
             "toggling follow must update root.subscribed to Some(true)"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_threads_isolates_drafts_attachments_and_gifs_and_prunes_pending_optimistic(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let ts_a = Ts::from("1700030000.000100");
+        let ts_b = Ts::from("1700030001.000100");
+        let reply_a_ts = Ts::from("1700030000.000200");
+        let root_a = Message {
+            ts: ts_a.clone(),
+            user: Some(me.clone()),
+            text: "thread A".into(),
+            ..Default::default()
+        };
+        let reply_a = Message {
+            ts: reply_a_ts.clone(),
+            thread_ts: Some(ts_a.clone()),
+            user: Some(me.clone()),
+            text: "reply in A".into(),
+            ..Default::default()
+        };
+        let root_b = Message {
+            ts: ts_b.clone(),
+            user: Some(me),
+            text: "thread B".into(),
+            ..Default::default()
+        };
+
+        let forwarded: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let forwarded_cb = forwarded.clone();
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ThreadPanelEvent, _| {
+                if let ThreadPanelEvent::Forward(link) = ev {
+                    forwarded_cb.borrow_mut().push(link.clone());
+                }
+            })
+            .detach();
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+
+        cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), ts_a.clone(), Some(root_a.clone()), cx);
+                p.set_thread(ch.clone(), ts_a.clone(), vec![root_a.clone(), reply_a], cx);
+
+                // Stage draft text, a file attachment, and a GIF in thread A.
+                p.composer
+                    .update(cx, |c, cx| c.load_draft("unsent reply for A", cx));
+                p.composer.update(cx, |c, cx| {
+                    c.restore_attachments(
+                        vec![PendingAttachment {
+                            id: 77,
+                            filename: "secret.txt".into(),
+                            bytes: b"payload".to_vec(),
+                            preview: None,
+                        }],
+                        cx,
+                    );
+                });
+                p.stage_gif(
+                    slackless_core::api::GifItem {
+                        id: "gA".into(),
+                        title: "Wave".into(),
+                        url: "https://media.giphy.com/media/a/giphy.gif".into(),
+                        preview_url: "https://media.giphy.com/media/a/200.gif".into(),
+                        still_url: "https://media.giphy.com/media/a/200_s.gif".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(p.composer.read(cx).text(), "unsent reply for A");
+                assert_eq!(p.composer.read(cx).attachments().len(), 1);
+                assert!(p.composer.read(cx).pending_gif.is_some());
+
+                // Copy link & Forward on a thread reply must include `thread_ts=` query param.
+                p.run_action(&reply_a_ts, MessageAction::CopyLink, window, cx);
+                p.run_action(&reply_a_ts, MessageAction::Forward, window, cx);
+
+                // Switching to thread B clears A's draft, attachment, and GIF from the composer.
+                p.open(ch.clone(), ts_b.clone(), Some(root_b.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "");
+                assert!(p.composer.read(cx).attachments().is_empty());
+                assert!(p.composer.read(cx).pending_gif.is_none());
+
+                // Drafting in B and returning to A restores A's draft while keeping B's saved.
+                p.composer
+                    .update(cx, |c, cx| c.load_draft("draft for B", cx));
+                p.open(ch.clone(), ts_a.clone(), Some(root_a), cx);
+                assert_eq!(p.composer.read(cx).text(), "unsent reply for A");
+                p.open(ch.clone(), ts_b.clone(), Some(root_b.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "draft for B");
+
+                // Optimistic replies are pruned when authoritative thread replies arrive.
+                p.reply(MessageContent::plain("optimistic B"), cx);
+                assert!(
+                    p.pending_optimistic
+                        .iter()
+                        .any(|(c, t, _)| *c == ch && *t == ts_b)
+                );
+                p.set_thread(ch.clone(), ts_b.clone(), vec![root_b], cx);
+                assert!(
+                    !p.pending_optimistic
+                        .iter()
+                        .any(|(c, t, _)| *c == ch && *t == ts_b),
+                    "set_thread must prune pending_optimistic entries for the loaded thread"
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .expect("CopyLink must write clipboard");
+        assert!(
+            clip.contains(&format!("thread_ts={}", ts_a.as_str())),
+            "reply CopyLink must include thread_ts, got {clip}"
+        );
+        assert!(
+            forwarded
+                .borrow()
+                .first()
+                .is_some_and(|l| l.contains(&format!("thread_ts={}", ts_a.as_str()))),
+            "reply Forward must include thread_ts, got {:?}",
+            forwarded.borrow()
         );
     }
 }

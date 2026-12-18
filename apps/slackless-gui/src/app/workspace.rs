@@ -79,9 +79,14 @@ pub(super) fn subscribe_workspace(
                 SidebarEvent::OpenCatchUp => this.open_catchup(window, cx),
                 SidebarEvent::OpenActivity => this.open_activity(window, cx),
                 SidebarEvent::LeftActivity => {
-                    if this.page == MainPage::Activity {
+                    if matches!(
+                        this.page,
+                        MainPage::Activity | MainPage::Files | MainPage::Later | MainPage::Tools
+                    ) {
                         this.clear_activity_split(cx);
                         this.page = MainPage::Channel;
+                        this.sidebar.update(cx, |s, cx| s.set_home_page(None, cx));
+                        this.sync_window_title(cx);
                     }
                     cx.notify();
                 }
@@ -174,6 +179,25 @@ pub(super) fn subscribe_workspace(
                 }
             },
         ),
+        // Leave rail-owned full-column pages (`Files`, `To-dos`, `Agents & tools`) whenever the
+        // active sidebar switches its rail destination to `Home` or `DMs`.
+        cx.observe(&views.sidebar, |this: &mut App, sidebar, cx| {
+            if sidebar != this.sidebar {
+                return;
+            }
+            let nav = sidebar.read(cx).active_nav();
+            let left_rail_page = match this.page {
+                MainPage::Files => nav != NavItem::Files,
+                MainPage::Tools => nav != NavItem::Agents,
+                MainPage::Later if !this.later_from_saved => nav != NavItem::Todos,
+                _ => false,
+            };
+            if left_rail_page {
+                this.page = MainPage::Channel;
+                this.sync_window_title(cx);
+                cx.notify();
+            }
+        }),
         cx.subscribe_in(
             &views.results,
             window,

@@ -2587,3 +2587,292 @@ fn composer_plus_schedule_narrow_overflow_and_staged_media_controls_work(
         window.close_dialog(cx);
     });
 }
+
+#[gpui::test]
+fn spellcheck_popover_clicks_inside_focusable_parent_keep_focus_and_apply(cx: &mut TestAppContext) {
+    use gpui::{FocusHandle, Focusable as _, InteractiveElement as _};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    struct FocusableParentHarness {
+        focus: FocusHandle,
+        composer: Entity<Composer>,
+    }
+
+    impl Render for FocusableParentHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pt(gpui::px(120.))
+                .track_focus(&self.focus)
+                .child(self.composer.clone())
+        }
+    }
+
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(760.), gpui::px(560.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|cx| FocusableParentHarness {
+                focus: cx.focus_handle(),
+                composer,
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // Seed draft + spelling guesses with composer focused.
+    vcx.update(|window, cx| {
+        window.activate_window();
+        composer.update(cx, |c, cx| {
+            c.load_draft("teh quick", cx);
+            c.focus_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.activate_window();
+        composer.update(cx, |c, cx| {
+            c.focus_input(window, cx);
+            c.spell_guesses = Some((0..3, "teh".into(), vec!["the".into(), "tea".into()]));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 1. Mouse-down -> draw -> mouse-up on `spell-fix-0` must not let the focusable parent steal
+    //    focus or unmount the popover before `on_click` fires.
+    let fix_pt = vcx
+        .debug_bounds("spell-fix-0")
+        .expect("spell-fix-0 chip")
+        .center();
+    vcx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: fix_pt,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            composer.read(cx).input.focus_handle(cx).is_focused(window),
+            "mouse-down on spell-fix-0 must keep focus on composer input"
+        );
+    });
+    assert!(
+        vcx.debug_bounds("spell-fix-0").is_some(),
+        "spell-fix-0 must stay mounted across draw between mouse-down and mouse-up"
+    );
+    vcx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: fix_pt,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(composer.read(cx).text(), "the quick");
+        assert!(composer.read(cx).spell_guesses.is_none());
+        assert!(
+            composer.read(cx).input.focus_handle(cx).is_focused(window),
+            "apply_spelling_fix must keep focus on composer input"
+        );
+        composer.update(cx, |c, cx| {
+            c.spell_guesses = Some((0..3, "qux".into(), vec!["quux".into()]));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 2. Mouse-down -> draw -> mouse-up on `spell-learn` also keeps focus and learns the word.
+    let learn_pt = vcx
+        .debug_bounds("spell-learn")
+        .expect("spell-learn chip")
+        .center();
+    vcx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: learn_pt,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            composer.read(cx).input.focus_handle(cx).is_focused(window),
+            "mouse-down on spell-learn must keep focus on composer input"
+        );
+    });
+    assert!(
+        vcx.debug_bounds("spell-learn").is_some(),
+        "spell-learn must stay mounted across draw between mouse-down and mouse-up"
+    );
+    vcx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: learn_pt,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(composer.read(cx).spell_guesses.is_none());
+        assert!(
+            composer.read(cx).input.focus_handle(cx).is_focused(window),
+            "learn_spelling_word must keep focus on composer input"
+        );
+    });
+}
+
+#[gpui::test]
+fn schedule_chevron_disabled_when_empty_or_media_and_edit_mode_omits_plus(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(600.), gpui::px(420.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            composer.update(cx, |c, cx| c.set_scheduling(true, cx));
+            cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| match ev {
+                ComposerEvent::Schedule { .. } => ev_sub.borrow_mut().push("schedule"),
+                ComposerEvent::ScheduleCustom(_) => ev_sub.borrow_mut().push("schedule_custom"),
+                _ => {}
+            })
+            .detach();
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| ComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    let try_schedule = |vcx: &mut VisualTestContext| {
+        let pt = vcx
+            .debug_bounds("schedule")
+            .expect("schedule button")
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+    };
+
+    // 1. Blank draft: schedule chevron is disabled and does not open or emit events.
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    try_schedule(&mut vcx);
+    assert!(
+        events.borrow().is_empty(),
+        "empty draft must not schedule, got {:?}",
+        events.borrow()
+    );
+
+    // 2. Attachment-only (or text + attachment): schedule chevron stays disabled.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft("with file", cx);
+            c.attachments.push(super::PendingAttachment::new(
+                "note.txt".into(),
+                b"hi".to_vec(),
+                None,
+            ));
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    try_schedule(&mut vcx);
+    assert!(
+        events.borrow().is_empty(),
+        "draft with attachment must not schedule, got {:?}",
+        events.borrow()
+    );
+
+    // 3. Staged GIF: schedule chevron stays disabled.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft("with gif", cx);
+            c.stage_gif(
+                GifItem {
+                    id: "g1".into(),
+                    title: "Wave".into(),
+                    still_url: "https://media.tenor.com/g1_still.gif".into(),
+                    preview_url: "https://media.tenor.com/g1_prev.gif".into(),
+                    url: "https://media.tenor.com/g1.gif".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    try_schedule(&mut vcx);
+    assert!(
+        events.borrow().is_empty(),
+        "draft with staged GIF must not schedule, got {:?}",
+        events.borrow()
+    );
+
+    // 4. Plain text without attachments/GIF: schedule chevron is enabled and schedules.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.load_draft("Ready to schedule", cx));
+        let _ = window.draw(cx);
+    });
+    try_schedule(&mut vcx);
+    assert!(
+        !events.borrow().is_empty(),
+        "plain text draft must open schedule menu and emit event"
+    );
+
+    // 5. Edit mode omits the dead `act-plus` button while keeping format and emoji controls.
+    assert!(
+        vcx.debug_bounds("act-plus").is_some(),
+        "normal composer renders act-plus"
+    );
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.edit_mode = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("act-plus").is_none(),
+        "edit mode must omit the dead act-plus button"
+    );
+    assert!(vcx.debug_bounds("act-format").is_some());
+    assert!(vcx.debug_bounds("act-emoji").is_some());
+}

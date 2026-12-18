@@ -15,7 +15,7 @@
 //! / `ExpandThread { channel, thread_ts }` / `Reply { .. }` / `PickEmoji(point)`
 //! / `SlashCommand(Invocation)`
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -131,6 +131,8 @@ pub struct ThreadsView {
     editing: Option<(ChannelId, Ts, Entity<TextareaState>)>,
     /// Filter pills in the Threads header (`All`, `Messages`, `List items`).
     filter: ThreadsFilter,
+    /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
+    drafts: HashMap<(ChannelId, Ts), String>,
     composer: Entity<Composer>,
     _subscriptions: Vec<Subscription>,
 }
@@ -153,6 +155,7 @@ impl ThreadsView {
                     ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
                     ComposerEvent::SubmitWithFiles { content, files } => {
                         if let Some((channel, thread_ts)) = this.active_thread() {
+                            this.drafts.remove(&(channel.clone(), thread_ts.clone()));
                             cx.emit(ThreadsEvent::ReplyWithFiles {
                                 channel,
                                 thread_ts,
@@ -195,6 +198,7 @@ impl ThreadsView {
                 saved: HashSet::new(),
                 editing: None,
                 filter: ThreadsFilter::All,
+                drafts: HashMap::new(),
                 composer,
                 _subscriptions: subscriptions,
             }
@@ -260,6 +264,7 @@ impl ThreadsView {
         self.editing = None;
         self.filter = ThreadsFilter::All;
         self.active = None;
+        self.drafts.clear();
         self.composer.update(cx, |composer, cx| {
             composer.set_fixtures(fixtures, cx);
             composer.load_draft("", cx);
@@ -401,8 +406,13 @@ impl ThreadsView {
             .iter()
             .position(|c| c.channel == *channel && c.root.ts == *ts)
         {
-            self.cards.remove(card_ix);
+            let removed = self.cards.remove(card_ix);
+            let was_active = self.active.is_some();
+            self.drafts.remove(&(removed.channel, removed.thread_ts));
             self.retain_active();
+            if was_active && self.active.is_none() {
+                self.composer.update(cx, |c, cx| c.load_draft("", cx));
+            }
             changed = true;
         } else {
             for card in &mut self.cards {
@@ -487,6 +497,19 @@ impl ThreadsView {
         }
     }
 
+    /// Save the active card's unsent draft text before moving the shared composer elsewhere.
+    fn save_active_draft(&mut self, cx: &Context<Self>) {
+        let Some(prev) = self.active.clone() else {
+            return;
+        };
+        let text = self.composer.read(cx).text();
+        if text.trim().is_empty() {
+            self.drafts.remove(&prev);
+        } else {
+            self.drafts.insert(prev, text);
+        }
+    }
+
     /// Dock and focus the reply composer on the card for `(channel, thread_ts)`.
     pub fn activate_thread(
         &mut self,
@@ -503,8 +526,14 @@ impl ThreadsView {
         else {
             return;
         };
-        self.active = Some(key);
-        self.sync_also_send(cx);
+        if self.active.as_ref() != Some(&key) {
+            self.save_active_draft(cx);
+            let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
+            self.active = Some(key);
+            self.sync_also_send(cx);
+        }
         self.composer
             .update(cx, |composer, cx| composer.focus_input(window, cx));
         cx.notify();
@@ -646,6 +675,7 @@ impl ThreadsView {
         let Some((channel, thread_ts)) = self.active.clone() else {
             return;
         };
+        self.drafts.remove(&(channel.clone(), thread_ts.clone()));
         let Some(card) = self
             .cards
             .iter_mut()
@@ -1699,5 +1729,107 @@ mod tests {
             edits.borrow().as_slice(),
             &[(r1_ts, "First reply edited".to_owned())]
         );
+    }
+
+    #[gpui::test]
+    fn activating_another_thread_isolates_drafts_attachments_and_gifs(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+
+        let eng = ChannelId::from("C0ENG");
+        let general = ChannelId::from("C0GENERAL");
+        let ts_a = Ts::from("1760000201.000100");
+        let ts_b = Ts::from("1760000202.000100");
+        let remote = SlackThreads {
+            threads: vec![
+                ThreadSubscription {
+                    root: Message {
+                        channel: Some(eng.clone()),
+                        ts: ts_a.clone(),
+                        text: "thread A".into(),
+                        ..Default::default()
+                    },
+                    latest_replies: vec![],
+                    unread_replies: vec![],
+                },
+                ThreadSubscription {
+                    root: Message {
+                        channel: Some(general.clone()),
+                        ts: ts_b.clone(),
+                        text: "thread B".into(),
+                        ..Default::default()
+                    },
+                    latest_replies: vec![],
+                    unread_replies: vec![],
+                },
+            ],
+            has_more: false,
+            total_unread_replies: 0,
+        };
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(remote, cx);
+                v.activate_thread(&eng, &ts_a, window, cx);
+                v.composer
+                    .update(cx, |c, cx| c.load_draft("draft for thread A", cx));
+                v.composer.update(cx, |c, cx| {
+                    c.restore_attachments(
+                        vec![PendingAttachment {
+                            id: 91,
+                            filename: "a.pdf".into(),
+                            bytes: b"pdf".to_vec(),
+                            preview: None,
+                        }],
+                        cx,
+                    );
+                });
+                v.stage_gif(
+                    slackless_core::api::GifItem {
+                        id: "gA".into(),
+                        title: "Party".into(),
+                        preview_url: "https://example.com/a_p.gif".into(),
+                        url: "https://example.com/a.gif".into(),
+                        still_url: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(v.composer.read(cx).text(), "draft for thread A");
+                assert_eq!(v.composer.read(cx).attachments().len(), 1);
+                assert!(v.composer.read(cx).pending_gif.is_some());
+
+                // Switching to thread B clears A's text, attachments, and GIF.
+                v.activate_thread(&general, &ts_b, window, cx);
+                assert_eq!(v.composer.read(cx).text(), "");
+                assert!(v.composer.read(cx).attachments().is_empty());
+                assert!(v.composer.read(cx).pending_gif.is_none());
+
+                // Drafting in B and switching back to A restores A's draft cleanly.
+                v.composer
+                    .update(cx, |c, cx| c.load_draft("draft for thread B", cx));
+                v.activate_thread(&eng, &ts_a, window, cx);
+                assert_eq!(v.composer.read(cx).text(), "draft for thread A");
+                v.activate_thread(&general, &ts_b, window, cx);
+                assert_eq!(v.composer.read(cx).text(), "draft for thread B");
+
+                // Switching workspace wipes saved per-thread drafts too.
+                v.clear_for_workspace(fixtures.clone(), cx);
+                assert!(v.drafts.is_empty());
+                assert_eq!(v.composer.read(cx).text(), "");
+            });
+        });
     }
 }

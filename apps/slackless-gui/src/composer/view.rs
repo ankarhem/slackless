@@ -498,6 +498,7 @@ impl Render for Composer {
                     h_flex()
                         .id("composer-spell")
                         .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .absolute()
                         .left(if self.edit_mode { px(0.) } else { px(16.) })
                         .right(if self.edit_mode { px(0.) } else { px(16.) })
@@ -530,6 +531,9 @@ impl Render for Composer {
                                 .cursor_pointer()
                                 .hover(|el| el.bg(hover))
                                 .child(guess)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_spelling_fix(range_c.clone(), &guess_c, window, cx);
                                 }))
@@ -545,8 +549,11 @@ impl Render for Composer {
                                 .cursor_pointer()
                                 .hover(|el| el.bg(hover).text_color(fg))
                                 .child(format!("Learn \u{201C}{word}\u{201D}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.learn_spelling_word(&word, cx);
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.learn_spelling_word(&word, window, cx);
                                 })),
                         )
                         .into_any_element()

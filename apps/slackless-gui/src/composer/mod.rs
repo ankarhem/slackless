@@ -594,9 +594,9 @@ pub struct Composer {
     plus_open: bool,
     /// Timestamp of the last `+` toggle, so double-clicking `+` uploads directly like Slack.
     plus_last_click: Option<Instant>,
-    /// Inline edit mode for an existing message: omits outer padding and notification bar,
-    /// shows `+`, `Aa`, `☺` on the left and `Cancel` / `Save` on the right, and emits
-    /// [`ComposerEvent::Cancel`] on Esc.
+    /// Inline edit mode for an existing message: omits outer padding, notification bar, and
+    /// the `+` attach menu, shows `Aa`, `☺` on the left and `Cancel` / `Save` on the right,
+    /// and emits [`ComposerEvent::Cancel`] on Esc.
     edit_mode: bool,
     /// Files and pasted images staged for upload on send.
     attachments: Vec<PendingAttachment>,

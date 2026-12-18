@@ -144,8 +144,8 @@ fn sidebar_unread_counts_stepping_and_section_jumps(cx: &mut gpui::TestAppContex
         assert!(s.unread_ids().contains(&second));
         assert!(s.unread_ids().contains(&dm));
         assert!(s.has_any_unreads());
-        // Dock badge = unread activity (0) + unread DMs (1).
-        assert_eq!(s.badge_count(), 1);
+        // Dock badge = unread activity (0) + unread DMs (3).
+        assert_eq!(s.badge_count(), 3);
     });
 
     sidebar.update(cx, |s, cx| {
@@ -154,7 +154,7 @@ fn sidebar_unread_counts_stepping_and_section_jumps(cx: &mut gpui::TestAppContex
     });
     sidebar.read_with(cx, |s, _| {
         assert!(!s.unread_ids().contains(&second));
-        assert_eq!(s.badge_count(), 5);
+        assert_eq!(s.badge_count(), 7);
     });
 
     // `step` and `step_section` walk the laid-out rows cleanly.
@@ -2376,6 +2376,8 @@ fn sidebar_toggle_star_and_rename_section_dialog_handle_sample_live_and_fallback
             format!("star:{}:true", ch0.as_str()),
             format!("star:{}:false", ch0.as_str()),
             format!("move:{}:None->Some(\"S_TEAM\")", ch0.as_str()),
+            format!("star:{}:true", ch0.as_str()),
+            format!("star:{}:false", ch0.as_str()),
         ]
     );
 }
@@ -2432,4 +2434,98 @@ fn leaving_pages_clears_the_activity_rail_without_announcing_it(cx: &mut gpui::T
         1,
         "show_nav away from Activity still emits LeftActivity"
     );
+}
+
+#[gpui::test]
+fn live_toggle_star_without_stars_section_emits_set_starred(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.sections.clear();
+    let ch0 = fx.channels[0].id.clone();
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let ch_in = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, ch_in, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    let emitted: std::rc::Rc<std::cell::RefCell<Vec<(ChannelId, bool)>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let emitted_sub = emitted.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&sidebar, move |_, ev, _| {
+            if let SidebarEvent::SetStarred { channel, starred } = ev {
+                emitted_sub.borrow_mut().push((channel.clone(), *starred));
+            }
+        })
+        .detach();
+    });
+
+    vcx.update(|_, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.toggle_star(ch0.clone(), cx);
+            assert!(s.is_starred(&ch0));
+            assert!(s.local_starred.contains(&ch0));
+            s.toggle_star(ch0.clone(), cx);
+            assert!(!s.is_starred(&ch0));
+            assert!(!s.local_starred.contains(&ch0));
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        emitted.borrow().as_slice(),
+        &[(ch0.clone(), true), (ch0, false)],
+        "live workspace without a Stars section must still emit SetStarred"
+    );
+}
+
+#[gpui::test]
+fn badge_count_sums_live_unread_dm_messages_from_dm_count(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    let selected = fx.channels[0].id.clone();
+    let dm = fx.dms[0].id.clone();
+    fx.counts.insert(
+        dm.clone(),
+        slackless_core::api::ConversationCounts {
+            id: dm,
+            has_unreads: true,
+            dm_count: 5,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, selected, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+    sidebar.read_with(vcx, |s, _| {
+        assert!(
+            s.badge_count() >= 5,
+            "badge_count must reflect live dm_count=5, got {}",
+            s.badge_count()
+        );
+        assert_eq!(s.badge_count(), 5);
+    });
 }

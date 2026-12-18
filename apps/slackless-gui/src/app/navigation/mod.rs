@@ -24,7 +24,11 @@ impl App {
         self.close_full_column_views(cx);
         self.page = MainPage::Later;
         self.sidebar.update(cx, |s, cx| {
-            s.set_home_page(Some(crate::sidebar::HomePage::Saved), cx)
+            if self.later_from_saved {
+                s.set_home_page(Some(crate::sidebar::HomePage::Saved), cx);
+            } else {
+                s.show_nav(NavItem::Todos, cx);
+            }
         });
         self.bridge.send(MessagingCommand::LoadSaved);
         self.sync_window_title(cx);
@@ -1227,8 +1231,10 @@ impl App {
             view.clear_for_workspace(fixtures.clone(), cx)
         });
         self.files_page.update(cx, |view, cx| {
-            view.clear_for_workspace(fixtures.clone(), cx)
+            view.clear_for_workspace(fixtures.clone(), window, cx)
         });
+        self.drafts
+            .update(cx, |drafts, cx| drafts.set_workspace(index, cx));
         self.later.update(cx, |later, cx| {
             later.set_workspace(index, cx);
             if fixtures.sample {
@@ -1434,6 +1440,7 @@ impl App {
         });
         self.focus.focus(window, cx);
         self.refresh_catchup(cx);
+        self.sync_window_title_in(window);
         cx.notify();
     }
 
@@ -1888,6 +1895,8 @@ impl App {
     pub(super) fn clear_activity_split(&mut self, cx: &mut Context<Self>) {
         if self.activity_split.is_open() {
             self.activity_split = ActivitySplit::Closed;
+            self.activity
+                .update(cx, |feed, cx| feed.clear_selection(cx));
             self.messages
                 .update(cx, |list, cx| list.clear_highlight(cx));
             self.thread.update(cx, |panel, cx| {

@@ -201,55 +201,63 @@ fn best<T>(mut found: Vec<(u8, &str, T)>) -> Vec<T> {
 }
 
 fn people(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
-    let users = fixtures.people().filter(|user| !user.deleted);
-    let found = users
-        .filter_map(|user| {
-            let names = [
-                Some(user.display_name()),
-                user.real_name.as_deref(),
-                Some(user.name.as_str()),
-            ];
-            let score = names
-                .into_iter()
-                .flatten()
-                .filter_map(|name| rank(name, query))
-                .min()?;
-            Some((score, user.display_name(), &user.id))
-        })
-        .collect();
-    let groups = fixtures
+    // Combine users, usergroups, and prefix-matching broadcasts before capping at `LIMIT` so
+    // prefix-matching broadcasts (`@here`/`@channel`/`@everyone`) and usergroups are never
+    // crowded out by substring-matching users.
+    let mut found: Vec<(u8, u8, String, Entry)> = Vec::new();
+    for user in fixtures.people().filter(|user| !user.deleted) {
+        let names = [
+            Some(user.display_name()),
+            user.real_name.as_deref(),
+            Some(user.name.as_str()),
+        ];
+        let Some(score) = names
+            .into_iter()
+            .flatten()
+            .filter_map(|name| rank(name, query))
+            .min()
+        else {
+            continue;
+        };
+        found.push((
+            score,
+            0,
+            user.display_name().to_lowercase(),
+            Entry::User(user.id.clone()),
+        ));
+    }
+    for group in fixtures
         .usergroups
         .iter()
         .filter(|group| !group.is_deleted() && !group.handle.is_empty())
-        .filter_map(|group| {
-            let score = [group.handle.as_str(), group.name.as_str()]
-                .into_iter()
-                .filter_map(|name| rank(name, query))
-                .min()?;
-            Some((score, group.handle.as_str(), &group.id))
-        })
-        .collect();
+    {
+        let Some(score) = [group.handle.as_str(), group.name.as_str()]
+            .into_iter()
+            .filter_map(|name| rank(name, query))
+            .min()
+        else {
+            continue;
+        };
+        found.push((
+            score,
+            1,
+            group.handle.to_lowercase(),
+            Entry::Usergroup(group.id.clone()),
+        ));
+    }
     let broadcasts = [
         BroadcastRange::Here,
         BroadcastRange::Channel,
         BroadcastRange::Everyone,
     ];
-    best(found)
-        .into_iter()
-        .map(|id| Entry::User(id.clone()))
-        .chain(
-            best(groups)
-                .into_iter()
-                .map(|id| Entry::Usergroup(id.clone())),
-        )
-        .chain(
-            broadcasts
-                .into_iter()
-                .filter(|range| rank(range.as_str(), query) == Some(0))
-                .map(Entry::Broadcast),
-        )
-        .take(LIMIT)
-        .collect()
+    for range in broadcasts {
+        if rank(range.as_str(), query) == Some(0) {
+            found.push((0, 2, range.as_str().to_owned(), Entry::Broadcast(range)));
+        }
+    }
+    found.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    found.truncate(LIMIT);
+    found.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
 fn channels(fixtures: &Fixtures, query: &str) -> Vec<Entry> {
@@ -577,6 +585,38 @@ mod tests {
             });
         }
         assert_eq!(people(&fixtures, "alpha").len(), LIMIT);
+    }
+
+    #[test]
+    fn people_keeps_broadcasts_and_usergroups_ahead_of_substring_users() {
+        let mut fixtures = crate::fixtures::load();
+        let users: Vec<User> = (0..10)
+            .map(|i| User {
+                id: UserId::from(format!("U_SUB{i:02}")),
+                name: format!("stephen{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        fixtures.replace_users(users);
+        fixtures.usergroups = vec![Usergroup {
+            id: UsergroupId::from("S_HELP"),
+            handle: "helpdesk".into(),
+            name: "Helpdesk".into(),
+            ..Default::default()
+        }];
+
+        let res = people(&fixtures, "he");
+        assert_eq!(res.len(), LIMIT);
+        assert!(
+            res.iter()
+                .any(|e| matches!(e, Entry::Broadcast(BroadcastRange::Here))),
+            "@here must not be crowded out by 10 substring-matching users"
+        );
+        assert!(
+            res.iter()
+                .any(|e| matches!(e, Entry::Usergroup(g) if g.as_str() == "S_HELP")),
+            "prefix-matching usergroup must not be crowded out by 10 substring-matching users"
+        );
     }
 
     #[test]

@@ -181,6 +181,7 @@ impl App {
             })
             .and_then(|c| c.name.as_deref())
             .map(|name| format!("#{name}"));
+        let can_leave = can_leave_channel(conversation);
         let peer = conversation
             .filter(|c| c.kind() == ConversationKind::Im)
             .and_then(|c| c.user.clone());
@@ -300,7 +301,7 @@ impl App {
                                 }),
                         );
                 }
-                if let (Some(_), Some(channel)) = (&channel_name, channel.clone()) {
+                if can_leave && let (Some(_), Some(channel)) = (&channel_name, channel.clone()) {
                     let this = this.clone();
                     menu = menu.separator().item(
                         PopupMenuItem::new("Leave channel")
@@ -619,4 +620,9 @@ impl App {
                     ),
             )
     }
+}
+
+/// Whether the conversation header's `⋮` menu should offer `"Leave channel"`.
+pub(in crate::app) fn can_leave_channel(conversation: Option<&Conversation>) -> bool {
+    conversation.is_some_and(|c| c.is_member && !c.is_general && !c.is_archived)
 }

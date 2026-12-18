@@ -733,18 +733,19 @@ impl Composer {
     }
 
     /// The chevron beside Send: Slack's "Schedule for later" menu.
-    fn schedule_button(&self, can_send: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn schedule_button(&self, can_schedule: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let theme = cx.theme();
-        let icon_color = if can_send {
+        let icon_color = if can_schedule {
             theme.primary_foreground
         } else {
             theme.muted_foreground
         };
         let trigger = Button::new("schedule")
             .debug_selector(|| "schedule".to_owned())
-            .when(can_send, |btn| btn.primary())
-            .when(!can_send, |btn| btn.ghost().opacity(0.5))
+            .when(can_schedule, |btn| btn.primary())
+            .when(!can_schedule, |btn| btn.ghost().opacity(0.5))
+            .disabled(!can_schedule)
             .with_size(Size::XSmall)
             .h(px(28.))
             .w(px(26.))
@@ -787,7 +788,7 @@ impl Composer {
             });
         div()
             .id("schedule-tip")
-            .when(can_send, |el| {
+            .when(can_schedule, |el| {
                 el.tooltip(|window, cx| tip_view("Schedule for later", &[], window, cx))
             })
             .child(trigger)
@@ -1107,11 +1108,13 @@ impl Composer {
     pub(super) fn action_row(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.secondary_hover);
-        let secondary = theme.secondary;
         let (primary, primary_foreground, primary_hover) =
             (theme.primary, theme.primary_foreground, theme.primary_hover);
         let can_send = !self.editor.doc().is_blank()
             || (!self.edit_mode && (!self.attachments.is_empty() || self.pending_gif.is_some()));
+        let can_schedule = !self.editor.doc().is_blank()
+            && self.attachments.is_empty()
+            && self.pending_gif.is_none();
         let icon = |name: IconName| Icon::new(name).text_color(muted).size(px(15.));
         let separator = || div().w(px(1.)).h(px(16.)).rounded_full().bg(border);
         let button = |id, label: AnyElement| {
@@ -1136,19 +1139,7 @@ impl Composer {
         let tools = h_flex()
             .items_center()
             .gap_0p5()
-            .child(if self.edit_mode {
-                control("act-plus")
-                    .rounded_full()
-                    .bg(secondary)
-                    .text_color(muted)
-                    .tooltip(|window, cx| {
-                        tip_sub("Attach", "Tip: double click to upload", window, cx)
-                    })
-                    .child(icon(IconName::Plus))
-                    .into_any_element()
-            } else {
-                self.plus_button(cx)
-            })
+            .when(!self.edit_mode, |row| row.child(self.plus_button(cx)))
             .child(
                 button("act-format", aa)
                     .debug_selector(|| "act-format".to_owned())
@@ -1386,12 +1377,12 @@ impl Composer {
                         .size(px(15.)),
                 );
             h_flex().items_center().child(send).when(scheduling, |row| {
-                row.child(div().w(px(1.)).h(px(28.)).bg(if can_send {
+                row.child(div().w(px(1.)).h(px(28.)).bg(if can_send && can_schedule {
                     primary_foreground.opacity(0.25)
                 } else {
                     border.opacity(0.4)
                 }))
-                .child(self.schedule_button(can_send, cx))
+                .child(self.schedule_button(can_schedule, cx))
             })
         };
         h_flex()

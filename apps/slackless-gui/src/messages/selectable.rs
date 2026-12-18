@@ -324,6 +324,9 @@ pub(super) struct SelectableParagraph {
     pub(super) omitted: Vec<Range<usize>>,
 }
 
+/// Character index and window position recorded on link mouse-down so drags do not open links.
+pub(super) type LinkMouseDown = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
+
 /// What one paragraph keeps between frames: its selection handle (and the subscription
 /// that redraws the window when a drag moves its selection), any bounded local selection
 /// (multi-click inside inline code or a fenced code block), the cached projected text for
@@ -334,7 +337,7 @@ pub(super) struct ParagraphState {
     pub(super) local_range: Rc<RefCell<Option<Range<usize>>>>,
     pub(super) projected: Rc<RefCell<String>>,
     pub(super) hovered_link: Rc<Cell<Option<usize>>>,
-    pub(super) mouse_down: Rc<Cell<Option<usize>>>,
+    pub(super) mouse_down: LinkMouseDown,
     /// This paragraph's key in hover-card trigger reports (stable across frames).
     pub(super) hover_key: SharedString,
     /// Liveness token weakly observed by `PaneSelectionRegistry` so dropped paragraphs are pruned.
@@ -647,9 +650,12 @@ impl SelectableParagraph {
                 match event.button {
                     MouseButton::Left => {
                         hover_card::link_left(&hover_key, cx);
-                        if let Ok(ix) = layout.index_for_position(event.position) {
-                            mouse_down.set(Some(ix));
-                        }
+                        mouse_down.set(
+                            layout
+                                .index_for_position(event.position)
+                                .ok()
+                                .map(|ix| (ix, event.position)),
+                        );
                     }
                     MouseButton::Right => {
                         hovered_link.set(None);
@@ -682,9 +688,17 @@ impl SelectableParagraph {
                 {
                     return;
                 }
-                let Some(down) = mouse_down.take() else {
+                let Some((down, down_pos)) = mouse_down.take() else {
                     return;
                 };
+                if event.click_count > 1 {
+                    return;
+                }
+                let dx = event.position.x - down_pos.x;
+                let dy = event.position.y - down_pos.y;
+                if dx.abs() > px(4.) || dy.abs() > px(4.) {
+                    return;
+                }
                 let Ok(release) = layout.index_for_position(event.position) else {
                     return;
                 };

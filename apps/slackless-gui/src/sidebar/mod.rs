@@ -300,8 +300,16 @@ impl Sidebar {
     /// read marks. A changed collapse pref from Slack still lands.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         // Slack's sections as they now are settle every star it has answered; one still waiting
-        // for Slack keeps showing the person's last click.
+        // for Slack keeps showing the person's last click. Once Slack returns a server Stars
+        // section, drop any fallback local_starred entries so server state is authoritative.
         self.pending_star.retain(|_, (_, in_flight)| *in_flight > 0);
+        if fixtures
+            .sections
+            .iter()
+            .any(|s| s.kind == slackless_core::types::SectionKind::Stars)
+        {
+            self.local_starred.clear();
+        }
         if fixtures.collapsed_sections != self.fixtures.collapsed_sections {
             self.collapsed = fixtures
                 .collapsed_sections

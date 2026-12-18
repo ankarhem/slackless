@@ -455,104 +455,119 @@ impl App {
             theme.foreground,
             theme.secondary.opacity(0.32),
         );
-        let rows = items
-            .into_iter()
-            .enumerate()
-            .map(|(row_ix, (sched_ix, entry))| {
-                let when = crate::drafts::when_label(entry.at, now);
-                let preview = entry
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2p5()
-                    .px_3()
-                    .py_1p5()
-                    .when(row_ix > 0, |row| {
-                        row.border_t_1().border_color(border.opacity(0.55))
-                    })
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .flex_none()
-                            .size(px(13.))
-                            .text_color(muted_fg),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(format!("Scheduled \u{b7} sends {when}")),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(fg.opacity(0.88))
-                                    .child(preview),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new(("chat-sched-send", row_ix))
-                                    .outline()
-                                    .with_size(Size::XSmall)
-                                    .label("Send now")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let taken = this
-                                            .drafts
-                                            .update(cx, |d, cx| d.take_scheduled(sched_ix, cx));
-                                        if let Some(entry) = taken {
-                                            this.deliver(entry, window, cx);
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(("chat-sched-cancel", row_ix))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let taken = this
-                                            .drafts
-                                            .update(cx, |d, cx| d.take_scheduled(sched_ix, cx));
-                                        if let Some(entry) = taken {
-                                            if let Some(id) = entry.id {
-                                                this.bridge.send(
-                                                    MessagingCommand::DeleteScheduledMessage {
-                                                        channel: entry.channel,
-                                                        scheduled_message_id: id,
-                                                    },
-                                                );
-                                            }
-                                            notify(
-                                                "Scheduled message cancelled",
-                                                "Removed from the send queue.",
-                                                window,
-                                                cx,
+        let rows = items.into_iter().enumerate().map(|(row_ix, (_, entry))| {
+            let when = crate::drafts::when_label(entry.at, now);
+            let preview = entry
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let send_entry = entry.clone();
+            let cancel_entry = entry;
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2p5()
+                .px_3()
+                .py_1p5()
+                .when(row_ix > 0, |row| {
+                    row.border_t_1().border_color(border.opacity(0.55))
+                })
+                .child(
+                    Icon::new(IconName::Clock)
+                        .flex_none()
+                        .size(px(13.))
+                        .text_color(muted_fg),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(format!("Scheduled \u{b7} sends {when}")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(fg.opacity(0.88))
+                                .child(preview),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new(("chat-sched-send", row_ix))
+                                .outline()
+                                .with_size(Size::XSmall)
+                                .label("Send now")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let taken = this.drafts.update(cx, |d, cx| {
+                                        d.take_matching_scheduled(
+                                            send_entry.workspace,
+                                            &send_entry.channel,
+                                            send_entry.at,
+                                            send_entry.id.as_deref(),
+                                            send_entry.thread_ts.as_ref(),
+                                            &send_entry.text,
+                                            cx,
+                                        )
+                                    });
+                                    if let Some(entry) = taken {
+                                        this.deliver(entry, window, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("chat-sched-cancel", row_ix))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("Cancel")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let taken = this.drafts.update(cx, |d, cx| {
+                                        d.take_matching_scheduled(
+                                            cancel_entry.workspace,
+                                            &cancel_entry.channel,
+                                            cancel_entry.at,
+                                            cancel_entry.id.as_deref(),
+                                            cancel_entry.thread_ts.as_ref(),
+                                            &cancel_entry.text,
+                                            cx,
+                                        )
+                                    });
+                                    if let Some(entry) = taken {
+                                        if let Some(id) = entry.id {
+                                            this.bridge.send(
+                                                MessagingCommand::DeleteScheduledMessage {
+                                                    channel: entry.channel,
+                                                    scheduled_message_id: id,
+                                                },
                                             );
-                                            cx.notify();
                                         }
-                                    })),
-                            ),
-                    )
-            });
+                                        notify(
+                                            "Scheduled message cancelled",
+                                            "Removed from the send queue.",
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+        });
         Some(
             div()
                 .flex_none()

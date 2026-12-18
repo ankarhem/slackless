@@ -1021,9 +1021,10 @@ impl Item {
     /// allocations, or reaction `"+N"`.
     fn refresh_snapshot_derived(&mut self, fixtures: &Fixtures) {
         match &mut self.context {
-            RowContext::Mention { label, .. }
-            | RowContext::Thread { label }
-            | RowContext::Channel { label } => {
+            RowContext::Mention { label, .. } | RowContext::Thread { label } => {
+                *label = context_destination_label(fixtures, &self.channel);
+            }
+            RowContext::Channel { label } => {
                 *label = channel_label(fixtures, &self.channel);
             }
             RowContext::Dm | RowContext::App => {}
@@ -1453,8 +1454,8 @@ impl ActivityFeed {
         self.filters.feed_filter()
     }
 
-    /// Invalidate stale continuation paging state and ask the host app to refetch page one for
-    /// the updated server-side filter.
+    /// Invalidate stale rows and continuation paging state and ask the host app to refetch page
+    /// one for the updated server-side filter.
     fn on_server_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.next_cursor = None;
         self.in_flight_cursor = None;
@@ -1463,6 +1464,12 @@ impl ActivityFeed {
         self.has_appended_pages = false;
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
+        if !self.fixtures.sample {
+            self.items.clear();
+            self.selected = None;
+            self.load = Load::Loading;
+            self.rebuild_visible(true);
+        }
         cx.emit(ActivityEvent::Refresh);
     }
 
@@ -1702,7 +1709,7 @@ impl ActivityFeed {
             }
             item.unread = false;
             changed = true;
-            if item.from_page_one {
+            if item.from_page_one && !self.filters.cleared {
                 self.unread_count = self.unread_count.saturating_sub(1);
             }
             if let Some(entry) = item.entry.clone() {
@@ -1745,7 +1752,9 @@ impl ActivityFeed {
                 true
             }
         });
-        self.unread_count = self.unread_count.saturating_sub(unread_removed);
+        if !self.filters.cleared {
+            self.unread_count = self.unread_count.saturating_sub(unread_removed);
+        }
         self.bulk_mode = false;
         self.select_all_in_view = false;
         self.select_menu_open = false;
@@ -2439,6 +2448,14 @@ impl ActivityFeed {
         }
     }
 
+    /// Clear keyboard/split-pane row selection highlight (called when closing the Activity split
+    /// pane).
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Register an open Pop-out Activity window; dropping the guard decrements the count.
     /// Flushes any deferred snapshot immediately so the popout's first snapshot is fresh.
     pub fn register_popout(&mut self, cx: &mut Context<Self>) -> ActivityPopoutGuard {
@@ -2808,6 +2825,34 @@ impl ActivityFeed {
         }
     }
 
+    fn clear_item_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.item_index(target) {
+            self.clear_item(ix, cx);
+        }
+    }
+
+    fn clear_item(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.items.len() {
+            return;
+        }
+        let item = self.items.remove(ix);
+        self.bulk_selected.remove(&item.id);
+        if item.unread && item.from_page_one && !self.filters.cleared {
+            self.unread_count = self.unread_count.saturating_sub(1);
+        }
+        if let Some(entry) = item.entry {
+            cx.emit(ActivityEvent::Archive {
+                entries: vec![entry],
+            });
+        }
+        self.rebuild_visible(false);
+        self.clamp_selection();
+        if self.items.is_empty() && self.next_cursor.is_some() {
+            self.request_next_page(cx);
+        }
+        cx.notify();
+    }
+
     fn toggle_read(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(item) = self.items.get_mut(ix) else {
             return;
@@ -2817,7 +2862,7 @@ impl ActivityFeed {
         let from_page_one = item.from_page_one;
         let read = !now_unread;
         let entry = item.entry.clone();
-        if from_page_one {
+        if from_page_one && !self.filters.cleared {
             if now_unread {
                 self.unread_count = self.unread_count.saturating_add(1);
             } else {
@@ -2936,7 +2981,7 @@ impl ActivityFeed {
         let thread_ts = item.thread_ts.clone();
         let ts = item.ts.clone();
         let entry = if was_unread { item.entry.clone() } else { None };
-        if was_unread && from_page_one {
+        if was_unread && from_page_one && !self.filters.cleared {
             self.unread_count = self.unread_count.saturating_sub(1);
         }
         if let Some(entry) = entry {
@@ -3139,6 +3184,27 @@ impl ActivityFeed {
             })
     }
 
+    fn clear_item_button(
+        &self,
+        ix: usize,
+        row_id: ItemId,
+        feed: WeakEntity<Self>,
+    ) -> impl IntoElement + use<> {
+        Button::new(("activity-clear", ix))
+            .debug_selector(move || format!("activity-clear-{ix}"))
+            .ghost()
+            .with_size(Size::XSmall)
+            .icon(IconName::Trash)
+            .accessibility_label("Clear")
+            .tooltip("Clear")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(entity) = feed.upgrade() {
+                    entity.update(cx, |this, cx| this.clear_item_by_id(&row_id, cx));
+                }
+            })
+    }
+
     /// Row `ix` of the feed in [`ActivityDensity::Detailed`] mode; `is_selected` draws the
     /// keyboard selection.
     fn row(
@@ -3323,7 +3389,27 @@ impl ActivityFeed {
         let has_unread = unread_badge_count(unread, item.count) > 0;
         let author_line = item.author_line.clone();
         let avatar = self.row_avatar(item, 20.);
-        let kind_icon = dense_kind_icon(item.kind);
+        let kind_el: Option<AnyElement> = if item.kind == ActivityKind::Reaction
+            && let Some(shortcode) = item.reaction.as_deref().filter(|s| !s.is_empty())
+        {
+            Some(
+                h_flex()
+                    .debug_selector(move || format!("activity-dense-reaction-emoji-{ix}"))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .child(emoji::emoji_element(shortcode, &self.fixtures, px(13.)))
+                    .into_any_element(),
+            )
+        } else {
+            dense_kind_icon(item.kind).map(|icon| {
+                Icon::new(icon)
+                    .flex_none()
+                    .size(px(12.))
+                    .text_color(dim)
+                    .into_any_element()
+            })
+        };
         let row_id = item.id.clone();
         let group = SharedString::from(format!("activity-group-{ix}"));
         let is_agent = item.is_agent;
@@ -3422,9 +3508,7 @@ impl ActivityFeed {
                     }),
             )
             .child(avatar)
-            .children(
-                kind_icon.map(|icon| Icon::new(icon).flex_none().size(px(12.)).text_color(dim)),
-            )
+            .children(kind_el)
             .child(
                 div()
                     .flex_none()
@@ -3461,15 +3545,18 @@ impl ActivityFeed {
                             .child(item.stamp(clock_24h)),
                     )
                     .child(
-                        div()
-                            .opacity(0.)
-                            .group_hover(group, |el| el.opacity(1.))
+                        h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .invisible()
+                            .group_hover(group, |el| el.visible())
                             .child(self.read_toggle_button(
                                 ix,
                                 unread,
                                 row_id.clone(),
                                 feed.clone(),
-                            )),
+                            ))
+                            .child(self.clear_item_button(ix, row_id.clone(), feed.clone())),
                     ),
             )
             .on_click(move |_, _, cx| {
@@ -3479,7 +3566,7 @@ impl ActivityFeed {
             })
     }
 
-    /// The row's right edge: the unread pill (or dot) and the hover action bar.
+    /// The row's right edge: the unread pill (or subtle read checkmark) and the hover action bar.
     fn row_edge(
         &self,
         ix: usize,
@@ -3489,6 +3576,8 @@ impl ActivityFeed {
         cx: &App,
     ) -> impl IntoElement {
         let (badge_bg, badge_fg) = crate::theme::mention_badge(cx);
+        let dim = cx.theme().muted_foreground;
+        let group = SharedString::from(format!("activity-group-{ix}"));
         // Slack counts an unread item as at least one; read items never show the unread pill.
         let item = &self.items[ix];
         let count = unread_badge_count(unread, item.count);
@@ -3496,8 +3585,10 @@ impl ActivityFeed {
             .flex_none()
             .items_end()
             .gap_1()
-            .child(div().mt_1().when(count > 0, |pill| {
-                pill.min_w(px(18.))
+            .child(if count > 0 {
+                div()
+                    .mt_1()
+                    .min_w(px(18.))
                     .h(px(18.))
                     .px_1()
                     .rounded_full()
@@ -3509,14 +3600,29 @@ impl ActivityFeed {
                     .items_center()
                     .justify_center()
                     .child(count.to_string())
-            }))
-            .child(
+            } else {
                 div()
-                    .opacity(0.)
-                    .group_hover(SharedString::from(format!("activity-group-{ix}")), |el| {
-                        el.opacity(1.)
-                    })
-                    .child(self.read_toggle_button(ix, unread, row_id, feed)),
+                    .debug_selector(move || format!("activity-row-read-check-{ix}"))
+                    .mt_1()
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group_hover(group.clone(), |el| el.invisible())
+                    .child(
+                        Icon::new(IconName::Check)
+                            .size(px(13.))
+                            .text_color(dim.opacity(0.6)),
+                    )
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .invisible()
+                    .group_hover(group, |el| el.visible())
+                    .child(self.read_toggle_button(ix, unread, row_id.clone(), feed.clone()))
+                    .child(self.clear_item_button(ix, row_id, feed)),
             )
     }
 
@@ -6684,6 +6790,20 @@ fn channel_label(fixtures: &Fixtures, channel: &ChannelId) -> String {
         .unwrap_or_else(|| channel.to_string())
 }
 
+/// Destination label for Mention / Thread context lines: `"Direct message"` for 1:1 DMs
+/// (yielding `"Thread in Direct message"` / `"Mention in Direct message"`), else the
+/// conversation's sidebar label.
+fn context_destination_label(fixtures: &Fixtures, channel: &ChannelId) -> String {
+    if fixtures
+        .conversation(channel)
+        .is_some_and(|conversation| conversation.kind() == ConversationKind::Im)
+    {
+        "Direct message".to_owned()
+    } else {
+        channel_label(fixtures, channel)
+    }
+}
+
 /// Dedupe `incoming` against `existing` and against earlier items in `incoming`, preserving
 /// first-seen order. Keyed rows dedupe by `entry_key`; keyless rows dedupe by full `ItemIdData`
 /// (including `feed_ts`, `kind`, `channel`, `ts`, `thread_ts`, `actor`, `reaction`). Shared by
@@ -6720,15 +6840,18 @@ fn dedupe_items(existing: &[Item], incoming: impl IntoIterator<Item = Item>) -> 
 
 /// One of Slack's rows, ready to render.
 fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> Item {
-    let label = channel_label(fixtures, &item.channel);
     let context = match item.kind {
         ActivityKind::Mention => RowContext::Mention {
-            label,
+            label: context_destination_label(fixtures, &item.channel),
             thread: item.thread_ts.is_some(),
         },
-        ActivityKind::Thread => RowContext::Thread { label },
+        ActivityKind::Thread => RowContext::Thread {
+            label: context_destination_label(fixtures, &item.channel),
+        },
         ActivityKind::Reaction | ActivityKind::Channel | ActivityKind::Unknown => {
-            RowContext::Channel { label }
+            RowContext::Channel {
+                label: channel_label(fixtures, &item.channel),
+            }
         }
         ActivityKind::Dm => RowContext::Dm,
         ActivityKind::App => RowContext::App,
@@ -6839,7 +6962,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
                     snippet_lines: Vec::new(),
                     dense_snippet: SharedString::default(),
                     context: RowContext::Mention {
-                        label: label.clone(),
+                        label: context_destination_label(fixtures, &conversation.id),
                         thread: false,
                     },
                     text: fixtures.preview(message),
@@ -6934,7 +7057,7 @@ fn fixture_items(fixtures: &Fixtures) -> Vec<Item> {
         if !involved || latest.user.as_ref() == Some(me) {
             continue;
         }
-        let label = channel_label(fixtures, channel);
+        let label = context_destination_label(fixtures, channel);
         let mut row = Item {
             id: ItemId::new(
                 None,
@@ -13032,7 +13155,7 @@ mod tests {
         );
         click_id(&mut vcx, "activity-in-option-channel-C98_UNICORN");
         assert_eq!(refresh_count.get(), 3);
-        vcx.update(|_, cx| {
+        vcx.update(|window, cx| {
             let f = feed.read(cx);
             assert!(!f.in_picker_open);
             assert_eq!(
@@ -13043,8 +13166,21 @@ mod tests {
             );
             assert_eq!(f.feed_filter().channel_ids, vec![c_unicorn.clone()]);
             assert_eq!(active_filter_count(&f.active_tab, &f.filters), 1);
-            // Server-side only: existing row stays visible without client re-filtering.
-            assert_eq!(f.visible_cache, vec![0]);
+            // Server filter changed: stale unfiltered rows clear while the filtered page loads.
+            assert!(f.items.is_empty());
+            assert!(f.visible_cache.is_empty());
+            assert!(matches!(f.load, Load::Loading));
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![sample_item.clone()],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(feed.read(cx).visible_cache, vec![0]);
+            let _ = window.draw(cx);
         });
         assert!(vcx.debug_bounds("activity-in-chip").is_some());
         assert!(vcx.debug_bounds("activity-in-chip-label").is_some());
@@ -13438,6 +13574,14 @@ mod tests {
         });
 
         // 4. Hover Mark read / unread button works in dense mode without emitting Open.
+        let row0_pt = vcx
+            .debug_bounds("activity-row-0")
+            .expect("dense activity-row-0 bounds")
+            .center();
+        vcx.simulate_mouse_move(row0_pt, None, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
         click_id(&mut vcx, "activity-read-0");
         assert!(
             opened.borrow().is_empty(),
@@ -13494,5 +13638,422 @@ mod tests {
             restored_row0_h > px(DENSE_ROW_HEIGHT + 20.),
             "toggling back to detailed must restore multi-line row height ({restored_row0_h:?})"
         );
+    }
+
+    #[gpui::test]
+    fn cleared_items_interactions_do_not_mutate_unread_badge_and_server_filter_clears_stale_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        let me = fixtures.self_user.clone();
+        let c1 = fixtures.channels[0].id.clone();
+        let feed = cx.update(|cx| ActivityFeed::new(Arc::new(fixtures), cx));
+
+        let archived = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+        let archived_sub = archived.clone();
+        cx.update(|cx| {
+            cx.subscribe(&feed, move |_, event: &ActivityEvent, _| {
+                if let ActivityEvent::Archive { entries } = event {
+                    archived_sub
+                        .borrow_mut()
+                        .push(entries.iter().map(|e| e.key.clone()).collect());
+                }
+            })
+            .detach();
+        });
+
+        let item = |key: &str, ts: &str, unread: bool| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread,
+            feed_ts: Ts::from(ts),
+            key: key.into(),
+            channel: c1.clone(),
+            ts: Ts::from(ts),
+            actor: Some(me.clone()),
+            ..Default::default()
+        };
+
+        feed.update(cx, |f, cx| {
+            f.show_remote(
+                SlackFeed {
+                    items: vec![
+                        item("a", "1795176502.000100", true),
+                        item("b", "1795176501.000100", true),
+                    ],
+                    next_cursor: Some("cursor-p2".into()),
+                },
+                cx,
+            );
+            assert_eq!(f.unread_count(), 2);
+
+            // Switching to Cleared items immediately drops stale unfiltered rows, resets paging,
+            // enters Load::Loading, and preserves the active inbox unread badge.
+            f.set_filters(
+                FilterBy {
+                    cleared: true,
+                    ..FilterBy::default()
+                },
+                cx,
+            );
+            assert!(f.items.is_empty());
+            assert!(f.visible_cache.is_empty());
+            assert!(matches!(f.load, Load::Loading));
+            assert!(f.next_cursor.is_none());
+            assert!(f.in_flight_cursor.is_none());
+            assert!(f.followed_cursors.is_empty());
+            assert!(!f.has_appended_pages);
+            assert_eq!(f.unread_count(), 2);
+
+            // Server returns cleared items (some marked unread): no interaction on Cleared items
+            // may alter the active inbox unread badge.
+            f.show_remote(
+                SlackFeed {
+                    items: vec![
+                        item("clr-1", "1795176505.000100", true),
+                        item("clr-2", "1795176504.000100", true),
+                        item("clr-3", "1795176503.000100", true),
+                    ],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.unread_count(), 2);
+
+            f.toggle_read(0, cx);
+            assert_eq!(f.unread_count(), 2);
+            f.toggle_read(0, cx);
+            assert_eq!(f.unread_count(), 2);
+
+            f.open(0, cx);
+            assert_eq!(f.unread_count(), 2);
+
+            f.clear_item(1, cx);
+            assert_eq!(f.unread_count(), 2);
+
+            f.apply_bulk_select(BulkSelectAction::All, cx);
+            f.mark_selected_as_read(cx);
+            assert_eq!(f.unread_count(), 2);
+
+            // Flip remaining row back to unread and bulk-clear it; badge still stays 2.
+            f.toggle_read(0, cx);
+            f.apply_bulk_select(BulkSelectAction::All, cx);
+            f.clear_selected(cx);
+            assert_eq!(f.unread_count(), 2);
+        });
+        assert_eq!(
+            archived.borrow()[0],
+            vec!["clr-2".to_owned()],
+            "single-row clear emits Archive for the cleared entry"
+        );
+    }
+
+    #[gpui::test]
+    fn per_row_clear_read_checkmark_dense_reaction_emoji_and_clear_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let alice = UserId::from("U97_ALICE");
+        let c_eng = ChannelId::from("C97_ENG");
+        fx.users_mut().push(User {
+            id: alice.clone(),
+            name: "alice".into(),
+            ..Default::default()
+        });
+        fx.channels.push(slackless_core::types::Conversation {
+            id: c_eng.clone(),
+            name: Some("eng".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Ts>::new()));
+        let archived = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+        let opened_sub = opened.clone();
+        let archived_sub = archived.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| match event {
+                    ActivityEvent::Open { ts, .. } => opened_sub.borrow_mut().push(ts.clone()),
+                    ActivityEvent::Archive { entries } => archived_sub
+                        .borrow_mut()
+                        .push(entries.iter().map(|e| e.key.clone()).collect()),
+                    _ => {}
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let mention_item = ActivityItem {
+            kind: ActivityKind::Mention,
+            unread: true,
+            feed_ts: Ts::from(DAY_TWO),
+            key: "at_user-clear-0".into(),
+            channel: c_eng.clone(),
+            ts: Ts::from(DAY_TWO),
+            actor: Some(alice.clone()),
+            message: Some(Message {
+                ts: Ts::from(DAY_TWO),
+                user: Some(alice.clone()),
+                text: "Ping".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reaction_item = ActivityItem {
+            kind: ActivityKind::Reaction,
+            unread: false,
+            feed_ts: Ts::from(DAY_ONE_LATER),
+            key: "message_reaction-clear-1".into(),
+            channel: c_eng.clone(),
+            ts: Ts::from(DAY_ONE_LATER),
+            actor: Some(alice.clone()),
+            reaction: Some(slackless_core::api::ActivityReaction {
+                name: "thumbsup".into(),
+                user: Some(alice.clone()),
+            }),
+            message: Some(Message {
+                ts: Ts::from(DAY_ONE_LATER),
+                user: Some(alice.clone()),
+                text: "Shipped".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![mention_item.clone(), reaction_item],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Detailed mode: unread row 0 has no read checkmark; read row 1 shows the subtle checkmark.
+        assert!(vcx.debug_bounds("activity-row-read-check-0").is_none());
+        assert!(vcx.debug_bounds("activity-row-read-check-1").is_some());
+
+        // Hover row 0 and click its per-row Clear button: removes row 0, decrements unread_count,
+        // emits Archive, and never emits Open.
+        let row0_pt = vcx
+            .debug_bounds("activity-row-0")
+            .expect("detailed activity-row-0 bounds")
+            .center();
+        vcx.simulate_mouse_move(row0_pt, None, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let clear0_pt = vcx
+            .debug_bounds("activity-clear-0")
+            .expect("detailed activity-clear-0 bounds")
+            .center();
+        vcx.simulate_click(clear0_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert_eq!(f.items.len(), 1);
+            assert_eq!(f.unread_count(), 0);
+        });
+        assert!(
+            opened.borrow().is_empty(),
+            "clicking per-row Clear in detailed mode must not emit Open"
+        );
+        assert_eq!(*archived.borrow(), vec![vec!["at_user-clear-0".to_owned()]]);
+
+        // Switch to Dense mode: reaction row renders the reaction emoji and per-row Clear works.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| f.set_density(ActivityDensity::Dense, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("activity-dense-reaction-emoji-0")
+                .is_some(),
+            "dense reaction row must render its reaction emoji"
+        );
+        let dense0_pt = vcx
+            .debug_bounds("activity-row-0")
+            .expect("dense activity-row-0 bounds")
+            .center();
+        vcx.simulate_mouse_move(dense0_pt, None, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let dense_clear0_pt = vcx
+            .debug_bounds("activity-clear-0")
+            .expect("dense activity-clear-0 bounds")
+            .center();
+        vcx.simulate_click(dense_clear0_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(feed.read(cx).items.is_empty());
+        });
+        assert!(
+            opened.borrow().is_empty(),
+            "clicking per-row Clear in dense mode must not emit Open"
+        );
+        assert_eq!(
+            *archived.borrow(),
+            vec![
+                vec!["at_user-clear-0".to_owned()],
+                vec!["message_reaction-clear-1".to_owned()],
+            ]
+        );
+
+        // clear_selection clears active row selection cleanly.
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![mention_item],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+                f.step(true, cx);
+                assert_eq!(f.selected, Some(0));
+                f.clear_selection(cx);
+                assert_eq!(f.selected, None);
+                f.clear_selection(cx);
+                assert_eq!(f.selected, None);
+            });
+        });
+    }
+
+    #[test]
+    fn dm_thread_and_mention_context_labels_use_direct_message() {
+        let mut fx = crate::fixtures::load();
+        let dm = ChannelId::from("D0ALICE");
+        let eng = ChannelId::from("C0ENG");
+        assert_eq!(context_destination_label(&fx, &dm), "Direct message");
+        assert_eq!(context_destination_label(&fx, &eng), "# engineering");
+
+        let mut dm_thread = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Thread,
+                channel: dm.clone(),
+                ts: Ts::from(DAY_ONE_LATER),
+                feed_ts: Ts::from(DAY_ONE_LATER),
+                thread_ts: Some(Ts::from(DAY_ONE)),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert_eq!(
+            dm_thread.context,
+            RowContext::Thread {
+                label: "Direct message".into()
+            }
+        );
+        assert_eq!(
+            context_line_parts(&dm_thread.context),
+            ContextLineParts {
+                icon: Some(IconName::MessageSquareText),
+                prefix: "Thread in",
+                target: "Direct message",
+                suffix: "",
+            }
+        );
+        dm_thread.refresh_snapshot_derived(&fx);
+        assert_eq!(
+            dm_thread.context,
+            RowContext::Thread {
+                label: "Direct message".into()
+            }
+        );
+
+        let mut dm_mention = from_remote(
+            ActivityItem {
+                kind: ActivityKind::Mention,
+                channel: dm.clone(),
+                ts: Ts::from(DAY_ONE_LATER),
+                feed_ts: Ts::from(DAY_ONE_LATER),
+                thread_ts: Some(Ts::from(DAY_ONE)),
+                ..Default::default()
+            },
+            true,
+            &fx,
+        );
+        assert_eq!(
+            dm_mention.context,
+            RowContext::Mention {
+                label: "Direct message".into(),
+                thread: true,
+            }
+        );
+        dm_mention.refresh_snapshot_derived(&fx);
+        assert_eq!(
+            dm_mention.context,
+            RowContext::Mention {
+                label: "Direct message".into(),
+                thread: true,
+            }
+        );
+
+        // Fixture-derived DM thread and mention rows also use "Direct message".
+        let self_user = fx.self_user.clone();
+        let dm_root_ts = fx.messages.get(&dm).unwrap()[0].ts.clone();
+        fx.messages.entry(dm.clone()).or_default().push(Message {
+            ts: Ts::from("1795177000.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: format!("<@{self_user}> check this"),
+            ..Default::default()
+        });
+        fx.threads.insert(
+            (dm.clone(), dm_root_ts.clone()),
+            vec![
+                Message {
+                    ts: Ts::from("1795177001.000100"),
+                    user: Some(self_user),
+                    thread_ts: Some(dm_root_ts.clone()),
+                    text: "replied".into(),
+                    ..Default::default()
+                },
+                Message {
+                    ts: Ts::from("1795177002.000100"),
+                    user: Some(UserId::from("U0ALICE")),
+                    thread_ts: Some(dm_root_ts),
+                    text: "follow-up".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        let derived = fixture_items(&fx);
+        assert!(derived.iter().any(|item| {
+            item.channel == dm
+                && item.context
+                    == RowContext::Thread {
+                        label: "Direct message".into(),
+                    }
+        }));
+        assert!(derived.iter().any(|item| {
+            item.channel == dm
+                && item.context
+                    == RowContext::Mention {
+                        label: "Direct message".into(),
+                        thread: false,
+                    }
+        }));
     }
 }

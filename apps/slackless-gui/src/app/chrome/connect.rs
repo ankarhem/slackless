@@ -8,8 +8,17 @@ impl App {
     /// <Org>" (two organizations by name, more as a count), the count linking to the channel's
     /// details. Built when the members or the snapshot change, never per frame.
     pub(in crate::app) fn connect_bar(&self, cx: &Context<Self>) -> Option<ContextBar> {
-        let (teams, count, rest) = self.connect_line()?;
-        let (app, channel) = (cx.entity().downgrade(), self.channel.clone());
+        self.connect_bar_for(&self.channel, &self.connect_orgs, cx)
+    }
+
+    pub(in crate::app) fn connect_bar_for(
+        &self,
+        channel: &ChannelId,
+        orgs: &[channel_details::OrgLine],
+        cx: &Context<Self>,
+    ) -> Option<ContextBar> {
+        let (teams, count, rest) = self.connect_line_for(channel, orgs)?;
+        let (app, channel) = (cx.entity().downgrade(), channel.clone());
         Some(Rc::new(move |_, cx| {
             let (bg, fg, link) = (
                 crate::theme::connect_bar(cx),
@@ -64,7 +73,30 @@ impl App {
     /// organizations, then "<N> external people" and "are from <Org>" (two organizations by
     /// name, more as a count). `None` for a channel only this workspace is in.
     pub(in crate::app) fn connect_line(&self) -> Option<(Vec<Team>, String, String)> {
-        let conversation = self.fixtures.conversation(&self.channel)?;
+        self.connect_line_for(&self.channel, &self.connect_orgs)
+    }
+
+    pub(in crate::app) fn external_orgs_for(
+        &self,
+        channel: &ChannelId,
+    ) -> Vec<channel_details::OrgLine> {
+        match self.fixtures.conversation(channel) {
+            Some(conversation) if conversation.is_ext_shared => channel_details::external_orgs(
+                &channel_details::own_team(&self.fixtures),
+                self.member_ids(channel, conversation),
+                self.fixtures.people(),
+                &self.fixtures.teams,
+            ),
+            _ => Vec::new(),
+        }
+    }
+
+    fn connect_line_for(
+        &self,
+        channel: &ChannelId,
+        orgs: &[channel_details::OrgLine],
+    ) -> Option<(Vec<Team>, String, String)> {
+        let conversation = self.fixtures.conversation(channel)?;
         if !conversation.is_ext_shared {
             return None;
         }
@@ -75,16 +107,12 @@ impl App {
             .cloned()
             .collect();
         if teams.is_empty() {
-            teams = self
-                .connect_orgs
-                .iter()
-                .map(|org| org.team.clone())
-                .collect();
+            teams = orgs.iter().map(|org| org.team.clone()).collect();
         }
         if teams.is_empty() {
             return None;
         }
-        let people: u32 = self.connect_orgs.iter().map(|org| org.members).sum();
+        let people: u32 = orgs.iter().map(|org| org.members).sum();
         let (count, rest) = if people == 0 {
             (
                 format!("{} external organizations", teams.len()),
@@ -121,15 +149,7 @@ impl App {
     /// Recompute [`Self::connect_orgs`] for the open conversation: only a Slack Connect
     /// channel has other organizations to count.
     pub(in crate::app) fn sync_connect_orgs(&mut self, cx: &mut Context<Self>) {
-        self.connect_orgs = match self.fixtures.conversation(&self.channel) {
-            Some(conversation) if conversation.is_ext_shared => channel_details::external_orgs(
-                &channel_details::own_team(&self.fixtures),
-                self.member_ids(&self.channel, conversation),
-                self.fixtures.people(),
-                &self.fixtures.teams,
-            ),
-            _ => Vec::new(),
-        };
+        self.connect_orgs = self.external_orgs_for(&self.channel);
         let bar = self.connect_bar(cx);
         let ext_file_notice = self.external_file_sharing_notice();
         let broadcast_hint = self.open_channel_broadcast_hint();
@@ -189,14 +209,18 @@ impl App {
         crate::app::broadcast_autocomplete_hint(conv, members).map(SharedString::from)
     }
 
-    /// Slack shows the channel's Slack Connect bar over the thread's reply box too.
+    /// Slack shows the thread's own channel Slack Connect bar over the thread's reply box, even
+    /// when the thread was opened from Activity/Unreads/Search or while viewing another channel.
     pub(in crate::app) fn sync_thread_bar(&mut self, cx: &mut Context<Self>) {
-        let here = self
-            .thread
-            .read(cx)
-            .open_thread()
-            .is_some_and(|(channel, _)| channel == self.channel);
-        let bar = here.then(|| self.connect_bar(cx)).flatten();
+        let open = self.thread.read(cx).open_thread();
+        let bar = open.and_then(|(channel, _)| {
+            if channel == self.channel {
+                self.connect_bar(cx)
+            } else {
+                let orgs = self.external_orgs_for(&channel);
+                self.connect_bar_for(&channel, &orgs, cx)
+            }
+        });
         self.thread
             .update(cx, |panel, cx| panel.set_context_bar(bar, cx));
     }
@@ -289,7 +313,10 @@ impl App {
                 this.update(cx, |app, cx| {
                     if app.workspace_epoch == epoch && app.channel == channel {
                         app.channel_people = Some(app.people(&channel, &history));
-                        if app.members_hover.0 || app.members_hover.1 {
+                        if app.members_hover.0
+                            || app.members_hover.1
+                            || app.fixtures.conversation(&channel).is_some_and(joinable)
+                        {
                             cx.notify();
                         }
                     }

@@ -115,7 +115,9 @@ pub fn local_groups(fixtures: &Fixtures, order: &[ChannelId]) -> Vec<UnreadGroup
         let Some(newest_ts) = messages
             .last()
             .map(|message| message.ts.clone())
-            .or_else(|| counts.and_then(|counts| counts.latest.clone()))
+            .into_iter()
+            .chain(counts.and_then(|counts| counts.latest.clone()))
+            .max()
         else {
             continue;
         };
@@ -310,6 +312,8 @@ impl UnreadsSort {
 pub struct UnreadsView {
     fixtures: Arc<Fixtures>,
     groups: Vec<UnreadGroup>,
+    /// Channel order last delivered to `set_groups`, restored by `UnreadsSort::Recommended`.
+    recommended_order: Vec<ChannelId>,
     /// True during the very first live store read before any groups have landed.
     loading: bool,
     /// Conversations whose cards the user collapsed.
@@ -333,6 +337,7 @@ impl UnreadsView {
         cx.new(|_| UnreadsView {
             fixtures,
             groups: Vec::new(),
+            recommended_order: Vec::new(),
             loading: false,
             collapsed: HashSet::new(),
             focused: None,
@@ -399,12 +404,38 @@ impl UnreadsView {
         Some(pinned)
     }
 
-    /// Remove a deleted message from its unread group.
+    /// Remove a deleted message from its unread group without disturbing other unsynced
+    /// placeholder cards.
     pub fn remove_message(&mut self, channel: &ChannelId, ts: &Ts, cx: &mut Context<Self>) {
-        if let Some(group) = self.groups.iter_mut().find(|g| g.channel == *channel) {
-            group.messages.retain(|m| m.ts != *ts);
+        let Some(ix) = self.groups.iter().position(|g| g.channel == *channel) else {
+            return;
+        };
+        let group = &mut self.groups[ix];
+        let before = group.messages.len();
+        group.messages.retain(|m| m.ts != *ts);
+        if group.messages.len() == before {
+            return;
         }
-        self.groups.retain(|g| !g.messages.is_empty());
+        if group.messages.is_empty() {
+            self.groups.remove(ix);
+            self.collapsed.remove(channel);
+            if self.replying.as_ref().is_some_and(|(ch, _)| ch == channel) {
+                self.replying = None;
+            }
+            self.focused = self.focused.and_then(|focused| {
+                if self.groups.is_empty() {
+                    None
+                } else if focused > ix {
+                    Some(focused - 1)
+                } else {
+                    Some(focused.min(self.groups.len() - 1))
+                }
+            });
+        } else if group.newest_ts == *ts
+            && let Some(newest) = group.messages.iter().map(|m| &m.ts).max().cloned()
+        {
+            group.newest_ts = newest;
+        }
         cx.notify();
     }
 
@@ -459,6 +490,10 @@ impl UnreadsView {
         keep: &[ChannelId],
         cx: &mut Context<Self>,
     ) {
+        let focused_channel = self
+            .focused
+            .and_then(|ix| self.groups.get(ix))
+            .map(|group| group.channel.clone());
         let mut fresh: Vec<Option<UnreadGroup>> = groups.into_iter().map(Some).collect();
         let take = |fresh: &mut [Option<UnreadGroup>], channel: &ChannelId| {
             let at = fresh
@@ -482,27 +517,70 @@ impl UnreadsView {
         }
         merged.sort_by_key(|group| keep.iter().position(|channel| *channel == group.channel));
         self.loading = false;
-        self.set_groups(merged, cx);
+        self.set_groups_with_focus(merged, focused_channel, cx);
     }
 
     fn set_groups(&mut self, groups: Vec<UnreadGroup>, cx: &mut Context<Self>) {
+        let focused_channel = self
+            .focused
+            .and_then(|ix| self.groups.get(ix))
+            .map(|group| group.channel.clone());
+        self.set_groups_with_focus(groups, focused_channel, cx);
+    }
+
+    fn set_groups_with_focus(
+        &mut self,
+        groups: Vec<UnreadGroup>,
+        focused_channel: Option<ChannelId>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_focused = self.focused;
+        self.recommended_order = groups.iter().map(|group| group.channel.clone()).collect();
         self.groups = groups;
         self.apply_sort();
         self.collapsed
             .retain(|channel| self.groups.iter().any(|group| &group.channel == channel));
-        self.focused = self.focused.filter(|ix| *ix < self.groups.len());
+        if self
+            .replying
+            .as_ref()
+            .is_some_and(|(ch, _)| !self.groups.iter().any(|group| &group.channel == ch))
+        {
+            self.replying = None;
+        }
+        self.focused = focused_channel
+            .and_then(|ch| self.groups.iter().position(|group| group.channel == ch))
+            .or_else(|| {
+                prev_focused
+                    .filter(|_| !self.groups.is_empty())
+                    .map(|ix| ix.min(self.groups.len() - 1))
+            });
         cx.notify();
     }
 
     fn set_sort(&mut self, sort: UnreadsSort, cx: &mut Context<Self>) {
+        let focused_channel = self
+            .focused
+            .and_then(|ix| self.groups.get(ix))
+            .map(|group| group.channel.clone());
         self.sort = sort;
         self.apply_sort();
+        if let Some(ch) = focused_channel {
+            self.focused = self.groups.iter().position(|group| group.channel == ch);
+        }
         cx.notify();
     }
 
     fn apply_sort(&mut self) {
         match self.sort {
-            UnreadsSort::Recommended => {}
+            UnreadsSort::Recommended => {
+                let order = &self.recommended_order;
+                self.groups.sort_by_key(|group| {
+                    order
+                        .iter()
+                        .position(|channel| channel == &group.channel)
+                        .unwrap_or(usize::MAX)
+                });
+            }
             UnreadsSort::Newest => {
                 self.groups.sort_by(|a, b| b.newest_ts.cmp(&a.newest_ts));
             }
@@ -534,10 +612,12 @@ impl UnreadsView {
     pub fn clear_for_workspace(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
         self.groups.clear();
+        self.recommended_order.clear();
         self.collapsed.clear();
         self.replying = None;
         self.focused = None;
         self.open_thread = None;
+        self.saved.clear();
         self.loading = false;
         cx.notify();
     }
@@ -1972,5 +2052,221 @@ mod tests {
                 "expected {expected} in {recorded:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn remove_message_preserves_unsynced_placeholders_recomputes_newest_ts_and_cleans_up_state(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = UnreadsView::new(fixtures.clone(), cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().unwrap();
+
+        let unsynced = UnreadGroup {
+            channel: ChannelId::from("C_UNSYNCED"),
+            messages: Vec::new(),
+            newest_ts: Ts::from("500.000000"),
+            mention_count: 1,
+        };
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        unsynced,
+                        group("C1", &["100.000001", "200.000001"]),
+                        group("C2", &["300.000001"]),
+                    ],
+                    cx,
+                );
+                // Deleting the newest message in C1 updates newest_ts and never wipes C_UNSYNCED.
+                v.remove_message(&c1, &Ts::from("200.000001"), cx);
+                assert_eq!(v.groups.len(), 3);
+                assert_eq!(v.groups[0].channel, ChannelId::from("C_UNSYNCED"));
+                assert_eq!(v.groups[1].newest_ts, Ts::from("100.000001"));
+
+                // A miss on an unsynced placeholder must not drop it either.
+                v.remove_message(&ChannelId::from("C_UNSYNCED"), &Ts::from("999.000001"), cx);
+                assert_eq!(v.groups.len(), 3);
+
+                // Deleting the last message of C2 drops only C2 and cleans up collapsed, replying, and focused.
+                v.start_reply(c2.clone(), window, cx);
+                v.collapsed.insert(c2.clone());
+                v.focused = Some(2);
+                v.remove_message(&c2, &Ts::from("300.000001"), cx);
+                assert_eq!(
+                    v.groups
+                        .iter()
+                        .map(|g| g.channel.clone())
+                        .collect::<Vec<_>>(),
+                    vec![ChannelId::from("C_UNSYNCED"), c1.clone()]
+                );
+                assert!(!v.collapsed.contains(&c2));
+                assert!(v.replying.is_none());
+                assert_eq!(v.focused, Some(1));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn set_sort_recommended_restores_original_order_and_clear_resets_saved(
+        cx: &mut TestAppContext,
+    ) {
+        let fixtures = Arc::new(fixtures::load());
+        let view = cx.update(|cx| UnreadsView::new(fixtures.clone(), cx));
+        let channels = |v: &UnreadsView| -> Vec<ChannelId> {
+            v.groups.iter().map(|g| g.channel.clone()).collect()
+        };
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                // Recommended order is deliberately distinct from Newest, Oldest, and Alphabetical.
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        group("C0RANDOM", &["200.000001"]),
+                        group("C0ENG", &["100.000001"]),
+                        group("C0GENERAL", &["300.000001"]),
+                    ],
+                    cx,
+                );
+                v.set_sort(UnreadsSort::Newest, cx);
+                assert_eq!(
+                    channels(v),
+                    vec![
+                        ChannelId::from("C0GENERAL"),
+                        ChannelId::from("C0RANDOM"),
+                        ChannelId::from("C0ENG"),
+                    ]
+                );
+                v.set_sort(UnreadsSort::Alphabetical, cx);
+                assert_eq!(
+                    channels(v),
+                    vec![
+                        ChannelId::from("C0ENG"),
+                        ChannelId::from("C0GENERAL"),
+                        ChannelId::from("C0RANDOM"),
+                    ]
+                );
+                v.set_sort(UnreadsSort::Recommended, cx);
+                assert_eq!(
+                    channels(v),
+                    vec![
+                        ChannelId::from("C0RANDOM"),
+                        ChannelId::from("C0ENG"),
+                        ChannelId::from("C0GENERAL"),
+                    ]
+                );
+
+                v.replace_saved([Ts::from("200.000001")].into_iter().collect(), cx);
+                assert!(!v.saved.is_empty());
+                assert!(!v.recommended_order.is_empty());
+                v.clear_for_workspace(fixtures.clone(), cx);
+                assert!(v.saved.is_empty());
+                assert!(v.recommended_order.is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn local_groups_newest_ts_reaches_counts_latest_when_messages_lag() {
+        let mut fixtures = fixtures::load();
+        let channel = ChannelId::from("C0ENG");
+        let last_read = fixtures
+            .messages
+            .get(&channel)
+            .and_then(|msgs| msgs.first())
+            .map(|msg| msg.ts.as_str().to_owned());
+        let latest = "9999999999.000100";
+        fixtures.counts.insert(
+            channel.clone(),
+            counts("C0ENG", last_read.as_deref(), Some(latest), 0, true),
+        );
+        let groups = local_groups(&fixtures, std::slice::from_ref(&channel));
+        let unread = groups.first().expect("channel groups");
+        assert!(
+            !unread.messages.is_empty(),
+            "local messages are present alongside counts"
+        );
+        assert_eq!(
+            unread.newest_ts,
+            Ts::from(latest),
+            "newest_ts must not sit behind counts.latest"
+        );
+    }
+
+    #[gpui::test]
+    fn set_groups_clears_stale_replying_and_preserves_focused_channel_across_reorders(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = UnreadsView::new(fixtures.clone(), cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().unwrap();
+        let (c1, c2, c3) = (
+            ChannelId::from("C1"),
+            ChannelId::from("C2"),
+            ChannelId::from("C3"),
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        group("C1", &["100.000001"]),
+                        group("C2", &["200.000001"]),
+                        group("C3", &["300.000001"]),
+                    ],
+                    cx,
+                );
+                v.start_reply(c1.clone(), window, cx);
+                v.focused = Some(1); // C2
+
+                // Store refresh drops C1 and reorders C2 to index 0.
+                v.show_store(
+                    vec![group("C2", &["200.000001"]), group("C3", &["300.000001"])],
+                    &[c2.clone(), c3.clone()],
+                    cx,
+                );
+                assert!(
+                    v.replying.is_none(),
+                    "replying to dropped channel must clear"
+                );
+                assert_eq!(
+                    v.focused,
+                    Some(0),
+                    "focus must follow C2 to its new index across reorder"
+                );
+
+                // Refresh drops focused C2 -> focus clamps to remaining C3.
+                v.show_local(fixtures.clone(), vec![group("C3", &["300.000001"])], cx);
+                assert_eq!(v.focused, Some(0));
+
+                // Refresh empties list -> focus clears.
+                v.show_local(fixtures.clone(), Vec::new(), cx);
+                assert_eq!(v.focused, None);
+            });
+        });
     }
 }
