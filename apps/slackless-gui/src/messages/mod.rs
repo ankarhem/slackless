@@ -2470,14 +2470,14 @@ impl MessageList {
         self.reveal_inner(ts, false, cx);
     }
 
-    /// Like [`Self::reveal`], but keeps the landed target message outlined until another reveal,
+    /// Like [`Self::reveal`], but keeps the landed target message highlighted until another reveal,
     /// conversation change, or [`Self::clear_highlight`] dismisses it (used by the Activity split
     /// panel so the target message remains visibly marked beside the feed).
     pub fn reveal_persistent(&mut self, ts: &Ts, cx: &mut Context<Self>) {
         self.reveal_inner(ts, true, cx);
     }
 
-    /// Clear any active or pending target-message highlight outline and cancel a pending jump.
+    /// Clear any active or pending target-message highlight and cancel a pending jump.
     pub fn clear_highlight(&mut self, cx: &mut Context<Self>) {
         if self.pending_jump.take().is_some() {
             self.jump_id += 1;
@@ -2570,8 +2570,8 @@ impl MessageList {
     }
 
     fn apply_highlight(&mut self, ts: Ts, persistent: bool, cx: &mut Context<Self>) {
-        // The highlight outline paints as an absolute inset overlay, so toggling it never shifts
-        // row heights and needs only a repaint (no `scroller.remeasure`).
+        // The highlight is a row background, so toggling it never shifts row heights and needs
+        // only a repaint (no `scroller.remeasure`).
         self.data.update(cx, |data, cx| {
             data.highlighted = Some(ts.clone());
             cx.notify();

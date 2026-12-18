@@ -2429,7 +2429,7 @@ fn message_list_pin_refresh_edit_last_own_skips_ghost_and_jump_reveal_guards(
 }
 
 #[gpui::test]
-fn highlight_overlay_preserves_row_layout_and_pending_jump_shows_loading_row(
+fn highlight_background_preserves_row_layout_and_pending_jump_shows_loading_row(
     cx: &mut gpui::TestAppContext,
 ) {
     use gpui_kit::gpui::{AppContext as _, IntoElement, Render, Window};
@@ -2502,7 +2502,7 @@ fn highlight_overlay_preserves_row_layout_and_pending_jump_shows_loading_row(
         vcx.update(|window, cx| painted_position("row-highlight-target", 0, window, cx));
     assert_eq!(
         before_pos, after_pos,
-        "highlighting a message row with the absolute inset overlay must shift layout by 0px"
+        "highlighting a message row must not shift layout"
     );
 
     // Reveal an unloaded older target -> loading row turns on at the top; finish_jump clears it.

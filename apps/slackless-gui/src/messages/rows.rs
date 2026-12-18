@@ -430,7 +430,9 @@ pub(super) fn transcript_row(
                     .when(is_ephemeral, |card| {
                         card.child(actions::ephemeral_banner(&row_key, Some(&handler), cx))
                     })
-                    .when(thread_open, |card| card.bg(thread_bg))
+                    // Slack highlights a jumped-to message with the same yellow wash it puts
+                    // behind an open thread's root (`.c-message--highlight`, #f2c74433).
+                    .when(thread_open || highlighted, |card| card.bg(thread_bg))
                     .when(!highlighted && !thread_open && active_row, |card| {
                         card.bg(hover_bg)
                     })
@@ -438,24 +440,6 @@ pub(super) fn transcript_row(
                         !saved && !keyword_hit && !highlighted && !thread_open && revealed,
                         |card| card.bg(hover_bg),
                     )
-            })
-            .when(!editing && highlighted, |card| {
-                // Slack outlines a jumped-to message with an accent ring (`#2ba5ce` dark /
-                // `#1264a3` light). Painted as an absolute inset overlay before the row content
-                // so it never shifts layout (0px border/height delta) and never overwrites a
-                // keyword-hit left border.
-                let (outline, _) = crate::theme::mention(cx);
-                let overlay_key = format!("highlight-overlay-{row_key}");
-                card.child(
-                    div()
-                        .debug_selector(move || overlay_key.clone())
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(outline)
-                        .bg(outline.opacity(0.08)),
-                )
             })
             .child(
                 h_flex()

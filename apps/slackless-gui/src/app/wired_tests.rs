@@ -20435,11 +20435,6 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         .debug_bounds("activity-split-close")
         .expect("activity-split-close button bounds");
     assert!(close_bounds.size.width > px(0.) && close_bounds.size.height > px(0.));
-    assert!(
-        vcx.debug_bounds("highlight-overlay-msg-1700001020.000100")
-            .is_some(),
-        "target message must render its persistent highlight outline overlay"
-    );
 
     // Advance test clock well past the 2.5s flash timer: split highlight must stay persistent.
     vcx.executor()
@@ -20449,7 +20444,7 @@ fn wired_activity_split_panel_open_swap_outline_far_back_escape_and_clear(
         assert_eq!(
             app.read(cx).messages.read(cx).highlighted_for_test(cx),
             Some(ts_design_1.clone()),
-            "Activity split target outline must persist beyond the 2.5s flash timer"
+            "Activity split target highlight must persist beyond the 2.5s flash timer"
         );
     });
 
