@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Subscription, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
+    Subscription, Task, Window,
 };
 use slackless_core::NotifyLevel;
 use slackless_core::types::{ChannelId, Conversation, TeamId, UserId};
@@ -145,6 +146,11 @@ pub struct ChannelDetails {
     member_filter: MemberFilter,
     /// The Members tab's filter.
     filter: Entity<TextareaState>,
+    /// Window this dialog belongs to, used to reset the member filter textarea on reopen.
+    window_handle: AnyWindowHandle,
+    /// Suppresses stale filter text immediately on `open` until the deferred clear runs.
+    clear_filter_pending: bool,
+    clear_filter_task: Option<Task<()>>,
     /// The About card being edited, with its draft.
     editing: Option<Editing>,
     /// Saves applied here while the core confirms them (a live reload overwrites them).
@@ -161,6 +167,7 @@ impl EventEmitter<ChannelDetailsEvent> for ChannelDetails {}
 impl ChannelDetails {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
+            let window_handle = window.window_handle();
             let filter = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("Find people")
@@ -168,7 +175,10 @@ impl ChannelDetails {
             });
             let subscriptions =
                 vec![
-                    cx.subscribe(&filter, |_: &mut Self, _, _: &InputEvent, cx| {
+                    cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.clear_filter_pending = false;
+                        }
                         cx.notify();
                     }),
                 ];
@@ -184,6 +194,9 @@ impl ChannelDetails {
                 filter_choices: Arc::new(Vec::new()),
                 member_filter: MemberFilter::All,
                 filter,
+                window_handle,
+                clear_filter_pending: false,
+                clear_filter_task: None,
                 editing: None,
                 local_name: None,
                 local_topic: None,
@@ -220,6 +233,26 @@ impl ChannelDetails {
         self.tab = tab;
         self.editing = None;
         self.member_filter = MemberFilter::All;
+        if !self.filter.read(cx).value().is_empty() {
+            self.clear_filter_pending = true;
+            let window_handle = self.window_handle;
+            self.clear_filter_task = Some(cx.spawn(async move |this, cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |details, cx| {
+                        if details.clear_filter_pending {
+                            details.clear_filter_pending = false;
+                            details
+                                .filter
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                            cx.notify();
+                        }
+                    });
+                });
+            }));
+        } else {
+            self.clear_filter_pending = false;
+            self.clear_filter_task = None;
+        }
         self.local_name = None;
         self.local_topic = None;
         self.local_purpose = None;
@@ -360,6 +393,9 @@ impl ChannelDetails {
     }
 
     fn needle(&self, cx: &Context<Self>) -> String {
+        if self.clear_filter_pending {
+            return String::new();
+        }
         self.filter.read(cx).value().trim().to_lowercase()
     }
 

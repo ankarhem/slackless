@@ -1,5 +1,7 @@
 //! Live Slack List toolbar, search bar, inline add-item bar, CSV import/export, and sharing menu.
 
+use gpui_kit::component::input::InputEvent;
+
 use super::*;
 
 pub(super) struct ToolbarCounts<'a> {
@@ -139,12 +141,14 @@ pub(super) fn render_live_find_bar(
                 let clear_input = input.clone();
                 row.child(
                     Button::new("list-find-clear")
+                        .debug_selector(|| "list-find-clear".to_owned())
                         .ghost()
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
                         .on_click(move |_, window, cx| {
                             clear_input.update(cx, |state, cx| {
                                 state.set_value(String::new(), window, cx);
+                                cx.emit(InputEvent::Change);
                             });
                         }),
                 )
@@ -348,15 +352,38 @@ pub(super) fn render_live_toolbar(
                                 let Some(path) = paths.into_iter().next() else {
                                     return;
                                 };
-                                let Ok(content) = cx
+                                let content = match cx
                                     .background_executor()
                                     .spawn(async move { std::fs::read_to_string(&path) })
                                     .await
-                                else {
-                                    return;
+                                {
+                                    Ok(content) => content,
+                                    Err(err) => {
+                                        let _ = cx.update(|window, cx| {
+                                            crate::actions::notify(
+                                                "CSV import failed",
+                                                format!("Could not read CSV file: {err}"),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        return;
+                                    }
                                 };
                                 let rows = parse_csv_rows(&content);
                                 if rows.len() < 2 || cols.is_empty() {
+                                    let _ = cx.update(|window, cx| {
+                                        crate::actions::notify(
+                                            "CSV import failed",
+                                            if cols.is_empty() {
+                                                "This list has no columns to import into."
+                                            } else {
+                                                "CSV file must include a header row and at least one data row."
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
                                     return;
                                 }
                                 let headers = &rows[0];
@@ -374,15 +401,24 @@ pub(super) fn render_live_toolbar(
                                             imported += 1;
                                         }
                                     }
-                                    crate::actions::notify(
-                                        "CSV imported",
-                                        format!(
-                                            "Imported {imported} row{} into list.",
-                                            if imported == 1 { "" } else { "s" }
-                                        ),
-                                        window,
-                                        cx,
-                                    );
+                                    if imported == 0 {
+                                        crate::actions::notify(
+                                            "CSV import failed",
+                                            "No non-empty rows matched this list's columns.",
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        crate::actions::notify(
+                                            "CSV imported",
+                                            format!(
+                                                "Imported {imported} row{} into list.",
+                                                if imported == 1 { "" } else { "s" }
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 });
                             })
                             .detach();

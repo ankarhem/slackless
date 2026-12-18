@@ -775,7 +775,26 @@ impl HuddleState {
 
     pub fn set_participants(&mut self, participants: Vec<UserId>, cx: &mut Context<Self>) {
         if *self.participants != participants {
+            let active: HashSet<&UserId> = participants
+                .iter()
+                .chain(std::iter::once(&self.fixtures.self_user))
+                .collect();
+            let mut pruned_cursor = false;
+            if self.raised_hands.iter().any(|u| !active.contains(u)) {
+                Rc::make_mut(&mut self.raised_hands).retain(|u| active.contains(u));
+            }
+            if self.sticky_emojis.keys().any(|u| !active.contains(u)) {
+                Rc::make_mut(&mut self.sticky_emojis).retain(|u, _| active.contains(u));
+            }
+            if self.draw_cursors.keys().any(|u| !active.contains(u)) {
+                Rc::make_mut(&mut self.draw_cursors).retain(|u, _| active.contains(u));
+                pruned_cursor = true;
+            }
+            self.user_hues.retain(|u, _| active.contains(u));
             self.participants = Rc::new(participants);
+            if pruned_cursor {
+                self.sync_desktop_draw_overlay(cx);
+            }
             cx.notify();
         }
     }
@@ -927,15 +946,11 @@ impl HuddleState {
                 }
             }
             HuddleDataEvent::StickyEmoji { user, emoji } => {
-                let prev_was_hand = self
-                    .sticky_emojis
-                    .get(user)
-                    .is_some_and(|em| is_hand(Some(em)));
                 match emoji {
                     Some(em) if !em.is_empty() => {
                         if is_hand(Some(em)) {
                             Rc::make_mut(&mut self.raised_hands).insert(user.clone());
-                        } else if prev_was_hand {
+                        } else {
                             Rc::make_mut(&mut self.raised_hands).remove(user);
                         }
                         Rc::make_mut(&mut self.sticky_emojis).insert(user.clone(), em.clone());
@@ -946,8 +961,8 @@ impl HuddleState {
                     }
                 }
                 if *user == self.fixtures.self_user {
-                    self.session.sticky_emoji = emoji.clone();
-                    self.session.hand_raised = is_hand(emoji.as_deref());
+                    self.session.sticky_emoji = emoji.clone().filter(|em| !em.is_empty());
+                    self.session.hand_raised = is_hand(self.session.sticky_emoji.as_deref());
                 }
             }
             HuddleDataEvent::Topic { topic, .. } => {
@@ -1631,5 +1646,156 @@ mod tests {
             "desktop pen move must emit HuddleDrawMessage::Position, got: {sent:?}"
         );
         assert!(events.borrow().contains(&"send_draw".to_owned()));
+    }
+
+    #[gpui::test]
+    fn set_participants_prunes_departed_peer_state_and_sticky_emoji_clears_hand_raise(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, _events) = make_state(cx);
+        let me = cx.update(|cx| state.read(cx).fixtures().self_user.clone());
+        let alice = UserId::from("U0ALICE");
+        let bob = UserId::from("U0BOB");
+
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.set_participants(vec![alice.clone(), bob.clone()], cx);
+
+                // 1. HandRaise(true) followed by non-hand StickyEmoji must remove user from
+                // `raised_hands` unconditionally (even though `sticky_emojis` did not hold a hand)
+                // and keep `session.hand_raised` in sync for `self_user`.
+                s.apply_data_event(
+                    &HuddleDataEvent::HandRaise {
+                        user: me.clone(),
+                        raised: true,
+                    },
+                    cx,
+                );
+                assert!(s.session().hand_raised);
+                assert!(s.raised_hands().contains(&me));
+                s.apply_data_event(
+                    &HuddleDataEvent::StickyEmoji {
+                        user: me.clone(),
+                        emoji: Some("coffee".into()),
+                    },
+                    cx,
+                );
+                assert!(
+                    !s.session().hand_raised,
+                    "non-hand sticky emoji must clear session.hand_raised for self"
+                );
+                assert!(
+                    !s.raised_hands().contains(&me),
+                    "non-hand sticky emoji must remove self from raised_hands"
+                );
+                assert_eq!(
+                    s.sticky_emojis().get(&me).map(String::as_str),
+                    Some("coffee")
+                );
+
+                s.apply_data_event(
+                    &HuddleDataEvent::HandRaise {
+                        user: alice.clone(),
+                        raised: true,
+                    },
+                    cx,
+                );
+                assert!(s.raised_hands().contains(&alice));
+                s.apply_data_event(
+                    &HuddleDataEvent::StickyEmoji {
+                        user: alice.clone(),
+                        emoji: Some("sparkles".into()),
+                    },
+                    cx,
+                );
+                assert!(
+                    !s.raised_hands().contains(&alice),
+                    "non-hand sticky emoji after HandRaise must remove peer from raised_hands"
+                );
+
+                // 2. Populate departed peer `bob` across raised_hands, sticky_emojis, draw_cursors,
+                // and user_hues, plus keep `me` and `alice` active.
+                s.apply_data_event(
+                    &HuddleDataEvent::HandRaise {
+                        user: bob.clone(),
+                        raised: true,
+                    },
+                    cx,
+                );
+                s.apply_data_event(
+                    &HuddleDataEvent::StickyEmoji {
+                        user: bob.clone(),
+                        emoji: Some("raised_hand".into()),
+                    },
+                    cx,
+                );
+                s.apply_data_event(
+                    &HuddleDataEvent::Draw {
+                        user: bob.clone(),
+                        message: HuddleDrawMessage::ChangeHue {
+                            item_id: "b1".into(),
+                            hue: 90,
+                        },
+                        at_ms: 1,
+                    },
+                    cx,
+                );
+                s.apply_data_event(
+                    &HuddleDataEvent::Draw {
+                        user: bob.clone(),
+                        message: HuddleDrawMessage::Position {
+                            item_id: "b1".into(),
+                            x: 0.3,
+                            y: 0.4,
+                        },
+                        at_ms: 2,
+                    },
+                    cx,
+                );
+                s.apply_data_event(
+                    &HuddleDataEvent::Draw {
+                        user: alice.clone(),
+                        message: HuddleDrawMessage::ChangeHue {
+                            item_id: "a1".into(),
+                            hue: 180,
+                        },
+                        at_ms: 3,
+                    },
+                    cx,
+                );
+                s.apply_data_event(
+                    &HuddleDataEvent::Draw {
+                        user: alice.clone(),
+                        message: HuddleDrawMessage::Position {
+                            item_id: "a1".into(),
+                            x: 0.7,
+                            y: 0.8,
+                        },
+                        at_ms: 4,
+                    },
+                    cx,
+                );
+
+                // Bob departs (participants only lists alice; self_user is always retained).
+                s.set_participants(vec![alice.clone()], cx);
+
+                assert!(!s.raised_hands().contains(&bob));
+                assert!(!s.sticky_emojis().contains_key(&bob));
+                assert!(!s.draw_cursors().contains_key(&bob));
+                assert!(!s.user_hues.contains_key(&bob));
+
+                // Active peer `alice` and `self_user` retain their state.
+                assert_eq!(
+                    s.sticky_emojis().get(&me).map(String::as_str),
+                    Some("coffee")
+                );
+                assert_eq!(
+                    s.sticky_emojis().get(&alice).map(String::as_str),
+                    Some("sparkles")
+                );
+                assert!(s.draw_cursors().contains_key(&alice));
+                assert_eq!(s.user_hues.get(&alice), Some(&180));
+            });
+        });
     }
 }

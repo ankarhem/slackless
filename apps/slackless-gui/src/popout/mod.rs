@@ -13,10 +13,10 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{ActiveTheme as _, ResizableState, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Bounds, Context, DisplayId, Entity, EventEmitter, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, ScrollHandle,
-    SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds, WindowOptions, div,
-    point, px, size,
+    App, AppContext as _, Bounds, Context, DisplayId, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
 };
 use gpui_kit::open_window;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
@@ -24,7 +24,7 @@ use slackless_core::{Command, SharedStore};
 
 use crate::activity::{ActivityFeed, ActivityPopoutGuard};
 use crate::composer::{self, Composer, ComposerEvent};
-use crate::emoji::{EmojiPicker, EmojiPickerEvent};
+use crate::emoji::{EmojiPicker, EmojiPickerEvent, PickerTab};
 use crate::fixtures::Fixtures;
 use crate::huddle_state::{HuddlePopoutGuard, HuddleState, HuddleVideoStore};
 use crate::image_viewer::ImageViewer;
@@ -142,6 +142,45 @@ fn store_changes(cx: &mut App) -> Entity<StoreChanges> {
     }
     let hub = cx.new(|_| StoreChanges);
     cx.set_global(StoreChangesHub(hub.clone()));
+    hub
+}
+
+/// GIF search results received from core (`Event::GifResults`), broadcast to interactive popouts.
+struct GifResultsEvent {
+    query: String,
+    gifs: Vec<slackless_core::api::GifItem>,
+}
+
+/// Where [`GifResultsEvent`]s reach popped-out windows' emoji/GIF pickers.
+struct GifResultsChannel;
+
+impl EventEmitter<GifResultsEvent> for GifResultsChannel {}
+
+struct GifResultsHub(Entity<GifResultsChannel>);
+
+impl Global for GifResultsHub {}
+
+/// Broadcast GIF search results to every open interactive popout window (no-op before any opens).
+pub(crate) fn notify_gif_results(
+    query: String,
+    gifs: Vec<slackless_core::api::GifItem>,
+    cx: &mut App,
+) {
+    let Some(hub) = cx.try_global::<GifResultsHub>().map(|hub| hub.0.clone()) else {
+        return;
+    };
+    hub.update(cx, |_, cx| {
+        cx.emit(GifResultsEvent { query, gifs });
+    });
+}
+
+/// The [`GifResultsHub`] entity, created lazily when the first interactive popout subscribes.
+fn gif_results_hub(cx: &mut App) -> Entity<GifResultsChannel> {
+    if let Some(hub) = cx.try_global::<GifResultsHub>() {
+        return hub.0.clone();
+    }
+    let hub = cx.new(|_| GifResultsChannel);
+    cx.set_global(GifResultsHub(hub.clone()));
     hub
 }
 
@@ -296,12 +335,21 @@ pub struct PopoutWindow {
     composer: Option<Entity<Composer>>,
     /// Allocated only for interactive popouts (`Conversation`, `Thread`, `Huddle`).
     emoji_picker: Option<Entity<EmojiPicker>>,
+    /// Most recently picked GIF, preserved across canceled secret/`@channel` dialogs.
+    last_staged_gif: Option<slackless_core::api::GifItem>,
     picker: Option<(PopoutPickerTarget, Point<Pixels>)>,
     editing: Option<(ChannelId, Ts, Entity<TextareaState>)>,
     scroll: ScrollHandle,
+    focus: FocusHandle,
     image_viewer: Option<Entity<ImageViewer>>,
     _viewer_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for PopoutWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl PopoutWindow {
@@ -323,6 +371,13 @@ impl PopoutWindow {
         let is_huddle = matches!(&kind, PopoutKind::Huddle { .. });
         let interactive = has_composer || is_huddle;
         let mut subscriptions = Vec::new();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                window.focus(&this.focus, cx);
+            }
+        }));
         let (composer, emoji_picker) = if interactive {
             let placeholder = match &kind {
                 PopoutKind::Conversation { .. } => format!("Message {title}"),
@@ -331,46 +386,84 @@ impl PopoutWindow {
                 _ => String::new(),
             };
             let composer = Composer::new(placeholder.into(), fixtures.clone(), window, cx);
+            if is_huddle {
+                composer.update(cx, |c, cx| c.set_scheduling(false, cx));
+            }
             let emoji_picker = EmojiPicker::new(fixtures.clone(), window, cx);
             subscriptions.push(cx.subscribe_in(
                 &composer,
                 window,
-                |this: &mut Self, _, event: &ComposerEvent, window, cx| {
-                    match event {
-                        ComposerEvent::Submit(content) => {
-                            this.send_content_guarded(content.clone(), Some(window), cx);
-                        }
-                        ComposerEvent::SubmitWithFiles { content, files } => {
-                            this.send_files(content.clone(), files.clone(), Some(window), cx);
-                        }
-                        ComposerEvent::OpenEmojiPicker(pos) => {
-                            this.open_picker(PopoutPickerTarget::Composer, *pos, window, cx);
-                        }
-                        ComposerEvent::EditLast => {
-                            if let Some(ch) = match &this.kind {
-                                PopoutKind::Conversation { channel, .. }
-                                | PopoutKind::Thread { channel, .. } => Some(channel.clone()),
-                                _ => None,
-                            } && let Some(last_own) = this
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.user.as_ref() == Some(&this.fixtures.self_user))
-                                .cloned()
-                            {
-                                this.start_edit(ch, &last_own, window, cx);
-                            }
-                        }
-                        _ => {}
+                |this: &mut Self, _, event: &ComposerEvent, window, cx| match event {
+                    ComposerEvent::Submit(content) => {
+                        this.send_content_guarded(content.clone(), Some(window), cx);
                     }
+                    ComposerEvent::SubmitWithFiles { content, files } => {
+                        this.send_files(content.clone(), files.clone(), Some(window), cx);
+                    }
+                    ComposerEvent::OpenEmojiPicker(pos) => {
+                        this.open_picker(PopoutPickerTarget::Composer, *pos, window, cx);
+                    }
+                    ComposerEvent::OpenGifPicker(pos) => {
+                        this.open_picker_tab(
+                            PopoutPickerTarget::Composer,
+                            *pos,
+                            PickerTab::Gifs,
+                            window,
+                            cx,
+                        );
+                    }
+                    ComposerEvent::EditLast => {
+                        this.edit_last_own(window, cx);
+                    }
+                    ComposerEvent::Typing => {
+                        this.send_typing(cx);
+                    }
+                    ComposerEvent::Schedule { text, when } => {
+                        this.handle_schedule(text, *when, window, cx);
+                    }
+                    ComposerEvent::ScheduleCustom(text) => {
+                        this.handle_schedule_custom(text, window, cx);
+                    }
+                    ComposerEvent::SlashCommand(invocation) => {
+                        this.handle_slash_command(invocation, window, cx);
+                    }
+                    ComposerEvent::Cancel => {}
                 },
             ));
             subscriptions.push(cx.subscribe_in(
                 &emoji_picker,
                 window,
-                |this: &mut Self, _, event: &EmojiPickerEvent, window, cx| {
-                    if let EmojiPickerEvent::Pick(choice) = event {
+                |this: &mut Self, _, event: &EmojiPickerEvent, window, cx| match event {
+                    EmojiPickerEvent::Pick(choice) => {
                         this.pick_emoji(choice, window, cx);
+                    }
+                    EmojiPickerEvent::PickGif(gif) => {
+                        this.pick_gif(gif, window, cx);
+                    }
+                    EmojiPickerEvent::RunGiphy(query) => {
+                        this.run_giphy(query, window, cx);
+                    }
+                    EmojiPickerEvent::SearchGifs(query) => {
+                        if !this.fixtures.sample {
+                            (this.send)(
+                                slackless_core::CollabCommand::SearchGifs {
+                                    query: query.clone(),
+                                }
+                                .into(),
+                            );
+                        }
+                    }
+                    EmojiPickerEvent::ToneChanged(_) => {}
+                },
+            ));
+            let gif_hub = gif_results_hub(cx);
+            subscriptions.push(cx.subscribe(
+                &gif_hub,
+                |this: &mut Self, _, ev: &GifResultsEvent, cx| {
+                    if let Some(picker) = &this.emoji_picker {
+                        picker.update(cx, |p, cx| {
+                            p.set_gif_results(&ev.query, ev.gifs.clone(), cx);
+                        });
                     }
                 },
             ));
@@ -583,9 +676,11 @@ impl PopoutWindow {
             huddle_screen_thumbs: std::collections::HashMap::new(),
             composer,
             emoji_picker,
+            last_staged_gif: None,
             picker: None,
             editing: None,
             scroll,
+            focus,
             image_viewer: None,
             _viewer_sub: None,
             _subscriptions: subscriptions,
@@ -688,6 +783,7 @@ impl Render for PopoutWindow {
 
         let root = v_flex()
             .id("popout-window-root")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .bg(bg)
@@ -710,10 +806,22 @@ impl Render for PopoutWindow {
                             }
                             crate::image_viewer::ViewerKeyOutcome::Ignored => {}
                         }
-                    } else if event.keystroke.key == "escape"
-                        && (this.picker.take().is_some() || this.editing.take().is_some())
-                    {
-                        cx.notify();
+                    } else if event.keystroke.key == "escape" {
+                        let mut dismissed = false;
+                        if this.picker.take().is_some() {
+                            if let Some(emoji_picker) = &this.emoji_picker {
+                                emoji_picker
+                                    .update(cx, |picker, cx| picker.release_gifs(window, cx));
+                            }
+                            dismissed = true;
+                        } else if this.editing.take().is_some() {
+                            dismissed = true;
+                        }
+                        if dismissed {
+                            this.focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
                     }
                 }),
             )

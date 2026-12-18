@@ -808,8 +808,9 @@ pub(crate) struct MessageTarget {
 
 /// A New-message send waiting for [`ChannelCommand::OpenDm`] to open the DM with `users`.
 pub(super) struct PendingDm {
-    pub users: Vec<UserId>,
-    pub content: MessageContent,
+    pub(super) users: Vec<UserId>,
+    pub(super) content: Option<MessageContent>,
+    pub(super) files: Vec<crate::composer::PendingAttachment>,
 }
 
 /// One candidate target when disambiguating a duplicate slash command (`F-COLLAB-686`).

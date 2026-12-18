@@ -71,11 +71,46 @@ pub fn matches_highlight_keyword(text: &str, cx: &App) -> bool {
     let Some(prefs) = cx.try_global::<KeywordPrefs>() else {
         return false;
     };
-    if prefs.0.is_empty() || text.is_empty() {
+    matches_keywords(text, &prefs.0)
+}
+
+/// Case-insensitive substring match against pre-lowercased `keywords`.
+/// ASCII keywords match directly over UTF-8 bytes with zero heap allocation (multi-byte UTF-8
+/// code units all have the high bit set, so an ASCII window can never match across codepoint
+/// boundaries); `text.to_lowercase()` is only allocated lazily when a keyword contains non-ASCII
+/// characters.
+fn matches_keywords(text: &str, keywords: &[String]) -> bool {
+    if keywords.is_empty() || text.is_empty() {
         return false;
     }
-    let lower = text.to_lowercase();
-    prefs.0.iter().any(|kw| lower.contains(kw.as_str()))
+    let mut lower: Option<String> = None;
+    for kw in keywords {
+        if kw.is_empty() {
+            return true;
+        }
+        if kw.is_ascii() {
+            if contains_ascii_case_insensitive(text, kw) {
+                return true;
+            }
+        } else {
+            let lowered = lower.get_or_insert_with(|| text.to_lowercase());
+            if lowered.contains(kw.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 pub fn set_display_prefs(settings: &Settings, cx: &mut App) {
@@ -142,4 +177,28 @@ pub fn sync_net_log_enabled(settings: &Settings, _cx: &mut App) {
 #[cfg(test)]
 pub fn applied_net_log_enabled(cx: &App) -> bool {
     cx.try_global::<AppliedNetLog>().is_some_and(|v| v.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_keywords;
+
+    #[test]
+    fn ascii_and_unicode_keyword_matching_matches_lowercase_behavior() {
+        let ascii_kws = vec!["deploy".to_owned(), "urgent".to_owned()];
+        assert!(matches_keywords("Ready to DEPLOY now", &ascii_kws));
+        assert!(matches_keywords("🔥 UrGeNt fix needed", &ascii_kws));
+        assert!(matches_keywords("café deploy", &ascii_kws));
+        assert!(!matches_keywords("all quiet here", &ascii_kws));
+        assert!(!matches_keywords("", &ascii_kws));
+        assert!(!matches_keywords("deploy", &[]));
+        assert!(!matches_keywords("depl", &ascii_kws));
+
+        let unicode_kws = vec!["café".to_owned(), "über".to_owned(), "release".to_owned()];
+        assert!(matches_keywords("Meet at CAFÉ at 3pm", &unicode_kws));
+        assert!(matches_keywords("An ÜBER important note", &unicode_kws));
+        assert!(matches_keywords("New RELEASE cut", &unicode_kws));
+        assert!(!matches_keywords("cafe without accent", &unicode_kws));
+        assert!(!matches_keywords("🔥", &unicode_kws));
+    }
 }

@@ -14,6 +14,7 @@
 //! / `LaterEvent::Changed` / `LaterEvent::Close`
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -31,7 +32,7 @@ use gpui_kit::gpui::{
 use slackless_core::api::SavedMark;
 use slackless_core::types::{ChannelId, Ts};
 
-use crate::drafts::{now_secs, when_label};
+use crate::drafts::{now_secs, when_label_with_offset};
 use crate::fixtures::Fixtures;
 
 const DAY: u64 = 86_400;
@@ -582,8 +583,10 @@ impl LaterView {
     }
 
     pub fn show(&mut self, tab: LaterState, cx: &mut Context<Self>) {
-        self.tab = tab;
-        cx.notify();
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
     }
 
     /// The item `key` names, if it is still listed.
@@ -686,6 +689,7 @@ impl LaterView {
             .collect()
     }
 
+    #[cfg(test)]
     fn count(&self, state: LaterState) -> usize {
         self.items
             .iter()
@@ -696,7 +700,7 @@ impl LaterView {
     /// The reminder dropdown of item `key`: the presets plus "Remove reminder" when one is set.
     fn reminder_button(
         &self,
-        key: LaterKey,
+        key: Rc<LaterKey>,
         has_due: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -711,7 +715,7 @@ impl LaterView {
             .dropdown_menu(move |mut menu, _, _| {
                 for remind in Remind::ALL {
                     let this = this.clone();
-                    let key = key.clone();
+                    let key = Rc::clone(&key);
                     menu = menu.item(PopupMenuItem::new(remind.label()).on_click(
                         move |_, _, cx| {
                             this.update(cx, |view, cx| {
@@ -722,13 +726,13 @@ impl LaterView {
                     ));
                 }
                 let custom_this = this.clone();
-                let custom_key = key.clone();
+                let custom_key = Rc::clone(&key);
                 menu = menu.separator().item(
                     PopupMenuItem::new("Custom\u{2026}")
                         .icon(IconName::Calendar)
                         .on_click(move |_, window, cx| {
                             let this = custom_this.clone();
-                            let key = custom_key.clone();
+                            let key = Rc::clone(&custom_key);
                             open_custom_remind_dialog(window, cx, move |due, _, cx| {
                                 this.update(cx, |view, cx| view.set_due(&key, Some(due), cx))
                                     .ok();
@@ -737,7 +741,7 @@ impl LaterView {
                 );
                 if has_due {
                     let this = this.clone();
-                    let key = key.clone();
+                    let key = Rc::clone(&key);
                     menu = menu.separator().item(
                         PopupMenuItem::new("Remove reminder")
                             .icon(IconName::BellOff)
@@ -764,11 +768,39 @@ impl Render for LaterView {
             theme.danger,
         );
         let now = now_secs();
+        let offset_secs = crate::messages::local_offset_now();
+
+        let tab = self.tab;
+        let filter = self.filter;
+        let ws = self.workspace;
+        let mut in_progress_count = 0usize;
+        let mut archived_count = 0usize;
+        let mut completed_count = 0usize;
+        let mut shown: Vec<(usize, &LaterItem)> = Vec::new();
+        for (ix, item) in self.items.iter().enumerate() {
+            if item.workspace != ws {
+                continue;
+            }
+            match item.state {
+                LaterState::InProgress => in_progress_count += 1,
+                LaterState::Archived => archived_count += 1,
+                LaterState::Completed => completed_count += 1,
+            }
+            if item.state == tab
+                && match filter {
+                    LaterFilter::All => true,
+                    LaterFilter::Saved => !item.is_todo,
+                    LaterFilter::Todos => item.is_todo,
+                }
+            {
+                shown.push((ix, item));
+            }
+        }
 
         let tabs = [
-            (LaterState::InProgress, "In progress"),
-            (LaterState::Archived, "Archived"),
-            (LaterState::Completed, "Completed"),
+            (LaterState::InProgress, "In progress", in_progress_count),
+            (LaterState::Archived, "Archived", archived_count),
+            (LaterState::Completed, "Completed", completed_count),
         ];
         let tab_row = h_flex()
             .flex_none()
@@ -777,10 +809,9 @@ impl Render for LaterView {
             .h(px(38.))
             .border_b_1()
             .border_color(border)
-            .children(tabs.map(|(tab, label)| {
-                let active = tab == self.tab;
+            .children(tabs.map(|(tab_state, label, count)| {
+                let active = tab_state == self.tab;
                 let color = if active { foreground } else { muted };
-                let count = self.count(tab);
                 div()
                     .id(SharedString::from(format!("later-tab-{label}")))
                     .debug_selector(move || format!("later-tab-{label}"))
@@ -801,10 +832,9 @@ impl Render for LaterView {
                     .when(count > 0, |tab| {
                         tab.child(div().text_xs().text_color(muted).child(count.to_string()))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(tab, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show(tab_state, cx)))
             }));
 
-        let filter = self.filter;
         let filter_pills = h_flex().ml_auto().items_center().gap_1().children(
             [
                 (LaterFilter::All, "All"),
@@ -821,29 +851,15 @@ impl Render for LaterView {
                     .with_size(Size::XSmall)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = f;
-                        cx.notify();
+                        if this.filter != f {
+                            this.filter = f;
+                            cx.notify();
+                        }
                     }))
             }),
         );
         let tab_row = tab_row.child(filter_pills);
 
-        let tab = self.tab;
-        let ws = self.workspace;
-        let shown: Vec<(usize, &LaterItem)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                item.workspace == ws
-                    && item.state == tab
-                    && match filter {
-                        LaterFilter::All => true,
-                        LaterFilter::Saved => !item.is_todo,
-                        LaterFilter::Todos => item.is_todo,
-                    }
-            })
-            .collect();
         let rows: Vec<_> = shown
             .into_iter()
             .map(|(ix, item)| {
@@ -851,9 +867,9 @@ impl Render for LaterView {
                     let overdue = due <= now && item.state == LaterState::InProgress;
                     let color = if overdue { danger } else { muted };
                     let text = if overdue {
-                        format!("Overdue: {}", when_label(due, now))
+                        format!("Overdue: {}", when_label_with_offset(due, now, offset_secs))
                     } else {
-                        format!("Due {}", when_label(due, now))
+                        format!("Due {}", when_label_with_offset(due, now, offset_secs))
                     };
                     h_flex()
                         .flex_none()
@@ -872,11 +888,11 @@ impl Render for LaterView {
                         .child(text)
                 });
                 let mut actions = h_flex().flex_none().gap_0p5();
-                let key = item.key();
+                let key = Rc::new(item.key());
                 match item.state {
                     LaterState::InProgress => {
-                        let complete_key = key.clone();
-                        let archive_key = key.clone();
+                        let complete_key = Rc::clone(&key);
+                        let archive_key = Rc::clone(&key);
                         actions = actions
                             .child(
                                 Button::new(("later-complete", ix))
@@ -889,7 +905,7 @@ impl Render for LaterView {
                                         this.set_state(&complete_key, LaterState::Completed, cx);
                                     })),
                             )
-                            .child(self.reminder_button(key.clone(), item.due.is_some(), cx))
+                            .child(self.reminder_button(Rc::clone(&key), item.due.is_some(), cx))
                             .child(
                                 Button::new(("later-archive", ix))
                                     .debug_selector(move || format!("later-archive-{ix}"))
@@ -903,7 +919,7 @@ impl Render for LaterView {
                             );
                     }
                     LaterState::Archived | LaterState::Completed => {
-                        let restore_key = key.clone();
+                        let restore_key = Rc::clone(&key);
                         actions = actions.child(
                             Button::new(("later-restore", ix))
                                 .debug_selector(move || format!("later-restore-{ix}"))
@@ -918,8 +934,8 @@ impl Render for LaterView {
                     }
                 }
                 let is_todo_item = item.is_todo;
-                let todo_key = key.clone();
-                let remove_key = key.clone();
+                let todo_key = Rc::clone(&key);
+                let remove_key = Rc::clone(&key);
                 actions = actions
                     .child(
                         Button::new(("later-toggle-todo", ix))
@@ -951,7 +967,6 @@ impl Render for LaterView {
                                 cx.listener(move |this, _, _, cx| this.remove(&remove_key, cx)),
                             ),
                     );
-                let (workspace, channel) = (item.workspace, item.channel.clone());
                 let is_personal_todo = item.is_personal_todo();
                 let completed = item.state == LaterState::Completed;
                 let row_group = SharedString::from(format!("later-row-grp-{ix}"));
@@ -1016,8 +1031,7 @@ impl Render for LaterView {
                                     ),
                             )
                             .on_click(cx.listener({
-                                let open_ts = item.ts.clone();
-                                let key = key.clone();
+                                let key = Rc::clone(&key);
                                 move |this, _, _, cx| {
                                     if is_personal_todo {
                                         let next = if completed {
@@ -1028,9 +1042,9 @@ impl Render for LaterView {
                                         this.set_state(&key, next, cx);
                                     } else {
                                         cx.emit(LaterEvent::Open {
-                                            workspace,
-                                            channel: channel.clone(),
-                                            ts: open_ts.clone(),
+                                            workspace: key.workspace,
+                                            channel: key.channel.clone(),
+                                            ts: key.ts.clone(),
                                         });
                                     }
                                 }
@@ -1166,22 +1180,18 @@ impl Render for LaterView {
                                         cx.notify();
                                     })),
                             )
-                            .when(
-                                tab == LaterState::Completed
-                                    && self.count(LaterState::Completed) > 0,
-                                |row| {
-                                    row.child(
-                                        Button::new("later-clear-completed")
-                                            .debug_selector(|| "later-clear-completed".to_owned())
-                                            .ghost()
-                                            .with_size(Size::Small)
-                                            .label("Clear completed")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_completed(cx);
-                                            })),
-                                    )
-                                },
-                            )
+                            .when(tab == LaterState::Completed && completed_count > 0, |row| {
+                                row.child(
+                                    Button::new("later-clear-completed")
+                                        .debug_selector(|| "later-clear-completed".to_owned())
+                                        .ghost()
+                                        .with_size(Size::Small)
+                                        .label("Clear completed")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_completed(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("later-popout")
                                     .debug_selector(|| "later-popout".to_owned())

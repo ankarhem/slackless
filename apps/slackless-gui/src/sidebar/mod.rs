@@ -200,16 +200,22 @@ impl Sidebar {
             let subscriptions = vec![
                 cx.subscribe(&find, |this: &mut Sidebar, find, event: &InputEvent, cx| {
                     if let InputEvent::Change = event {
-                        this.find_query = find.read(cx).value().trim().to_lowercase();
-                        cx.notify();
+                        let next = find.read(cx).value().trim().to_lowercase();
+                        if this.find_query != next {
+                            this.find_query = next;
+                            cx.notify();
+                        }
                     }
                 }),
                 cx.subscribe(
                     &dm_find,
                     |this: &mut Sidebar, find, event: &InputEvent, cx| {
                         if let InputEvent::Change = event {
-                            this.dm_find_query = find.read(cx).value().trim().to_lowercase();
-                            cx.notify();
+                            let next = find.read(cx).value().trim().to_lowercase();
+                            if this.dm_find_query != next {
+                                this.dm_find_query = next;
+                                cx.notify();
+                            }
                         }
                     },
                 ),
@@ -335,8 +341,10 @@ impl Sidebar {
     /// Live mode: Slack's thread counts (unread replies in followed threads, mentions among
     /// them) for the Threads row.
     pub fn set_thread_counts(&mut self, has_unreads: bool, mentions: u32, cx: &mut Context<Self>) {
-        self.threads_unread = (has_unreads, mentions);
-        cx.notify();
+        if self.threads_unread != (has_unreads, mentions) {
+            self.threads_unread = (has_unreads, mentions);
+            cx.notify();
+        }
     }
 
     pub fn has_thread_unreads(&self) -> bool {
@@ -361,9 +369,11 @@ impl Sidebar {
 
     /// Mark `channel` selected without emitting (the root opened it from elsewhere).
     pub fn set_selected(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
-        self.selected = channel;
-        self.active_home_page = None;
-        cx.notify();
+        if self.selected != channel || self.active_home_page.is_some() {
+            self.selected = channel;
+            self.active_home_page = None;
+            cx.notify();
+        }
     }
 
     /// Highlight one of the Home shortcut rows (Unreads, Threads, …) instead of a channel.
@@ -376,8 +386,10 @@ impl Sidebar {
 
     /// Highlight workspace `index` in the rail (the root built this sidebar for it).
     pub fn set_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.active_workspace = index;
-        cx.notify();
+        if self.active_workspace != index {
+            self.active_workspace = index;
+            cx.notify();
+        }
     }
 
     /// Show a rail destination (keyboard shortcuts; the rail tile and the Unreads row route
@@ -425,24 +437,31 @@ impl Sidebar {
     /// Unread Activity rows (the root pushes the live feed's count; fixture mode derives
     /// it), for the rail tile and the dock badge.
     pub fn set_activity_unread(&mut self, count: u32, cx: &mut Context<Self>) {
-        self.activity_unread = count;
-        cx.notify();
+        if self.activity_unread != count {
+            self.activity_unread = count;
+            cx.notify();
+        }
     }
 
     pub fn set_draft_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.draft_count = count;
-        cx.notify();
+        if self.draft_count != count {
+            self.draft_count = count;
+            cx.notify();
+        }
     }
 
     pub fn set_later_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.later_count = count;
-        cx.notify();
+        if self.later_count != count {
+            self.later_count = count;
+            cx.notify();
+        }
     }
 
     /// Show `channel` as read (the root just marked it read in Slack).
     pub fn mark_read(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
-        self.read.insert(channel);
-        cx.notify();
+        if self.read.insert(channel) {
+            cx.notify();
+        }
     }
 
     /// Allow `channel` to display as unread again (e.g. a new message arrived or it was marked unread).
@@ -454,14 +473,25 @@ impl Sidebar {
 
     /// The signed-in user's status and presence shown on the rail avatar.
     pub fn set_self_state(&mut self, state: SelfState, cx: &mut Context<Self>) {
+        let changed = self.self_state.away != state.away
+            || self.self_state.paused_until != state.paused_until
+            || self.self_state.focus_until != state.focus_until
+            || self.self_state.focus_preset != state.focus_preset
+            || self.self_state.paused() != state.paused()
+            || self.self_state.focused() != state.focused()
+            || self.self_state.status != state.status;
         self.self_state = state;
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Open the workspace gear menu (the demo capture hook; a click does the same).
     pub fn show_settings_menu(&mut self, cx: &mut Context<Self>) {
-        self.settings_menu_open = true;
-        cx.notify();
+        if !self.settings_menu_open {
+            self.settings_menu_open = true;
+            cx.notify();
+        }
     }
 
     /// Update per-workspace unread/mention badges on the workspace switcher rail.
@@ -553,8 +583,8 @@ impl Sidebar {
     pub fn add_channel(&mut self, conversation: Conversation, cx: &mut Context<Self>) {
         if !self.joined.iter().any(|c| c.id == conversation.id) {
             self.joined.push(conversation);
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(crate) fn select_row(&mut self, id: ChannelId, cx: &mut Context<Self>) {

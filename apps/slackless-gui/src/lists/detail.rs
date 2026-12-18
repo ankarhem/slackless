@@ -258,10 +258,8 @@ pub(super) fn render_live_detail_drawer(
                                 .into_any_element()
                         }
                         "user" | "todo_assignee" | "assignee" => {
-                            let current: Vec<String> = match val {
-                                Some(SlackListCellValue::Users(u)) => {
-                                    u.iter().map(ToString::to_string).collect()
-                                }
+                            let current: Vec<UserId> = match val {
+                                Some(SlackListCellValue::Users(u)) => u.clone(),
                                 _ => Vec::new(),
                             };
                             let label = match val {
@@ -272,7 +270,7 @@ pub(super) fn render_live_detail_drawer(
                                     .join(", "),
                                 _ => "Assign…".to_owned(),
                             };
-                            let users: Vec<(slackless_core::types::UserId, String)> = fixtures
+                            let users: Vec<(UserId, String)> = fixtures
                                 .people()
                                 .filter(|u| !u.deleted && !u.is_bot)
                                 .take(40)
@@ -290,18 +288,28 @@ pub(super) fn render_live_detail_drawer(
                                         let rid = row_id.clone();
                                         let cid = col_id.clone();
                                         let uid_val = uid.clone();
-                                        let checked = current.contains(&uid.to_string());
+                                        let checked = current.contains(&uid_val);
+                                        let cur_snapshot = current.clone();
                                         menu = menu.item(
                                             PopupMenuItem::new(name.clone())
                                                 .checked(checked)
                                                 .on_click(move |_, window, cx| {
+                                                    let mut next = cur_snapshot.clone();
+                                                    if checked {
+                                                        next.retain(|id| id != &uid_val);
+                                                    } else if !next.contains(&uid_val) {
+                                                        next.push(uid_val.clone());
+                                                    }
+                                                    let next_value = if next.is_empty() {
+                                                        ListCellInputValue::Clear
+                                                    } else {
+                                                        ListCellInputValue::Users(next)
+                                                    };
                                                     cb(
                                                         rid.clone(),
                                                         ListCellInput {
                                                             column_id: cid.clone(),
-                                                            value: ListCellInputValue::Users(vec![
-                                                                uid_val.clone(),
-                                                            ]),
+                                                            value: next_value,
                                                         },
                                                         window,
                                                         cx,
@@ -386,6 +394,7 @@ pub(super) fn render_live_detail_drawer(
                                                             if raw.is_empty() {
                                                                 ListCellInputValue::Clear
                                                             } else if let Ok(n) = raw.parse::<f64>()
+                                                                && n.is_finite()
                                                             {
                                                                 ListCellInputValue::Number(vec![n])
                                                             } else {

@@ -23,7 +23,7 @@
 //! `text_xs`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,10 +56,8 @@ mod rows;
 mod selectable;
 mod shell;
 mod time;
-pub(crate) use render::is_deleted_ghost;
-use render::{
-    BodyCache, CivilTime, card_stamp, date_label, day_index, message_body, message_body_cached,
-};
+pub(crate) use render::{BodyCache, is_deleted_ghost};
+use render::{CivilTime, card_stamp, date_label, day_index, message_body, message_body_cached};
 pub(crate) use render::{
     Preview, activity_stamp, clock, day_and_time, day_label, file_day, format_clock_with,
     hex_color, iso_date, list_stamp, local_offset_now, memoized_preview, mrkdwn,
@@ -70,7 +68,9 @@ use rows::transcript_row;
 #[cfg(test)]
 pub(crate) use rows::{AuthorBadge, app_badge_label, classify_author_badge};
 pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
-pub use rows::{message_row, message_row_in_thread, message_row_linked};
+pub use rows::{
+    message_row, message_row_in_thread, message_row_in_thread_cached, message_row_linked,
+};
 pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
 pub use shell::Jump;
 pub(crate) use shell::{
@@ -391,52 +391,10 @@ impl MessageData {
     }
 }
 
-/// Collect remote non-avatar attachment/thumbnail URLs from `messages` so switching channels can
-/// evict decoded channel media from GPUI's texture atlas without touching avatars or emoji.
-fn collect_channel_media_urls(messages: &[Rc<Message>]) -> Vec<String> {
-    let mut urls = Vec::new();
-    for m in messages {
-        for f in &m.files {
-            for candidate in [
-                f.thumb_720.as_deref(),
-                f.thumb_480.as_deref(),
-                f.thumb_360.as_deref(),
-                f.thumb_160.as_deref(),
-                f.url_private.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if candidate.starts_with("https://") {
-                    urls.push(candidate.to_owned());
-                }
-            }
-        }
-        for att in &m.attachments {
-            for candidate in [att.image_url.as_deref(), att.thumb_url.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if candidate.starts_with("https://") {
-                    urls.push(candidate.to_owned());
-                }
-            }
-        }
-    }
-    urls.sort();
-    urls.dedup();
-    urls
-}
-
 /// Maximum number of recently visited or speculatively prefetched channels kept warm in
 /// [`MessageList`] so switching to a recent or hovered channel renders on frame 0 without
 /// blocking the UI thread on SQLite or flashing an empty transcript.
 const HISTORY_CACHE_CHANNELS: usize = 16;
-
-/// Number of most-recently-visited channels whose attachment/pasted-image GPU textures stay warm
-/// in GPUI's asset cache so switching away and back paints images on frame 0 without re-fetching
-/// or flashing a blank box. Only channels evicted past this LRU cap drop their textures.
-const WARM_MEDIA_CHANNELS: usize = 8;
 
 pub struct MessageList {
     fixtures: Arc<Fixtures>,
@@ -480,11 +438,6 @@ pub struct MessageList {
     rendered_range: Rc<std::cell::Cell<Option<(usize, usize)>>>,
     /// Prevents queuing multiple deferred `request_newer_near_bottom` checks within one frame.
     newer_check_queued: Rc<std::cell::Cell<bool>>,
-    /// Bounded LRU of recent channels whose attachment textures stay warm (oldest at front).
-    warm_media: VecDeque<(ChannelId, Vec<String>)>,
-    /// Non-avatar image URLs evicted past [`WARM_MEDIA_CHANNELS`] queued for GPU texture cleanup
-    /// on the next `Render::render` (keeps long multi-channel sessions flat in RAM/VRAM).
-    pending_evict_urls: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -588,8 +541,6 @@ impl MessageList {
                 highlight_clear: gpui_kit::gpui::Task::ready(()),
                 rendered_range: Rc::new(std::cell::Cell::new(None)),
                 newer_check_queued: Rc::new(std::cell::Cell::new(false)),
-                warm_media: VecDeque::new(),
-                pending_evict_urls: Vec::new(),
                 _subscriptions: subscriptions,
             }
         })
@@ -716,49 +667,9 @@ impl MessageList {
             .map(|m| Message::clone(m))
     }
 
-    fn record_warm_media_and_evict_stale(
-        &mut self,
-        leaving: ChannelId,
-        entering: &ChannelId,
-        leaving_urls: Vec<String>,
-    ) {
-        self.warm_media.retain(|(ch, _)| ch != &leaving);
-        if !leaving_urls.is_empty() {
-            self.warm_media.push_back((leaving, leaving_urls));
-        }
-        // Promote `entering` to MRU and cancel any pending eviction for its URLs.
-        if let Some(pos) = self.warm_media.iter().position(|(ch, _)| ch == entering)
-            && let Some(entry) = self.warm_media.remove(pos)
-        {
-            if !self.pending_evict_urls.is_empty() {
-                let keep: HashSet<&str> = entry.1.iter().map(String::as_str).collect();
-                self.pending_evict_urls
-                    .retain(|url| !keep.contains(url.as_str()));
-            }
-            self.warm_media.push_back(entry);
-        }
-        while self.warm_media.len() > WARM_MEDIA_CHANNELS {
-            let Some((_, old_urls)) = self.warm_media.pop_front() else {
-                break;
-            };
-            let pinned: HashSet<&str> = self
-                .warm_media
-                .iter()
-                .flat_map(|(_, urls)| urls.iter().map(String::as_str))
-                .collect();
-            for url in old_urls {
-                if !pinned.contains(url.as_str()) {
-                    self.pending_evict_urls.push(url);
-                }
-            }
-        }
-    }
-
     pub fn set_conversation(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.channel != channel {
             let leaving = self.channel.clone();
-            let old_urls = collect_channel_media_urls(&self.data.read(cx).messages);
-            self.record_warm_media_and_evict_stale(leaving.clone(), &channel, old_urls);
             // Restore the live tail of any detached far-back view before leaving so returning
             // opens at the live tail instead of a stale detached window.
             if let Some(saved) = self.detached.remove(&leaving) {
@@ -2930,16 +2841,15 @@ fn merge_older(history: &mut Vec<Rc<Message>>, mut older: Vec<Message>) {
 }
 
 impl Render for MessageList {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.pending_evict_urls.is_empty() {
-            for url in self.pending_evict_urls.drain(..) {
-                crate::emoji::evict_gif_asset(&url, window, cx);
-            }
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroller = self.scroller.clone();
         self.rendered_range.set(None);
         self.request_older_near_top(&scroller, cx);
         self.request_newer_near_bottom(&scroller, cx);
+        let row_count = self.data.read(cx).messages.len();
+        let _perf = crate::perf::RenderTimer::start("MessageList", || {
+            format!("channel={} rows={row_count}", self.channel)
+        });
         let data = self.data.clone();
         let this = cx.entity();
         let now = CivilTime::now();
@@ -3015,6 +2925,7 @@ impl Render for MessageList {
             v_flex()
                 .size_full()
                 .min_h_0()
+                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
                 .child(div().flex_1().min_h_0().child(scroller_el))
                 .child(detached_jump_recent_bar(
                     new_count,
@@ -3023,7 +2934,12 @@ impl Render for MessageList {
                 ))
                 .into_any_element()
         } else {
-            scroller_el.into_any_element()
+            div()
+                .size_full()
+                .min_h_0()
+                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+                .child(scroller_el)
+                .into_any_element()
         }
     }
 }

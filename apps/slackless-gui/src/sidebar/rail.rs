@@ -268,8 +268,13 @@ impl Sidebar {
         let button = self
             .rail_button("rail-focus", IconName::Moon, focused, cx)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.focus_hover.0 == *hovered {
+                    return;
+                }
                 this.focus_hover.0 = *hovered;
-                cx.notify();
+                if this.self_state.focused() {
+                    cx.notify();
+                }
             }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.focus_hover = (false, false);
@@ -339,8 +344,10 @@ impl Sidebar {
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.focus_hover.1 = *hovered;
-                cx.notify();
+                if this.focus_hover.1 != *hovered {
+                    this.focus_hover.1 = *hovered;
+                    cx.notify();
+                }
             }))
             .child(
                 v_flex()

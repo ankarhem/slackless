@@ -66,165 +66,186 @@ pub const CTRL_MOD: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
-const CONV_TAB_KEYS: &[&str] = if cfg!(target_os = "macos") {
-    &[CTRL_MOD, "1\u{2013}9"]
-} else {
-    &[ALT_MOD, "1\u{2013}9"]
-};
+#[cfg(any(target_os = "macos", test))]
+const CONV_TAB_KEYS_MAC: &[&str] = &["\u{2303}", "1\u{2013}9"];
+#[cfg(any(not(target_os = "macos"), test))]
+const CONV_TAB_KEYS_OTHER: &[&str] = &["Alt", "1\u{2013}9"];
+#[cfg(target_os = "macos")]
+const CONV_TAB_KEYS: &[&str] = CONV_TAB_KEYS_MAC;
+#[cfg(not(target_os = "macos"))]
+const CONV_TAB_KEYS: &[&str] = CONV_TAB_KEYS_OTHER;
 
-const FULLSCREEN_KEYS: &[&str] = if cfg!(target_os = "macos") {
-    &[CTRL_MOD, PRIMARY_MOD, "F"]
-} else {
-    &["F11"]
-};
+#[cfg(any(target_os = "macos", test))]
+const FULLSCREEN_KEYS_MAC: &[&str] = &["\u{2303}", "\u{2318}", "F"];
+#[cfg(any(not(target_os = "macos"), test))]
+const FULLSCREEN_KEYS_OTHER: &[&str] = &["F11"];
+#[cfg(target_os = "macos")]
+const FULLSCREEN_KEYS: &[&str] = FULLSCREEN_KEYS_MAC;
+#[cfg(not(target_os = "macos"))]
+const FULLSCREEN_KEYS: &[&str] = FULLSCREEN_KEYS_OTHER;
+
+#[cfg(any(target_os = "macos", test))]
+const CROSS_WORKSPACE_KEYS_MAC: &[&str] = &["\u{2303}", "\u{21e7}", "U"];
+#[cfg(any(not(target_os = "macos"), test))]
+const CROSS_WORKSPACE_KEYS_OTHER: &[&str] = &["Alt", "Shift", "U"];
+#[cfg(target_os = "macos")]
+const CROSS_WORKSPACE_KEYS: &[&str] = CROSS_WORKSPACE_KEYS_MAC;
+#[cfg(not(target_os = "macos"))]
+const CROSS_WORKSPACE_KEYS: &[&str] = CROSS_WORKSPACE_KEYS_OTHER;
 
 /// `(keys, what it does, handled by this app)`.
 type Shortcut = (&'static [&'static str], &'static str, bool);
 
-const GROUPS: [(&str, &[Shortcut]); 5] = [
+macro_rules! shortcut_groups {
     (
-        "Navigation",
-        &[
-            (&[PRIMARY_MOD, "K"], "Jump to a conversation", true),
-            (&[PRIMARY_MOD, "J"], "Jump to unread messages", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "H"], "Open Home", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "K"], "Open direct messages", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "M"], "Open activity", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "A"], "Open All unreads", true),
+        primary: $primary:expr,
+        shift: $shift:expr,
+        alt: $alt:expr,
+        ctrl: $ctrl:expr,
+        conv_tab: $conv_tab:expr,
+        fullscreen: $fullscreen:expr,
+        cross_workspace: $cross_workspace:expr $(,)?
+    ) => {
+        [
             (
-                &[PRIMARY_MOD, SHIFT_MOD, "B"],
-                "Open Catch-Up briefing",
-                true,
-            ),
-            (&[PRIMARY_MOD, SHIFT_MOD, "T"], "Open threads", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "D"], "Open drafts & sent", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "L"], "Browse channels", true),
-            (
-                &[PRIMARY_MOD, SHIFT_MOD, "E"],
-                "Open people & user groups",
-                true,
-            ),
-            (&[PRIMARY_MOD, SHIFT_MOD, "J"], "View all downloads", true),
-            (&[PRIMARY_MOD, "G"], "Search", true),
-            (&[PRIMARY_MOD, "F"], "Search current conversation", true),
-            (&[PRIMARY_MOD, "["], "Go back in history", true),
-            (&[PRIMARY_MOD, "]"], "Go forward in history", true),
-            (
-                &[ALT_MOD, "\u{2191}/\u{2193}"],
-                "Previous / next conversation",
-                true,
-            ),
-            (
-                &[ALT_MOD, SHIFT_MOD, "\u{2191}/\u{2193}"],
-                "Previous / next unread conversation",
-                true,
-            ),
-            (&[PRIMARY_MOD, "1\u{2026}9"], "Switch workspace", true),
-            (&[PRIMARY_MOD, "{ / }"], "Previous / next workspace", true),
-            (&[CTRL_MOD, "Tab"], "Next / previous navigation tab", true),
-            (&["F6"], "Cycle focus between panes", true),
-        ],
-    ),
-    (
-        "Messages",
-        &[
-            (&[PRIMARY_MOD, "N"], "New message", true),
-            (
-                &[PRIMARY_MOD, SHIFT_MOD, "\u{21b5}"],
-                "Create a text or code snippet",
-                true,
-            ),
-            (&["\u{21b5}"], "Send message", true),
-            (&[SHIFT_MOD, "\u{21b5}"], "New line in message", true),
-            (&["/"], "Slash commands (at the start of a message)", true),
-            (&["\u{2191}"], "Edit your last message", true),
-            (
-                &[PRIMARY_MOD, SHIFT_MOD, "\u{232b}"],
-                "Unsend your last message",
-                true,
+                "Navigation",
+                &[
+                    (&[$primary, "K"], "Jump to a conversation", true),
+                    (&[$primary, "J"], "Jump to unread messages", true),
+                    (&[$primary, $shift, "H"], "Open Home", true),
+                    (&[$primary, $shift, "K"], "Open direct messages", true),
+                    (&[$primary, $shift, "M"], "Open activity", true),
+                    (&[$primary, $shift, "A"], "Open All unreads", true),
+                    (&[$primary, $shift, "B"], "Open Catch-Up briefing", true),
+                    (&[$primary, $shift, "T"], "Open threads", true),
+                    (&[$primary, $shift, "D"], "Open drafts & sent", true),
+                    (&[$primary, $shift, "L"], "Browse channels", true),
+                    (&[$primary, $shift, "E"], "Open people & user groups", true),
+                    (&[$primary, $shift, "J"], "View all downloads", true),
+                    (&[$primary, "G"], "Search", true),
+                    (&[$primary, "F"], "Search current conversation", true),
+                    (&[$primary, "["], "Go back in history", true),
+                    (&[$primary, "]"], "Go forward in history", true),
+                    (
+                        &[$alt, "\u{2191}/\u{2193}"],
+                        "Previous / next conversation",
+                        true,
+                    ),
+                    (
+                        &[$alt, $shift, "\u{2191}/\u{2193}"],
+                        "Previous / next unread conversation",
+                        true,
+                    ),
+                    (&[$primary, "1\u{2026}9"], "Switch workspace", true),
+                    (&[$primary, "{ / }"], "Previous / next workspace", true),
+                    (&[$ctrl, "Tab"], "Next / previous navigation tab", true),
+                    (&["F6"], "Cycle focus between panes", true),
+                ],
             ),
             (
-                &[PRIMARY_MOD, SHIFT_MOD, "\\"],
-                "Add a reaction to the last message",
-                false,
-            ),
-            (&["Esc"], "Mark conversation as read", true),
-            (&[SHIFT_MOD, "Esc"], "Mark all messages as read", true),
-            (
-                &[PRIMARY_MOD, SHIFT_MOD, "Space"],
-                "Mute or unmute active huddle",
-                true,
-            ),
-        ],
-    ),
-    (
-        "Take actions on messages",
-        // Slack's message focus: hovered or keyboard-selected with Up/Down while no field
-        // holds the focus (messages.rs focus_action / step_focus).
-        &[
-            (
-                &["\u{2191}", "\u{2193}"],
-                "Browse messages / activity items",
-                true,
-            ),
-            (&["\u{2190}"], "Exit open thread back to channel", true),
-            (&["Home", "End"], "Jump to oldest / newest message", true),
-            (&["E"], "Edit message", true),
-            (&["\u{232b}"], "Delete message", true),
-            (&["T", "\u{2192}"], "Open or reply in thread", true),
-            (&["F"], "Forward message", true),
-            (&["P"], "Pin or unpin a message", true),
-            (&["A"], "Save or unsave a message", true),
-            (&["U"], "Mark all messages above as unread", true),
-            (&["M"], "Set a reminder", true),
-            (&["R"], "Add a reaction", true),
-        ],
-    ),
-    (
-        "Formatting",
-        &[
-            (&[PRIMARY_MOD, "B"], "Bold", true),
-            (&[PRIMARY_MOD, "I"], "Italic", true),
-            (&[PRIMARY_MOD, "U"], "Underline", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "X"], "Strikethrough", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "C"], "Code", true),
-            (&[PRIMARY_MOD, ALT_MOD, SHIFT_MOD, "C"], "Code block", true),
-            (&[PRIMARY_MOD, "\\"], "Clear formatting", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "U"], "Link", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "7"], "Numbered list", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "8"], "Bulleted list", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "9"], "Quote", true),
-        ],
-    ),
-    (
-        "General",
-        &[
-            (&[PRIMARY_MOD, ","], "Preferences", true),
-            (&[PRIMARY_MOD, SHIFT_MOD, "Y"], "Set a status", true),
-            (
-                &[PRIMARY_MOD, SHIFT_MOD, "S"],
-                "Toggle workspace switcher",
-                true,
-            ),
-            (&[PRIMARY_MOD, "."], "Toggle right sidebar", true),
-            (CONV_TAB_KEYS, "Switch conversation tab", true),
-            (&[PRIMARY_MOD, "/"], "Keyboard shortcuts", true),
-            (FULLSCREEN_KEYS, "Toggle full screen", true),
-            (&[PRIMARY_MOD, "+ / -"], "Zoom in / out", true),
-            (&[PRIMARY_MOD, "0"], "Actual size", true),
-            (
-                &[CTRL_MOD, SHIFT_MOD, "U"],
-                "Cross-workspace unread summary",
-                true,
+                "Messages",
+                &[
+                    (&[$primary, "N"], "New message", true),
+                    (
+                        &[$primary, $shift, "\u{21b5}"],
+                        "Create a text or code snippet",
+                        true,
+                    ),
+                    (&["\u{21b5}"], "Send message", true),
+                    (&[$shift, "\u{21b5}"], "New line in message", true),
+                    (&["/"], "Slash commands (at the start of a message)", true),
+                    (&["\u{2191}"], "Edit your last message", true),
+                    (
+                        &[$primary, $shift, "\u{232b}"],
+                        "Unsend your last message",
+                        true,
+                    ),
+                    (
+                        &[$primary, $shift, "\\"],
+                        "Add a reaction to the last message",
+                        false,
+                    ),
+                    (&["Esc"], "Mark conversation as read", true),
+                    (&[$shift, "Esc"], "Mark all messages as read", true),
+                    (
+                        &[$primary, $shift, "Space"],
+                        "Mute or unmute active huddle",
+                        true,
+                    ),
+                ],
             ),
             (
-                &[CTRL_MOD, SHIFT_MOD, "R"],
-                "Replay focused message announcement",
-                true,
+                "Take actions on messages",
+                // Slack's message focus: hovered or keyboard-selected with Up/Down while no field
+                // holds the focus (messages.rs focus_action / step_focus).
+                &[
+                    (
+                        &["\u{2191}", "\u{2193}"],
+                        "Browse messages / activity items",
+                        true,
+                    ),
+                    (&["\u{2190}"], "Exit open thread back to channel", true),
+                    (&["Home", "End"], "Jump to oldest / newest message", true),
+                    (&["E"], "Edit message", true),
+                    (&["\u{232b}"], "Delete message", true),
+                    (&["T", "\u{2192}"], "Open or reply in thread", true),
+                    (&["F"], "Forward message", true),
+                    (&["P"], "Pin or unpin a message", true),
+                    (&["A"], "Save or unsave a message", true),
+                    (&["U"], "Mark all messages above as unread", true),
+                    (&["M"], "Set a reminder", true),
+                    (&["R"], "Add a reaction", true),
+                ],
             ),
-        ],
-    ),
-];
+            (
+                "Formatting",
+                &[
+                    (&[$primary, "B"], "Bold", true),
+                    (&[$primary, "I"], "Italic", true),
+                    (&[$primary, "U"], "Underline", true),
+                    (&[$primary, $shift, "X"], "Strikethrough", true),
+                    (&[$primary, $shift, "C"], "Code", true),
+                    (&[$primary, $alt, $shift, "C"], "Code block", true),
+                    (&[$primary, "\\"], "Clear formatting", true),
+                    (&[$primary, $shift, "U"], "Link", true),
+                    (&[$primary, $shift, "7"], "Numbered list", true),
+                    (&[$primary, $shift, "8"], "Bulleted list", true),
+                    (&[$primary, $shift, "9"], "Quote", true),
+                ],
+            ),
+            (
+                "General",
+                &[
+                    (&[$primary, ","], "Preferences", true),
+                    (&[$primary, $shift, "Y"], "Set a status", true),
+                    (&[$primary, $shift, "S"], "Toggle workspace switcher", true),
+                    (&[$primary, "."], "Toggle right sidebar", true),
+                    ($conv_tab, "Switch conversation tab", true),
+                    (&[$primary, "/"], "Keyboard shortcuts", true),
+                    ($fullscreen, "Toggle full screen", true),
+                    (&[$primary, "+ / -"], "Zoom in / out", true),
+                    (&[$primary, "0"], "Actual size", true),
+                    ($cross_workspace, "Cross-workspace unread summary", true),
+                    (
+                        &[$ctrl, $shift, "R"],
+                        "Replay focused message announcement",
+                        true,
+                    ),
+                ],
+            ),
+        ]
+    };
+}
+
+const GROUPS: [(&str, &[Shortcut]); 5] = shortcut_groups!(
+    primary: PRIMARY_MOD,
+    shift: SHIFT_MOD,
+    alt: ALT_MOD,
+    ctrl: CTRL_MOD,
+    conv_tab: CONV_TAB_KEYS,
+    fullscreen: FULLSCREEN_KEYS,
+    cross_workspace: CROSS_WORKSPACE_KEYS,
+);
 
 fn key_cap(key: &'static str, cx: &App) -> Div {
     let theme = cx.theme();
@@ -334,5 +355,49 @@ mod tests {
             saw_primary_mod,
             "shortcuts sheet must include primary modifier shortcuts"
         );
+    }
+
+    #[test]
+    fn no_two_shortcuts_share_the_same_keycap_sequence_on_any_platform() {
+        use std::collections::HashMap;
+
+        const MAC_GROUPS: [(&str, &[Shortcut]); 5] = shortcut_groups!(
+            primary: "\u{2318}",
+            shift: "\u{21e7}",
+            alt: "\u{2325}",
+            ctrl: "\u{2303}",
+            conv_tab: CONV_TAB_KEYS_MAC,
+            fullscreen: FULLSCREEN_KEYS_MAC,
+            cross_workspace: CROSS_WORKSPACE_KEYS_MAC,
+        );
+        const OTHER_GROUPS: [(&str, &[Shortcut]); 5] = shortcut_groups!(
+            primary: "Ctrl",
+            shift: "Shift",
+            alt: "Alt",
+            ctrl: "Ctrl",
+            conv_tab: CONV_TAB_KEYS_OTHER,
+            fullscreen: FULLSCREEN_KEYS_OTHER,
+            cross_workspace: CROSS_WORKSPACE_KEYS_OTHER,
+        );
+
+        assert_eq!(CROSS_WORKSPACE_KEYS_MAC, &["\u{2303}", "\u{21e7}", "U"]);
+        assert_eq!(CROSS_WORKSPACE_KEYS_OTHER, &["Alt", "Shift", "U"]);
+
+        for (platform, groups) in [
+            ("current", GROUPS),
+            ("macos", MAC_GROUPS),
+            ("non-macos", OTHER_GROUPS),
+        ] {
+            let mut seen: HashMap<&[&str], &str> = HashMap::new();
+            for (_, rows) in groups {
+                for (keys, desc, _) in rows {
+                    if let Some(prev) = seen.insert(*keys, *desc) {
+                        panic!(
+                            "duplicate shortcut keycaps {keys:?} on {platform}: {prev:?} vs {desc:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

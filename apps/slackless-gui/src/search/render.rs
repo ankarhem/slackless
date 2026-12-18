@@ -17,7 +17,11 @@ use super::state::{SearchEvent, SearchScope, SearchSource, SearchTab, SearchView
 use crate::messages::{list_stamp, message_row};
 
 impl SearchView {
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(
+        &self,
+        matching_count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (muted, border, hover, foreground, link, secondary) = (
             theme.muted_foreground,
@@ -83,9 +87,24 @@ impl SearchView {
                     format!("{} files", self.remote_files.len())
                 }
             }
-            (SearchTab::Channels, _) => format!("{} channels", self.matching_channels().len()),
-            (SearchTab::People, _) => format!("{} people", self.matching_people().len()),
-            (SearchTab::Dms, _) => format!("{} DMs", self.matching_dms().len()),
+            (SearchTab::Channels, _) => {
+                format!(
+                    "{} channels",
+                    matching_count.unwrap_or_else(|| self.matching_channels().len())
+                )
+            }
+            (SearchTab::People, _) => {
+                format!(
+                    "{} people",
+                    matching_count.unwrap_or_else(|| self.matching_people().len())
+                )
+            }
+            (SearchTab::Dms, _) => {
+                format!(
+                    "{} DMs",
+                    matching_count.unwrap_or_else(|| self.matching_dms().len())
+                )
+            }
         };
 
         let pill = |id: &'static str, label: &'static str, active: bool| {
@@ -565,14 +584,20 @@ impl SearchView {
         let ts = message.ts.clone();
         let view_weak = cx.weak_entity();
         let act_channel = channel.clone();
-        let act_msg = message.clone();
+        let act_ts = message.ts.clone();
         let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
-            let _ = view_weak.update(cx, |_, cx| {
-                cx.emit(SearchEvent::MessageAction {
-                    channel: act_channel.clone(),
-                    message: Box::new(act_msg.clone()),
-                    action,
-                });
+            let _ = view_weak.update(cx, |view, cx| {
+                if let Some(hit) = view
+                    .remote_messages
+                    .iter()
+                    .find(|h| h.channel == act_channel && h.message.ts == act_ts)
+                {
+                    cx.emit(SearchEvent::MessageAction {
+                        channel: act_channel.clone(),
+                        message: Box::new(hit.message.clone()),
+                        action,
+                    });
+                }
             });
         });
         let row = message_row(&self.fixtures, message, Some(&handler), cx);
@@ -787,14 +812,20 @@ impl SearchView {
         let body_el: AnyElement = if !is_foreign {
             let view_weak = cx.weak_entity();
             let act_channel = hit.channel.clone();
-            let act_msg = hit.message.clone();
+            let act_ts = hit.message.ts.clone();
             let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
-                let _ = view_weak.update(cx, |_, cx| {
-                    cx.emit(SearchEvent::MessageAction {
-                        channel: act_channel.clone(),
-                        message: Box::new(act_msg.clone()),
-                        action,
-                    });
+                let _ = view_weak.update(cx, |view, cx| {
+                    if let Some(hit) = view.local_results.iter().find(|h| {
+                        h.workspace == view.workspace
+                            && h.channel == act_channel
+                            && h.message.ts == act_ts
+                    }) {
+                        cx.emit(SearchEvent::MessageAction {
+                            channel: act_channel.clone(),
+                            message: Box::new(hit.message.clone()),
+                            action,
+                        });
+                    }
                 });
             });
             message_row(&self.fixtures, &hit.message, Some(&handler), cx).into_any_element()
@@ -1449,7 +1480,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_channels(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_channels(&self, channels: &[&Conversation], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg) = (
             theme.muted_foreground,
@@ -1457,7 +1488,6 @@ impl SearchView {
             theme.accent,
             theme.foreground,
         );
-        let channels: Vec<Conversation> = self.matching_channels().into_iter().cloned().collect();
         if channels.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1476,7 +1506,7 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(channels.into_iter().enumerate().map(|(ix, ch)| {
+            .children(channels.iter().enumerate().map(|(ix, &ch)| {
                 let id = ch.id.clone();
                 let icon = if ch.is_private {
                     IconName::Lock
@@ -1525,7 +1555,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_people(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_people(&self, people: &[&User], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg) = (
             theme.muted_foreground,
@@ -1533,7 +1563,6 @@ impl SearchView {
             theme.accent,
             theme.foreground,
         );
-        let people: Vec<User> = self.matching_people().into_iter().cloned().collect();
         if people.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1552,9 +1581,9 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(people.into_iter().enumerate().map(|(ix, user)| {
+            .children(people.iter().enumerate().map(|(ix, &user)| {
                 let uid = user.id.clone();
-                let name = self.fixtures.name_of(&user).to_owned();
+                let name = self.fixtures.name_of(user).to_owned();
                 let title = user.profile.title.clone().unwrap_or_default();
                 let avatar = crate::avatars::user_chip(&self.fixtures, &uid, 32.);
                 h_flex()
@@ -1591,7 +1620,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_dms(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dms(&self, dms: &[&Conversation], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg, bg) = (
             theme.muted_foreground,
@@ -1600,7 +1629,6 @@ impl SearchView {
             theme.foreground,
             theme.background,
         );
-        let dms: Vec<Conversation> = self.matching_dms().into_iter().cloned().collect();
         if dms.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1614,10 +1642,10 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(dms.into_iter().enumerate().map(|(ix, dm)| {
+            .children(dms.iter().enumerate().map(|(ix, &dm)| {
                 let id = dm.id.clone();
-                let label = self.fixtures.conversation_label(&dm);
-                let avatar = crate::avatars::conversation_avatar(&self.fixtures, &dm, 28., bg, cx);
+                let label = self.fixtures.conversation_label(dm);
+                let avatar = crate::avatars::conversation_avatar(&self.fixtures, dm, 28., bg, cx);
                 h_flex()
                     .id(("search-dm", ix))
                     .debug_selector(move || format!("search-dm-{ix}"))
@@ -1648,15 +1676,35 @@ impl SearchView {
 
 impl Render for SearchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = self.header(cx);
-        let body = match (self.tab, self.source) {
-            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(cx),
-            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(cx),
-            (SearchTab::Transcripts, _) => self.render_transcripts(cx),
-            (SearchTab::Files, _) => self.render_files(cx),
-            (SearchTab::Channels, _) => self.render_channels(cx),
-            (SearchTab::People, _) => self.render_people(cx),
-            (SearchTab::Dms, _) => self.render_dms(cx),
+        let tab = self.tab;
+        let _perf = crate::perf::RenderTimer::start("SearchView", move || format!("tab={tab:?}"));
+        let (header, body) = match (self.tab, self.source) {
+            (SearchTab::Channels, _) => {
+                let channels = self.matching_channels();
+                let header = self.header(Some(channels.len()), cx);
+                let body = self.render_channels(&channels, cx);
+                (header, body)
+            }
+            (SearchTab::People, _) => {
+                let people = self.matching_people();
+                let header = self.header(Some(people.len()), cx);
+                let body = self.render_people(&people, cx);
+                (header, body)
+            }
+            (SearchTab::Dms, _) => {
+                let dms = self.matching_dms();
+                let header = self.header(Some(dms.len()), cx);
+                let body = self.render_dms(&dms, cx);
+                (header, body)
+            }
+            (SearchTab::Messages, SearchSource::Local) => {
+                (self.header(None, cx), self.render_local_messages(cx))
+            }
+            (SearchTab::Messages, SearchSource::Remote) => {
+                (self.header(None, cx), self.render_remote_messages(cx))
+            }
+            (SearchTab::Transcripts, _) => (self.header(None, cx), self.render_transcripts(cx)),
+            (SearchTab::Files, _) => (self.header(None, cx), self.render_files(cx)),
         };
         v_flex().size_full().child(header).child(body)
     }

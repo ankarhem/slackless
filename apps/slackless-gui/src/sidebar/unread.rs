@@ -43,7 +43,7 @@ impl Sidebar {
         self.fixtures
             .messages
             .get(&self.selected)
-            .and_then(|history| history.iter().map(|message| message.ts.clone()).max())
+            .and_then(|history| history.iter().map(|message| &message.ts).max().cloned())
     }
 
     /// Messages in `conversation` the signed-in user has not read (see [`Unread`]).

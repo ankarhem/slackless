@@ -43,17 +43,36 @@ pub enum NewMessageEvent {
         content: Option<MessageContent>,
         files: Vec<PendingAttachment>,
     },
-    /// Open (or reuse) a 1:1 DM, self-DM, or group DM with `users` and deliver `content` there.
+    /// Open (or reuse) a 1:1 DM, self-DM, or group DM with `users` and deliver `content`
+    /// and/or `files` there.
     OpenDm {
         users: Vec<UserId>,
-        content: MessageContent,
+        content: Option<MessageContent>,
+        files: Vec<PendingAttachment>,
     },
     /// The composer's emoji button asked for the picker.
     PickEmoji(Point<Pixels>),
     PickGif(Point<Pixels>),
-    /// A slash command; the root dispatches it.
-    SlashCommand(Invocation),
+    /// A slash command; `target` is the resolved conversation when a channel or existing DM
+    /// is picked, or `None` for global commands (`/status`, `/away`, `/dnd`).
+    SlashCommand {
+        target: Option<ChannelId>,
+        invocation: Invocation,
+    },
     Close,
+}
+
+/// Whether `invocation` is a global status/presence/DND built-in that does not depend on a
+/// target conversation.
+fn is_global_slash_command(invocation: &Invocation) -> bool {
+    invocation.app_id.is_none()
+        && invocation.app_name.is_none()
+        && invocation.command.is_some_and(|command| {
+            matches!(
+                command.kind,
+                SlashKind::Status | SlashKind::Away | SlashKind::Dnd
+            )
+        })
 }
 
 pub struct NewMessageView {
@@ -103,61 +122,40 @@ impl NewMessageView {
                                     this.send(content.clone(), window, cx)
                                 }
                                 ComposerEvent::SubmitWithFiles { content, files } => {
-                                    match this.picked.as_slice() {
-                                        [
-                                            Picked {
-                                                recipient:
-                                                    crate::compose_targets::Recipient::Conversation(
-                                                        channel,
-                                                    ),
-                                                ..
-                                            },
-                                        ] => {
-                                            cx.emit(NewMessageEvent::SendWithFiles {
-                                                channel: channel.clone(),
-                                                content: content.clone(),
-                                                files: files.clone(),
-                                            });
-                                        }
-                                        [
-                                            Picked {
-                                                recipient:
-                                                    crate::compose_targets::Recipient::User(user),
-                                                ..
-                                            },
-                                        ] => {
-                                            if let Some(dm_id) = this
-                                        .fixtures
-                                        .dms
-                                        .iter()
-                                        .find(|dm| {
-                                            dm.kind() == slackless_core::types::ConversationKind::Im
-                                                && dm.user.as_ref() == Some(user)
-                                        })
-                                        .map(|dm| dm.id.clone())
-                                    {
+                                    if this.picked.is_empty() {
+                                        this.composer.update(cx, |composer, cx| {
+                                            if let Some(msg) = content {
+                                                composer.load_draft(&msg.text, cx);
+                                            }
+                                            composer.restore_attachments(files.clone(), cx);
+                                        });
+                                        this.to.read(cx).focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    } else if let Some(channel) = this.resolved_channel() {
                                         cx.emit(NewMessageEvent::SendWithFiles {
-                                            channel: dm_id,
+                                            channel,
                                             content: content.clone(),
                                             files: files.clone(),
                                         });
-                                    } else if let Some(msg) = content {
-                                        this.send(msg.clone(), window, cx);
-                                    }
-                                        }
-                                        [] => {
-                                            if let Some(msg) = content {
-                                                this.composer.update(cx, |composer, cx| {
-                                                    composer.load_draft(&msg.text, cx);
-                                                });
-                                            }
-                                            this.to.read(cx).focus_handle(cx).focus(window, cx);
-                                            cx.notify();
-                                        }
-                                        _ => {
-                                            if let Some(msg) = content {
-                                                this.send(msg.clone(), window, cx);
-                                            }
+                                    } else {
+                                        let users: Vec<UserId> = this
+                                            .picked
+                                            .iter()
+                                            .filter_map(|p| match &p.recipient {
+                                                crate::compose_targets::Recipient::User(user) => {
+                                                    Some(user.clone())
+                                                }
+                                                crate::compose_targets::Recipient::Conversation(_) => {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+                                        if !users.is_empty() {
+                                            cx.emit(NewMessageEvent::OpenDm {
+                                                users,
+                                                content: content.clone(),
+                                                files: files.clone(),
+                                            });
                                         }
                                     }
                                 }
@@ -175,9 +173,45 @@ impl NewMessageView {
                                                 crate::composer::format_shrug(&invocation.args);
                                             this.send(MessageContent::plain(text), window, cx);
                                         }
-                                        _ => cx.emit(NewMessageEvent::SlashCommand(
-                                            invocation.clone(),
-                                        )),
+                                        _ => {
+                                            if let Some(target) = this.resolved_channel() {
+                                                cx.emit(NewMessageEvent::SlashCommand {
+                                                    target: Some(target),
+                                                    invocation: invocation.clone(),
+                                                });
+                                            } else if is_global_slash_command(invocation) {
+                                                cx.emit(NewMessageEvent::SlashCommand {
+                                                    target: None,
+                                                    invocation: invocation.clone(),
+                                                });
+                                            } else {
+                                                let draft = if invocation.args.is_empty() {
+                                                    format!("/{}", invocation.name)
+                                                } else {
+                                                    format!(
+                                                        "/{} {}",
+                                                        invocation.name, invocation.args
+                                                    )
+                                                };
+                                                this.composer.update(cx, |composer, cx| {
+                                                    composer.load_draft(&draft, cx);
+                                                });
+                                                this.to
+                                                    .read(cx)
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                                crate::actions::notify(
+                                                    "Choose a recipient first",
+                                                    format!(
+                                                        "Pick a channel or conversation before running /{}.",
+                                                        invocation.name
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
                                     }
                                 }
                                 // Scheduling is turned off here, and a new message has nothing to edit.
@@ -253,6 +287,34 @@ impl NewMessageView {
     ) {
         self.composer
             .update(cx, |composer, cx| composer.stage_gif(gif, window, cx));
+    }
+
+    /// Resolve a concrete target channel from `self.picked` (a picked conversation or an
+    /// existing 1:1 IM for a single picked user).
+    fn resolved_channel(&self) -> Option<ChannelId> {
+        match self.picked.as_slice() {
+            [
+                Picked {
+                    recipient: crate::compose_targets::Recipient::Conversation(channel),
+                    ..
+                },
+            ] => Some(channel.clone()),
+            [
+                Picked {
+                    recipient: crate::compose_targets::Recipient::User(user),
+                    ..
+                },
+            ] => self
+                .fixtures
+                .dms
+                .iter()
+                .find(|dm| {
+                    dm.kind() == slackless_core::types::ConversationKind::Im
+                        && dm.user.as_ref() == Some(user)
+                })
+                .map(|dm| dm.id.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -439,8 +501,17 @@ mod tests {
                         NewMessageEvent::Send { channel, content } => {
                             format!("send:{}:{}", channel, content.text)
                         }
-                        NewMessageEvent::OpenDm { users, content } => {
-                            format!("dm:{}:{}", users.len(), content.text)
+                        NewMessageEvent::OpenDm {
+                            users,
+                            content,
+                            files,
+                        } => {
+                            format!(
+                                "dm:{}:{}:{}",
+                                users.len(),
+                                content.as_ref().map(|c| c.text.as_str()).unwrap_or(""),
+                                files.len()
+                            )
                         }
                         NewMessageEvent::SendWithFiles { channel, files, .. } => {
                             format!("files:{}:{}", channel, files.len())
@@ -491,7 +562,7 @@ mod tests {
                 v.send(MessageContent::plain("hi peer"), window, cx);
             });
         });
-        assert_eq!(seen.borrow().last().unwrap(), "dm:1:hi peer");
+        assert_eq!(seen.borrow().last().unwrap(), "dm:1:hi peer:0");
 
         // 4. `on_key` does NOT pop picked chips when `to` is unfocused (e.g. composer focused).
         vcx.update(|window, cx| {
@@ -580,12 +651,23 @@ mod tests {
                         content.as_ref().map(|c| c.text.as_str()).unwrap_or(""),
                         files.len()
                     ),
-                    NewMessageEvent::OpenDm { users, content } => {
-                        format!("dm:{}:{}", users.len(), content.text)
-                    }
+                    NewMessageEvent::OpenDm {
+                        users,
+                        content,
+                        files,
+                    } => format!(
+                        "dm:{}:{}:{}",
+                        users.len(),
+                        content.as_ref().map(|c| c.text.as_str()).unwrap_or(""),
+                        files.len()
+                    ),
                     NewMessageEvent::PickEmoji(_) => "pick_emoji".into(),
                     NewMessageEvent::PickGif(_) => "pick_gif".into(),
-                    NewMessageEvent::SlashCommand(inv) => format!("slash:{}", inv.name),
+                    NewMessageEvent::SlashCommand { target, invocation } => format!(
+                        "slash:{}:{}",
+                        target.as_ref().map(ChannelId::as_str).unwrap_or("-"),
+                        invocation.name
+                    ),
                     NewMessageEvent::Close => "close".into(),
                 };
                 ev_sub.borrow_mut().push(tag);
@@ -622,7 +704,7 @@ mod tests {
         }];
         let pt = Point::new(px(10.), px(10.));
 
-        // Empty picked -> restores draft text into composer without emitting.
+        // Empty picked -> restores BOTH draft text and staged files without emitting.
         vcx.update(|_, cx| {
             composer.update(cx, |_, cx| {
                 cx.emit(ComposerEvent::SubmitWithFiles {
@@ -637,8 +719,79 @@ mod tests {
             vcx.update(|_, cx| composer.read(cx).text().to_owned()),
             "keep me"
         );
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).attachments().len()),
+            1,
+            "empty picked must restore staged files into composer"
+        );
 
-        // Conversation picked -> SendWithFiles to channel.
+        // File-only submit with empty picked also restores staged files without emitting.
+        vcx.update(|_, cx| {
+            composer.update(cx, |c, cx| {
+                c.load_draft("", cx);
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: None,
+                    files: sample_file.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).attachments().len()),
+            1,
+            "file-only submit with empty picked must restore staged files"
+        );
+
+        // Channel-scoped slash command with no picked recipient must NOT emit against any
+        // background channel: it restores the command into composer, focuses To:, and toasts.
+        let notifs_before = vcx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.notifications(cx).len()
+        });
+        vcx.update(|_, cx| {
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/deploy prod").expect("deploy"),
+                ));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "channel-scoped slash without a recipient must not emit"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).text().to_owned()),
+            "/deploy prod"
+        );
+        assert!(vcx.update(|window, cx| {
+            view.read(cx)
+                .to
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        }));
+        assert_eq!(
+            vcx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                window.notifications(cx).len()
+            }),
+            notifs_before + 1,
+            "blocked channel-scoped slash must toast 'Choose a recipient first'"
+        );
+
+        // Global slash command with no picked recipient still emits with target: None.
+        vcx.update(|_, cx| {
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/away").expect("away"),
+                ));
+            });
+        });
+        vcx.run_until_parked();
+
+        // Conversation picked -> SendWithFiles to channel & SlashCommand with target: Some(ch).
         vcx.update(|_, cx| {
             view.update(cx, |v, _| {
                 v.picked = vec![Picked {
@@ -651,6 +804,9 @@ mod tests {
                     content: Some(MessageContent::plain("ch file")),
                     files: sample_file.clone(),
                 });
+                cx.emit(ComposerEvent::SlashCommand(
+                    parse_slash("/deploy prod").expect("deploy"),
+                ));
             });
         });
         vcx.run_until_parked();
@@ -672,7 +828,7 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Single user without existing IM + multi-user fallback -> OpenDm.
+        // Single user without existing IM -> OpenDm with files intact (both with text and file-only).
         vcx.update(|_, cx| {
             view.update(cx, |v, _| {
                 v.picked = vec![Picked {
@@ -685,10 +841,15 @@ mod tests {
                     content: Some(MessageContent::plain("new dm")),
                     files: sample_file.clone(),
                 });
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: None,
+                    files: sample_file.clone(),
+                });
             });
         });
         vcx.run_until_parked();
 
+        // Multi-user group DM -> OpenDm with files intact (both with text and file-only).
         vcx.update(|_, cx| {
             view.update(cx, |v, _| {
                 v.picked = vec![
@@ -705,6 +866,10 @@ mod tests {
             composer.update(cx, |_, cx| {
                 cx.emit(ComposerEvent::SubmitWithFiles {
                     content: Some(MessageContent::plain("group")),
+                    files: sample_file.clone(),
+                });
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: None,
                     files: sample_file,
                 });
                 cx.emit(ComposerEvent::OpenEmojiPicker(pt));
@@ -722,14 +887,18 @@ mod tests {
         assert_eq!(
             events.borrow().as_slice(),
             &[
+                "slash:-:away".to_owned(),
                 format!("files:{}:ch file:1", ch.as_str()),
+                format!("slash:{}:deploy", ch.as_str()),
                 format!("files:{}:dm file:1", dm_id.as_str()),
-                "dm:1:new dm".to_owned(),
-                "dm:2:group".to_owned(),
+                "dm:1:new dm:1".to_owned(),
+                "dm:1::1".to_owned(),
+                "dm:2:group:1".to_owned(),
+                "dm:2::1".to_owned(),
                 "pick_emoji".to_owned(),
                 "pick_gif".to_owned(),
-                "dm:2:ok ¯\\_(ツ)_/¯".to_owned(),
-                "slash:status".to_owned(),
+                "dm:2:ok ¯\\_(ツ)_/¯:0".to_owned(),
+                "slash:-:status".to_owned(),
             ]
         );
     }

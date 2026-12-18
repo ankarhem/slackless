@@ -18,6 +18,14 @@ use crate::sidebar_menu::{
     more_conversations_menu,
 };
 
+pub(super) fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
 impl Sidebar {
     /// The sidebar's sections: the fixture-mode overlay once anything changed locally,
     /// else the snapshot's.
@@ -486,10 +494,11 @@ impl Sidebar {
     ) -> HiddenConversations {
         let (open, filter) = (!self.collapsed.contains(key), self.section_filter(key));
         let watermark = self.read_watermark();
+        let now_secs = now_epoch_secs();
         let mut hidden = HiddenConversations::default();
         for conversation in ids.iter().filter_map(|id| self.fixtures.conversation(id)) {
             let unread = self.unread_in(conversation, watermark.as_ref());
-            if let Some(why) = self.hidden_reason(conversation, unread, filter, open) {
+            if let Some(why) = self.hidden_reason_at(conversation, unread, filter, open, now_secs) {
                 hidden.push(why, conversation.id.clone());
             }
         }
@@ -545,6 +554,7 @@ impl Sidebar {
     /// only the conversations that mention you; an expanded one applies its filter. What
     /// leaves is grouped as the "More conversations" popover lists it: dormant (under
     /// "Active only"), then muted, then unread, then read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn hidden_reason(
         &self,
         conversation: &Conversation,
@@ -552,16 +562,29 @@ impl Sidebar {
         filter: SectionFilter,
         open: bool,
     ) -> Option<Hidden> {
+        self.hidden_reason_at(conversation, unread, filter, open, now_epoch_secs())
+    }
+
+    pub(super) fn hidden_reason_at(
+        &self,
+        conversation: &Conversation,
+        unread: Unread,
+        filter: SectionFilter,
+        open: bool,
+        now_secs: i64,
+    ) -> Option<Hidden> {
         if conversation.id == self.selected {
             return None;
         }
         let muted = !self.home_prefs.show_muted
             && self.notify_level(&conversation.id) == Some(NotifyLevel::Muted);
+        let dormant =
+            filter == SectionFilter::ActiveOnly && self.is_dormant_at(conversation, now_secs);
         let listed = if muted || !open {
             unread.mentions > 0
         } else {
             match filter {
-                SectionFilter::ActiveOnly => unread.count > 0 || self.active_recent(conversation),
+                SectionFilter::ActiveOnly => unread.count > 0 || !dormant,
                 SectionFilter::All => true,
                 SectionFilter::Unreads => unread.count > 0,
                 SectionFilter::Mentions => unread.mentions > 0,
@@ -570,33 +593,27 @@ impl Sidebar {
         if listed {
             return None;
         }
-        Some(
-            if filter == SectionFilter::ActiveOnly && !self.active_recent(conversation) {
-                Hidden::Dormant
-            } else if muted {
-                Hidden::Muted
-            } else if unread.count > 0 {
-                Hidden::Unread
-            } else {
-                Hidden::Read
-            },
-        )
-    }
-
-    /// Slack's "Active only" rule (`sidebar_behavior: hide_inactive_channels`): Slack's
-    /// client hides exactly the conversations the server marks dormant
-    /// (`properties.is_dormant`, labelled "No messages in at least 30 days") and lists every
-    /// other one however quiet, so a silent but undormant channel such as
-    /// #partner_support_klarna stays.
-    pub(super) fn active_recent(&self, conversation: &Conversation) -> bool {
-        !self.is_dormant(conversation)
+        Some(if dormant {
+            Hidden::Dormant
+        } else if muted {
+            Hidden::Muted
+        } else if unread.count > 0 {
+            Hidden::Unread
+        } else {
+            Hidden::Read
+        })
     }
 
     /// Whether Slack marks the conversation dormant ("No messages in at least 30 days"),
     /// #general included. The archive keeps the flag Slack last reported until it refreshes the
     /// conversation, so one with a message inside those 30 days since is active again, as
     /// Slack's next report has it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn is_dormant(&self, conversation: &Conversation) -> bool {
+        self.is_dormant_at(conversation, now_epoch_secs())
+    }
+
+    pub(super) fn is_dormant_at(&self, conversation: &Conversation, now_secs: i64) -> bool {
         const DORMANT_AFTER_SECS: i64 = 30 * 86_400;
         let flagged = (conversation.properties.as_ref())
             .and_then(|properties| properties.extra.get("is_dormant"))
@@ -609,12 +626,7 @@ impl Sidebar {
             .and_then(|counts| counts.latest.as_ref())
             .or_else(|| self.fixtures.latest.get(&conversation.id).map(|m| &m.ts))
             .and_then(|ts| ts.secs());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
-        latest.is_none_or(|secs| now - secs >= DORMANT_AFTER_SECS)
+        latest.is_none_or(|secs| now_secs - secs >= DORMANT_AFTER_SECS)
     }
 
     /// Whether a DM belongs in the sidebar: Slack lists it while it is open (`client.counts`

@@ -13,14 +13,14 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, ClipboardItem, Div, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use slackless_core::types::{ChannelId, ConversationKind};
 
@@ -94,18 +94,56 @@ impl Bookmark {
 }
 
 /// Validate and normalize a user-supplied bookmark URL: rejects empty strings, embedded
-/// newlines, and non-`http(s)://` schemes (e.g. `javascript:`, `file:`).
+/// whitespace/control characters, non-`http(s)://` schemes (e.g. `javascript:`, `file:`),
+/// and hostless or malformed authority values (e.g. `https://`, `https://:8080`).
 pub(crate) fn sanitize_bookmark_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Some(trimmed.to_owned())
+    let rest = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|s| s.eq_ignore_ascii_case("http://"))
+                .map(|_| &trimmed[7..])
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (ipv6, after_close) = after_open.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        if !after_close.is_empty() {
+            let port = after_close.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        ipv6
     } else {
-        None
+        let (host, port_opt) = match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if let Some(port) = port_opt
+            && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        host
+    };
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return None;
     }
+    Some(trimmed.to_owned())
 }
 
 /// The fixture bookmarks of `channel`: channels get a runbook, a roadmap doc and a shared
@@ -313,70 +351,119 @@ fn field(label: &'static str, input: &Entity<TextareaState>, cx: &App) -> Div {
         .child(crate::preferences::text_input_box(input, false, cx))
 }
 
+struct AddBookmarkForm {
+    link: Entity<TextareaState>,
+    title: Entity<TextareaState>,
+    error: Option<&'static str>,
+    on_add: OnAdd,
+    _sub: Subscription,
+}
+
+impl Render for AddBookmarkForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field("Link", &self.link, cx))
+                    .when_some(self.error, |col, msg| {
+                        col.child(
+                            div()
+                                .debug_selector(|| "link-error".to_owned())
+                                .text_xs()
+                                .text_color(danger)
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(field("Title", &self.title, cx))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new("link-cancel").outline().label("Cancel"),
+                            cx,
+                        )
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new("link-add").primary().label("Add"),
+                            cx,
+                        )
+                        .debug_selector(|| "link-add".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(url) = sanitize_bookmark_url(&this.link.read(cx).value())
+                            else {
+                                this.error = Some("Enter a valid http:// or https:// URL.");
+                                cx.notify();
+                                return;
+                            };
+                            let title = this.title.read(cx).value().trim().to_string();
+                            let title = if title.is_empty() { url.clone() } else { title };
+                            (this.on_add)(title, url, cx);
+                            window.close_dialog(cx);
+                        })),
+                    ),
+            )
+    }
+}
+
 /// The add-link dialog: link and title fields. Add calls `on_add(title, url, cx)` for a
-/// non-empty link (an empty title falls back to the link) and closes the dialog.
+/// valid `http(s)://` link (an empty title falls back to the link) and closes the dialog,
+/// or shows an inline validation error when the link is invalid.
 pub fn open_add_dialog(
     window: &mut Window,
     cx: &mut App,
     on_add: impl Fn(String, String, &mut App) + 'static,
 ) {
     let on_add: OnAdd = Rc::new(on_add);
-    let link = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder("https://…")
-            .auto_grow(1, 1)
+    let form = cx.new(|cx| {
+        let link = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("https://…")
+                .auto_grow(1, 1)
+        });
+        let title = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Title")
+                .auto_grow(1, 1)
+        });
+        let _sub = cx.subscribe(
+            &link,
+            |this: &mut AddBookmarkForm, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.error.is_some() {
+                    this.error = None;
+                    cx.notify();
+                }
+            },
+        );
+        AddBookmarkForm {
+            link,
+            title,
+            error: None,
+            on_add,
+            _sub,
+        }
     });
-    let initial_focus = link.read(cx).focus_handle(cx);
-    let title = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder("Title")
-            .auto_grow(1, 1)
-    });
-    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
-        let (link, title, on_add) = (link.clone(), title.clone(), on_add.clone());
-        dialog.title("Add a bookmark").w(px(460.)).child(
-            v_flex()
-                .gap_3()
-                .p_4()
-                .child(field("Link", &link, cx))
-                .child(field("Title", &title, cx))
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("link-cancel").outline().label("Cancel"),
-                                cx,
-                            )
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("link-add").primary().label("Add"),
-                                cx,
-                            )
-                            .debug_selector(|| "link-add".to_owned())
-                            .on_click(move |_, window, cx| {
-                                let Some(url) = sanitize_bookmark_url(&link.read(cx).value())
-                                else {
-                                    return;
-                                };
-                                let title = title.read(cx).value().trim().to_string();
-                                let title = if title.is_empty() { url.clone() } else { title };
-                                on_add(title, url, cx);
-                                window.close_dialog(cx);
-                            }),
-                        ),
-                ),
-        )
+    let initial_focus = form.read(cx).link.read(cx).focus_handle(cx);
+    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, _| {
+        dialog
+            .title("Add a bookmark")
+            .w(px(460.))
+            .child(form.clone())
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::gpui::{self, Context, Render, TestAppContext};
+    use gpui_kit::gpui::{self, TestAppContext};
 
     #[test]
     fn sanitize_bookmark_url_allows_http_https_and_rejects_unsafe_schemes_or_newlines() {
@@ -388,8 +475,21 @@ mod tests {
             sanitize_bookmark_url("http://internal.local:8080/runbook").as_deref(),
             Some("http://internal.local:8080/runbook")
         );
+        assert_eq!(
+            sanitize_bookmark_url("http://[::1]:3000/status").as_deref(),
+            Some("http://[::1]:3000/status")
+        );
         assert_eq!(sanitize_bookmark_url(""), None);
         assert_eq!(sanitize_bookmark_url("   "), None);
+        assert_eq!(sanitize_bookmark_url("https://"), None);
+        assert_eq!(sanitize_bookmark_url("http://"), None);
+        assert_eq!(sanitize_bookmark_url("https:///path"), None);
+        assert_eq!(sanitize_bookmark_url("https://?q=1"), None);
+        assert_eq!(sanitize_bookmark_url("https://:8080"), None);
+        assert_eq!(sanitize_bookmark_url("https://user@"), None);
+        assert_eq!(sanitize_bookmark_url("https://a b"), None);
+        assert_eq!(sanitize_bookmark_url("https://example.com/a b"), None);
+        assert_eq!(sanitize_bookmark_url("https://example.com:abc"), None);
         assert_eq!(sanitize_bookmark_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_bookmark_url("file:///etc/passwd"), None);
         assert_eq!(sanitize_bookmark_url("https://example.com/\nfoo"), None);
@@ -543,9 +643,45 @@ mod tests {
         let link_add = vcx.debug_bounds("link-add").expect("link-add").center();
         vcx.simulate_click(link_add, Modifiers::default());
         vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
         assert!(added.borrow().is_empty(), "empty link must not submit");
         assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            vcx.debug_bounds("link-error").is_some(),
+            "submitting an invalid link must render an inline validation error"
+        );
 
+        vcx.simulate_input("https://a b");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("link-error").is_none(),
+            "editing the link must clear the previous validation error"
+        );
+        let link_add = vcx.debug_bounds("link-add").expect("link-add").center();
+        vcx.simulate_click(link_add, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            added.borrow().is_empty(),
+            "URL with whitespace must not submit"
+        );
+        assert!(
+            vcx.debug_bounds("link-error").is_some(),
+            "submitting a URL with whitespace must show the inline validation error"
+        );
+
+        let select_all = if vcx.update(|_, cx| cx.platform_info().is_mac()) {
+            "cmd-a backspace"
+        } else {
+            "ctrl-a backspace"
+        };
+        vcx.simulate_keystrokes(select_all);
         vcx.simulate_input("https://example.com/spec");
         vcx.update(|window, cx| {
             let _ = window.draw(cx);

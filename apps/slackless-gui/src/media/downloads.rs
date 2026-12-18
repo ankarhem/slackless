@@ -61,6 +61,10 @@ pub struct DownloadRecord {
     pub status: DownloadStatus,
 }
 
+/// Maximum number of finished (`Completed` / `Failed`) records kept in [`DownloadRegistry`].
+/// Active (`InProgress`) downloads are never evicted.
+const MAX_FINISHED_DOWNLOADS: usize = 200;
+
 #[derive(Default)]
 struct DownloadRegistry {
     next_id: usize,
@@ -90,12 +94,34 @@ impl DownloadRegistry {
             item.bytes = Some(len);
             item.status = DownloadStatus::Completed(path);
         }
+        self.prune_finished();
     }
 
     fn fail(&mut self, id: usize, err: String) {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.status = DownloadStatus::Failed(err);
         }
+        self.prune_finished();
+    }
+
+    fn prune_finished(&mut self) {
+        let finished = self
+            .items
+            .iter()
+            .filter(|item| !matches!(item.status, DownloadStatus::InProgress))
+            .count();
+        if finished <= MAX_FINISHED_DOWNLOADS {
+            return;
+        }
+        let mut excess = finished - MAX_FINISHED_DOWNLOADS;
+        self.items.retain(|item| {
+            if excess > 0 && !matches!(item.status, DownloadStatus::InProgress) {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -409,6 +435,46 @@ fn reserve_download(dir: Option<PathBuf>, name: &str) -> Result<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_registry_caps_finished_history_without_evicting_in_progress() {
+        let mut reg = DownloadRegistry::default();
+        let active_early = reg.register("still-running-1.bin".into(), "https://ex/active1".into());
+        let mut finished_ids = Vec::new();
+        for i in 0..(MAX_FINISHED_DOWNLOADS + 25) {
+            let id = reg.register(format!("file-{i}.bin"), format!("https://ex/{i}"));
+            if i % 5 == 0 {
+                reg.fail(id, "timeout".into());
+            } else {
+                reg.complete(id, PathBuf::from(format!("/tmp/file-{i}.bin")), i as u64);
+            }
+            finished_ids.push(id);
+        }
+        let active_late = reg.register("still-running-2.bin".into(), "https://ex/active2".into());
+
+        let finished_count = reg
+            .items
+            .iter()
+            .filter(|r| !matches!(r.status, DownloadStatus::InProgress))
+            .count();
+        assert_eq!(finished_count, MAX_FINISHED_DOWNLOADS);
+        assert_eq!(reg.items.len(), MAX_FINISHED_DOWNLOADS + 2);
+        assert!(
+            reg.items.iter().any(|r| r.id == active_early),
+            "early active InProgress download must never be evicted"
+        );
+        assert!(
+            reg.items.iter().any(|r| r.id == active_late),
+            "late active InProgress download must remain"
+        );
+        // Oldest 25 finished records must be evicted; newest 200 must remain.
+        for &old_id in &finished_ids[..25] {
+            assert!(!reg.items.iter().any(|r| r.id == old_id));
+        }
+        for &kept_id in &finished_ids[25..] {
+            assert!(reg.items.iter().any(|r| r.id == kept_id));
+        }
+    }
 
     #[test]
     fn download_names_are_sanitized_numbered_and_freed_on_failure() {

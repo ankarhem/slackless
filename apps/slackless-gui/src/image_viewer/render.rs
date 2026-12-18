@@ -216,6 +216,7 @@ impl ImageViewer {
                     .justify_center()
                     .px(px(stage_gutter))
                     .overflow_hidden()
+                    .image_cache(self.image_cache.clone())
                     .child(stage)
                     .when(multiple, |body| {
                         body.child(

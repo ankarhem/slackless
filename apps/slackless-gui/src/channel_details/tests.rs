@@ -775,3 +775,112 @@ fn channel_details_covers_general_mpim_privacy_archive_pending_and_large_member_
         "picking an org from details-member-filter must update member_filter"
     );
 }
+
+#[gpui_kit::gpui::test]
+fn channel_details_open_clears_stale_member_filter_text(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fixtures = crate::fixtures::load();
+    let ch_a = ChannelId::from("C_FILT_A");
+    let ch_b = ChannelId::from("C_FILT_B");
+    let u_alice = UserId::from("U_FILT_ALICE");
+    let u_bob = UserId::from("U_FILT_BOB");
+    fixtures.users_mut().extend([
+        User {
+            id: u_alice.clone(),
+            name: "alice".into(),
+            real_name: Some("Alice Filter".into()),
+            ..Default::default()
+        },
+        User {
+            id: u_bob.clone(),
+            name: "bob".into(),
+            real_name: Some("Bob Filter".into()),
+            ..Default::default()
+        },
+    ]);
+    fixtures.channels.extend([
+        Conversation {
+            id: ch_a.clone(),
+            name: Some("alpha".into()),
+            is_channel: true,
+            is_member: true,
+            ..Default::default()
+        },
+        Conversation {
+            id: ch_b.clone(),
+            name: Some("beta".into()),
+            is_channel: true,
+            is_member: true,
+            ..Default::default()
+        },
+    ]);
+    let fx = Arc::new(fixtures);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let fx_in = fx.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = ChannelDetails::new(fx_in, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let details = mounted.borrow_mut().take().expect("ChannelDetails");
+
+    // Open channel A, type a member filter ("alice").
+    vcx.update(|window, cx| {
+        details.update(cx, |d, cx| {
+            d.open(
+                fx.clone(),
+                ch_a.clone(),
+                vec![u_alice.clone(), u_bob.clone()],
+                false,
+                DetailsTab::Members,
+                cx,
+            );
+            d.filter
+                .update(cx, |state, cx| state.set_value("alice", window, cx));
+            assert_eq!(d.needle(cx), "alice");
+        });
+        let _ = window.draw(cx);
+    });
+
+    // Reopen on channel B: `needle` must immediately clear on frame 0, and after the deferred
+    // update runs the underlying textarea value itself must be empty so all members render.
+    vcx.update(|window, cx| {
+        details.update(cx, |d, cx| {
+            d.open(
+                fx.clone(),
+                ch_b.clone(),
+                vec![u_alice.clone(), u_bob.clone()],
+                false,
+                DetailsTab::Members,
+                cx,
+            );
+            assert_eq!(
+                d.needle(cx),
+                "",
+                "stale filter text must not filter the newly opened channel on frame 0"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let d = details.read(cx);
+        assert_eq!(
+            d.filter.read(cx).value().as_str(),
+            "",
+            "reopening ChannelDetails must clear the Find people textarea value"
+        );
+        assert!(!d.clear_filter_pending);
+    });
+    assert!(
+        vcx.debug_bounds("details-member-1").is_some(),
+        "both members must render once stale filter text is cleared"
+    );
+}

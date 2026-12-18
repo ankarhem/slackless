@@ -20,6 +20,7 @@
 //! `messages.rs`; images through [`Fixtures::block_images`] (live mode: cookie-authenticated
 //! downloads), a framed placeholder otherwise.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -561,18 +562,19 @@ fn routed_link(
                         ),
                         handler: hover_links.clone(),
                     },
+                    window,
                     cx,
                 );
             } else {
-                crate::hover_card::link_left(&hover_key, cx);
+                crate::hover_card::link_left(&hover_key, window, cx);
             }
         })
         .on_mouse_down(gpui_kit::gpui::MouseButton::Right, move |_, window, cx| {
-            crate::hover_card::link_dismiss(cx);
+            crate::hover_card::link_dismiss(window, cx);
             crate::actions::set_context_link(url.clone(), ctx_links.clone(), window, cx);
         })
         .on_click(move |_, window, cx| {
-            crate::hover_card::link_dismiss(cx);
+            crate::hover_card::link_dismiss(window, cx);
             messages::route_link(links.as_ref(), target.clone(), window, cx)
         })
         .child(label)
@@ -672,19 +674,16 @@ pub fn block(kind: &str, raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Option
                 .into_any_element(),
             "input" => input_block(raw, ix, kcx, cx).into_any_element(),
             "rich_text" => {
-                if let Ok(parsed) = serde_json::from_value::<Block>(raw.clone()) {
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .children(messages::render_block(&parsed, 0, kcx, false, cx))
-                        .into_any_element()
-                } else {
-                    return None;
-                }
+                let parsed = parse_cached_rich_text_block(raw)?;
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .children(messages::render_block(&parsed, 0, kcx, false, cx))
+                    .into_any_element()
             }
             "markdown" => {
                 let text = raw["text"].as_str()?;
-                let converted = standard_markdown_to_mrkdwn(text);
+                let converted = memoized_markdown_to_mrkdwn(text);
                 messages::mrkdwn(&converted, kcx, false, cx).into_any_element()
             }
             "video" => video_block(raw, ix, kcx, cx).into_any_element(),
@@ -712,6 +711,159 @@ pub fn block(kind: &str, raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Option
                 .into_any_element(),
         };
     Some(element)
+}
+
+/// Structural hash of a `serde_json::Value` with zero allocation.
+pub(crate) fn hash_json(value: &Json, state: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    std::mem::discriminant(value).hash(state);
+    match value {
+        Json::Null => {}
+        Json::Bool(b) => b.hash(state),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                0u8.hash(state);
+                i.hash(state);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(state);
+                u.hash(state);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(state);
+                f.to_bits().hash(state);
+            }
+        }
+        Json::String(s) => s.hash(state),
+        Json::Array(arr) => {
+            arr.len().hash(state);
+            for item in arr {
+                hash_json(item, state);
+            }
+        }
+        Json::Object(map) => {
+            map.len().hash(state);
+            for (k, v) in map {
+                k.hash(state);
+                hash_json(v, state);
+            }
+        }
+    }
+}
+
+fn json_hash(value: &Json) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hash_json(value, &mut hasher);
+    hasher.finish()
+}
+
+fn evict_lru_map<K, V>(map: &mut HashMap<K, V>, max_entries: usize, last_used: impl Fn(&V) -> u64)
+where
+    K: Eq + std::hash::Hash,
+{
+    if map.len() < max_entries {
+        return;
+    }
+    let evict_count = (max_entries / 4).max(1);
+    let mut ticks: Vec<u64> = map.values().map(&last_used).collect();
+    if evict_count >= ticks.len() {
+        map.clear();
+        return;
+    }
+    let (_, cutoff, _) = ticks.select_nth_unstable(evict_count);
+    let cutoff = *cutoff;
+    map.retain(|_, v| last_used(v) >= cutoff);
+    if map.len() >= max_entries {
+        map.retain(|_, v| last_used(v) > cutoff);
+    }
+}
+
+const BLOCKKIT_CACHE_CAP: usize = 256;
+
+struct CachedRichTextBlock {
+    raw: Json,
+    parsed: Option<Rc<Block>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RichTextBlockCache {
+    entries: HashMap<u64, CachedRichTextBlock>,
+    tick: u64,
+}
+
+struct CachedMarkdown {
+    mrkdwn: Rc<str>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<String, CachedMarkdown>,
+    tick: u64,
+}
+
+thread_local! {
+    /// Bounded LRU cache of deserialized nested `rich_text` JSON blocks (`block()`, `task_card`,
+    /// `table` cells) so scrolling never clones and re-parses JSON on every frame.
+    static RICH_TEXT_BLOCK_CACHE: RefCell<RichTextBlockCache> =
+        RefCell::new(RichTextBlockCache::default());
+    /// Bounded LRU cache of standard Markdown -> Slack mrkdwn conversions for `markdown` blocks.
+    static MARKDOWN_CACHE: RefCell<MarkdownCache> = RefCell::new(MarkdownCache::default());
+}
+
+/// Deserialize a raw `rich_text` JSON block once and reuse the parsed `Rc<Block>` across frames.
+/// Verified against the stored `Json` on hit so hash collisions can never return the wrong block.
+pub(super) fn parse_cached_rich_text_block(raw: &Json) -> Option<Rc<Block>> {
+    use serde::Deserialize as _;
+    let key = json_hash(raw);
+    RICH_TEXT_BLOCK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.tick += 1;
+        let now = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key)
+            && entry.raw == *raw
+        {
+            entry.last_used = now;
+            return entry.parsed.clone();
+        }
+        let parsed = Block::deserialize(raw).ok().map(Rc::new);
+        if !cache.entries.contains_key(&key) {
+            evict_lru_map(&mut cache.entries, BLOCKKIT_CACHE_CAP, |e| e.last_used);
+        }
+        cache.entries.insert(
+            key,
+            CachedRichTextBlock {
+                raw: raw.clone(),
+                parsed: parsed.clone(),
+                last_used: now,
+            },
+        );
+        parsed
+    })
+}
+
+/// Cached [`standard_markdown_to_mrkdwn`] conversion so `markdown` blocks do not re-allocate and
+/// re-scan on every scroll frame.
+fn memoized_markdown_to_mrkdwn(input: &str) -> Rc<str> {
+    MARKDOWN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.tick += 1;
+        let now = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(input) {
+            entry.last_used = now;
+            return entry.mrkdwn.clone();
+        }
+        let converted: Rc<str> = Rc::from(standard_markdown_to_mrkdwn(input));
+        evict_lru_map(&mut cache.entries, BLOCKKIT_CACHE_CAP, |e| e.last_used);
+        cache.entries.insert(
+            input.to_owned(),
+            CachedMarkdown {
+                mrkdwn: converted.clone(),
+                last_used: now,
+            },
+        );
+        converted
+    })
 }
 
 /// Convert common standard Markdown constructs used by Slack's `markdown` block (`**bold**`,
@@ -1087,6 +1239,61 @@ mod suggestion_race_tests {
         assert_eq!(
             state.suggestions.get(key),
             Some(&vec![("Direct".into(), "d".into())])
+        );
+    }
+
+    #[test]
+    fn rich_text_block_and_markdown_caches_reuse_rc_and_evict_lru() {
+        let raw_a = serde_json::json!({
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [{ "type": "text", "text": "hello cached" }]
+            }]
+        });
+        let raw_b = serde_json::json!({
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [{ "type": "text", "text": "different cached" }]
+            }]
+        });
+
+        let a1 = parse_cached_rich_text_block(&raw_a).expect("parse raw_a");
+        let a2 = parse_cached_rich_text_block(&raw_a).expect("cache hit raw_a");
+        assert!(Rc::ptr_eq(&a1, &a2), "repeat parse must reuse Rc<Block>");
+
+        let b1 = parse_cached_rich_text_block(&raw_b).expect("parse raw_b");
+        assert_ne!(a1, b1);
+
+        let md = "**bold** and [docs](https://example.com)";
+        let m1 = memoized_markdown_to_mrkdwn(md);
+        let m2 = memoized_markdown_to_mrkdwn(md);
+        assert!(
+            Rc::ptr_eq(&m1, &m2),
+            "repeat markdown conversion must reuse Rc<str>"
+        );
+        assert_eq!(m1.as_ref(), standard_markdown_to_mrkdwn(md));
+
+        // Fill past BLOCKKIT_CACHE_CAP and verify recent entries survive eviction (no full wipe).
+        let mut recent_before = None;
+        let recent_key = format!("**item {}**", BLOCKKIT_CACHE_CAP - 1);
+        for ix in 0..BLOCKKIT_CACHE_CAP {
+            let input = format!("**item {ix}**");
+            let val = memoized_markdown_to_mrkdwn(&input);
+            if ix == BLOCKKIT_CACHE_CAP - 1 {
+                recent_before = Some(val);
+            }
+        }
+        // Trigger one eviction past capacity.
+        let _ = memoized_markdown_to_mrkdwn("**trigger-evict**");
+        let recent_after = memoized_markdown_to_mrkdwn(&recent_key);
+        assert!(
+            Rc::ptr_eq(
+                recent_before.as_ref().expect("captured recent entry"),
+                &recent_after
+            ),
+            "LRU eviction must retain recently used entries"
         );
     }
 }

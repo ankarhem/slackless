@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex,
@@ -16,8 +16,9 @@ use gpui_kit::component::{
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, AppContext as _, ClipboardItem, Div, Entity, FocusHandle, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use slackless_core::api::CanvasEditOp;
 use slackless_core::types::UserId;
@@ -30,7 +31,7 @@ use crate::canvas::blocks::{
 use crate::canvas::comments::{render_comments_drawer, sample_comment_threads};
 use crate::canvas::editor::{CanvasEditorCtx, render_canvas_editor};
 use crate::canvas::export::{canvas_print_allowed, download_canvas_pdf, trigger_canvas_print};
-use crate::canvas::format::{canvas_file_markdown, is_image_filename};
+use crate::canvas::format::{canvas_file_markdown, detect_slash_query, is_image_filename};
 use crate::canvas::keyboard::{
     CanvasActivation, CanvasFocusRegion, activate_focused_block, cycle_region, step_block,
     toggle_section_actions_shortcut,
@@ -40,7 +41,8 @@ use crate::canvas::parse::{classify_media_url, resolve_canvas_emoji};
 use crate::canvas::share::render_share_panel;
 use crate::canvas::{
     CanvasActions, CanvasUiState, CanvasUploadCompleteFn, OpenBrowserFn, UploadedCanvasFile,
-    commit_block_edit, mutate_ui, section_replace_op, ui_state,
+    commit_block_edit, ensure_focus_handle, mutate_ui, section_replace_op, sync_slash_dismissal,
+    ui_state,
 };
 
 /// Shared document-level render context passed to header, banner, body, drawer, and key helpers.
@@ -418,7 +420,17 @@ fn render_canvas_header(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Div {
         })
         .tooltip("Toggle distraction-free Reader View")
         .on_click(move |_, window, cx| {
-            mutate_ui(&key_reader, |s| s.reader_mode = !s.reader_mode, window, cx);
+            mutate_ui(
+                &key_reader,
+                |s| {
+                    s.reader_mode = !s.reader_mode;
+                    if s.reader_mode && s.keyboard.region == CanvasFocusRegion::Outline {
+                        s.keyboard.region = CanvasFocusRegion::Document;
+                    }
+                },
+                window,
+                cx,
+            );
         });
 
     let key_pin = key.to_owned();
@@ -563,12 +575,28 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
                 } else {
                     None
                 };
+                if let Some(ref ed) = editor {
+                    let k_sub = key_edit.clone();
+                    cx.subscribe(ed, move |ed, event: &InputEvent, cx| {
+                        if let InputEvent::Change = event {
+                            let slash_start = {
+                                let st = ed.read(cx);
+                                let val = st.value();
+                                detect_slash_query(&val, st.selected_range().end)
+                                    .map(|(r, _)| r.start)
+                            };
+                            sync_slash_dismissal(&k_sub, slash_start, cx);
+                        }
+                    })
+                    .detach();
+                }
                 mutate_ui(
                     &key_edit,
                     |s| {
                         s.editing = should_open;
                         s.emoji_popover_open = false;
                         s.slash_menu_open = false;
+                        s.slash_dismissed_at = None;
                         if let Some(ed) = editor {
                             s.undo_stack = vec![md];
                             s.redo_stack.clear();
@@ -1020,6 +1048,7 @@ fn render_find_bar(
                         .on_click(move |_, window, cx| {
                             clear_input.update(cx, |state, cx| {
                                 state.set_value(String::new(), window, cx);
+                                cx.emit(InputEvent::Change);
                             });
                         }),
                 )
@@ -1078,6 +1107,7 @@ fn render_outline_bar(
                         .on_click(move |_, window, cx| {
                             input.update(cx, |state, cx| {
                                 state.set_value(jump_text.clone(), window, cx);
+                                cx.emit(InputEvent::Change);
                             });
                         })
                 })
@@ -1164,6 +1194,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                     .hover(move |s| s.bg(hover_bg))
                     .text_xs()
                     .on_click(move |_, window, cx| {
+                        let fh = ensure_focus_handle(&k_jump, cx);
                         mutate_ui(
                             &k_jump,
                             |s| {
@@ -1173,6 +1204,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                             window,
                             cx,
                         );
+                        fh.focus(window, cx);
                         if let (Some(kind), Some(cb)) = (media_kind, &on_media) {
                             cb(url.clone(), kind, window, cx);
                         } else if let (Some(kind), Some(cb)) = (embed_kind, &on_embed) {
@@ -1295,6 +1327,7 @@ fn render_block_row(
     let drag_key_drop = key.to_owned();
     let canvas_drop = ctx.canvas.clone();
     let on_edit_drop = ctx.actions.on_edit.clone();
+    let k_focus = key.to_owned();
 
     let row = h_flex()
         .id(SharedString::from(format!("canvas-blk-{key}-{block_ix}")))
@@ -1346,7 +1379,32 @@ fn render_block_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(render_block(ctx, block, &cbs, cx))
+                .child(
+                    div()
+                        .w_full()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let state = ui_state(&k_focus, cx);
+                            if state.editing
+                                || state.adding_checklist_block == Some(block_ix)
+                                || state.editing_image_block == Some(block_ix)
+                                || any_canvas_input_focused(&state, None, window, cx)
+                            {
+                                return;
+                            }
+                            let fh = ensure_focus_handle(&k_focus, cx);
+                            mutate_ui(
+                                &k_focus,
+                                |s| {
+                                    s.keyboard.region = CanvasFocusRegion::Document;
+                                    s.keyboard.focused_block = Some(block_ix);
+                                },
+                                window,
+                                cx,
+                            );
+                            fh.focus(window, cx);
+                        })
+                        .child(render_block(ctx, block, &cbs, cx)),
+                )
                 .children(inline_actions_bar),
         )
         .child(section_menu_btn);
@@ -1429,6 +1487,26 @@ fn render_side_drawer(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Stateful<D
     }
 }
 
+fn any_canvas_input_focused(
+    state: &CanvasUiState,
+    search_focus: Option<&FocusHandle>,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    search_focus.is_some_and(|fh| fh.is_focused(window))
+        || [
+            state.editor.as_ref(),
+            state.comment_input.as_ref(),
+            state.reply_input.as_ref(),
+            state.share_target_input.as_ref(),
+            state.image_alt_input.as_ref(),
+            state.checklist_add_input.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+}
+
 /// Keyboard handler for focus regions (`F6`/`Shift+F6`), block navigation (`Up`/`Down`),
 /// embedded item activation (`Enter`/`Space`), and Section Actions shortcut (`Cmd+Shift+.`/`.`)
 /// (`F-COLLAB-194`, `F-COLLAB-195`, `F-COLLAB-196`).
@@ -1448,21 +1526,7 @@ fn build_canvas_key_handler(
 
     move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
         let state = ui_state(&key_kb, cx);
-        let input_focused = search_focus
-            .as_ref()
-            .is_some_and(|fh| fh.is_focused(window))
-            || [
-                state.editor.as_ref(),
-                state.comment_input.as_ref(),
-                state.reply_input.as_ref(),
-                state.share_target_input.as_ref(),
-                state.image_alt_input.as_ref(),
-                state.checklist_add_input.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|ed| ed.read(cx).focus_handle(cx).is_focused(window));
-        if state.editing || input_focused {
+        if state.editing || any_canvas_input_focused(&state, search_focus.as_ref(), window, cx) {
             return;
         }
         let ks = &event.keystroke;
@@ -1472,8 +1536,12 @@ fn build_canvas_key_handler(
             mutate_ui(
                 &key_kb,
                 |s| {
-                    s.keyboard.region =
-                        cycle_region(s.keyboard.region, forward, has_outline, s.comments_open);
+                    s.keyboard.region = cycle_region(
+                        s.keyboard.region,
+                        forward,
+                        has_outline && !s.reader_mode,
+                        s.comments_open,
+                    );
                     if s.keyboard.region == CanvasFocusRegion::Document
                         && s.keyboard.focused_block.is_none()
                         && !doc_kb.blocks.is_empty()
@@ -1484,6 +1552,7 @@ fn build_canvas_key_handler(
                 window,
                 cx,
             );
+            cx.stop_propagation();
             return;
         }
         if k == "escape" {
@@ -1497,6 +1566,7 @@ fn build_canvas_key_handler(
                     window,
                     cx,
                 );
+                cx.stop_propagation();
             }
             return;
         }
@@ -1512,6 +1582,7 @@ fn build_canvas_key_handler(
                 window,
                 cx,
             );
+            cx.stop_propagation();
             return;
         }
         if state.keyboard.region == CanvasFocusRegion::Document {
@@ -1527,6 +1598,7 @@ fn build_canvas_key_handler(
                     window,
                     cx,
                 );
+                cx.stop_propagation();
                 return;
             }
             if k == "enter" || k == "space" {
@@ -1574,6 +1646,7 @@ fn build_canvas_key_handler(
                         }
                     }
                 }
+                cx.stop_propagation();
             }
         }
     }

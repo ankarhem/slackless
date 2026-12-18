@@ -7,9 +7,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Anchor, AnyElement, App, Div, ElementId, Entity, EntityId, InteractiveElement as _,
+    IntoElement, ParentElement as _, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use super::menu::{MenuOrigin, actions_menu};
@@ -54,6 +54,7 @@ type HoverOverlayBuilder = Box<dyn FnOnce(HoverHandle, &mut Window, &mut App) ->
 #[derive(Clone)]
 pub struct HoverHandle {
     state: Entity<HoverOverlayState>,
+    owner_view: EntityId,
     on_revealed: Option<RevealCallback>,
 }
 
@@ -84,6 +85,7 @@ impl HoverHandle {
         set: fn(&mut HoverOverlayState, bool),
     ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let state = self.state.clone();
+        let owner_view = self.owner_view;
         let on_revealed = self.on_revealed.clone();
         move |next: &bool, window: &mut Window, cx: &mut App| {
             let (was, now) = state.update(cx, |s, _| {
@@ -95,7 +97,7 @@ impl HoverHandle {
                 if let Some(cb) = &on_revealed {
                     cb(now, window, cx);
                 }
-                window.refresh();
+                cx.notify(owner_view);
             }
         }
     }
@@ -133,6 +135,7 @@ impl HoverOverlay {
 
 impl RenderOnce for HoverOverlay {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let owner_view = window.current_view();
         let state = window.use_keyed_state(
             SharedString::from(format!("hover-overlay:{}", self.id)),
             cx,
@@ -140,6 +143,7 @@ impl RenderOnce for HoverOverlay {
         );
         let handle = HoverHandle {
             state,
+            owner_view,
             on_revealed: self.on_revealed,
         };
         (self.render)(handle, window, cx)
@@ -636,5 +640,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn hover_overlay_notifies_owner_view_without_rebuilding_cached_sibling_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, StyleRefinement};
+
+        struct SiblingPane(Rc<Cell<u32>>);
+        impl Render for SiblingPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+
+        struct OwnerPane {
+            renders: Rc<Cell<u32>>,
+            revealed_now: Rc<Cell<bool>>,
+            row_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        }
+        impl Render for OwnerPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let revealed_now = self.revealed_now.clone();
+                let row_bounds = self.row_bounds.clone();
+                div().size_full().child(HoverOverlay::new(
+                    "cached-test-row",
+                    move |hover, _, cx| {
+                        revealed_now.set(hover.revealed(cx));
+                        let rb = row_bounds.clone();
+                        div()
+                            .id("cached-test-row")
+                            .w(px(200.))
+                            .h(px(60.))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| *rb.borrow_mut() = Some(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .on_hover(hover.host_on_hover())
+                            .into_any_element()
+                    },
+                ))
+            }
+        }
+
+        struct Root {
+            sibling: Entity<SiblingPane>,
+            owner: Entity<OwnerPane>,
+        }
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .w(px(300.))
+                    .h(px(100.))
+                    .child(
+                        self.sibling
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(100.)).h(px(100.))),
+                    )
+                    .child(
+                        self.owner
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(100.))),
+                    )
+            }
+        }
+
+        let sibling_renders = Rc::new(Cell::new(0));
+        let owner_renders = Rc::new(Cell::new(0));
+        let revealed_now = Rc::new(Cell::new(false));
+        let row_bounds = Rc::new(RefCell::new(None));
+
+        let (_root, vcx) = cx.add_window_view({
+            let (sibling_renders, owner_renders, revealed_now, row_bounds) = (
+                sibling_renders.clone(),
+                owner_renders.clone(),
+                revealed_now.clone(),
+                row_bounds.clone(),
+            );
+            move |_, cx| Root {
+                sibling: cx.new(|_| SiblingPane(sibling_renders)),
+                owner: cx.new(|_| OwnerPane {
+                    renders: owner_renders,
+                    revealed_now,
+                    row_bounds,
+                }),
+            }
+        });
+        vcx.run_until_parked();
+        assert_eq!(sibling_renders.get(), 1);
+        assert_eq!(owner_renders.get(), 1);
+
+        let rb = row_bounds.borrow().expect("row bounds recorded");
+        vcx.simulate_mouse_move(rb.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(revealed_now.get(), "hovering row must reveal overlay");
+        assert!(
+            owner_renders.get() > 1,
+            "owner view must re-render on hover transition"
+        );
+        assert_eq!(
+            sibling_renders.get(),
+            1,
+            "hover transition must not rebuild unrelated cached sibling panes"
+        );
+
+        vcx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!revealed_now.get(), "leaving row must hide overlay");
+        assert_eq!(
+            sibling_renders.get(),
+            1,
+            "leaving row must not rebuild unrelated cached sibling panes"
+        );
     }
 }

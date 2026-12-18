@@ -554,11 +554,13 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         }
         body = body.child(row);
     }
-    let block_ts = Ts::new(format!("{}-att{n}", kcx.ts.as_str()));
-    let mut nested = kcx.nested(fixtures, kcx.kit, &block_ts);
-    nested.attachment = attachment.id;
-    for (ix, nested_block) in attachment.blocks.iter().enumerate() {
-        body = body.children(messages::render_block(nested_block, ix, &nested, false, cx));
+    if !attachment.blocks.is_empty() {
+        let block_ts = Ts::new(format!("{}-att{n}", kcx.ts.as_str()));
+        let mut nested = kcx.nested(fixtures, kcx.kit, &block_ts);
+        nested.attachment = attachment.id;
+        for (ix, nested_block) in attachment.blocks.iter().enumerate() {
+            body = body.children(messages::render_block(nested_block, ix, &nested, false, cx));
+        }
     }
     if let Some(actions_row) = render_attachment_actions(attachment, n, kcx, cx) {
         body = body.child(actions_row);
@@ -959,8 +961,7 @@ fn render_legacy_button(
     // In live mode on read-only preview surfaces (Pins / Search / Toast) with no action handler,
     // keep non-link buttons disabled so a click never fires a misleading fixture toast.
     let read_only_live = url.is_none() && !kcx.fixtures.sample && kcx.on_action.is_none();
-    let confirm = legacy_confirm_json(action);
-    let payload = build_legacy_action_payload(action, None);
+    let action_owned = action.clone();
     let on_action = kcx.on_action.clone();
     let links = kcx.links.clone();
 
@@ -982,7 +983,8 @@ fn render_legacy_button(
             let url = url.clone();
             let links = links.clone();
             let on_action = on_action.clone();
-            let payload = payload.clone();
+            let confirm = legacy_confirm_json(&action_owned);
+            let payload = build_legacy_action_payload(&action_owned, None);
             let attachment_id = attachment_id.clone();
             let callback_id = callback_id.clone();
             elements::maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
@@ -1050,7 +1052,6 @@ fn render_legacy_select(
     }
 
     let selected_val = action.selected_options.first().map(|o| o.value.clone());
-    let confirm = legacy_confirm_json(action);
     let action_owned = action.clone();
     let fixtures = Arc::clone(kcx.fixtures);
     let on_action = kcx.on_action.clone();
@@ -1062,7 +1063,8 @@ fn render_legacy_select(
         .dropdown_caret(true)
         .debug_selector(|| debug_id.clone())
         .dropdown_menu(move |mut menu, _, _| {
-            // Resolve option groups lazily only when the user actually opens the dropdown.
+            // Resolve option groups and confirmation JSON lazily only when the dropdown opens.
+            let confirm = legacy_confirm_json(&action_owned);
             let groups = legacy_select_option_groups(&action_owned, &fixtures);
             for (heading, opts) in groups {
                 if let Some(heading) = heading {
@@ -1149,7 +1151,6 @@ fn render_legacy_external_select(
     };
 
     let selected_val = action.selected_options.first().map(|o| o.value.clone());
-    let confirm = legacy_confirm_json(action);
     let action_owned = action.clone();
     let on_action = kcx.on_action.clone();
     let min_query_length = usize::try_from(action.min_query_length.unwrap_or(0)).unwrap_or(0);
@@ -1248,6 +1249,7 @@ fn render_legacy_external_select(
         .disabled(cached_opts.is_empty())
         .debug_selector(|| debug_id.clone())
         .dropdown_menu(move |mut menu, _, _| {
+            let confirm = legacy_confirm_json(&action_owned);
             for (text, value) in &cached_opts {
                 let is_selected = selected_val.as_deref() == Some(value.as_str());
                 let value = value.clone();

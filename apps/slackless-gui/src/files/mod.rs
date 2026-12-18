@@ -35,6 +35,8 @@ pub(crate) use meta::{
     is_decodable_image_url, is_pdf, is_video, media_duration_ms, pdf_thumb_url, video_playback_url,
     video_poster_url,
 };
+#[allow(unused_imports)]
+pub(crate) use snippet::clear_snippet_store;
 
 /// The message's attachments, or `None` when it has no files. `on_open` makes image
 /// attachments open the viewer on click (the transcript and thread panel provide it; static

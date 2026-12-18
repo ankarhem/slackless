@@ -43,6 +43,8 @@ pub struct StatusPicker {
     emoji_set: bool,
     text: Entity<TextareaState>,
     has_text: bool,
+    /// Whether the dialog opened with an existing status so clearing it keeps Save enabled.
+    had_initial_status: bool,
     clear_after: usize,
     pause: bool,
     /// The workspace the suggestions are for ("For Norce").
@@ -88,6 +90,7 @@ impl StatusPicker {
                 emoji_set: false,
                 text,
                 has_text: false,
+                had_initial_status: false,
                 clear_after: 0,
                 pause: false,
                 workspace: SharedString::default(),
@@ -106,6 +109,28 @@ impl StatusPicker {
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
         cx.notify();
+    }
+
+    /// Workspace switch: drop the outgoing workspace's recent statuses, presets, and scheduled
+    /// entries, and update fixtures to the incoming workspace.
+    pub fn clear_for_workspace(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        self.fixtures = fixtures;
+        self.recent.clear();
+        self.presets.clear();
+        self.scheduled.clear();
+        self.emoji_open = false;
+        self.clear_open = false;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_count(&self) -> usize {
+        self.recent.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_recent_for_test(&mut self, emoji: &str, text: &str) {
+        self.recent.push((emoji.to_owned(), text.to_owned(), 0));
     }
 
     /// Install workspace-configured suggested statuses (`team.prefs.custom_status_default_suggestions`).
@@ -140,6 +165,7 @@ impl StatusPicker {
         cx: &mut Context<Self>,
     ) {
         self.workspace = workspace;
+        self.had_initial_status = status.is_some();
         self.load(status, window, cx);
     }
 
@@ -170,7 +196,7 @@ impl StatusPicker {
         self.clear_after = clear_after;
         self.pause = pause;
         self.source = source;
-        self.has_text = !text.is_empty();
+        self.has_text = !text.trim().is_empty();
         self.emoji_open = false;
         self.clear_open = false;
         self.text
@@ -180,7 +206,11 @@ impl StatusPicker {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let text = self.text.read(cx).value().trim().to_owned();
-        let status = (!text.is_empty()).then(|| {
+        let has_status = !text.is_empty() || self.emoji_set;
+        if !has_status && !self.had_initial_status {
+            return;
+        }
+        let status = has_status.then(|| {
             let mut s = UserStatus {
                 emoji: self.emoji.clone(),
                 text: text.clone(),
@@ -190,7 +220,13 @@ impl StatusPicker {
                 source: StatusSource::Manual,
             };
             s.expiration = s.clears_at();
-            self.recent.retain(|(_, t, _)| t != &text);
+            self.recent.retain(|(e, t, _)| {
+                if text.is_empty() {
+                    !(t.is_empty() && e == &self.emoji)
+                } else {
+                    t != &text
+                }
+            });
             self.recent
                 .insert(0, (self.emoji.clone(), text, self.clear_after));
             self.recent.truncate(3);
@@ -239,7 +275,8 @@ impl Render for StatusPicker {
         let foreground = theme.foreground;
         let current_emoji = resolve_status_emoji(self.emoji.as_str(), &self.fixtures);
         let current_is_image = matches!(current_emoji, StatusEmoji::Image(_));
-        let show_glyph = self.emoji_set || self.has_text;
+        let has_status = self.has_text || self.emoji_set;
+        let show_glyph = has_status;
 
         let field = h_flex()
             .items_center()
@@ -294,7 +331,7 @@ impl Render for StatusPicker {
                         .bordered(false),
                 ),
             )
-            .when(self.has_text, |row| {
+            .when(has_status, |row| {
                 row.child(
                     div()
                         .id("status-clear")
@@ -348,7 +385,7 @@ impl Render for StatusPicker {
                 }))
         });
 
-        let suggestions = (!self.has_text).then(|| {
+        let suggestions = (!has_status).then(|| {
             let workspace_list = self.effective_suggestions();
             let recent_list = self.recent.clone();
             v_flex()
@@ -542,7 +579,7 @@ impl Render for StatusPicker {
                         .debug_selector(|| "status-save".to_owned())
                         .primary()
                         .label("Save")
-                        .disabled(!self.has_text),
+                        .disabled(!(has_status || self.had_initial_status)),
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
@@ -568,7 +605,7 @@ impl Render for StatusPicker {
                             .label("In 1 hour")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let text = this.text.read(cx).value().trim().to_owned();
-                                if !text.is_empty() {
+                                if !text.is_empty() || this.emoji_set {
                                     cx.emit(StatusEvent::Schedule(ScheduledStatus {
                                         emoji: this.emoji.clone(),
                                         text,
@@ -587,7 +624,7 @@ impl Render for StatusPicker {
                             .label("Tomorrow 9:00 AM")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let text = this.text.read(cx).value().trim().to_owned();
-                                if !text.is_empty() {
+                                if !text.is_empty() || this.emoji_set {
                                     cx.emit(StatusEvent::Schedule(ScheduledStatus {
                                         emoji: this.emoji.clone(),
                                         text,
@@ -606,7 +643,7 @@ impl Render for StatusPicker {
                             .label("Next week 9:00 AM")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let text = this.text.read(cx).value().trim().to_owned();
-                                if !text.is_empty() {
+                                if !text.is_empty() || this.emoji_set {
                                     cx.emit(StatusEvent::Schedule(ScheduledStatus {
                                         emoji: this.emoji.clone(),
                                         text,
@@ -618,7 +655,7 @@ impl Render for StatusPicker {
                             })),
                     ),
             );
-        let details = self.has_text.then(|| {
+        let details = has_status.then(|| {
             v_flex()
                 .gap_3()
                 .child(clear_select)

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -40,6 +40,11 @@ pub struct VideoSurface;
 pub(crate) const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Number of frames to keep polling after a pause/seek so decoded seek frames land smoothly.
 const SETTLE_TICKS: u32 = 15;
+/// Brief window after a seek/control interaction during which paused panes bypass `cached_pane`
+/// so the newly decoded frame or updated transport control paints immediately.
+const CONTROL_SETTLE_WINDOW: Duration = Duration::from_millis(550);
+/// Minimum scrub drag delta (seconds) between consecutive `AVPlayer::seek` calls while dragging.
+const SCRUB_DRAG_MIN_DELTA_SECS: f64 = 0.05;
 
 /// Snapshot of an inline chat video's current playback state.
 #[derive(Clone, Debug)]
@@ -105,6 +110,26 @@ struct ActiveInlineVideo {
     inline_in_viewport: bool,
     confirmed_inline_visible: bool,
     pip_engaged: bool,
+    /// Deadline until which a recent seek or transport control keeps `inline_media_active` true.
+    settle_until: Option<Instant>,
+}
+
+impl ActiveInlineVideo {
+    fn is_actively_rendering(&self) -> bool {
+        if self.loading || self.pip_engaged {
+            return true;
+        }
+        if self
+            .settle_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return true;
+        }
+        self.player.as_ref().is_some_and(|player| {
+            let st = player.state();
+            st.playing && !st.ended && !st.failed
+        })
+    }
 }
 
 #[derive(Default)]
@@ -296,11 +321,19 @@ pub fn inline_video_begin_paint(window: &Window, cx: &mut App) -> u64 {
     }
     if cx.has_global::<InlineVideoManager>() {
         let mgr = cx.global_mut::<InlineVideoManager>();
-        mgr.paint_epoch = mgr.paint_epoch.wrapping_add(1);
-        mgr.paint_epoch
-    } else {
-        0
+        if mgr
+            .active
+            .as_ref()
+            .is_some_and(ActiveInlineVideo::is_actively_rendering)
+        {
+            mgr.paint_epoch = mgr.paint_epoch.wrapping_add(1);
+            if mgr.paint_epoch == 0 {
+                mgr.paint_epoch = 1;
+            }
+            return mgr.paint_epoch;
+        }
     }
+    0
 }
 
 /// An absolutely positioned overlay for the inline video card `file_id` that reports, from
@@ -410,16 +443,17 @@ pub fn stop_active_inline_video(window: &mut Window, cx: &mut App) {
         false
     };
     if had {
-        refresh_media_views(window, cx);
+        window.refresh();
     }
 }
 
-/// Whether an inline clip (video or audio) is loaded: loading, playing or paused. The panes
-/// that can show its card then render with every frame, as its card and the card's viewport
-/// probe must.
+/// Whether an inline clip (video or audio) is actively playing, loading/buffering, or settling
+/// after a recent seek/control change. Paused and ended clips return `false` so transcript panes
+/// immediately re-enable [`crate::app::cached_pane`].
 pub(crate) fn inline_media_active(cx: &App) -> bool {
     cx.try_global::<InlineVideoManager>()
-        .is_some_and(|mgr| mgr.active.is_some())
+        .and_then(|mgr| mgr.active.as_ref())
+        .is_some_and(ActiveInlineVideo::is_actively_rendering)
         || super::audio_player::audio_active(cx)
 }
 
@@ -534,6 +568,7 @@ pub fn play_inline_video_with_meta(
         inline_in_viewport: true,
         confirmed_inline_visible: true,
         pip_engaged: false,
+        settle_until: None,
     });
     refresh_media_views(window, cx);
 
@@ -637,11 +672,19 @@ pub fn toggle_inline_video_pause(file_id: &str, window: &mut Window, cx: &mut Ap
         if let Some(frame) = copy_player_surface(player) {
             active.last_frame = Some(frame);
         }
+        let paused = !player.state().playing;
+        if paused {
+            active.settle_until = None;
+        }
         active.tick_gen = active.tick_gen.wrapping_add(1);
-        (active.generation, active.tick_gen)
+        (active.generation, active.tick_gen, paused)
     };
-    refresh_media_views(window, cx);
-    spawn_inline_refresh_loop(kick.0, kick.1, window, cx);
+    if kick.2 {
+        window.refresh();
+    } else {
+        refresh_media_views(window, cx);
+        spawn_inline_refresh_loop(kick.0, kick.1, window, cx);
+    }
 }
 
 /// Toggle mute/unmute on the currently active inline video matching `file_id`.
@@ -655,6 +698,7 @@ pub fn toggle_inline_video_mute(file_id: &str, window: &mut Window, cx: &mut App
     };
     let next_muted = !player.state().muted;
     player.set_muted(next_muted);
+    active.settle_until = Some(Instant::now() + CONTROL_SETTLE_WINDOW);
     refresh_media_views(window, cx);
 }
 
@@ -664,6 +708,7 @@ pub fn cycle_inline_video_rate(file_id: &str, window: &mut Window, cx: &mut App)
     let active = mgr.active.as_mut().filter(|a| a.file_id == file_id)?;
     let player = active.player.as_ref()?;
     let rate = player.cycle_rate();
+    active.settle_until = Some(Instant::now() + CONTROL_SETTLE_WINDOW);
     refresh_media_views(window, cx);
     Some(rate)
 }
@@ -688,6 +733,7 @@ pub fn seek_inline_video(file_id: &str, secs: f64, window: &mut Window, cx: &mut
         if let Some(frame) = copy_player_surface(player) {
             active.last_frame = Some(frame);
         }
+        active.settle_until = Some(Instant::now() + CONTROL_SETTLE_WINDOW);
         active.tick_gen = active.tick_gen.wrapping_add(1);
         (active.generation, active.tick_gen)
     };
@@ -702,7 +748,7 @@ pub fn stop_inline_video(file_id: &str, window: &mut Window, cx: &mut App) -> Op
         .stop_matching(file_id)
         .filter(|h| h.position_secs > 0.05)
         .map(|h| h.position_secs);
-    refresh_media_views(window, cx);
+    window.refresh();
     pos
 }
 
@@ -722,7 +768,7 @@ pub fn stop_inline_video_for_expand(
     if let Some(handoff) = handoff {
         mgr.stash_handoff(file_id.to_owned(), handoff);
     }
-    refresh_media_views(window, cx);
+    window.refresh();
     pos
 }
 
@@ -746,7 +792,7 @@ pub(crate) fn take_inline_handoff_for_viewer(
             .map(|(_, h)| h)
     });
     if had_active {
-        refresh_media_views(window, cx);
+        window.refresh();
     }
     carry
 }
@@ -1044,6 +1090,11 @@ pub fn video_scrub_bar(
     let bounds_measure = Rc::clone(&bounds_cell);
     let bounds_down = Rc::clone(&bounds_cell);
     let bounds_move = bounds_cell;
+    let last_seek: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(Some(scrub_fraction_to_secs(
+        progress,
+        duration_secs,
+    ))));
+    let last_seek_down = Rc::clone(&last_seek);
     let on_seek: SeekCallback = Rc::new(on_seek);
     let on_seek_move = Rc::clone(&on_seek);
 
@@ -1068,13 +1119,16 @@ pub fn video_scrub_bar(
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             if let Some(secs) = seek_at(ev.position.x, bounds_down.get(), duration_secs) {
+                last_seek_down.set(Some(secs));
                 on_seek(secs, window, cx);
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
             if ev.pressed_button == Some(MouseButton::Left)
                 && let Some(secs) = seek_at(ev.position.x, bounds_move.get(), duration_secs)
+                && should_dispatch_scrub_seek(last_seek.get(), secs)
             {
+                last_seek.set(Some(secs));
                 on_seek_move(secs, window, cx);
             }
         })
@@ -1105,6 +1159,12 @@ pub fn video_scrub_bar(
             .inset_0(),
         )
         .into_any_element()
+}
+
+/// Whether a drag scrub to `target_secs` moved far enough (>= 50ms) from `last_seek_secs` to
+/// warrant an `AVPlayer::seek` call instead of coalescing sub-frame jitter.
+fn should_dispatch_scrub_seek(last_seek_secs: Option<f64>, target_secs: f64) -> bool {
+    last_seek_secs.is_none_or(|prev| (target_secs - prev).abs() >= SCRUB_DRAG_MIN_DELTA_SECS)
 }
 
 /// Sanitize a floating-point timestamp/duration into a non-negative finite number of seconds.
@@ -1176,6 +1236,7 @@ pub(crate) fn seed_inline_video_for_test(
         inline_in_viewport: in_viewport,
         confirmed_inline_visible: in_viewport,
         pip_engaged: false,
+        settle_until: None,
     });
 }
 
@@ -1229,6 +1290,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            settle_until: None,
         });
         assert_eq!(mgr.active.as_ref().unwrap().file_id, "F_VID_1");
 
@@ -1247,6 +1309,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            settle_until: None,
         });
         assert_eq!(mgr.stop_matching("F_VID_1"), None);
         assert_eq!(mgr.active.as_ref().unwrap().file_id, "F_VID_2");
@@ -1300,7 +1363,6 @@ mod tests {
     fn inline_video_manager_stop_returns_real_player_position() {
         use slackless_core::huddle::clips::mux_h264_mp4;
         use slackless_core::huddle::video::H264VideoEncoder;
-        use std::time::Instant;
 
         let w = 160usize;
         let h = 96usize;
@@ -1347,6 +1409,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            settle_until: None,
         });
 
         let stopped_pos = mgr.stop_matching("F_SYNTH");
@@ -1605,5 +1668,99 @@ mod tests {
             "a media tick must not rebuild cached panes"
         );
         assert_eq!(root_notified.get(), 1, "a media tick redraws the root");
+    }
+
+    #[gpui::test]
+    fn paused_inline_video_does_not_keep_media_active_and_scrub_coalesces_tiny_deltas(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert!(should_dispatch_scrub_seek(None, 1.0));
+        assert!(!should_dispatch_scrub_seek(Some(1.0), 1.02));
+        assert!(should_dispatch_scrub_seek(Some(1.0), 1.06));
+
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            // Loaded & paused (loading = false, no playing NativeVideoPlayer).
+            seed_inline_video_for_test(test_meta("F_PAUSED"), false, true, cx);
+            gpui::Empty
+        });
+        cx.update(|_, cx| {
+            assert!(
+                !inline_media_active(cx),
+                "paused video must not disable cached_pane"
+            );
+            // Loading video keeps media active.
+            seed_inline_video_for_test(test_meta("F_LOAD"), true, true, cx);
+            assert!(inline_media_active(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn paused_inline_video_skips_paint_epoch_so_visibility_is_never_falsely_cleared(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, IntoElement, Render};
+
+        struct UnrelatedRedrawHost {
+            last_epoch: Rc<Cell<u64>>,
+        }
+        impl Render for UnrelatedRedrawHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let last_epoch = self.last_epoch.clone();
+                div().size_full().child(
+                    canvas(
+                        move |_, window, cx| {
+                            let epoch = inline_video_begin_paint(window, cx);
+                            last_epoch.set(epoch);
+                            epoch
+                        },
+                        |_, epoch, window, cx| inline_video_finish_paint(epoch, window, cx),
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            }
+        }
+
+        let last_epoch = Rc::new(Cell::new(u64::MAX));
+        let host_epoch = last_epoch.clone();
+        let (host, cx) = cx.add_window_view(move |_, cx| {
+            seed_inline_video_for_test(test_meta("F_PAUSED_VIS"), false, true, cx);
+            UnrelatedRedrawHost {
+                last_epoch: host_epoch,
+            }
+        });
+
+        cx.update(|window, cx| {
+            for _ in 0..3 {
+                host.update(cx, |_, cx| cx.notify());
+                let _ = window.draw(cx);
+                assert_eq!(
+                    last_epoch.get(),
+                    0,
+                    "paused non-PiP video must not advance paint_epoch"
+                );
+                let active = cx
+                    .global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("paused video remains active");
+                assert!(
+                    active.confirmed_inline_visible,
+                    "unrelated redraws while paused in cached_pane must not clear confirmed_inline_visible"
+                );
+            }
+
+            // Engaging PiP (even while paused) keeps active rendering enabled so paint epochs
+            // advance and scrolling back into view can dismiss the PiP dock.
+            cx.global_mut::<InlineVideoManager>()
+                .active
+                .as_mut()
+                .expect("paused video remains active")
+                .pip_engaged = true;
+            assert!(inline_media_active(cx));
+            host.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            assert_ne!(last_epoch.get(), 0);
+        });
     }
 }

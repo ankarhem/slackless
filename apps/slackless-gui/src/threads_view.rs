@@ -27,7 +27,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use slackless_core::api::{MessageContent, ThreadsView as SlackThreads};
 use slackless_core::types::{ChannelId, Message, Ts};
@@ -39,7 +39,8 @@ use crate::image_viewer::{self, ImageOrigin, ViewerImage};
 use crate::messages::LinkTarget;
 use crate::slash::{Invocation, SlashKind};
 use crate::threads_cards::{
-    ListItemThreadMeta, ThreadCard, card_view, list_item_thread_card, remote_cards, sort_cards,
+    ListItemThreadMeta, ThreadCard, card_view, list_item_thread_card, participant_summary,
+    remote_cards, sort_cards,
 };
 
 /// Filter tabs in the Threads header allowing users to view all followed threads, channel/DM
@@ -116,6 +117,9 @@ pub enum ThreadsEvent {
 pub struct ThreadsView {
     fixtures: Arc<Fixtures>,
     cards: Vec<ThreadCard>,
+    /// Precomputed participant subtitle strings parallel to `cards`, refreshed when cards or
+    /// fixtures change so `render()` never allocates `HashSet`/`Vec` per card per frame.
+    participant_summaries: Vec<SharedString>,
     /// Slack's own list landed; later store derivations must not overwrite it.
     remote: bool,
     /// True on the very first live open before `subscriptions.thread.getView` has answered.
@@ -191,6 +195,7 @@ impl ThreadsView {
             ThreadsView {
                 fixtures,
                 cards: Vec::new(),
+                participant_summaries: Vec::new(),
                 remote: false,
                 loading: false,
                 active: None,
@@ -203,6 +208,14 @@ impl ThreadsView {
                 _subscriptions: subscriptions,
             }
         })
+    }
+
+    fn recompute_participant_summaries(&mut self) {
+        self.participant_summaries = self
+            .cards
+            .iter()
+            .map(|card| SharedString::from(participant_summary(&self.fixtures, card)))
+            .collect();
     }
 
     fn sync_also_send(&self, cx: &mut Context<Self>) {
@@ -236,6 +249,7 @@ impl ThreadsView {
         self.remote = false;
         self.loading = false;
         self.cards = cards;
+        self.recompute_participant_summaries();
         self.expanded.clear();
         self.active = self.cards.first().map(card_key);
         self.sync_also_send(cx);
@@ -247,6 +261,7 @@ impl ThreadsView {
     /// state rather than flashing an empty view or stale store-derived cards.
     pub fn begin_remote_load(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
+        self.recompute_participant_summaries();
         if !self.remote {
             self.loading = true;
         }
@@ -260,6 +275,7 @@ impl ThreadsView {
         self.remote = false;
         self.loading = false;
         self.cards.clear();
+        self.participant_summaries.clear();
         self.expanded.clear();
         self.editing = None;
         self.filter = ThreadsFilter::All;
@@ -305,6 +321,7 @@ impl ThreadsView {
             self.cards.push(card);
         }
         sort_cards(&mut self.cards);
+        self.recompute_participant_summaries();
         if first_card {
             self.active = self.cards.first().map(card_key);
         } else {
@@ -436,6 +453,7 @@ impl ThreadsView {
             changed = true;
         }
         if changed {
+            self.recompute_participant_summaries();
             self.sync_also_send(cx);
             cx.notify();
         }
@@ -566,6 +584,7 @@ impl ThreadsView {
         }
         self.loading = false;
         self.cards = cards;
+        self.recompute_participant_summaries();
         self.active = self.cards.first().map(card_key);
         self.sync_also_send(cx);
         cx.notify();
@@ -599,6 +618,7 @@ impl ThreadsView {
         }
         sort_cards(&mut next);
         self.cards = next;
+        self.recompute_participant_summaries();
         if first_show {
             self.active = self.cards.first().map(card_key);
         } else {
@@ -616,14 +636,19 @@ impl ThreadsView {
         replies: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(card) = self
+        if let Some((ix, card)) = self
             .cards
             .iter_mut()
-            .find(|c| &c.channel == channel && &c.thread_ts == thread_ts)
+            .enumerate()
+            .find(|(_, c)| &c.channel == channel && &c.thread_ts == thread_ts)
             && !replies.is_empty()
         {
             card.reply_total = card.reply_total.max(replies.len() as u32);
             card.replies = replies;
+            let summary = SharedString::from(participant_summary(&self.fixtures, card));
+            if let Some(slot) = self.participant_summaries.get_mut(ix) {
+                *slot = summary;
+            }
             cx.notify();
         }
     }
@@ -631,6 +656,7 @@ impl ThreadsView {
     /// Live refresh: keep the cards, draw them from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures.clone();
+        self.recompute_participant_summaries();
         self.composer
             .update(cx, |composer, cx| composer.set_fixtures(fixtures, cx));
         self.sync_also_send(cx);
@@ -676,10 +702,11 @@ impl ThreadsView {
             return;
         };
         self.drafts.remove(&(channel.clone(), thread_ts.clone()));
-        let Some(card) = self
+        let Some((card_ix, card)) = self
             .cards
             .iter_mut()
-            .find(|card| card.channel == channel && card.thread_ts == thread_ts)
+            .enumerate()
+            .find(|(_, card)| card.channel == channel && card.thread_ts == thread_ts)
         else {
             return;
         };
@@ -696,6 +723,10 @@ impl ThreadsView {
         card.reply_total += 1;
         card.unread = 0;
         card.last_read = None;
+        let summary = SharedString::from(participant_summary(&self.fixtures, card));
+        if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
+            *slot = summary;
+        }
         cx.emit(ThreadsEvent::Reply {
             channel,
             thread_ts,
@@ -715,10 +746,11 @@ impl ThreadsView {
         cx: &mut Context<Self>,
     ) {
         let me = self.fixtures.self_user.clone();
-        if let Some(card) = self
+        if let Some((card_ix, card)) = self
             .cards
             .iter_mut()
-            .find(|card| card.channel == *channel && card.thread_ts == *thread_ts)
+            .enumerate()
+            .find(|(_, card)| card.channel == *channel && card.thread_ts == *thread_ts)
             && let Some(pos) = card
                 .replies
                 .iter()
@@ -726,6 +758,10 @@ impl ThreadsView {
         {
             card.replies.remove(pos);
             card.reply_total = card.reply_total.saturating_sub(1);
+            let summary = SharedString::from(participant_summary(&self.fixtures, card));
+            if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
+                *slot = summary;
+            }
             if self.active.as_ref() == Some(&(channel.clone(), thread_ts.clone())) {
                 self.composer
                     .update(cx, |composer, cx| composer.load_draft(text, cx));
@@ -915,6 +951,9 @@ impl ThreadsView {
 
 impl Render for ThreadsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let card_count = self.cards.len();
+        let _perf =
+            crate::perf::RenderTimer::start("ThreadsView", move || format!("cards={card_count}"));
         let theme = cx.theme();
         let (border, muted, background, secondary, foreground) = (
             theme.border,
@@ -923,6 +962,10 @@ impl Render for ThreadsView {
             theme.secondary,
             theme.foreground,
         );
+        let quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
+            &self.fixtures.quick_reactions,
+            cx,
+        ));
         let unread: u32 = self.cards.iter().map(|card| card.unread).sum();
         let list_count = self.cards.iter().filter(|c| c.list_item.is_some()).count();
         let msg_count = self.cards.len().saturating_sub(list_count);
@@ -940,19 +983,27 @@ impl Render for ThreadsView {
         let mut inner = v_flex().w_full().px_5().py_4().gap_6();
         let editing = self.editing.clone();
         for &(ix, card) in &cards {
-            let expanded = self.expanded.iter().any(|(channel, thread_ts)| {
-                *channel == card.channel && *thread_ts == card.thread_ts
-            });
+            let expanded = !self.expanded.is_empty()
+                && self
+                    .expanded
+                    .contains(&(card.channel.clone(), card.thread_ts.clone()));
+            let participants = self
+                .participant_summaries
+                .get(ix)
+                .cloned()
+                .unwrap_or_default();
             inner = inner.child(card_view(
                 crate::threads_cards::ThreadCardRenderArgs {
                     fixtures: &self.fixtures,
                     ix,
                     card,
+                    participants,
                     active: self.active.as_ref().is_some_and(|(channel, thread_ts)| {
                         *channel == card.channel && *thread_ts == card.thread_ts
                     }),
                     expanded,
                     saved_set: &self.saved,
+                    quick_reactions: &quick_reactions,
                     editing: editing.as_ref(),
                     composer: &self.composer,
                 },

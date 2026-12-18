@@ -1,5 +1,8 @@
 //! Pure file attachment classification, sizing, formatting, transcript, and snippet metadata seams.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{App, Hsla};
@@ -313,31 +316,102 @@ pub(crate) use slackless_core::domain::webvtt::{
     clip_vtt_url, inline_clip_transcript, parse_webvtt, parse_webvtt_cues,
 };
 
-/// Normalized waveform samples (`0.12..=1.0`) from Slack's `audio_wave_samples` metadata.
-pub(super) fn audio_wave_bars(file: &File) -> Vec<f32> {
+/// Maximum cached audio waveforms kept in the thread-local LRU.
+const MAX_WAVE_CACHE_ENTRIES: usize = 128;
+
+fn audio_wave_fingerprint(file: &File, arr: &[serde_json::Value]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let id = file.id.as_str();
+    for &b in id.as_bytes() {
+        mix(u64::from(b));
+    }
+    mix(arr.len() as u64);
+    let sample_bits = |v: &serde_json::Value| v.as_f64().map_or(u64::MAX, f64::to_bits);
+    if id.is_empty() {
+        for v in arr {
+            mix(sample_bits(v));
+        }
+    } else {
+        if let Some(first) = arr.first() {
+            mix(sample_bits(first));
+        }
+        if let Some(last) = arr.last() {
+            mix(sample_bits(last));
+        }
+    }
+    h
+}
+
+/// Normalized waveform samples (`0.12..=1.0`) from Slack's `audio_wave_samples` metadata,
+/// cached in a bounded thread-local LRU as `Arc<[f32]>` so repeated renders never re-scan JSON
+/// arrays or reallocate a `Vec<f32>`.
+pub(super) fn audio_wave_bars(file: &File) -> Arc<[f32]> {
+    struct WaveEntry {
+        file_id: String,
+        len: usize,
+        fingerprint: u64,
+        bars: Arc<[f32]>,
+    }
+    thread_local! {
+        static EMPTY: Arc<[f32]> = Arc::from([]);
+        static CACHE: RefCell<Vec<WaveEntry>> = const { RefCell::new(Vec::new()) };
+    }
     let Some(arr) = file
         .extra
         .get("audio_wave_samples")
         .and_then(|v| v.as_array())
+        .filter(|arr| !arr.is_empty())
     else {
-        return Vec::new();
+        return EMPTY.with(Arc::clone);
     };
-    let raw: Vec<f32> = arr
-        .iter()
-        .filter_map(|v| v.as_f64().map(|n| n as f32))
-        .collect();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let max = raw.iter().copied().fold(1.0f32, f32::max);
-    let target = 28usize.min(raw.len());
-    let step = (raw.len() as f32 / target as f32).max(1.0);
-    (0..target)
-        .map(|i| {
-            let ix = ((i as f32 * step) as usize).min(raw.len() - 1);
-            (raw[ix] / max).clamp(0.12, 1.0)
-        })
-        .collect()
+
+    let file_id = file.id.as_str();
+    let len = arr.len();
+    let fingerprint = audio_wave_fingerprint(file, arr);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache
+            .iter()
+            .position(|e| e.fingerprint == fingerprint && e.len == len && e.file_id == file_id)
+        {
+            let entry = cache.remove(pos);
+            let bars = Arc::clone(&entry.bars);
+            cache.push(entry);
+            return bars;
+        }
+        let raw: Vec<f32> = arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|n| n as f32))
+            .collect();
+        let bars: Arc<[f32]> = if raw.is_empty() {
+            EMPTY.with(Arc::clone)
+        } else {
+            let max = raw.iter().copied().fold(1.0f32, f32::max);
+            let target = 28usize.min(raw.len());
+            let step = (raw.len() as f32 / target as f32).max(1.0);
+            let computed: Vec<f32> = (0..target)
+                .map(|i| {
+                    let ix = ((i as f32 * step) as usize).min(raw.len() - 1);
+                    (raw[ix] / max).clamp(0.12, 1.0)
+                })
+                .collect();
+            Arc::from(computed)
+        };
+        if cache.len() >= MAX_WAVE_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(WaveEntry {
+            file_id: file_id.to_owned(),
+            len,
+            fingerprint,
+            bars: Arc::clone(&bars),
+        });
+        bars
+    })
 }
 
 /// `(visible_count, omitted_lines_when_expanded)` for a snippet card.
@@ -356,6 +430,7 @@ pub(super) fn extra_usize(file: &File, key: &str) -> Option<usize> {
         .or_else(|| val.as_str().and_then(|s| s.parse::<usize>().ok()))
 }
 
+#[cfg(test)]
 pub(super) fn text_lines(text: &str) -> Vec<String> {
     text.trim_end_matches(['\n', '\r'])
         .lines()
@@ -363,6 +438,7 @@ pub(super) fn text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn snippet_lines(file: &File) -> Vec<String> {
     text_lines(file.preview.as_deref().unwrap_or_default())
 }
@@ -641,4 +717,44 @@ pub(crate) fn fit(width: Option<i64>, height: Option<i64>) -> (f32, f32) {
 /// Bytes formatted in binary IEC units (`0 B`, `512 B`, `1.0 KiB`, `2.3 MiB`).
 pub(crate) fn human_size(bytes: i64) -> String {
     slackless_core::types::time::format_bytes(bytes.max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::types::FileId;
+
+    #[test]
+    fn audio_wave_bars_caches_arc_and_bounds_lru_entries() {
+        let mut f = File {
+            id: FileId::from("F_WAVE_CACHE"),
+            ..Default::default()
+        };
+        f.extra.insert(
+            "audio_wave_samples".into(),
+            serde_json::json!([10, 40, 80, 60, 20, 100]),
+        );
+        let first = audio_wave_bars(&f);
+        let second = audio_wave_bars(&f);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated calls for the same audio file must return the cached Arc<[f32]>"
+        );
+        assert_eq!(first.len(), 6);
+        assert!(first.iter().all(|&b| (0.12..=1.0).contains(&b)));
+
+        // Exceed MAX_WAVE_CACHE_ENTRIES to exercise LRU eviction cleanly.
+        for i in 0..(MAX_WAVE_CACHE_ENTRIES + 8) {
+            let mut extra_file = File {
+                id: FileId::from(format!("F_WAVE_EVICT_{i}")),
+                ..Default::default()
+            };
+            extra_file.extra.insert(
+                "audio_wave_samples".into(),
+                serde_json::json!([i as f64 + 1.0, (i as f64 + 2.0) * 2.0]),
+            );
+            let bars = audio_wave_bars(&extra_file);
+            assert_eq!(bars.len(), 2);
+        }
+    }
 }

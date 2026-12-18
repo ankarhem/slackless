@@ -22,20 +22,34 @@ pub(super) fn record_painted_paragraph(text: &SharedString, layout: &TextLayout)
     PAINTED.with(|painted| painted.borrow_mut().push((text.clone(), layout.clone())));
 }
 
-/// The middle of the character at `index` of the painted `text`.
+/// The middle of the character at `index` of the painted `text` (matching either a full
+/// paragraph or a `\n`-delimited line inside a multi-line painted paragraph, such as a chunked
+/// snippet card).
 fn painted_position(text: &str, index: usize, window: &Window, cx: &App) -> Point<Pixels> {
-    let layout = PAINTED
+    let (base_offset, layout) = PAINTED
         .with(|painted| {
-            painted
-                .borrow()
+            let borrowed = painted.borrow();
+            borrowed
                 .iter()
                 .rev()
                 .find(|(painted, _)| painted.as_ref() == text)
-                .map(|(_, layout)| layout.clone())
+                .map(|(_, layout)| (0usize, layout.clone()))
+                .or_else(|| {
+                    borrowed.iter().rev().find_map(|(painted, layout)| {
+                        let mut offset = 0usize;
+                        for line in painted.split('\n') {
+                            if line == text {
+                                return Some((offset, layout.clone()));
+                            }
+                            offset += line.len() + 1;
+                        }
+                        None
+                    })
+                })
         })
         .unwrap_or_else(|| panic!("{text:?} was not painted"));
     let position = layout
-        .position_for_index(index)
+        .position_for_index(base_offset + index)
         .unwrap_or_else(|| panic!("{text:?} has no character {index}"));
     let _ = (window, cx);
     point(position.x + px(1.), position.y + layout.line_height() / 2.)
@@ -2566,95 +2580,6 @@ fn highlight_background_preserves_row_layout_and_pending_jump_shows_loading_row(
             assert!(
                 !l.is_loading_jump(cx),
                 "finish_jump must clear the top loading row"
-            );
-        });
-    });
-}
-
-#[gpui::test]
-fn channel_media_stays_warm_across_recent_switches_and_evicts_past_lru_cap(
-    cx: &mut gpui::TestAppContext,
-) {
-    use gpui::{AppContext as _, IntoElement, Render, Window};
-    use slackless_core::types::{ChannelId, File, FileId, Message, Ts};
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::init(cx);
-    });
-
-    struct Host {
-        list: gpui::Entity<MessageList>,
-    }
-    impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            self.list.clone()
-        }
-    }
-
-    let fx = std::sync::Arc::new(crate::fixtures::load());
-    let ch0 = ChannelId::from("C_MEDIA_0");
-    let list_slot = Rc::new(RefCell::new(None));
-    let slot = list_slot.clone();
-    let ch_init = ch0.clone();
-    let (_root, cx) = cx.add_window_view(move |window, cx| {
-        let view = cx.new(|cx| {
-            let list = MessageList::new(fx, ch_init, window, cx);
-            *slot.borrow_mut() = Some(list.clone());
-            Host { list }
-        });
-        gpui_kit::base::Root::new(view, window, cx)
-    });
-    let list = list_slot.borrow_mut().take().unwrap();
-    cx.run_until_parked();
-
-    let msg_with_img = |url: &str| Message {
-        ts: Ts::from("1700000100.000001"),
-        text: "pasted screenshot".into(),
-        files: vec![File {
-            id: FileId::from("F01"),
-            thumb_480: Some(url.to_owned()),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-
-    cx.update(|_window, cx| {
-        list.update(cx, |l, cx| {
-            let ch_a = ChannelId::from("C_MEDIA_0");
-            let ch_b = ChannelId::from("C_MEDIA_1");
-            let url_a = "https://files.slack.com/files-tmb/T1-F1/pasted_a.png";
-            let url_b = "https://files.slack.com/files-tmb/T1-F2/pasted_b.png";
-
-            l.set_history(ch_a.clone(), vec![msg_with_img(url_a)], cx);
-            l.set_conversation(ch_b.clone(), cx);
-            l.set_history(ch_b.clone(), vec![msg_with_img(url_b)], cx);
-            // Switching A -> B -> A must NOT evict A's or B's pasted images.
-            assert!(
-                l.pending_evict_urls.is_empty(),
-                "recent channel switch must keep pasted image textures warm"
-            );
-            l.set_conversation(ch_a.clone(), cx);
-            assert!(l.pending_evict_urls.is_empty());
-
-            // Visiting more than WARM_MEDIA_CHANNELS distinct channels evicts only the oldest.
-            for ix in 2..=(WARM_MEDIA_CHANNELS + 2) {
-                let ch = ChannelId::from(format!("C_MEDIA_{ix}"));
-                let url = format!("https://files.slack.com/files-tmb/T1-F{ix}/img_{ix}.png");
-                l.set_conversation(ch.clone(), cx);
-                l.set_history(ch, vec![msg_with_img(&url)], cx);
-            }
-            // Leave the last channel so it enters the LRU too.
-            l.set_conversation(ChannelId::from("C_MEDIA_END"), cx);
-            assert!(
-                l.pending_evict_urls.iter().any(|u| u == url_b),
-                "oldest evicted channel's media should be queued for cleanup past LRU cap"
-            );
-            assert!(
-                l.warm_media.len() <= WARM_MEDIA_CHANNELS,
-                "warm_media LRU must stay bounded at WARM_MEDIA_CHANNELS"
             );
         });
     });

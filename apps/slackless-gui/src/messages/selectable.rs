@@ -46,10 +46,13 @@ struct PaneParagraphEntry {
     alive: Weak<()>,
 }
 
+const INITIAL_PRUNE_THRESHOLD: usize = 256;
+
 struct WindowPaneSelection {
     active_pane: SelectionPaneId,
     inactive_scope: TextSelectionScopeId,
     entries: HashMap<EntityId, PaneParagraphEntry>,
+    next_prune_at: usize,
 }
 
 impl WindowPaneSelection {
@@ -58,7 +61,22 @@ impl WindowPaneSelection {
             active_pane: SelectionPaneId::default(),
             inactive_scope: TextSelectionScopeId::new(),
             entries: HashMap::new(),
+            next_prune_at: INITIAL_PRUNE_THRESHOLD,
         }
+    }
+
+    fn maybe_prune(&mut self) -> bool {
+        if self.entries.len() >= self.next_prune_at {
+            self.prune_now();
+            return true;
+        }
+        false
+    }
+
+    fn prune_now(&mut self) {
+        self.entries
+            .retain(|_, entry| entry.alive.upgrade().is_some());
+        self.next_prune_at = (self.entries.len().saturating_mul(2)).max(INITIAL_PRUNE_THRESHOLD);
     }
 }
 
@@ -135,10 +153,7 @@ fn register_pane_paragraph(
         .windows
         .entry(window_id)
         .or_insert_with(WindowPaneSelection::new);
-    if win.entries.len() > 256 {
-        win.entries
-            .retain(|_, entry| entry.alive.upgrade().is_some());
-    }
+    win.maybe_prune();
     win.entries.insert(
         handle.entity_id(),
         PaneParagraphEntry {
@@ -173,8 +188,7 @@ fn activate_selection_pane(pane: SelectionPaneId, window: &mut Window, cx: &mut 
         }
         let previous = win.active_pane;
         win.active_pane = pane;
-        win.entries
-            .retain(|_, entry| entry.alive.upgrade().is_some());
+        win.prune_now();
         let inactive = win.inactive_scope;
         win.entries
             .values()
@@ -314,6 +328,9 @@ pub(super) struct SelectableParagraph {
     /// True when this paragraph is the body of a fenced code block (```` ```...``` ````), so
     /// triple-clicking selects the entire code block across all lines.
     pub(super) is_code_block: bool,
+    /// True when this paragraph is a multi-line code snippet chunk, so triple-clicking selects
+    /// only the `\n`-delimited line under the pointer rather than the whole chunk.
+    pub(super) triple_click_line: bool,
     /// Non-code run backgrounds (mentions, app chips), painted under the selection: as
     /// run backgrounds GPUI paints them with the text, over the highlight.
     pub(super) washes: Vec<(Range<usize>, Hsla)>,
@@ -384,6 +401,7 @@ impl SelectableParagraph {
         Self {
             code,
             is_code_block: false,
+            triple_click_line: false,
             washes,
             icons,
             omitted,
@@ -402,6 +420,11 @@ impl SelectableParagraph {
 
     pub(super) fn with_code_block(mut self) -> Self {
         self.is_code_block = true;
+        self
+    }
+
+    pub(super) fn with_line_triple_click(mut self) -> Self {
+        self.triple_click_line = true;
         self
     }
 
@@ -603,14 +626,12 @@ impl SelectableParagraph {
     fn paint_links(
         &self,
         global_id: Option<&GlobalElementId>,
+        hovered_now: Option<usize>,
         layout: &TextLayout,
         hitbox: &Hitbox,
         window: &mut Window,
     ) {
-        let hovered_now = layout
-            .index_for_position(window.mouse_position())
-            .ok()
-            .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)));
+        let owner_view = window.current_view();
         if hovered_now.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
@@ -649,7 +670,7 @@ impl SelectableParagraph {
                 }
                 match event.button {
                     MouseButton::Left => {
-                        hover_card::link_left(&hover_key, cx);
+                        hover_card::link_left(&hover_key, window, cx);
                         mouse_down.set(
                             layout
                                 .index_for_position(event.position)
@@ -659,7 +680,7 @@ impl SelectableParagraph {
                     }
                     MouseButton::Right => {
                         hovered_link.set(None);
-                        hover_card::link_dismiss(cx);
+                        hover_card::link_dismiss(window, cx);
                         if let Ok(ix) = layout.index_for_position(event.position)
                             && let Some((_, LinkTarget::Url(url))) =
                                 links.iter().find(|(range, _)| range.contains(&ix))
@@ -706,14 +727,18 @@ impl SelectableParagraph {
                     .iter()
                     .find(|(range, _)| range.contains(&down) && range.contains(&release))
                 {
-                    hover_card::link_dismiss(cx);
+                    hover_card::link_dismiss(window, cx);
                     route_link(handler.as_ref(), target.clone(), window, cx);
                 }
             }
         };
         window.on_mouse_event(up);
-        // The wheel handler below takes its own copies: `r#move` moves the cells in.
-        let wheel_hover = (hover_key.clone(), hovered_link.clone());
+        // Only the paragraph currently holding a hovered link needs a wheel listener to dismiss
+        // hover cards on scroll (at most one per window instead of every paragraph with links).
+        let wheel_hover = hovered_link
+            .get()
+            .is_some()
+            .then(|| (hover_key.clone(), hovered_link.clone()));
         let r#move = {
             let (layout, links, handler) =
                 (layout.clone(), self.links.clone(), self.handler.clone());
@@ -769,10 +794,11 @@ impl SelectableParagraph {
                             user,
                             anchor,
                         },
+                        window,
                         cx,
                     );
                 } else if was.and_then(profile_trigger).is_some() {
-                    hover_card::left(&hover_key, cx);
+                    hover_card::left(&hover_key, window, cx);
                 }
                 if let Some((url, anchor)) = now.and_then(url_trigger) {
                     hover_card::link_entered(
@@ -782,27 +808,28 @@ impl SelectableParagraph {
                             anchor,
                             handler: handler.clone(),
                         },
+                        window,
                         cx,
                     );
                 } else if was.and_then(url_trigger).is_some() {
-                    hover_card::link_left(&hover_key, cx);
+                    hover_card::link_left(&hover_key, window, cx);
                 }
-                window.refresh();
+                cx.notify(owner_view);
             }
         };
         window.on_mouse_event(r#move);
         // A scroll can move a trigger out from under a still pointer: the card closes, as
-        // Slack's does. Only the paragraph owning the trigger reports (its cell is set).
-        let wheel = {
-            let (hover_key, hovered_link) = wheel_hover;
-            move |_: &ScrollEvent, phase, _window: &mut Window, cx: &mut App| {
-                if phase == DispatchPhase::Bubble && hovered_link.replace(None).is_some() {
-                    hover_card::left(&hover_key, cx);
-                    hover_card::link_left(&hover_key, cx);
-                }
-            }
-        };
-        window.on_mouse_event(wheel);
+        // Slack's does. Only the paragraph owning the trigger registers this listener.
+        if let Some((hover_key, hovered_link)) = wheel_hover {
+            window.on_mouse_event(
+                move |_: &ScrollEvent, phase, window: &mut Window, cx: &mut App| {
+                    if phase == DispatchPhase::Bubble && hovered_link.replace(None).is_some() {
+                        hover_card::left(&hover_key, window, cx);
+                        hover_card::link_left(&hover_key, window, cx);
+                    }
+                },
+            );
+        }
     }
 
     /// Bounded multi-click selection inside inline code pills (`.c-mrkdwn__code`) and fenced
@@ -821,7 +848,9 @@ impl SelectableParagraph {
         hitbox: &Hitbox,
         window: &mut Window,
     ) {
+        let owner_view = window.current_view();
         let is_code_block = self.is_code_block;
+        let triple_click_line = self.triple_click_line;
         let text = self.text.clone();
         let layout = layout.clone();
         let hitbox = hitbox.clone();
@@ -837,6 +866,17 @@ impl SelectableParagraph {
             let selected = if is_code_block {
                 if event.click_count >= 3 && !text.is_empty() {
                     Some(0..text.len())
+                } else {
+                    None
+                }
+            } else if triple_click_line {
+                if event.click_count >= 3 && !text.is_empty() {
+                    let ix = match layout.index_for_position(event.position) {
+                        Ok(i) | Err(i) => i.min(text.len()),
+                    };
+                    let start = text[..ix].rfind('\n').map_or(0, |p| p + 1);
+                    let end = text[ix..].find('\n').map_or(text.len(), |p| ix + p);
+                    (start < end).then_some(start..end)
                 } else {
                     None
                 }
@@ -883,7 +923,7 @@ impl SelectableParagraph {
             GlobalState::suppress_text_selection(cx);
             *local_range.borrow_mut() = Some(range);
             handle.set_local_selection(true, cx);
-            window.refresh();
+            cx.notify(owner_view);
         });
     }
 }
@@ -1111,18 +1151,25 @@ impl Element for SelectableParagraph {
             self.paint_app_icon(&layout, ix, window, cx);
         }
         // Selectable text takes the text cursor, as in Slack; links switch it to a hand.
-        let over_link = layout
-            .index_for_position(window.mouse_position())
-            .ok()
-            .is_some_and(|ix| self.links.iter().any(|(range, _)| range.contains(&ix)));
-        if !over_link {
+        // Guard `index_for_position` behind `!self.links.is_empty()` and a fast `bounds.contains`
+        // check, and compute the hovered link index once for both cursor style and `paint_links`.
+        let mouse_pos = window.mouse_position();
+        let hovered_link = if !self.links.is_empty() && bounds.contains(&mouse_pos) {
+            layout
+                .index_for_position(mouse_pos)
+                .ok()
+                .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
+        } else {
+            None
+        };
+        if hovered_link.is_none() {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
-        if self.is_code_block || !code_pills.is_empty() {
+        if self.is_code_block || self.triple_click_line || !code_pills.is_empty() {
             self.paint_code_clicks(handle, local_range, code_pills, &layout, hitbox, window);
         }
         if !self.links.is_empty() {
-            self.paint_links(global_id, &layout, hitbox, window);
+            self.paint_links(global_id, hovered_link, &layout, hitbox, window);
         }
     }
 }
@@ -1168,6 +1215,8 @@ pub(super) fn extract_copied_text(
 
 #[cfg(test)]
 mod word_bounds_tests {
+    use gpui_kit::gpui;
+
     use super::{extract_copied_text, word_range_bounded};
 
     #[test]
@@ -1249,5 +1298,117 @@ mod word_bounds_tests {
             }
             assert_eq!(washes.as_slice(), expected, "{case}");
         }
+    }
+
+    #[gpui::test]
+    fn pane_selection_adaptive_prune_threshold_avoids_quadratic_rescan(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Bounds, Context, HitboxBehavior, IntoElement, Render, SharedString, Styled as _,
+            Window, canvas, px,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        let ran = Rc::new(Cell::new(false));
+        let ran_in_prepaint = ran.clone();
+
+        struct Probe(Rc<Cell<bool>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ran = self.0.clone();
+                canvas(
+                    move |bounds, window, cx| {
+                        if ran.replace(true) {
+                            return;
+                        }
+                        let pane = super::SelectionPaneId::new();
+                        let mut win = super::WindowPaneSelection::new();
+                        assert_eq!(win.next_prune_at, super::INITIAL_PRUNE_THRESHOLD);
+
+                        let mut live_tokens: Vec<Rc<()>> = Vec::new();
+                        let mut prune_runs = 0usize;
+
+                        // Insert 400 live entries: must prune only ONCE (at 256 -> threshold 512),
+                        // NOT on every registration past 256.
+                        for order in 0..400u64 {
+                            if win.maybe_prune() {
+                                prune_runs += 1;
+                            }
+                            let handle =
+                                super::TextSelectionHandle::new(SharedString::default(), cx);
+                            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                            let alive = Rc::new(());
+                            win.entries.insert(
+                                handle.entity_id(),
+                                super::PaneParagraphEntry {
+                                    pane,
+                                    handle,
+                                    hitbox,
+                                    bounds: Bounds::default(),
+                                    document_order: order,
+                                    alive: Rc::downgrade(&alive),
+                                },
+                            );
+                            live_tokens.push(alive);
+                        }
+                        assert_eq!(
+                            prune_runs, 1,
+                            "400 live entries must prune once at 256, not rescan every insert"
+                        );
+                        assert_eq!(win.entries.len(), 400);
+                        assert_eq!(win.next_prune_at, 512);
+
+                        // Drop 200 entries and insert 112 more to reach 512 -> prunes dead entries
+                        // and sets threshold to max(live * 2, 256).
+                        live_tokens.drain(..200);
+                        for order in 400..512u64 {
+                            if win.maybe_prune() {
+                                prune_runs += 1;
+                            }
+                            let handle =
+                                super::TextSelectionHandle::new(SharedString::default(), cx);
+                            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                            let alive = Rc::new(());
+                            win.entries.insert(
+                                handle.entity_id(),
+                                super::PaneParagraphEntry {
+                                    pane,
+                                    handle,
+                                    hitbox,
+                                    bounds: Bounds::default(),
+                                    document_order: order,
+                                    alive: Rc::downgrade(&alive),
+                                },
+                            );
+                            live_tokens.push(alive);
+                        }
+                        assert_eq!(prune_runs, 1);
+                        assert!(win.maybe_prune(), "reaching 512 must trigger next prune");
+                        assert_eq!(win.entries.len(), 312);
+                        assert_eq!(win.next_prune_at, 624);
+
+                        // Explicit prune (used by activate_selection_pane) drops dead entries and
+                        // floors next_prune_at back at INITIAL_PRUNE_THRESHOLD (256).
+                        live_tokens.truncate(10);
+                        win.prune_now();
+                        assert_eq!(win.entries.len(), 10);
+                        assert_eq!(win.next_prune_at, super::INITIAL_PRUNE_THRESHOLD);
+                    },
+                    |_, _, _, _| {},
+                )
+                .w(px(10.))
+                .h(px(10.))
+            }
+        }
+
+        let (_view, vcx) = cx.add_window_view(move |_, _| Probe(ran_in_prepaint));
+        vcx.run_until_parked();
+        assert!(ran.get(), "prepaint probe must have executed");
     }
 }

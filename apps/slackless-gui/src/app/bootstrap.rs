@@ -95,7 +95,10 @@ pub(super) fn bind_app_keybindings(cx: &mut gpui_kit::gpui::App) {
         // (and Backspace / Right / Escape) in the composer and every text field.
         KeyBinding::new("shift-escape", MarkAllRead, None),
         bind("secondary-shift-space", ToggleHuddleMute, None, cx),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-shift-u", CrossWorkspaceSummary, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-shift-u", CrossWorkspaceSummary, None),
         KeyBinding::new("ctrl-shift-r", ReplayFocusedMessage, None),
     ];
     cx.bind_keys(bindings);
@@ -1328,6 +1331,10 @@ fn wire_feature_view_subscriptions(
             |this: &mut App, _, event: &DirectoryEvent, _window, cx| match event {
                 DirectoryEvent::OpenProfile(user) => this.open_profile(user.clone(), cx),
                 DirectoryEvent::Join(channel) => {
+                    if !this.fixtures.sample {
+                        this.bridge
+                            .send(ChannelCommand::JoinConversation(channel.clone()));
+                    }
                     if let Some(joined) = this.fixtures.conversation(channel).cloned() {
                         this.sidebar
                             .update(cx, |sidebar, cx| sidebar.add_channel(joined, cx));
@@ -1451,7 +1458,11 @@ fn wire_feature_view_subscriptions(
                         cx,
                     );
                 }
-                NewMessageEvent::OpenDm { users, content } => {
+                NewMessageEvent::OpenDm {
+                    users,
+                    content,
+                    files,
+                } => {
                     // If one person was picked and an IM already exists, deliver directly.
                     if let [user] = users.as_slice()
                         && let Some(dm) = this
@@ -1463,14 +1474,19 @@ fn wire_feature_view_subscriptions(
                             })
                             .map(|dm| dm.id.clone())
                     {
-                        this.select(dm, cx);
-                        this.send(content.clone(), window, cx);
+                        this.select(dm.clone(), cx);
+                        if !files.is_empty() {
+                            this.upload_files(dm, None, content.clone(), files.clone(), window, cx);
+                        } else if let Some(content) = content {
+                            this.send(content.clone(), window, cx);
+                        }
                         return;
                     }
                     if this.bridge.store().is_some() {
                         this.pending_dm = Some(messaging::PendingDm {
                             users: users.clone(),
                             content: content.clone(),
+                            files: files.clone(),
                         });
                         this.bridge.send(ChannelCommand::OpenDm {
                             users: users.clone(),
@@ -1496,8 +1512,11 @@ fn wire_feature_view_subscriptions(
                         cx,
                     );
                 }
-                NewMessageEvent::SlashCommand(invocation) => {
-                    this.run_slash(invocation, None, window, cx)
+                NewMessageEvent::SlashCommand { target, invocation } => {
+                    if let Some(ch) = target {
+                        this.select(ch.clone(), cx);
+                    }
+                    this.run_slash(invocation, None, window, cx);
                 }
                 NewMessageEvent::Close => {
                     if this.page == MainPage::Compose {
@@ -1512,7 +1531,7 @@ fn wire_feature_view_subscriptions(
 
 fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &mut gpui::App) {
     // Route member-hover-card trigger reports (mention pills, author names) to this root.
-    hover_card::init(app, cx);
+    hover_card::init(app, window, cx);
     // Clicking a macOS notification banner activates the window, opens its conversation,
     // and scrolls to + highlights the triggering message.
     let notif_app = app.downgrade();
@@ -2355,5 +2374,115 @@ mod close_behavior_tests {
         assert!(!should_hide_main_window_on_close(false, true, false));
         assert!(!should_hide_main_window_on_close(false, false, true));
         assert!(!should_hide_main_window_on_close(false, false, false));
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_join_sends_join_conversation_command_in_live_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{TeamId, User};
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0DIR");
+        let joined_ch = ChannelId::from("C0GEN");
+        let unjoined_ch = ChannelId::from("C0DIRJOIN");
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Dir Co".into(),
+                    domain: "dirco".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: joined_ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert joined channel");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: unjoined_ch.clone(),
+                    name: Some("updates".into()),
+                    is_channel: true,
+                    is_member: false,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert unjoined channel");
+        store
+            .upsert_users(
+                &team_id,
+                &[User {
+                    id: UserId::from("U0ME"),
+                    name: "me".into(),
+                    real_name: Some("Me".into()),
+                    ..Default::default()
+                }],
+            )
+            .expect("upsert users");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://dirco.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, core) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        vcx.update(|_, cx| {
+            let directory = app.read(cx).directory.clone();
+            directory.update(cx, |_, cx| {
+                cx.emit(DirectoryEvent::Join(unjoined_ch.clone()));
+            });
+        });
+        vcx.run_until_parked();
+
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Channel(ChannelCommand::JoinConversation(ch)) if *ch == unjoined_ch
+            )),
+            "DirectoryEvent::Join must send ChannelCommand::JoinConversation, got {cmds:?}"
+        );
     }
 }

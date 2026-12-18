@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -469,20 +470,55 @@ impl BodyModel {
     }
 }
 
+/// Evict the least-recently-used ~25% of entries when `map` reaches `max_entries`, avoiding
+/// full-cache cliff stalls while keeping eviction amortized O(1).
+pub(super) fn evict_lru<K, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    last_used: impl Fn(&V) -> u64,
+) where
+    K: Eq + Hash,
+{
+    if map.len() < max_entries {
+        return;
+    }
+    let evict_count = (max_entries / 4).max(1);
+    let mut ticks: Vec<u64> = map.values().map(&last_used).collect();
+    if evict_count >= ticks.len() {
+        map.clear();
+        return;
+    }
+    let (_, cutoff, _) = ticks.select_nth_unstable(evict_count);
+    let cutoff = *cutoff;
+    map.retain(|_, v| last_used(v) >= cutoff);
+    if map.len() >= max_entries {
+        map.retain(|_, v| last_used(v) > cutoff);
+    }
+}
+
 thread_local! {
     /// The Block Kit text modeled this session, by text and `verbatim`, against the
-    /// workspace data and emoji preference the memo holds; a full memo starts over.
+    /// workspace data and emoji preference the memo holds; least-recently-used entries evict
+    /// incrementally when full.
     static MRKDWN: RefCell<Option<MrkdwnMemo>> = const { RefCell::new(None) };
+    /// Modeled `rich_text` containers for attachments, tables, and nested Block Kit blocks.
+    static RICH_TEXT_CONTAINERS: RefCell<Option<RichTextMemo>> = const { RefCell::new(None) };
+}
+
+struct CachedMrkdwn {
+    blocks: Rc<Vec<MrkdwnBlock>>,
+    last_used: u64,
 }
 
 struct MrkdwnMemo {
     fixtures: Arc<Fixtures>,
     emoji_text: bool,
     /// Modeled blocks by text, one table per `verbatim` value.
-    blocks: [HashMap<String, Rc<Vec<MrkdwnBlock>>>; 2],
+    blocks: [HashMap<String, CachedMrkdwn>; 2],
+    tick: u64,
 }
 
-/// Texts kept per `verbatim` value before the memo starts over.
+/// Texts kept per `verbatim` value before evicting least-recently-used entries.
 const MRKDWN_MEMO_CAP: usize = 512;
 
 /// Block Kit text objects (sections, contexts, attachment text) re-render every frame: their
@@ -507,10 +543,14 @@ pub(in crate::messages) fn memoized_mrkdwn(
             fixtures: fixtures.clone(),
             emoji_text,
             blocks: Default::default(),
+            tick: 0,
         });
+        known.tick += 1;
+        let now = known.tick;
         let texts = &mut known.blocks[usize::from(verbatim)];
-        if let Some(blocks) = texts.get(text) {
-            return blocks.clone();
+        if let Some(entry) = texts.get_mut(text) {
+            entry.last_used = now;
+            return entry.blocks.clone();
         }
         let blocks = Rc::new(mrkdwn_blocks(
             text,
@@ -521,21 +561,229 @@ pub(in crate::messages) fn memoized_mrkdwn(
             },
             false,
         ));
-        if texts.len() >= MRKDWN_MEMO_CAP {
-            texts.clear();
-        }
-        texts.insert(text.to_owned(), blocks.clone());
+        evict_lru(texts, MRKDWN_MEMO_CAP, |entry| entry.last_used);
+        texts.insert(
+            text.to_owned(),
+            CachedMrkdwn {
+                blocks: blocks.clone(),
+                last_used: now,
+            },
+        );
         blocks
+    })
+}
+
+const RICH_TEXT_MEMO_CAP: usize = 256;
+
+struct CachedRichContainers {
+    elements: Vec<RichTextContainer>,
+    containers: Rc<Vec<Container>>,
+    last_used: u64,
+}
+
+struct RichTextMemo {
+    fixtures: Arc<Fixtures>,
+    emoji_text: bool,
+    /// Modeled containers by structural hash of `elements`, one table per `edited` value.
+    entries: [HashMap<u64, CachedRichContainers>; 2],
+    tick: u64,
+}
+
+fn hash_text_style(style: Option<&slackless_core::types::TextStyle>, state: &mut impl Hasher) {
+    if let Some(s) = style {
+        1u8.hash(state);
+        let bits = u8::from(s.bold)
+            | (u8::from(s.italic) << 1)
+            | (u8::from(s.strike) << 2)
+            | (u8::from(s.code) << 3)
+            | (u8::from(s.underline) << 4)
+            | (u8::from(s.highlight) << 5)
+            | (u8::from(s.client_highlight) << 6)
+            | (u8::from(s.unlink) << 7);
+        bits.hash(state);
+    } else {
+        0u8.hash(state);
+    }
+}
+
+fn hash_rich_elements(elements: &[RichTextElement], state: &mut impl Hasher) {
+    elements.len().hash(state);
+    for element in elements {
+        std::mem::discriminant(element).hash(state);
+        match element {
+            RichTextElement::Text(el) => {
+                el.text.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Link(el) => {
+                el.url.hash(state);
+                el.text.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::User(el) => {
+                el.user_id.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Channel(el) => {
+                el.channel_id.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Usergroup(el) => {
+                el.usergroup_id.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Team(el) => {
+                el.team_id.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Broadcast(el) => {
+                el.range.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Emoji(el) => {
+                el.name.hash(state);
+                el.unicode.hash(state);
+                el.skin_tone.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+            }
+            RichTextElement::Date(el) => {
+                el.timestamp.hash(state);
+                el.format.hash(state);
+                el.url.hash(state);
+                el.fallback.hash(state);
+            }
+            RichTextElement::Color(el) => el.value.hash(state),
+            RichTextElement::MessageMention(el) => {
+                el.channel_id.hash(state);
+                el.message_ts.hash(state);
+                el.author_id.hash(state);
+                el.text.hash(state);
+                el.url.hash(state);
+            }
+            RichTextElement::Canvas(el) => el.file_id.hash(state),
+            RichTextElement::AttachmentMention(el) => {
+                el.url.hash(state);
+                el.text.hash(state);
+                hash_text_style(el.style.as_ref(), state);
+                el.extra.len().hash(state);
+                for (k, v) in &el.extra {
+                    k.hash(state);
+                    crate::blockkit::hash_json(v, state);
+                }
+            }
+            RichTextElement::Unknown { r#type, raw } => {
+                r#type.hash(state);
+                crate::blockkit::hash_json(raw, state);
+            }
+        }
+    }
+}
+
+fn hash_rich_containers(elements: &[RichTextContainer], state: &mut impl Hasher) {
+    elements.len().hash(state);
+    for container in elements {
+        std::mem::discriminant(container).hash(state);
+        match container {
+            RichTextContainer::Section(section) => hash_rich_elements(&section.elements, state),
+            RichTextContainer::List(list) => {
+                list.style.as_str().hash(state);
+                list.indent.hash(state);
+                list.offset.hash(state);
+                list.border.hash(state);
+                hash_rich_containers(&list.elements, state);
+            }
+            RichTextContainer::Quote(quote) => {
+                quote.border.hash(state);
+                hash_rich_elements(&quote.elements, state);
+            }
+            RichTextContainer::Preformatted(pre) => {
+                pre.border.hash(state);
+                pre.language.hash(state);
+                hash_rich_elements(&pre.elements, state);
+            }
+            RichTextContainer::Header(header) => {
+                header.level.hash(state);
+                hash_rich_elements(&header.elements, state);
+            }
+            RichTextContainer::Divider(_) => {}
+            RichTextContainer::Unknown { r#type, raw } => {
+                r#type.hash(state);
+                crate::blockkit::hash_json(raw, state);
+            }
+        }
+    }
+}
+
+fn rich_text_containers_hash(elements: &[RichTextContainer]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    hash_rich_containers(elements, &mut hasher);
+    hasher.finish()
+}
+
+/// Modeled [`containers`] for a nested or attachment `rich_text` block, cached by structural
+/// hash (verified by exact equality on hit) while workspace data and emoji preference hold.
+pub(in crate::messages) fn memoized_containers(
+    elements: &[RichTextContainer],
+    fixtures: &Arc<Fixtures>,
+    emoji_text: bool,
+    edited: bool,
+) -> Rc<Vec<Container>> {
+    let key = rich_text_containers_hash(elements);
+    RICH_TEXT_CONTAINERS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let stale = memo.as_ref().is_some_and(|known| {
+            !known.fixtures.shares_data(fixtures) || known.emoji_text != emoji_text
+        });
+        if stale {
+            *memo = None;
+        }
+        let known = memo.get_or_insert_with(|| RichTextMemo {
+            fixtures: fixtures.clone(),
+            emoji_text,
+            entries: Default::default(),
+            tick: 0,
+        });
+        known.tick += 1;
+        let now = known.tick;
+        let table = &mut known.entries[usize::from(edited)];
+        if let Some(entry) = table.get_mut(&key)
+            && entry.elements == elements
+        {
+            entry.last_used = now;
+            return entry.containers.clone();
+        }
+        let built = Rc::new(containers(
+            elements,
+            fixtures,
+            TextOpts {
+                emoji_text,
+                verbatim: false,
+            },
+            edited,
+        ));
+        if !table.contains_key(&key) {
+            evict_lru(table, RICH_TEXT_MEMO_CAP, |entry| entry.last_used);
+        }
+        table.insert(
+            key,
+            CachedRichContainers {
+                elements: elements.to_vec(),
+                containers: built.clone(),
+                last_used: now,
+            },
+        );
+        built
     })
 }
 
 /// Bodies modeled so far, by message allocation: a hit is the same `Rc<Message>` with the
 /// same edit, modeled against the same workspace data and emoji preference.
 #[derive(Default)]
-pub(in crate::messages) struct BodyCache {
+pub(crate) struct BodyCache {
     fixtures: Option<Arc<Fixtures>>,
     emoji_text: Option<bool>,
     entries: HashMap<usize, CachedBody>,
+    tick: u64,
 }
 
 /// One cached body: the message it was modeled from (held, so its allocation cannot be
@@ -544,12 +792,21 @@ struct CachedBody {
     message: Rc<Message>,
     edited: Option<Edited>,
     model: Rc<BodyModel>,
+    last_used: u64,
 }
 
-/// Entries kept before the cache starts over (a long transcript renders far fewer rows).
-const MAX_BODIES: usize = 256;
+/// Entries kept before evicting least-recently-used bodies.
+const MAX_BODIES: usize = 512;
 
 impl BodyCache {
+    /// Drop all cached body models (e.g. when switching threads or clearing a panel).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.fixtures = None;
+        self.emoji_text = None;
+        self.tick = 0;
+    }
+
     /// The message's body model, modeled on a miss. Every entry is dropped when the
     /// workspace data or the emoji preference changes, since names and emoji resolve through
     /// them.
@@ -568,16 +825,20 @@ impl BodyCache {
             self.fixtures = Some(fixtures.clone());
             self.emoji_text = Some(emoji_text);
             self.entries.clear();
+            self.tick = 0;
         }
+        self.tick += 1;
+        let now = self.tick;
         let key = Rc::as_ptr(message) as usize;
-        if let Some(cached) = self.entries.get(&key)
+        if let Some(cached) = self.entries.get_mut(&key)
             && Rc::ptr_eq(&cached.message, message)
             && cached.edited == message.edited
         {
+            cached.last_used = now;
             return cached.model.clone();
         }
-        if self.entries.len() >= MAX_BODIES {
-            self.entries.clear();
+        if !self.entries.contains_key(&key) {
+            evict_lru(&mut self.entries, MAX_BODIES, |entry| entry.last_used);
         }
         let model = Rc::new(BodyModel::new(
             message,
@@ -593,6 +854,7 @@ impl BodyCache {
                 message: message.clone(),
                 edited: message.edited.clone(),
                 model: model.clone(),
+                last_used: now,
             },
         );
         model
@@ -905,5 +1167,75 @@ mod tests {
                 "{label}: runs keep surrounding prose and unresolved placeholder inline"
             );
         }
+    }
+
+    #[test]
+    fn body_cache_evicts_lru_without_wiping_recent_entries() {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let mut cache = BodyCache::default();
+        let messages: Vec<Rc<Message>> = (0..=MAX_BODIES)
+            .map(|ix| {
+                Rc::new(Message {
+                    ts: slackless_core::types::Ts::from(format!("1700000000.{ix:06}")),
+                    text: format!("message {ix}"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        // Populate to exact capacity.
+        let mut models = Vec::with_capacity(MAX_BODIES);
+        for msg in &messages[..MAX_BODIES] {
+            models.push(cache.get_or_insert(msg, &fixtures, false));
+        }
+        assert_eq!(cache.entries.len(), MAX_BODIES);
+
+        // Touch the very first message so it becomes most-recently-used.
+        let refreshed_first = cache.get_or_insert(&messages[0], &fixtures, false);
+        assert!(Rc::ptr_eq(&models[0], &refreshed_first));
+
+        // Insert one more message past MAX_BODIES to trigger incremental LRU eviction.
+        let extra = cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false);
+        assert!(
+            cache.entries.len() > MAX_BODIES / 2 && cache.entries.len() < MAX_BODIES,
+            "LRU eviction should keep ~75% of recent entries, got {}",
+            cache.entries.len()
+        );
+
+        // Recently touched entry 0, newest prior entry, and extra entry must all remain hits.
+        assert!(Rc::ptr_eq(
+            &models[0],
+            &cache.get_or_insert(&messages[0], &fixtures, false)
+        ));
+        assert!(Rc::ptr_eq(
+            &models[MAX_BODIES - 1],
+            &cache.get_or_insert(&messages[MAX_BODIES - 1], &fixtures, false)
+        ));
+        assert!(Rc::ptr_eq(
+            &extra,
+            &cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false)
+        ));
+
+        // Oldest untouched entry (index 1) was evicted and rebuilds a fresh Rc<BodyModel>.
+        let rebuilt_old = cache.get_or_insert(&messages[1], &fixtures, false);
+        assert!(!Rc::ptr_eq(&models[1], &rebuilt_old));
+
+        // Explicit clear() empties the cache cleanly.
+        cache.clear();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn memoized_containers_reuses_rc_for_equal_rich_text() {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let elems = vec![RichTextContainer::Section(RichTextSection {
+            elements: vec![RichTextElement::Text(TextElement {
+                text: "cached rich text".into(),
+                style: None,
+            })],
+        })];
+        let first = memoized_containers(&elems, &fixtures, false, false);
+        let second = memoized_containers(&elems, &fixtures, false, false);
+        assert!(Rc::ptr_eq(&first, &second));
     }
 }

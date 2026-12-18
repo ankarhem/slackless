@@ -4891,3 +4891,922 @@ fn popout_thread_and_huddle_drawer_use_thread_image_caps(cx: &mut TestAppContext
         "huddle thread drawer must use Thread cap (~154pt), got {drawer_h}pt"
     );
 }
+
+#[gpui::test]
+fn popout_composer_events_schedule_gif_typing_slash_and_huddle_edit_last(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::CollabCommand;
+    use slackless_core::api::GifItem;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::types::UserId;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    // 1. Live Conversation popout: Typing, Schedule, ScheduleCustom, OpenGifPicker + PickGif,
+    //    /shrug, live remote /command, and main-window-only /status (draft restored).
+    let mut live_fx = crate::fixtures::load();
+    live_fx.sample = false;
+    let channel = live_fx.channels[0].id.clone();
+    let live_fx = Arc::new(live_fx);
+
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = sent.clone();
+    let send: CommandForward = Arc::new(move |cmd| sent_cb.lock().unwrap().push(cmd));
+
+    let pop_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let pop_in = pop_slot.clone();
+    let ch_in = channel.clone();
+    let fx_in = live_fx.clone();
+    let send_in = send.clone();
+    let win = cx.open_window(gpui::size(px(820.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ch_in,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".into(),
+                    fixtures: fx_in,
+                    store: None,
+                    team: None,
+                    send: send_in,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *pop_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let pop = pop_slot.borrow_mut().take().expect("live popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let sample_gif = GifItem {
+        id: "gif-1".into(),
+        title: "Party parrot".into(),
+        still_url: "https://media.giphy.com/media/1/200_s.gif".into(),
+        preview_url: "https://media.giphy.com/media/1/200.gif".into(),
+        url: "https://giphy.com/gifs/1".into(),
+    };
+
+    vcx.update(|_, cx| {
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::Typing);
+            cx.emit(ComposerEvent::Schedule {
+                text: "Ship release".into(),
+                when: crate::drafts::SendLater::InOneHour,
+            });
+            cx.emit(ComposerEvent::ScheduleCustom("Custom follow-up".into()));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "ScheduleCustom in live popout must open the custom schedule dialog"
+        );
+        window.close_dialog(cx);
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::OpenGifPicker(point(px(200.), px(240.))));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            pop.read(cx).picker.is_some(),
+            "OpenGifPicker must open the picker overlay"
+        );
+        let picker = pop.read(cx).emoji_picker.clone().expect("emoji_picker");
+        let gif = sample_gif.clone();
+        picker.update(cx, |_, cx| cx.emit(EmojiPickerEvent::PickGif(gif)));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        assert!(
+            pop.read(cx).picker.is_none(),
+            "PickGif must close the picker overlay"
+        );
+        assert_eq!(
+            comp.read(cx).pending_gif.as_ref(),
+            Some(&sample_gif),
+            "PickGif must stage the GIF in the popout composer"
+        );
+        let shrug = crate::slash::parse("/shrug hello").expect("parse /shrug");
+        let jira = crate::slash::parse("/jira PROJ-42").expect("parse /jira");
+        let status = crate::slash::parse("/status in a meeting").expect("parse /status");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::SlashCommand(shrug));
+            cx.emit(ComposerEvent::SlashCommand(jira));
+            cx.emit(ComposerEvent::SlashCommand(status));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let comp = pop.read(cx).composer.as_ref().expect("composer");
+        assert_eq!(
+            comp.read(cx).text(),
+            "/status in a meeting",
+            "unsupported slash command in popout must restore the draft"
+        );
+    });
+    drop(vcx);
+
+    {
+        let cmds = sent.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::Typing {
+                    channel: ch,
+                    thread_ts: None,
+                }) if ch == &channel
+            )),
+            "live popout must forward MessagingCommand::Typing; got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel: ch,
+                    post_at,
+                    content,
+                    thread_ts: None,
+                }) if ch == &channel && *post_at > 0 && content.text == "Ship release"
+            )),
+            "live popout must forward MessagingCommand::ScheduleMessage; got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Collab(CollabCommand::SearchGifs { query }) if query.is_empty()
+            )),
+            "OpenGifPicker must open PickerTab::Gifs and trigger featured GIF fetch; got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SendMessage { content, .. })
+                    if content.text == format!("hello {}", crate::slash::SHRUG)
+            )),
+            "/shrug in popout must send formatted shrug text; got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::RunCommand {
+                    channel: ch,
+                    command,
+                    args,
+                    thread_ts: None,
+                    ..
+                }) if ch == &channel && command == "/jira" && args == "PROJ-42"
+            )),
+            "live remote slash command in popout must forward RunCommand; got {cmds:?}"
+        );
+    }
+
+    // 2. Sample/fixture Conversation popout: Schedule & SlashCommand never silently lose text.
+    let sample_fx = Arc::new(crate::fixtures::load());
+    let sample_sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sample_cb = sample_sent.clone();
+    let sample_send: CommandForward = Arc::new(move |cmd| sample_cb.lock().unwrap().push(cmd));
+    let sample_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let sample_in = sample_slot.clone();
+    let ch_s = channel.clone();
+    let fx_s = sample_fx.clone();
+    let win_s = cx.open_window(gpui::size(px(720.), px(600.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ch_s,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".into(),
+                    fixtures: fx_s,
+                    store: None,
+                    team: None,
+                    send: sample_send,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *sample_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let sample_pop = sample_slot.borrow_mut().take().expect("sample popout");
+    let mut vcx_s = gpui_kit::VisualTestContext::from_window(win_s.into(), cx);
+    vcx_s.update(|_, cx| {
+        let comp = sample_pop.read(cx).composer.clone().expect("composer");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::Typing);
+            cx.emit(ComposerEvent::Schedule {
+                text: "Keep my scheduled draft".into(),
+                when: crate::drafts::SendLater::TomorrowMorning,
+            });
+        });
+    });
+    vcx_s.run_until_parked();
+    vcx_s.update(|_, cx| {
+        let comp = sample_pop.read(cx).composer.clone().expect("composer");
+        assert_eq!(
+            comp.read(cx).text(),
+            "Keep my scheduled draft",
+            "Schedule in sample popout must restore the draft instead of dropping it"
+        );
+        let remind = crate::slash::parse("/remind me tomorrow").expect("parse /remind");
+        comp.update(cx, |_, cx| cx.emit(ComposerEvent::SlashCommand(remind)));
+    });
+    vcx_s.run_until_parked();
+    vcx_s.read(|cx| {
+        let comp = sample_pop.read(cx).composer.as_ref().expect("composer");
+        assert_eq!(
+            comp.read(cx).text(),
+            "/remind me tomorrow",
+            "unsupported slash command in sample popout must restore the draft"
+        );
+    });
+    drop(vcx_s);
+    assert!(
+        sample_sent.lock().unwrap().is_empty(),
+        "sample popout must not emit live Typing/Schedule/RunCommand commands"
+    );
+
+    // 3. Huddle popout: EditLast finds self user's latest editable message in
+    //    huddle_thread_store_msgs and huddle_thread_local; Schedule restores draft.
+    let huddle_sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let huddle_cb = huddle_sent.clone();
+    let huddle_send: CommandForward = Arc::new(move |cmd| huddle_cb.lock().unwrap().push(cmd));
+    let huddle_state = cx.update(|cx| {
+        HuddleState::new(
+            live_fx.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                thread_root_ts: Some(Ts::from("1700000001.000100")),
+                ..Default::default()
+            },
+            vec![live_fx.self_user.clone()],
+            cx,
+        )
+    });
+    let huddle_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let huddle_in = huddle_slot.clone();
+    let fx_h = live_fx.clone();
+    let state_weak = huddle_state.downgrade();
+    let win_h = cx.open_window(gpui::size(px(960.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_weak,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fx_h,
+                    store: None,
+                    team: None,
+                    send: huddle_send,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *huddle_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let huddle_pop = huddle_slot.borrow_mut().take().expect("huddle popout");
+    let mut vcx_h = gpui_kit::VisualTestContext::from_window(win_h.into(), cx);
+    let self_user = live_fx.self_user.clone();
+    let store_own_ts = Ts::from("1700000010.000100");
+    let peer_ts = Ts::from("1700000011.000100");
+    let local_own_ts = Ts::from("1700000012.000100");
+    vcx_h.update(|_, cx| {
+        huddle_pop.update(cx, |win, _| {
+            win.huddle_thread_store_msgs = vec![
+                Message {
+                    ts: store_own_ts.clone(),
+                    user: Some(self_user.clone()),
+                    text: "stored huddle reply".into(),
+                    ..Default::default()
+                },
+                Message {
+                    ts: peer_ts,
+                    user: Some(UserId::from("U0OTHER")),
+                    text: "peer huddle reply".into(),
+                    ..Default::default()
+                },
+            ];
+        });
+        let comp = huddle_pop
+            .read(cx)
+            .composer
+            .clone()
+            .expect("huddle composer");
+        comp.update(cx, |_, cx| cx.emit(ComposerEvent::EditLast));
+    });
+    vcx_h.run_until_parked();
+    vcx_h.update(|_, cx| {
+        {
+            let win = huddle_pop.read(cx);
+            let (_, edit_ts, input) = win
+                .editing
+                .as_ref()
+                .expect("EditLast in Huddle must open inline edit on latest own store message");
+            assert_eq!(*edit_ts, store_own_ts);
+            assert_eq!(input.read(cx).value().as_ref(), "stored huddle reply");
+        }
+        // Newer optimistic local message takes precedence over older store message.
+        huddle_pop.update(cx, |win, _| {
+            win.editing = None;
+            win.huddle_thread_local.push(Message {
+                ts: local_own_ts.clone(),
+                user: Some(self_user),
+                text: "local huddle reply".into(),
+                ..Default::default()
+            });
+        });
+        let comp = huddle_pop
+            .read(cx)
+            .composer
+            .clone()
+            .expect("huddle composer");
+        comp.update(cx, |_, cx| cx.emit(ComposerEvent::EditLast));
+    });
+    vcx_h.run_until_parked();
+    vcx_h.update(|_, cx| {
+        {
+            let win = huddle_pop.read(cx);
+            let (_, edit_ts, input) = win
+                .editing
+                .as_ref()
+                .expect("EditLast in Huddle must prefer latest own huddle_thread_local message");
+            assert_eq!(*edit_ts, local_own_ts);
+            assert_eq!(input.read(cx).value().as_ref(), "local huddle reply");
+        }
+        // Scheduling is unsupported in Huddle and must restore the draft rather than drop it.
+        let comp = huddle_pop
+            .read(cx)
+            .composer
+            .clone()
+            .expect("huddle composer");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::Schedule {
+                text: "Huddle note".into(),
+                when: crate::drafts::SendLater::InThirtyMinutes,
+            });
+        });
+    });
+    vcx_h.run_until_parked();
+    vcx_h.read(|cx| {
+        let comp = huddle_pop
+            .read(cx)
+            .composer
+            .as_ref()
+            .expect("huddle composer");
+        assert_eq!(
+            comp.read(cx).text(),
+            "Huddle note",
+            "Schedule on Huddle popout must restore the draft"
+        );
+    });
+    drop(vcx_h);
+    assert!(
+        !huddle_sent.lock().unwrap().iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+        )),
+        "Huddle popout must not emit ScheduleMessage"
+    );
+}
+
+#[gpui::test]
+fn popout_thread_and_huddle_copy_link_and_forward_preserve_thread_params(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let channel = fixtures.channels[0].id.clone();
+    let root_ts = Ts::from("1760000100.000100");
+    let reply_ts = Ts::from("1760000100.000200");
+    let root_msg = Message {
+        ts: root_ts.clone(),
+        text: "Thread root".into(),
+        ..Default::default()
+    };
+    let reply_msg = Message {
+        ts: reply_ts.clone(),
+        // Intentionally omit `message.thread_ts` to prove the popout resolves the thread root
+        // from PopoutKind::Thread and PopoutKind::Huddle as well as message.thread_ts.
+        thread_ts: None,
+        text: "Thread reply".into(),
+        ..Default::default()
+    };
+    let expected_suffix = format!(
+        "/archives/{channel}/p{}?thread_ts={root_ts}&cid={channel}",
+        reply_ts.as_str().replace('.', "")
+    );
+
+    // 1. PopoutKind::Thread
+    let thread_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let thread_in = thread_slot.clone();
+    let ch_t = channel.clone();
+    let root_t = root_ts.clone();
+    let fx_t = fixtures.clone();
+    let win_t = cx.open_window(gpui::size(px(720.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Thread {
+                        channel: ch_t,
+                        thread_ts: root_t,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "Thread".into(),
+                    fixtures: fx_t,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *thread_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let thread_pop = thread_slot.borrow_mut().take().expect("thread popout");
+    let mut vcx_t = gpui_kit::VisualTestContext::from_window(win_t.into(), cx);
+    vcx_t.update(|window, cx| {
+        thread_pop.update(cx, |win, cx| {
+            win.handle_message_action(
+                channel.clone(),
+                reply_msg.clone(),
+                MessageAction::CopyLink,
+                window,
+                cx,
+            );
+        });
+        let copy_link = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("CopyLink clipboard");
+        assert!(
+            copy_link.ends_with(&expected_suffix),
+            "PopoutKind::Thread CopyLink on reply must keep ?thread_ts=&cid=; got {copy_link}"
+        );
+
+        thread_pop.update(cx, |win, cx| {
+            win.handle_message_action(
+                channel.clone(),
+                reply_msg.clone(),
+                MessageAction::Forward,
+                window,
+                cx,
+            );
+        });
+        let fwd_link = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Forward clipboard");
+        assert!(
+            fwd_link.ends_with(&expected_suffix),
+            "PopoutKind::Thread Forward on reply must keep ?thread_ts=&cid=; got {fwd_link}"
+        );
+
+        // Root message itself has ts == thread_ts and must not get a redundant ?thread_ts query.
+        thread_pop.update(cx, |win, cx| {
+            win.handle_message_action(
+                channel.clone(),
+                root_msg.clone(),
+                MessageAction::CopyLink,
+                window,
+                cx,
+            );
+        });
+        let root_link = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Root CopyLink clipboard");
+        assert!(
+            !root_link.contains("?thread_ts="),
+            "Thread root CopyLink must not append ?thread_ts=; got {root_link}"
+        );
+    });
+    drop(vcx_t);
+
+    // 2. PopoutKind::Huddle thread reply
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                thread_root_ts: Some(root_ts.clone()),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+    let huddle_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let huddle_in = huddle_slot.clone();
+    let state_weak = state.downgrade();
+    let fx_h = fixtures.clone();
+    let win_h = cx.open_window(gpui::size(px(900.), px(620.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_weak,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fx_h,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *huddle_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let huddle_pop = huddle_slot.borrow_mut().take().expect("huddle popout");
+    let mut vcx_h = gpui_kit::VisualTestContext::from_window(win_h.into(), cx);
+    vcx_h.update(|window, cx| {
+        huddle_pop.update(cx, |win, cx| {
+            win.handle_message_action(
+                channel.clone(),
+                reply_msg.clone(),
+                MessageAction::CopyLink,
+                window,
+                cx,
+            );
+        });
+        let huddle_copy = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Huddle CopyLink clipboard");
+        assert!(
+            huddle_copy.ends_with(&expected_suffix),
+            "PopoutKind::Huddle CopyLink on reply must keep ?thread_ts=&cid=; got {huddle_copy}"
+        );
+
+        huddle_pop.update(cx, |win, cx| {
+            win.handle_message_action(
+                channel.clone(),
+                reply_msg,
+                MessageAction::Forward,
+                window,
+                cx,
+            );
+        });
+        let huddle_fwd = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Huddle Forward clipboard");
+        assert!(
+            huddle_fwd.ends_with(&expected_suffix),
+            "PopoutKind::Huddle Forward on reply must keep ?thread_ts=&cid=; got {huddle_fwd}"
+        );
+    });
+}
+
+#[gpui::test]
+fn popout_focus_handle_dispatches_close_window_escape_and_huddle_mute_without_composer(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+
+    use crate::huddle_state::HuddleStateEvent;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let feed = cx.update(|cx| ActivityFeed::new(fixtures.clone(), cx));
+
+    // 1. PopoutKind::Activity (no composer): focuses its own FocusHandle and handles CloseWindow.
+    let act_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let act_in = act_slot.clone();
+    let feed_weak = feed.downgrade();
+    let fx_a = fixtures.clone();
+    let act_win = cx.open_window(gpui::size(px(720.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Activity {
+                        source: feed_weak,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "Activity".into(),
+                    fixtures: fx_a,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *act_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let act_pop = act_slot.borrow_mut().take().expect("activity popout");
+    let act_handle: gpui::AnyWindowHandle = act_win.into();
+    let mut vcx_a = gpui_kit::VisualTestContext::from_window(act_handle, cx);
+    vcx_a.update(|window, cx| {
+        assert!(act_pop.read(cx).composer.is_none());
+        assert_eq!(
+            window.focused(cx),
+            Some(act_pop.read(cx).focus_handle(cx)),
+            "Activity popout must focus its root FocusHandle on open"
+        );
+        let _ = window.draw(cx);
+    });
+    vcx_a.dispatch_action(crate::menu_bar::CloseWindow);
+    vcx_a.run_until_parked();
+    drop(vcx_a);
+    assert!(
+        !cx.update(|cx| cx.windows()).contains(&act_handle),
+        "CloseWindow dispatched via Activity popout FocusHandle must close the window"
+    );
+
+    // 2. PopoutKind::Huddle with Thread drawer closed (no mounted composer):
+    //    Escape dismisses popover, ToggleHuddleMute fires, and CloseWindow closes the window.
+    let channel = fixtures.channels[0].id.clone();
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+    let mute_toggles = Arc::new(Mutex::new(0usize));
+    let mute_cb = mute_toggles.clone();
+    let _mute_sub = cx.update(|cx| {
+        cx.subscribe(&state, move |_, ev: &HuddleStateEvent, _| {
+            if matches!(ev, HuddleStateEvent::ToggleMute) {
+                *mute_cb.lock().unwrap() += 1;
+            }
+        })
+    });
+
+    let huddle_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let huddle_in = huddle_slot.clone();
+    let state_weak = state.downgrade();
+    let fx_h = fixtures.clone();
+    let huddle_win = cx.open_window(gpui::size(px(900.), px(620.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_weak,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fx_h,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *huddle_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let huddle_pop = huddle_slot.borrow_mut().take().expect("huddle popout");
+    let huddle_handle: gpui::AnyWindowHandle = huddle_win.into();
+    let mut vcx_h = gpui_kit::VisualTestContext::from_window(huddle_handle, cx);
+    vcx_h.update(|window, cx| {
+        assert_eq!(
+            window.focused(cx),
+            Some(huddle_pop.read(cx).focus_handle(cx)),
+            "Huddle popout must focus its root FocusHandle on open"
+        );
+        huddle_pop.update(cx, |win, cx| {
+            assert!(win.huddle_drawer.is_none());
+            win.huddle_popover = Some(HuddlePopover::More);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_h.simulate_keystrokes("escape");
+    vcx_h.run_until_parked();
+    vcx_h.update(|window, cx| {
+        assert!(
+            huddle_pop.read(cx).huddle_popover.is_none(),
+            "Escape dispatched through Huddle FocusHandle must dismiss popover even with drawer closed"
+        );
+        let _ = window.draw(cx);
+    });
+    vcx_h.dispatch_action(crate::app::ToggleHuddleMute);
+    vcx_h.run_until_parked();
+    assert_eq!(
+        *mute_toggles.lock().unwrap(),
+        1,
+        "ToggleHuddleMute dispatched via Huddle FocusHandle must toggle mute"
+    );
+    vcx_h.dispatch_action(crate::menu_bar::CloseWindow);
+    vcx_h.run_until_parked();
+    drop(vcx_h);
+    assert!(
+        !cx.update(|cx| cx.windows()).contains(&huddle_handle),
+        "CloseWindow dispatched via Huddle popout FocusHandle must close the window"
+    );
+}
+
+#[gpui::test]
+fn popout_restore_outgoing_draft_preserves_staged_gif_on_secret_and_broadcast_cancel(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+
+    use gpui_kit::component::WindowExt as _;
+    use slackless_core::api::GifItem;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::composer::set_outgoing_guard_prefs(true, true, cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    let channel = fx.channels[0].id.clone();
+    // Ensure @channel triggers the broadcast confirmation dialog (>= 6 members).
+    fx.channels[0].num_members = Some(12);
+    let fixtures = Arc::new(fx);
+
+    let pop_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let pop_in = pop_slot.clone();
+    let ch_in = channel.clone();
+    let fx_in = fixtures.clone();
+    let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ch_in,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".into(),
+                    fixtures: fx_in,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *pop_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let pop = pop_slot.borrow_mut().take().expect("popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let gif = GifItem {
+        id: "gif-restore-1".into(),
+        title: "Celebration".into(),
+        still_url: "https://media.giphy.com/media/restore/200_s.gif".into(),
+        preview_url: "https://media.giphy.com/media/restore/200.gif".into(),
+        url: "https://giphy.com/gifs/restore".into(),
+    };
+
+    // 1. Secret warning dialog cancel preserves both draft text and staged GIF.
+    let secret_text = "token ghp_1234567890abcdef1234567890abcdef1234";
+    vcx.update(|_, cx| {
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        comp.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::OpenGifPicker(point(px(180.), px(200.))));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let picker = pop.read(cx).emoji_picker.clone().expect("emoji_picker");
+        let g = gif.clone();
+        picker.update(cx, |_, cx| cx.emit(EmojiPickerEvent::PickGif(g)));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        assert_eq!(comp.read(cx).pending_gif.as_ref(), Some(&gif));
+        let mut payload = crate::composer::content_of(secret_text, &fixtures);
+        payload.attachments.push(gif.to_attachment());
+        comp.update(cx, |c, cx| c.load_draft("", cx));
+        comp.update(cx, |_, cx| cx.emit(ComposerEvent::Submit(payload)));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "secret payload must open secret confirmation dialog"
+        );
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!window.has_active_dialog(cx));
+        let comp = pop.read(cx).composer.as_ref().expect("composer");
+        assert_eq!(comp.read(cx).text(), secret_text);
+        assert_eq!(
+            comp.read(cx).pending_gif.as_ref(),
+            Some(&gif),
+            "canceling secret dialog in popout must restore the staged GIF"
+        );
+    });
+
+    // 2. @channel broadcast confirmation dialog cancel also preserves staged GIF.
+    let broadcast_text = "<!channel> heads up";
+    vcx.update(|_, cx| {
+        let comp = pop.read(cx).composer.clone().expect("composer");
+        let mut payload = crate::composer::content_of(broadcast_text, &fixtures);
+        payload.attachments.push(gif.to_attachment());
+        comp.update(cx, |c, cx| c.load_draft("", cx));
+        comp.update(cx, |_, cx| cx.emit(ComposerEvent::Submit(payload)));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "@channel payload in 12-member channel must open broadcast confirmation dialog"
+        );
+    });
+    let b_cancel = vcx
+        .debug_bounds("broadcast-cancel")
+        .expect("broadcast-cancel button must render")
+        .center();
+    vcx.simulate_click(b_cancel, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!window.has_active_dialog(cx));
+        let comp = pop.read(cx).composer.as_ref().expect("composer");
+        assert!(
+            comp.read(cx).text().contains("<!channel>"),
+            "canceling broadcast dialog must restore @channel draft; got {:?}",
+            comp.read(cx).text()
+        );
+        assert_eq!(
+            comp.read(cx).pending_gif.as_ref(),
+            Some(&gif),
+            "canceling broadcast dialog in popout must restore the staged GIF"
+        );
+    });
+}

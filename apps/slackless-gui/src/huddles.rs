@@ -47,7 +47,7 @@ pub struct RecentHuddle {
     pub transcript_lines: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HuddleFilter {
     All,
     Channels,
@@ -91,6 +91,20 @@ impl HuddlesView {
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
         cx.notify();
+    }
+
+    /// Workspace switch: drop the outgoing workspace's huddles, reset filter and loading state.
+    pub fn clear_for_workspace(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        self.fixtures = fixtures;
+        self.huddles.clear();
+        self.filter = HuddleFilter::All;
+        self.loading = false;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state(&self) -> (usize, bool) {
+        (self.huddles.len(), self.loading)
     }
 
     /// Live mode open: keep already-loaded rows visible while refreshing from SQLite, showing
@@ -1151,6 +1165,51 @@ mod tests {
             view.update(cx, |v, cx| v.set_huddles(Vec::new(), cx));
             let _ = window.draw(cx);
             assert!(view.read(cx).huddles.is_empty());
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn huddles_clear_for_workspace_drops_rows_resets_filter_and_loading_and_swaps_fixtures(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::HuddleFilter;
+
+        let fx_a = Arc::new(crate::fixtures::load());
+        let fx_b = Arc::new(crate::fixtures::workspace(1));
+        let ch_a = fx_a.channels[0].id.clone();
+        let me_a = fx_a.self_user.clone();
+
+        let view = cx.update(|cx| HuddlesView::new(fx_a.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.set_huddles(
+                vec![RecentHuddle {
+                    channel: ch_a.clone(),
+                    ts: Ts::from("1700000100.000100"),
+                    participants: vec![me_a],
+                    live: true,
+                    duration_secs: None,
+                    reply_count: 1,
+                    transcript_call_id: None,
+                    transcript_lines: 0,
+                }],
+                cx,
+            );
+            v.filter = HuddleFilter::Dms;
+            v.loading = true;
+
+            v.clear_for_workspace(fx_b.clone(), cx);
+
+            assert!(
+                v.huddles.is_empty(),
+                "outgoing workspace huddles must be cleared"
+            );
+            assert_eq!(v.filter, HuddleFilter::All, "filter must reset to All");
+            assert!(!v.loading, "loading flag must reset to false");
+            assert!(
+                Arc::ptr_eq(&v.fixtures, &fx_b),
+                "fixtures must point at the incoming workspace"
+            );
+            assert!(v.suggested_peer().is_none());
         });
     }
 }

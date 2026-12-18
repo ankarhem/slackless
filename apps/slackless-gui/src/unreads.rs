@@ -19,7 +19,7 @@
 //! emits `UnreadsEvent::OpenConversation(ChannelId)` / `OpenLink(LinkTarget)`
 //! / `MarkRead { channel, ts }` / `MarkAllRead`
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -494,28 +494,30 @@ impl UnreadsView {
             .focused
             .and_then(|ix| self.groups.get(ix))
             .map(|group| group.channel.clone());
-        let mut fresh: Vec<Option<UnreadGroup>> = groups.into_iter().map(Some).collect();
-        let take = |fresh: &mut [Option<UnreadGroup>], channel: &ChannelId| {
-            let at = fresh
-                .iter()
-                .position(|group| group.as_ref().is_some_and(|g| &g.channel == channel))?;
-            fresh[at].take()
-        };
+        let keep_rank: HashMap<&ChannelId, usize> =
+            keep.iter().enumerate().map(|(ix, ch)| (ch, ix)).collect();
+        let mut fresh: HashMap<ChannelId, UnreadGroup> = groups
+            .into_iter()
+            .map(|group| (group.channel.clone(), group))
+            .collect();
         let mut merged: Vec<UnreadGroup> = self
             .groups
             .drain(..)
-            .filter(|group| keep.contains(&group.channel))
-            .map(|group| take(&mut fresh, &group.channel).unwrap_or(group))
+            .filter(|group| keep_rank.contains_key(&group.channel))
+            .map(|group| fresh.remove(&group.channel).unwrap_or(group))
             .collect();
+        let mut merged_ids: HashSet<ChannelId> =
+            merged.iter().map(|group| group.channel.clone()).collect();
         for channel in keep {
-            if merged.iter().any(|group| &group.channel == channel) {
+            if merged_ids.contains(channel) {
                 continue;
             }
-            if let Some(group) = take(&mut fresh, channel) {
+            if let Some(group) = fresh.remove(channel) {
+                merged_ids.insert(group.channel.clone());
                 merged.push(group);
             }
         }
-        merged.sort_by_key(|group| keep.iter().position(|channel| *channel == group.channel));
+        merged.sort_by_key(|group| keep_rank.get(&group.channel).copied());
         self.loading = false;
         self.set_groups_with_focus(merged, focused_channel, cx);
     }
@@ -558,6 +560,9 @@ impl UnreadsView {
     }
 
     fn set_sort(&mut self, sort: UnreadsSort, cx: &mut Context<Self>) {
+        if self.sort == sort {
+            return;
+        }
         let focused_channel = self
             .focused
             .and_then(|ix| self.groups.get(ix))
@@ -573,13 +578,14 @@ impl UnreadsView {
     fn apply_sort(&mut self) {
         match self.sort {
             UnreadsSort::Recommended => {
-                let order = &self.recommended_order;
-                self.groups.sort_by_key(|group| {
-                    order
-                        .iter()
-                        .position(|channel| channel == &group.channel)
-                        .unwrap_or(usize::MAX)
-                });
+                let rank: HashMap<&ChannelId, usize> = self
+                    .recommended_order
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, channel)| (channel, ix))
+                    .collect();
+                self.groups
+                    .sort_by_key(|group| rank.get(&group.channel).copied().unwrap_or(usize::MAX));
             }
             UnreadsSort::Newest => {
                 self.groups.sort_by(|a, b| b.newest_ts.cmp(&a.newest_ts));
@@ -739,9 +745,16 @@ impl UnreadsView {
 
 impl Render for UnreadsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let group_count = self.groups.len();
+        let _perf =
+            crate::perf::RenderTimer::start("UnreadsView", move || format!("groups={group_count}"));
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let background = theme.background;
+        let quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
+            &self.fixtures.quick_reactions,
+            cx,
+        ));
         let groups = &self.groups;
         let collapsed = &self.collapsed;
         let (replying, open_thread, saved) = (&self.replying, &self.open_thread, &self.saved);
@@ -857,6 +870,7 @@ impl Render for UnreadsView {
                                     reply_input,
                                     open_thread: open_thread.as_ref(),
                                     saved_set: saved,
+                                    quick_reactions: &quick_reactions,
                                     background,
                                 },
                                 cx,
@@ -895,6 +909,7 @@ struct UnreadCardArgs<'a> {
     reply_input: Option<Entity<TextareaState>>,
     open_thread: Option<&'a (ChannelId, Ts)>,
     saved_set: &'a HashSet<Ts>,
+    quick_reactions: &'a Rc<Vec<String>>,
     background: Hsla,
 }
 
@@ -913,6 +928,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
         reply_input,
         open_thread,
         saved_set,
+        quick_reactions,
         background,
     } = args;
     let theme = cx.theme();
@@ -1218,7 +1234,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
             )
             // Align flush with `message_row_linked`'s body (36px avatar + 12px gap).
             .map(|bar| div().pl(px(48.)).child(bar));
-            let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+            let quick = Rc::clone(quick_reactions);
             let hover_fixtures = fixtures.clone();
             let menu_handler = handler.clone();
             let row_key = key.clone();

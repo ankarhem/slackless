@@ -1040,6 +1040,7 @@ impl App {
         self.close_image_viewer(window, cx);
         crate::media::clear_pdf_cache(window, cx);
         window.close_dialog(cx);
+        self.switcher.update(cx, |s, _| s.cancel_pending());
         self.modal_stack
             .update(cx, |stack, cx| stack.dismiss_all(window, cx));
         self.workflow_details = None;
@@ -1209,9 +1210,13 @@ impl App {
         self.last_right_pane = None;
         self.user_menu_open = false;
         self.canvas_query.clear();
+        self.canvas_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
         crate::canvas::clear_ui_store(cx);
         crate::lists::clear_ui_store(cx);
         self.list_query.clear();
+        self.list_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.list_sort = None;
         let fixtures = self.fixtures.clone();
         self.emoji_picker.update(cx, |picker, cx| {
@@ -1229,6 +1234,12 @@ impl App {
         });
         self.unreads.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), cx)
+        });
+        self.huddles.update(cx, |view, cx| {
+            view.clear_for_workspace(fixtures.clone(), cx)
+        });
+        self.status_picker.update(cx, |picker, cx| {
+            picker.clear_for_workspace(fixtures.clone(), cx)
         });
         self.files_page.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), window, cx)
@@ -2053,5 +2064,100 @@ impl App {
         self.files_page
             .update(cx, |page, cx| page.open(fixtures, cx));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::gpui::test]
+    fn switch_workspace_clears_huddles_status_recent_and_canvas_list_search_fields(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let ch = app.channel.clone();
+                let me = app.fixtures.self_user.clone();
+                app.canvas_query = "roadmap".into();
+                app.canvas_search
+                    .update(cx, |s, cx| s.set_value("roadmap", window, cx));
+                app.list_query = "urgent".into();
+                app.list_search
+                    .update(cx, |s, cx| s.set_value("urgent", window, cx));
+                app.huddles.update(cx, |view, cx| {
+                    view.set_huddles(
+                        vec![crate::huddles::RecentHuddle {
+                            channel: ch,
+                            ts: Ts::from("1700000100.000100"),
+                            participants: vec![me],
+                            live: true,
+                            duration_secs: None,
+                            reply_count: 0,
+                            transcript_call_id: None,
+                            transcript_lines: 0,
+                        }],
+                        cx,
+                    );
+                });
+                app.status_picker.update(cx, |picker, _| {
+                    picker.seed_recent_for_test("coffee", "Break")
+                });
+
+                assert_eq!(app.canvas_search.read(cx).value().as_str(), "roadmap");
+                assert_eq!(app.list_search.read(cx).value().as_str(), "urgent");
+                assert_eq!(app.huddles.read(cx).test_state(), (1, false));
+                assert_eq!(app.status_picker.read(cx).recent_count(), 1);
+
+                app.switch_workspace(1, window, cx);
+
+                assert!(app.canvas_query.is_empty());
+                assert_eq!(
+                    app.canvas_search.read(cx).value().as_str(),
+                    "",
+                    "workspace switch must clear canvas_search textarea"
+                );
+                assert!(app.list_query.is_empty());
+                assert_eq!(
+                    app.list_search.read(cx).value().as_str(),
+                    "",
+                    "workspace switch must clear list_search textarea"
+                );
+                assert_eq!(
+                    app.huddles.read(cx).test_state(),
+                    (0, false),
+                    "workspace switch must clear HuddlesView rows and loading state"
+                );
+                assert_eq!(
+                    app.status_picker.read(cx).recent_count(),
+                    0,
+                    "workspace switch must clear StatusPicker recent statuses"
+                );
+            });
+        });
     }
 }

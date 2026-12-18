@@ -1434,3 +1434,90 @@ fn preferences_inputs_and_advanced_actions_update_settings_and_emit_events(
         assert_eq!(events.borrow().as_slice(), &[click_ev]);
     }
 }
+
+#[gpui::test]
+fn preferences_window_close_action_stops_mic_probe_and_removes_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::gpui::Focusable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let win_slot: Rc<RefCell<Option<Entity<window::PreferencesWindow>>>> =
+        Rc::new(RefCell::new(None));
+    let prefs_in = prefs_slot.clone();
+    let win_in = win_slot.clone();
+    let handle = cx.open_window(
+        gpui::size(gpui::px(920.), gpui::px(640.)),
+        move |window, cx| {
+            let prefs = Preferences::new(window, cx);
+            let prefs_win = cx.new(|cx| window::PreferencesWindow::new(prefs.clone(), window, cx));
+            *prefs_in.borrow_mut() = Some(prefs);
+            *win_in.borrow_mut() = Some(prefs_win.clone());
+            gpui_kit::base::Root::new(prefs_win, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences entity");
+    let prefs_win = win_slot
+        .borrow_mut()
+        .take()
+        .expect("PreferencesWindow entity");
+    let win_any: gpui::AnyWindowHandle = handle.into();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win_any, cx);
+
+    let (before_audio_gen, before_cam_gen) = vcx.update(|window, cx| {
+        assert_eq!(
+            window.focused(cx),
+            Some(prefs_win.read(cx).focus_handle(cx)),
+            "PreferencesWindow must focus its FocusHandle on open"
+        );
+        prefs.update(cx, |p, _| {
+            p.audio_loading = true;
+            p.mic_level = 0.65;
+            p.camera_preview_on = true;
+        });
+        let _ = window.draw(cx);
+        let p = prefs.read(cx);
+        (p.audio_probe_gen, p.camera_probe_gen)
+    });
+
+    assert!(
+        vcx.update(|_, cx| cx.windows().contains(&win_any)),
+        "PreferencesWindow must be open before CloseWindow"
+    );
+
+    vcx.dispatch_action(crate::menu_bar::CloseWindow);
+    vcx.run_until_parked();
+    drop(vcx);
+
+    assert!(
+        !cx.update(|cx| cx.windows()).contains(&win_any),
+        "CloseWindow dispatched via PreferencesWindow FocusHandle must close the window"
+    );
+    cx.read(|cx| {
+        let p = prefs.read(cx);
+        assert_eq!(
+            p.audio_probe_gen,
+            before_audio_gen.wrapping_add(1),
+            "CloseWindow must invoke stop_mic_probe and bump audio_probe_gen"
+        );
+        assert!(!p.audio_loading, "stop_mic_probe must clear audio_loading");
+        assert_eq!(p.mic_level, 0.0, "stop_mic_probe must reset mic_level");
+        assert_eq!(
+            p.camera_probe_gen,
+            before_cam_gen.wrapping_add(1),
+            "stop_mic_probe must also stop camera preview"
+        );
+        assert!(
+            !p.camera_preview_on,
+            "stop_mic_probe must clear camera_preview_on"
+        );
+    });
+}

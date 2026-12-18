@@ -183,6 +183,19 @@ pub(super) fn file_card(file: &File, cx: &App) -> Div {
 }
 
 #[derive(IntoElement)]
+struct PdfRemoteThumbFallback {
+    file_id: String,
+    url: String,
+}
+
+impl RenderOnce for PdfRemoteThumbFallback {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::media::request_pdf_inline_thumb(self.file_id, self.url, window, cx);
+        div().size_full()
+    }
+}
+
+#[derive(IntoElement)]
 struct PdfPreviewCard {
     file: File,
     ix: usize,
@@ -198,19 +211,16 @@ impl RenderOnce for PdfPreviewCard {
         let id_str = file.id.to_string();
 
         let local_thumb = crate::media::cached_pdf_inline_thumb(&id_str, cx);
-        let remote_thumb_failed = matches!(
-            &self.thumb_source,
-            Some(ImageSource::Resource(resource))
-                if matches!(
-                    window.get_asset::<gpui_kit::gpui::ImgResourceLoader>(resource, cx),
-                    Some(Err(_))
-                )
-        );
-        let remote_thumb = (!remote_thumb_failed)
-            .then_some(self.thumb_source)
-            .flatten();
-        let preview_source = local_thumb.map(ImageSource::Render).or(remote_thumb);
+        let has_local_thumb = local_thumb.is_some();
+        let local_thumb_failed =
+            !has_local_thumb && crate::media::pdf_inline_thumb_failed(&id_str, cx);
+        let preview_source = if local_thumb_failed {
+            None
+        } else {
+            local_thumb.map(ImageSource::Render).or(self.thumb_source)
+        };
         if preview_source.is_none()
+            && !local_thumb_failed
             && let Some(url) = dl_url.clone()
         {
             crate::media::request_pdf_inline_thumb(id_str.clone(), url, window, cx);
@@ -285,6 +295,20 @@ impl RenderOnce for PdfPreviewCard {
             .bg(theme.muted)
             .overflow_hidden()
             .when_some(preview_source, |col, src| {
+                let mut picture = crate::media::Picture::new(src)
+                    .fit(ObjectFit::Contain)
+                    .top_radius(px(7.))
+                    .placeholder(crate::media::thumb_tiny_source(file.thumb_tiny.as_deref()));
+                if !has_local_thumb && let Some(fallback_url) = dl_url.clone() {
+                    let fallback_id = id_str.clone();
+                    picture = picture.fallback(move || {
+                        PdfRemoteThumbFallback {
+                            file_id: fallback_id.clone(),
+                            url: fallback_url.clone(),
+                        }
+                        .into_any_element()
+                    });
+                }
                 col.child(
                     div()
                         .relative()
@@ -295,14 +319,7 @@ impl RenderOnce for PdfPreviewCard {
                         .border_b_1()
                         .border_color(theme.border)
                         .overflow_hidden()
-                        .child(
-                            crate::media::Picture::new(src)
-                                .fit(ObjectFit::Contain)
-                                .top_radius(px(7.))
-                                .placeholder(crate::media::thumb_tiny_source(
-                                    file.thumb_tiny.as_deref(),
-                                )),
-                        )
+                        .child(picture)
                         .child(
                             div()
                                 .absolute()

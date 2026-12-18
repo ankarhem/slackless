@@ -383,7 +383,6 @@ pub(super) fn transcript_row(
     let is_ephemeral = message.is_ephemeral;
     let thread_bg = crate::theme::thread_root(cx);
     let editing_bg = crate::theme::editing_row(cx);
-    let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
     let hover_fixtures = store.fixtures.clone();
     let menu_handler = handler.clone();
     let row_key = key.clone();
@@ -450,6 +449,8 @@ pub(super) fn transcript_row(
                     .child(body),
             )
             .when(!editing && revealed, |card| {
+                let quick =
+                    crate::preferences::active_quick_reactions(&hover_fixtures.quick_reactions, cx);
                 card.child(actions::hover_toolbar(
                     &row_key,
                     &quick,
@@ -695,12 +696,16 @@ pub fn message_row_linked(
     cx: &App,
 ) -> Div {
     message_row_for_surface(
-        fixtures,
-        message,
-        handler,
-        links,
-        grouped,
-        crate::files::ImageSurface::Channel,
+        RowSurfaceSpec {
+            fixtures,
+            message,
+            cached: None,
+            kit: None,
+            handler,
+            links,
+            grouped,
+            surface: crate::files::ImageSurface::Channel,
+        },
         cx,
     )
 }
@@ -716,31 +721,76 @@ pub fn message_row_in_thread(
     cx: &App,
 ) -> Div {
     message_row_for_surface(
-        fixtures,
-        message,
-        handler,
-        links,
-        grouped,
-        crate::files::ImageSurface::Thread,
+        RowSurfaceSpec {
+            fixtures,
+            message,
+            cached: None,
+            kit: None,
+            handler,
+            links,
+            grouped,
+            surface: crate::files::ImageSurface::Thread,
+        },
         cx,
     )
 }
 
-fn message_row_for_surface(
+/// [`message_row_in_thread`] backed by a caller-owned [`BodyCache`] and optional interactive
+/// [`BlockKitState`] so thread scrolling reuses modeled message bodies across frames.
+#[allow(clippy::too_many_arguments)]
+pub fn message_row_in_thread_cached(
     fixtures: &Arc<Fixtures>,
-    message: &Message,
+    message: &Rc<Message>,
+    bodies: &RefCell<BodyCache>,
+    kit: Option<&Entity<BlockKitState>>,
     handler: Option<&actions::ActionHandler>,
     links: Option<&LinkHandler>,
     grouped: Option<SharedString>,
-    surface: crate::files::ImageSurface,
     cx: &App,
 ) -> Div {
+    message_row_for_surface(
+        RowSurfaceSpec {
+            fixtures,
+            message,
+            cached: Some((message, bodies)),
+            kit,
+            handler,
+            links,
+            grouped,
+            surface: crate::files::ImageSurface::Thread,
+        },
+        cx,
+    )
+}
+
+struct RowSurfaceSpec<'a> {
+    fixtures: &'a Arc<Fixtures>,
+    message: &'a Message,
+    cached: Option<(&'a Rc<Message>, &'a RefCell<BodyCache>)>,
+    kit: Option<&'a Entity<BlockKitState>>,
+    handler: Option<&'a actions::ActionHandler>,
+    links: Option<&'a LinkHandler>,
+    grouped: Option<SharedString>,
+    surface: crate::files::ImageSurface,
+}
+
+fn message_row_for_surface(spec: RowSurfaceSpec<'_>, cx: &App) -> Div {
+    let RowSurfaceSpec {
+        fixtures,
+        message,
+        cached,
+        kit,
+        handler,
+        links,
+        grouped,
+        surface,
+    } = spec;
     let prefs = crate::preferences::display_prefs(cx);
     let author_key = author_key(message);
     let author = author_name_with(message, fixtures, prefs.display_names_only);
     let kcx = match links.cloned() {
-        Some(links) => KitCx::new(fixtures, None, &message.ts).with_links(links),
-        None => KitCx::new(fixtures, None, &message.ts),
+        Some(links) => KitCx::new(fixtures, kit, &message.ts).with_links(links),
+        None => KitCx::new(fixtures, kit, &message.ts),
     };
     // A row with a handler (the thread panel) opens its images through it too.
     let kcx = match handler {
@@ -752,6 +802,10 @@ fn message_row_for_surface(
                 }))
         }
         None => kcx,
+    };
+    let rendered_body = match cached {
+        Some((rc_message, bodies)) => message_body_cached(rc_message, bodies, fixtures, &kcx, cx),
+        None => message_body(message, &kcx, cx),
     };
     let mut body = v_flex()
         .flex_1()
@@ -768,7 +822,7 @@ fn message_row_for_surface(
                 cx,
             ))
         })
-        .child(message_body(message, &kcx, cx));
+        .child(rendered_body);
     if let Some(files) = crate::files::attachments_for_surface(
         fixtures,
         None,
@@ -787,7 +841,7 @@ fn message_row_for_surface(
         handler,
         cx,
     ));
-    let compact = crate::preferences::display_prefs(cx).compact;
+    let compact = prefs.compact;
     let avatar_size = message_avatar_size(compact);
     let gutter = match grouped {
         // Slack's continuation gutter: the time, shown while the row is hovered.
@@ -866,10 +920,11 @@ pub(super) fn profile_link(
                         user: hover_user.clone(),
                         anchor: Bounds::new(at, size(px(40.), px(20.))),
                     },
+                    window,
                     cx,
                 );
             } else {
-                hover_card::left(&hover_key, cx);
+                hover_card::left(&hover_key, window, cx);
             }
         })
         .into_any_element()

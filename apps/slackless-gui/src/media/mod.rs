@@ -4,6 +4,7 @@
 //! live in focused submodules and are re-exported here.
 
 mod audio_player;
+mod cache;
 mod clipboard;
 mod downloads;
 mod http;
@@ -16,6 +17,8 @@ pub use audio_player::{
     audio_state, cycle_audio_rate, media_cache_policy, seek_audio, set_media_cache_policy,
     stop_audio, toggle_audio, toggle_audio_mute,
 };
+pub use cache::{BoundedImageCache, DEFAULT_MEDIA_IMAGE_CACHE_BYTES, TRANSIENT_IMAGE_CACHE_BYTES};
+pub(crate) use cache::{default_image_cache, set_default_image_cache};
 pub use clipboard::image_context_menu;
 pub(crate) use downloads::active_fetcher;
 #[cfg(test)]
@@ -28,8 +31,8 @@ pub use downloads::{
 pub use http::{CoreHttp, OfflineHttp, install_image_retry_watcher, retry_failed_images};
 pub use pdf::{
     cached_pdf_inline_thumb, cached_pdf_page, cached_pdf_page_count, clear_pdf_cache,
-    evict_viewer_pdf_pages, pdf_cache_usage, request_pdf_inline_thumb, store_cached_pdf_page,
-    store_pdf_page_count,
+    evict_viewer_pdf_pages, pdf_cache_usage, pdf_inline_thumb_failed, request_pdf_inline_thumb,
+    store_cached_pdf_page, store_pdf_page_count,
 };
 pub(crate) use pdf::{
     evict_pdf_image, extract_pdf_doc_page_text, fetch_open_pdf_doc, render_pdf_doc_page,

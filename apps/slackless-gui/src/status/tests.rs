@@ -1524,3 +1524,157 @@ fn status_picker_renders_custom_emoji_image_instead_of_fallback_glyph(
     assert!(vcx.debug_bounds("status-emoji-glyph").is_some());
     assert!(vcx.debug_bounds("status-emoji-image").is_none());
 }
+
+#[gpui::test]
+fn status_picker_supports_clearing_initial_status_emoji_only_save_and_workspace_reset(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{StatusEvent, StatusPicker};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fx_a = Arc::new(crate::fixtures::load());
+    let fx_b = Arc::new(crate::fixtures::workspace(1));
+    let saved: Rc<RefCell<Vec<Option<UserStatus>>>> = Rc::new(RefCell::new(Vec::new()));
+    let saved_sub = saved.clone();
+    let mut picker_slot = None;
+    let init_fx = fx_a.clone();
+    let win = cx.add_window(|window, cx| {
+        let picker = StatusPicker::new(init_fx, window, cx);
+        cx.subscribe(&picker, move |_, _, ev: &StatusEvent, _| {
+            if let StatusEvent::Save(status) = ev {
+                saved_sub.borrow_mut().push(status.clone());
+            }
+        })
+        .detach();
+        picker_slot = Some(picker.clone());
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    let picker = picker_slot.expect("mounted StatusPicker");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let no_mod = gpui::Modifiers::default();
+
+    // 1. Blank picker: Save is disabled and clicking Save emits nothing.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.edit(None, "Acme".into(), window, cx));
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("status-clear").is_none());
+    assert!(vcx.debug_bounds("status-clear-after").is_none());
+    let save_pt = vcx
+        .debug_bounds("status-save")
+        .expect("status-save")
+        .center();
+    vcx.simulate_click(save_pt, no_mod);
+    vcx.run_until_parked();
+    assert!(
+        saved.borrow().is_empty(),
+        "blank status with no initial status must keep Save disabled"
+    );
+
+    // 2. Picking an emoji alone (no text) enables clear, details, and Save, emitting Some(UserStatus)
+    //    with empty text.
+    let em_pt = vcx
+        .debug_bounds("status-emoji")
+        .expect("status-emoji")
+        .center();
+    vcx.simulate_click(em_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let choice_pt = vcx
+        .debug_bounds("status-emoji-choice-0")
+        .expect("status-emoji-choice-0")
+        .center();
+    vcx.simulate_click(choice_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("status-clear").is_some(),
+        "emoji-only status must show clear button"
+    );
+    assert!(
+        vcx.debug_bounds("status-clear-after").is_some(),
+        "emoji-only status must show details section"
+    );
+    let save_pt = vcx
+        .debug_bounds("status-save")
+        .expect("status-save")
+        .center();
+    vcx.simulate_click(save_pt, no_mod);
+    vcx.run_until_parked();
+    {
+        let log = saved.borrow();
+        assert_eq!(log.len(), 1);
+        let status = log[0]
+            .as_ref()
+            .expect("emoji-only status must save as Some");
+        assert!(!status.emoji.is_empty());
+        assert!(status.text.is_empty());
+    }
+    assert_eq!(picker.read_with(&vcx, |p, _| p.recent_count()), 1);
+
+    // 3. Opening with an existing status, clicking Clear, then clicking Save must emit Save(None).
+    let existing = UserStatus {
+        emoji: "coffee".into(),
+        text: "Lunch".into(),
+        clear_after: 1,
+        pause: false,
+        expiration: None,
+        source: StatusSource::Manual,
+    };
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.edit(Some(&existing), "Acme".into(), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    let clear_pt = vcx
+        .debug_bounds("status-clear")
+        .expect("status-clear")
+        .center();
+    vcx.simulate_click(clear_pt, no_mod);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let save_pt = vcx
+        .debug_bounds("status-save")
+        .expect("status-save")
+        .center();
+    vcx.simulate_click(save_pt, no_mod);
+    vcx.run_until_parked();
+    assert_eq!(
+        saved.borrow().last(),
+        Some(&None),
+        "clearing an existing status and clicking Save must emit StatusEvent::Save(None)"
+    );
+
+    // 4. Switching workspaces clears `recent` so outgoing workspace statuses do not leak.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| {
+            p.clear_for_workspace(fx_b.clone(), cx);
+            p.edit(None, "Beta".into(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert_eq!(
+        picker.read_with(&vcx, |p, _| p.recent_count()),
+        0,
+        "clear_for_workspace must drop outgoing workspace recent statuses"
+    );
+    assert!(
+        vcx.debug_bounds("status-recent-0").is_none(),
+        "recent section must not render outgoing workspace statuses"
+    );
+}

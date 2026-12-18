@@ -2876,3 +2876,136 @@ fn schedule_chevron_disabled_when_empty_or_media_and_edit_mode_omits_plus(cx: &m
     assert!(vcx.debug_bounds("act-format").is_some());
     assert!(vcx.debug_bounds("act-emoji").is_some());
 }
+
+#[gpui::test]
+fn load_draft_resets_ephemeral_state_and_snippet_dialog_guards_draft_gen_and_edit_mode(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let slot = Rc::new(RefCell::new(None));
+    let slot_c = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(600.), gpui::px(480.)),
+        move |window, cx| {
+            let composer = Composer::new(
+                "Message #eng".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            *slot_c.borrow_mut() = Some(composer.clone());
+            let view = cx.new(|_| ComposerHarness { composer });
+            gpui_kit::base::Root::new(view, window, cx)
+        },
+    );
+    let composer = slot.borrow_mut().take().expect("mounted Composer");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+    // 1. `load_draft` must clear dismissed menu offset, typing throttle, and spellcheck state.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.dismissed = Some(0);
+            c.typing_sent = Some(std::time::Instant::now());
+            c.misspellings.clear();
+            c.misspellings.push(0..4);
+            c.spell_guesses = Some((0..4, "helo".into(), vec!["hello".into()]));
+            c.spell_typing_end = Some(4);
+
+            c.load_draft("@", cx);
+
+            assert!(c.dismissed.is_none(), "load_draft must clear dismissed");
+            assert!(c.typing_sent.is_none(), "load_draft must clear typing_sent");
+            assert!(
+                c.misspellings.is_empty(),
+                "load_draft must clear misspellings"
+            );
+            assert!(
+                c.spell_guesses.is_none(),
+                "load_draft must clear spell_guesses"
+            );
+            assert!(
+                c.spell_typing_end.is_none(),
+                "load_draft must clear spell_typing_end"
+            );
+            assert!(
+                c.menu.is_some(),
+                "clearing stale dismissed=Some(0) must allow `@` menu on the newly loaded draft"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 2. Stale text snippet dialog after `load_draft` bumps `draft_gen` must NOT attach.
+    use gpui_kit::component::WindowExt as _;
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.load_draft("", cx);
+            c.open_text_snippet(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let body_pt = vcx
+        .debug_bounds("snippet-body")
+        .expect("snippet-body")
+        .center();
+    vcx.simulate_click(body_pt, Modifiers::default());
+    vcx.simulate_input("fn stale_channel() {}");
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.load_draft("switched channel", cx));
+        let _ = window.draw(cx);
+    });
+    let create_pt = vcx
+        .debug_bounds("snippet-create")
+        .expect("snippet-create")
+        .center();
+    vcx.simulate_click(create_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            composer.read(cx).attachments().is_empty(),
+            "stale snippet dialog must not attach after draft_gen advanced"
+        );
+    });
+
+    // 3. Stale text snippet dialog after composer enters `edit_mode` must NOT attach.
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| c.open_text_snippet(window, cx));
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    let body_pt = vcx
+        .debug_bounds("snippet-body")
+        .expect("snippet-body")
+        .center();
+    vcx.simulate_click(body_pt, Modifiers::default());
+    vcx.simulate_input("fn edit_mode_guard() {}");
+    vcx.update(|window, cx| {
+        composer.update(cx, |c, cx| {
+            c.edit_mode = true;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let create_pt = vcx
+        .debug_bounds("snippet-create")
+        .expect("snippet-create")
+        .center();
+    vcx.simulate_click(create_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            composer.read(cx).attachments().is_empty(),
+            "snippet dialog must not attach when composer entered edit_mode"
+        );
+    });
+}

@@ -20,8 +20,8 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, App, Bounds, Context, Div, Entity, FontWeight, Global, InteractiveElement as _,
     IntoElement as _, MouseDownEvent, ParentElement as _, Pixels, Point, SharedString, Size,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, point,
-    px,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, WindowId,
+    div, point, px,
 };
 use slackless_core::types::{Team, UserId};
 
@@ -68,49 +68,54 @@ impl PartialEq for LinkTrigger {
     }
 }
 
-/// Window-wide routing of trigger hover reports into the root (installed by [`init`]); the
-/// reports carry no window state, so a missing root (tests, dialogs) makes them no-ops.
+/// Window-wide routing of trigger hover reports into the root (installed by [`init`]);
+/// reports from secondary/pop-out windows (different [`WindowId`]) or without an installed root
+/// are no-ops so pop-out hovers never drive the primary window's hover cards.
 struct Router {
     app: WeakEntity<Root>,
+    window_id: WindowId,
 }
 
 impl Global for Router {}
 
-/// Route hover reports to `app`'s lifecycle. Called once from `App::new`.
-pub(crate) fn init(app: &Entity<Root>, cx: &mut App) {
+/// Route hover reports from `window` to `app`'s lifecycle. Called once from `App::new`.
+pub(crate) fn init(app: &Entity<Root>, window: &Window, cx: &mut App) {
     cx.set_global(Router {
         app: app.downgrade(),
+        window_id: window.window_handle().window_id(),
     });
 }
 
 /// The pointer entered a profile hover trigger (an @mention pill or an author name).
-pub(crate) fn entered(trigger: Trigger, cx: &mut App) {
-    update(cx, |app, cx| app.profile_hover_entered(trigger, cx));
+pub(crate) fn entered(trigger: Trigger, window: &Window, cx: &mut App) {
+    update(window, cx, |app, cx| app.profile_hover_entered(trigger, cx));
 }
 
 /// The pointer left the trigger registered under `key`.
-pub(crate) fn left(key: &SharedString, cx: &mut App) {
-    update(cx, |app, cx| app.profile_hover_left(key, cx));
+pub(crate) fn left(key: &SharedString, window: &Window, cx: &mut App) {
+    update(window, cx, |app, cx| app.profile_hover_left(key, cx));
 }
 
 /// The pointer entered a URL link hover trigger in a message.
-pub(crate) fn link_entered(trigger: LinkTrigger, cx: &mut App) {
-    update(cx, |app, cx| app.link_hover_entered(trigger, cx));
+pub(crate) fn link_entered(trigger: LinkTrigger, window: &Window, cx: &mut App) {
+    update(window, cx, |app, cx| app.link_hover_entered(trigger, cx));
 }
 
 /// The pointer left the link hover trigger registered under `key`.
-pub(crate) fn link_left(key: &SharedString, cx: &mut App) {
-    update(cx, |app, cx| app.link_hover_left(key, cx));
+pub(crate) fn link_left(key: &SharedString, window: &Window, cx: &mut App) {
+    update(window, cx, |app, cx| app.link_hover_left(key, cx));
 }
 
 /// Immediately dismiss any open link hover card (e.g. on right-click or click).
-pub(crate) fn link_dismiss(cx: &mut App) {
-    update(cx, |app, cx| app.close_link_hover_card(cx));
+pub(crate) fn link_dismiss(window: &Window, cx: &mut App) {
+    update(window, cx, |app, cx| app.close_link_hover_card(cx));
 }
 
-fn update(cx: &mut App, route: impl FnOnce(&mut Root, &mut Context<Root>)) {
+fn update(window: &Window, cx: &mut App, route: impl FnOnce(&mut Root, &mut Context<Root>)) {
+    let window_id = window.window_handle().window_id();
     let Some(app) = cx
         .try_global::<Router>()
+        .filter(|router| router.window_id == window_id)
         .and_then(|router| router.app.upgrade())
     else {
         return;
@@ -1084,5 +1089,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn router_ignores_hover_events_from_secondary_windows(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render, Window};
+        use std::cell::RefCell;
+        use std::sync::Arc;
+
+        struct EmptyView;
+        impl Render for EmptyView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = crate::fixtures::load();
+        let peer = fixtures
+            .people()
+            .find(|u| u.id != fixtures.self_user && !u.is_bot)
+            .expect("peer user")
+            .id
+            .clone();
+
+        let app_slot: Rc<RefCell<Option<Entity<Root>>>> = Rc::new(RefCell::new(None));
+        let app_in = app_slot.clone();
+        let primary = cx.open_window(size(px(800.), px(600.)), move |window, cx| {
+            let app = Root::new(
+                Arc::new(fixtures),
+                crate::bridge::CoreBridge::offline(),
+                window,
+                cx,
+            );
+            init(&app, window, cx);
+            *app_in.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = app_slot.borrow_mut().take().expect("Root");
+
+        let secondary = cx.open_window(size(px(400.), px(300.)), |window, cx| {
+            let view = cx.new(|_| EmptyView);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+
+        let profile_trigger = Trigger {
+            key: SharedString::from("popout-mention"),
+            user: peer,
+            anchor: Bounds::default(),
+        };
+        let link_trigger = LinkTrigger {
+            key: SharedString::from("popout-link"),
+            url: SharedString::from("https://example.com/popout"),
+            anchor: Bounds::default(),
+            handler: None,
+        };
+
+        // Hover events originating in a secondary (pop-out) window must be ignored.
+        secondary
+            .update(cx, |_, window, cx| {
+                entered(profile_trigger.clone(), window, cx);
+                link_entered(link_trigger.clone(), window, cx);
+            })
+            .expect("update secondary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (false, false, false, false),
+                "secondary window hover events must not route to primary Router"
+            );
+        });
+
+        // Hover events from the primary window route normally, and secondary leaves/dismisses
+        // cannot clear them.
+        primary
+            .update(cx, |_, window, cx| {
+                entered(profile_trigger.clone(), window, cx);
+            })
+            .expect("update primary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (true, false, false, false)
+            );
+        });
+
+        secondary
+            .update(cx, |_, window, cx| {
+                left(&profile_trigger.key, window, cx);
+            })
+            .expect("update secondary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (true, false, false, false),
+                "secondary window leave must not clear primary window hover trigger"
+            );
+        });
+
+        primary
+            .update(cx, |_, window, cx| {
+                link_entered(link_trigger.clone(), window, cx);
+            })
+            .expect("update primary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (false, false, true, false)
+            );
+        });
+
+        secondary
+            .update(cx, |_, window, cx| {
+                link_left(&link_trigger.key, window, cx);
+                link_dismiss(window, cx);
+            })
+            .expect("update secondary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (false, false, true, false),
+                "secondary window link_left/link_dismiss must not affect primary window"
+            );
+        });
+
+        primary
+            .update(cx, |_, window, cx| {
+                link_left(&link_trigger.key, window, cx);
+            })
+            .expect("update primary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (false, false, false, false)
+            );
+        });
     }
 }

@@ -91,6 +91,9 @@ pub struct EmojiPicker {
     pub(super) gif_grid: UniformListScrollHandle,
     pub(super) gif_loading: bool,
     pub(super) gif_debounce: Option<Task<()>>,
+    /// Bounded LRU image cache for the GIFs tab so closing or switching tabs drops Metal GPU
+    /// textures cleanly without calling `window.get_asset` on unviewed tiles.
+    pub(super) gif_cache: Entity<crate::media::BoundedImageCache>,
     /// Slack skin tone, 1 (default) to 6.
     tone: u8,
     tones_open: bool,
@@ -120,6 +123,8 @@ impl EmojiPicker {
         window: &mut Window,
         cx: &mut gpui_kit::gpui::App,
     ) -> Entity<EmojiPicker> {
+        let gif_cache =
+            crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
         cx.new(|cx| {
             let search = cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -196,6 +201,7 @@ impl EmojiPicker {
                 gif_grid: UniformListScrollHandle::new(),
                 gif_loading: false,
                 gif_debounce: None,
+                gif_cache,
                 tones_open: false,
                 frequent,
                 rows: Vec::new(),
@@ -547,7 +553,17 @@ impl Render for EmojiPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.stale_gif_urls.is_empty() {
             let stale = std::mem::take(&mut self.stale_gif_urls);
+            let gif_cache = self.gif_cache.clone();
             window.defer(cx, move |window, cx| {
+                gif_cache.update(cx, |cache, cx| {
+                    for url in &stale {
+                        if let gpui_kit::gpui::ImageSource::Resource(ref resource) =
+                            gpui_kit::gpui::ImageSource::from(url.as_str())
+                        {
+                            cache.remove_if_loaded(resource, window, cx);
+                        }
+                    }
+                });
                 for url in stale {
                     evict_gif_asset(&url, window, cx);
                 }

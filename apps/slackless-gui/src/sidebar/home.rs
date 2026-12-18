@@ -1,7 +1,7 @@
 //! Home sidebar sections, Files nav column, conversation rows, and More Unreads pill.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -75,6 +75,7 @@ impl Sidebar {
     /// The section flattens into direct children of the scroll list (each carrying the
     /// section's own padding) so its scroll handle can track every row.
     /// `(title, leading)` is the section's name and the icon or emoji before it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn section(
         &self,
         key: SharedString,
@@ -82,6 +83,8 @@ impl Sidebar {
         conversations: &[&Conversation],
         watermark: Option<&Ts>,
         section: Option<&ChannelSection>,
+        seen_rows: &mut HashSet<ChannelId>,
+        now_secs: i64,
         cx: &mut Context<Self>,
     ) -> Vec<(AnyElement, ListChild)> {
         let add_channels = key.as_ref() == "channels"
@@ -92,14 +95,14 @@ impl Sidebar {
         let open = !self.collapsed.contains(&key);
         let filter = self.section_filter(&key);
         let mut hidden = HiddenConversations::default();
-        let mut children = Vec::new();
+        let mut row_children = Vec::with_capacity(conversations.len());
         for &conversation in conversations {
             let unread = self.unread_in(conversation, watermark);
             // A "Find a conversation…" query lists every match, collapsed or stale; otherwise
             // the rows leave out what Slack's rules hide, which the header's "More
             // conversations" popover lists.
             let listed = if self.find_query.is_empty() {
-                let why = self.hidden_reason(conversation, unread, filter, open);
+                let why = self.hidden_reason_at(conversation, unread, filter, open, now_secs);
                 if let Some(why) = why {
                     hidden.push(why, conversation.id.clone());
                 }
@@ -113,21 +116,17 @@ impl Sidebar {
             if !listed {
                 continue;
             }
-            {
-                let mut rows = self.rows.borrow_mut();
-                if !rows
-                    .iter()
-                    .any(|(existing, _)| existing == &conversation.id)
-                {
-                    rows.push((conversation.id.clone(), unread.count > 0));
-                }
+            if seen_rows.insert(conversation.id.clone()) {
+                self.rows
+                    .borrow_mut()
+                    .push((conversation.id.clone(), unread.count > 0));
             }
             let kind = if unread.count > 0 {
                 ListChild::Unread(unread.mentions > 0)
             } else {
                 ListChild::Plain
             };
-            children.push((
+            row_children.push((
                 v_flex()
                     .px_2()
                     .child(self.conversation_row(conversation, watermark, section, &key, cx))
@@ -143,13 +142,13 @@ impl Sidebar {
             &hidden,
             cx,
         );
-        children.insert(
-            0,
-            (
-                v_flex().px_2().pt_2().child(header).into_any_element(),
-                ListChild::Plain,
-            ),
-        );
+        let mut children =
+            Vec::with_capacity(row_children.len() + 1 + usize::from(open && add_channels));
+        children.push((
+            v_flex().px_2().pt_2().child(header).into_any_element(),
+            ListChild::Plain,
+        ));
+        children.extend(row_children);
         if open && add_channels {
             children.push((
                 v_flex()
@@ -454,6 +453,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Vec<(AnyElement, ListChild)> {
         self.rows.borrow_mut().clear();
+        let mut seen_rows: HashSet<ChannelId> = HashSet::new();
+        let now_secs = super::sections::now_epoch_secs();
         let sections = self.section_set();
         let home_keep = |c: &Conversation| -> bool {
             if c.id == self.selected {
@@ -502,6 +503,8 @@ impl Sidebar {
                         &vip_dms,
                         watermark,
                         None,
+                        &mut seen_rows,
+                        now_secs,
                         cx,
                     ),
                 );
@@ -520,6 +523,8 @@ impl Sidebar {
                     &unread_all,
                     watermark,
                     None,
+                    &mut seen_rows,
+                    now_secs,
                     cx,
                 ));
             }
@@ -547,6 +552,8 @@ impl Sidebar {
                         &starred_rows,
                         watermark,
                         None,
+                        &mut seen_rows,
+                        now_secs,
                         cx,
                     ),
                 );
@@ -574,6 +581,8 @@ impl Sidebar {
                     &public,
                     watermark,
                     None,
+                    &mut seen_rows,
+                    now_secs,
                     cx,
                 ));
                 if !private.is_empty() {
@@ -583,6 +592,8 @@ impl Sidebar {
                         &private,
                         watermark,
                         None,
+                        &mut seen_rows,
+                        now_secs,
                         cx,
                     ));
                 }
@@ -594,6 +605,8 @@ impl Sidebar {
                     &filtered_ch,
                     watermark,
                     None,
+                    &mut seen_rows,
+                    now_secs,
                     cx,
                 ));
             }
@@ -604,6 +617,8 @@ impl Sidebar {
                 &filtered_dm,
                 watermark,
                 None,
+                &mut seen_rows,
+                now_secs,
                 cx,
             ));
             return list;
@@ -680,6 +695,8 @@ impl Sidebar {
                     &public,
                     watermark,
                     Some(section),
+                    &mut seen_rows,
+                    now_secs,
                     cx,
                 ));
                 if !private.is_empty() {
@@ -689,6 +706,8 @@ impl Sidebar {
                         &private,
                         watermark,
                         None,
+                        &mut seen_rows,
+                        now_secs,
                         cx,
                     ));
                 }
@@ -700,6 +719,8 @@ impl Sidebar {
                     &rows,
                     watermark,
                     Some(section),
+                    &mut seen_rows,
+                    now_secs,
                     cx,
                 ));
             }
@@ -724,13 +745,19 @@ impl Sidebar {
         };
         match sort {
             SectionSort::Recency => {
-                let latest = |c: &Conversation| {
-                    self.fixtures
+                rows.sort_by(|a, b| {
+                    let la = self
+                        .fixtures
                         .counts
-                        .get(&c.id)
-                        .and_then(|n| n.latest.clone())
-                };
-                rows.sort_by_key(|c| std::cmp::Reverse(latest(c)));
+                        .get(&a.id)
+                        .and_then(|n| n.latest.as_ref());
+                    let lb = self
+                        .fixtures
+                        .counts
+                        .get(&b.id)
+                        .and_then(|n| n.latest.as_ref());
+                    lb.cmp(&la)
+                });
             }
             SectionSort::Alpha => {
                 // Slack lists your own DM last.
@@ -740,13 +767,13 @@ impl Sidebar {
                 rows.sort_by_cached_key(|c| (own(c), alpha_key(&self.fixtures, c)));
             }
             SectionSort::Priority => {
-                rows.sort_by_key(|c| {
+                rows.sort_by_cached_key(|c| {
                     let u = self.unread_in(c, watermark);
                     let latest = self
                         .fixtures
                         .counts
                         .get(&c.id)
-                        .and_then(|n| n.latest.clone());
+                        .and_then(|n| n.latest.as_ref());
                     (
                         std::cmp::Reverse(u.mentions),
                         std::cmp::Reverse(u.count > 0),

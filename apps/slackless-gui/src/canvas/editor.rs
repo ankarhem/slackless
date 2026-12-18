@@ -54,10 +54,19 @@ pub(super) fn render_canvas_editor(ctx: CanvasEditorCtx<'_>, cx: &App) -> Div {
     let current_text = editor.read(cx).value().to_string();
     let current_sel = editor.read(cx).selected_range();
     let slash_match = detect_slash_query(&current_text, current_sel.end);
-    let show_slash = ui.slash_menu_open || slash_match.is_some();
+    let slash_start = slash_match.as_ref().map(|(r, _)| r.start);
+    let slash_dismissed = slash_start.is_some() && ui.slash_dismissed_at == slash_start;
+    let show_slash = ui.slash_menu_open || (slash_match.is_some() && !slash_dismissed);
 
-    let inline_bar =
-        render_inline_toolbar(key, ui, &editor, on_upload_file.clone(), show_slash, cx);
+    let inline_bar = render_inline_toolbar(
+        key,
+        ui,
+        &editor,
+        on_upload_file.clone(),
+        show_slash,
+        slash_start,
+        cx,
+    );
     let block_bar = render_block_toolbar(key, &editor, cx);
     let emoji_popover = ui
         .emoji_popover_open
@@ -122,6 +131,7 @@ fn make_upload_callback(
                 &k,
                 |s| {
                     s.slash_menu_open = false;
+                    s.slash_dismissed_at = None;
                     s.emoji_popover_open = false;
                 },
                 window,
@@ -138,6 +148,7 @@ fn render_inline_toolbar(
     editor: &Entity<TextareaState>,
     on_upload_file: Option<CanvasUploadFileFn>,
     show_slash: bool,
+    slash_start: Option<usize>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -161,7 +172,12 @@ fn render_inline_toolbar(
                 })
         };
 
-    let can_undo = ui.undo_stack.len() > 1;
+    let current_text = editor.read(cx).value();
+    let can_undo = ui.undo_stack.len() > 1
+        || ui
+            .undo_stack
+            .last()
+            .is_some_and(|top| top.as_str() != current_text.as_ref());
     let can_redo = !ui.redo_stack.is_empty();
     let ed_undo = editor.clone();
     let k_undo = key.to_owned();
@@ -226,6 +242,7 @@ fn render_inline_toolbar(
                             s.emoji_popover_open = !s.emoji_popover_open;
                             if s.emoji_popover_open {
                                 s.slash_menu_open = false;
+                                s.slash_dismissed_at = slash_start;
                             }
                         },
                         window,
@@ -260,8 +277,12 @@ fn render_inline_toolbar(
                     mutate_ui(
                         &k_slash,
                         |s| {
-                            s.slash_menu_open = !s.slash_menu_open;
-                            if s.slash_menu_open {
+                            if show_slash {
+                                s.slash_menu_open = false;
+                                s.slash_dismissed_at = slash_start;
+                            } else {
+                                s.slash_menu_open = true;
+                                s.slash_dismissed_at = None;
                                 s.emoji_popover_open = false;
                             }
                         },
@@ -285,10 +306,18 @@ fn render_inline_toolbar(
                     mutate_ui(
                         &k_undo,
                         |s| {
-                            if s.undo_stack.len() > 1 {
+                            if s.undo_stack.last().map(String::as_str) == Some(current.as_str()) {
+                                if s.undo_stack.len() > 1 {
+                                    s.redo_stack.push(current);
+                                    let _ = s.undo_stack.pop();
+                                    target = s.undo_stack.last().cloned();
+                                }
+                            } else if let Some(prev) = s.undo_stack.last().cloned() {
                                 s.redo_stack.push(current);
-                                let _ = s.undo_stack.pop();
-                                target = s.undo_stack.last().cloned();
+                                target = Some(prev);
+                            }
+                            if target.is_some() {
+                                s.slash_dismissed_at = None;
                             }
                         },
                         window,
@@ -313,7 +342,10 @@ fn render_inline_toolbar(
                         &k_redo,
                         |s| {
                             if let Some(next) = s.redo_stack.pop() {
-                                s.undo_stack.push(next.clone());
+                                if s.undo_stack.last().map(String::as_str) != Some(next.as_str()) {
+                                    s.undo_stack.push(next.clone());
+                                }
+                                s.slash_dismissed_at = None;
                                 target = Some(next);
                             }
                         },
@@ -566,6 +598,7 @@ fn render_slash_palette(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let slash_start = slash_match.as_ref().map(|(r, _)| r.start);
     let (replace_range, query) = slash_match.unwrap_or_else(|| (current_sel, String::new()));
     let matches = filter_slash_commands(&query);
     let k_close = key.to_owned();
@@ -625,6 +658,7 @@ fn render_slash_palette(
                                 &k,
                                 |s| {
                                     s.slash_menu_open = false;
+                                    s.slash_dismissed_at = None;
                                     s.emoji_popover_open = true;
                                 },
                                 window,
@@ -636,14 +670,30 @@ fn render_slash_palette(
                             if let Some(cb) = &upload {
                                 cb(on_done.clone(), window, cx);
                             } else {
-                                mutate_ui(&k, |s| s.slash_menu_open = false, window, cx);
+                                mutate_ui(
+                                    &k,
+                                    |s| {
+                                        s.slash_menu_open = false;
+                                        s.slash_dismissed_at = slash_start;
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }
                             return;
                         }
                         let current = ed.read(cx).value().to_string();
                         let (next, new_sel) = apply_slash_command(&current, range.clone(), cmd);
                         push_undo_and_set(&k, &ed, current, next, Some(new_sel), window, cx);
-                        mutate_ui(&k, |s| s.slash_menu_open = false, window, cx);
+                        mutate_ui(
+                            &k,
+                            |s| {
+                                s.slash_menu_open = false;
+                                s.slash_dismissed_at = None;
+                            },
+                            window,
+                            cx,
+                        );
                     })
                     .child(
                         h_flex()
@@ -697,7 +747,15 @@ fn render_slash_palette(
                         .with_size(Size::XSmall)
                         .icon(IconName::X)
                         .on_click(move |_, window, cx| {
-                            mutate_ui(&k_close, |s| s.slash_menu_open = false, window, cx);
+                            mutate_ui(
+                                &k_close,
+                                |s| {
+                                    s.slash_menu_open = false;
+                                    s.slash_dismissed_at = slash_start;
+                                },
+                                window,
+                                cx,
+                            );
                         }),
                 ),
         )
@@ -733,6 +791,7 @@ fn render_editor_footer(
                             s.editing = false;
                             s.emoji_popover_open = false;
                             s.slash_menu_open = false;
+                            s.slash_dismissed_at = None;
                         },
                         window,
                         cx,
@@ -756,6 +815,7 @@ fn render_editor_footer(
                             s.editing = false;
                             s.emoji_popover_open = false;
                             s.slash_menu_open = false;
+                            s.slash_dismissed_at = None;
                             if is_fixture {
                                 s.local_doc = Some(updated);
                             }
@@ -804,6 +864,7 @@ pub(super) fn push_undo_and_set(
                 s.undo_stack.drain(..overflow);
             }
             s.redo_stack.clear();
+            s.slash_dismissed_at = None;
         },
         window,
         cx,

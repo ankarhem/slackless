@@ -42,9 +42,9 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, Edges, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    anchored, deferred, div, list, px, relative,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Pixels, Render,
+    ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window, anchored, deferred, div, list, px, relative,
 };
 use slackless_core::api::{
     ActivityEntry, ActivityFeed as SlackFeed, ActivityFeedFilter, ActivityItem, ActivityKind,
@@ -1281,6 +1281,10 @@ pub struct ActivityFeed {
     /// Automatic continuation pages already requested in the current tab/filter session for a
     /// non-overflowing list (capped at `MAX_AUTO_FILL_PAGES`).
     auto_fill_pages: u8,
+    /// Viewport height at which the current visible list was observed to already overflow, so
+    /// `on_children_prepainted` skips scheduling an auto-fill check on every subsequent frame
+    /// until items/filters change or the viewport grows taller.
+    auto_fill_overflow_height: Option<Pixels>,
     /// Keyboard-selected visible row index (`Up` / `Down` / `Enter` in Activity).
     selected: Option<usize>,
 }
@@ -1381,6 +1385,7 @@ impl ActivityFeed {
                 has_appended_pages: false,
                 last_load_scroll_top: None,
                 auto_fill_pages: 0,
+                auto_fill_overflow_height: None,
                 selected: None,
             };
             feed.recompute_unread_count();
@@ -1607,6 +1612,9 @@ impl ActivityFeed {
     }
 
     fn selected_visible_count(&self) -> usize {
+        if self.bulk_selected.is_empty() {
+            return 0;
+        }
         self.visible_cache
             .iter()
             .filter(|&&ix| self.bulk_selected.contains(&self.items[ix].id))
@@ -1615,6 +1623,7 @@ impl ActivityFeed {
 
     fn all_visible_selected(&self) -> bool {
         !self.visible_cache.is_empty()
+            && !self.bulk_selected.is_empty()
             && self
                 .visible_cache
                 .iter()
@@ -2181,6 +2190,18 @@ impl ActivityFeed {
     /// restores the pre-custom filter state; switching between fixed/non-custom added tabs keeps
     /// `self.filters` unchanged.
     pub(crate) fn select_tab(&mut self, tab: ActivityTab, cx: &mut Context<Self>) {
+        let same_custom_filters = match &tab {
+            ActivityTab::Added(AddedView::Custom { filters, .. }) => *filters == self.filters,
+            _ => true,
+        };
+        if self.active_tab.matches(&tab) && same_custom_filters {
+            if self.add_menu_open || self.settings_menu_open {
+                self.add_menu_open = false;
+                self.settings_menu_open = false;
+                cx.notify();
+            }
+            return;
+        }
         let server_changed = self.apply_tab_filter_transition(&tab);
         self.active_tab = tab;
         self.add_menu_open = false;
@@ -2328,6 +2349,7 @@ impl ActivityFeed {
     }
 
     fn rebuild_visible(&mut self, reset_scroll: bool) {
+        self.auto_fill_overflow_height = None;
         let old_keys = if reset_scroll {
             Vec::new()
         } else {
@@ -2674,8 +2696,23 @@ impl ActivityFeed {
             || !matches!(self.load, Load::Idle)
             || !matches!(self.more_load, MoreLoad::Idle)
             || self.next_cursor.is_none()
-            || !self.does_not_overflow()
         {
+            return false;
+        }
+        if !self.does_not_overflow() {
+            let viewport = self.list.viewport_bounds();
+            if viewport.size.height > px(0.)
+                && !self.visible_entries.is_empty()
+                && (self.list.max_offset_for_scrollbar().y > px(0.)
+                    || self
+                        .visible_entries
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|last_ix| self.list.bounds_for_item(last_ix))
+                        .is_some_and(|bounds| bounds.bottom() > viewport.bottom()))
+            {
+                self.auto_fill_overflow_height = Some(viewport.size.height);
+            }
             return false;
         }
         if self.request_next_page(cx) {
@@ -4158,7 +4195,7 @@ impl ActivityFeed {
     /// The toolbar row under the tabs: Select all + Select options chevron on the left,
     /// Unreads / Filter controls (or Mark Selected as Read / Clear Selected in bulk mode) in
     /// the middle, and Search button / inline filter field on the right.
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, selected_count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (fg, dim, border, accent, link) = (
             theme.foreground,
@@ -4171,8 +4208,8 @@ impl ActivityFeed {
         let filter_on = self.filters.is_active();
         let filter_count = active_filter_count(&self.active_tab, &self.filters);
         let bulk_mode = self.bulk_mode;
-        let selected_count = self.selected_visible_count();
-        let all_selected = self.all_visible_selected();
+        let all_selected =
+            !self.visible_cache.is_empty() && selected_count == self.visible_cache.len();
         let partial_selected = bulk_mode && selected_count > 0 && !all_selected;
         let select_popover = self
             .select_menu_open
@@ -4876,7 +4913,7 @@ impl ActivityFeed {
     }
 
     /// Selection banner shown between the toolbar and the list while in bulk-select mode.
-    fn bulk_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn bulk_banner(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (fg, border, bg, link) = (
             theme.foreground,
@@ -4884,7 +4921,6 @@ impl ActivityFeed {
             theme.accent.opacity(0.2),
             theme.link,
         );
-        let count = self.selected_visible_count();
         let tab_label = self.active_tab.label(&self.sections);
         let select_all_in_view = self.select_all_in_view;
         let (summary, select_all_label) = bulk_selection_banner_parts(count, tab_label);
@@ -5601,6 +5637,11 @@ impl ActivityFeed {
 
 impl Render for ActivityFeed {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible_len = self.visible_cache.len();
+        let total_len = self.items.len();
+        let _perf = crate::perf::RenderTimer::start("ActivityFeed", move || {
+            format!("visible={visible_len} total={total_len}")
+        });
         // show_activity always flushes first; the render branch is a fallback.
         if self.fixtures_dirty {
             self.apply_fixtures_refresh(cx);
@@ -5628,12 +5669,17 @@ impl Render for ActivityFeed {
             .and_then(|pos| self.visible_cache.get(pos).copied());
         let empty = self.visible_cache.is_empty();
         let weak = cx.weak_entity();
-        let can_auto_fill = !self.items.is_empty()
+        let already_overflows = self
+            .auto_fill_overflow_height
+            .is_some_and(|h| self.list.viewport_bounds().size.height <= h);
+        let can_auto_fill = !already_overflows
+            && !self.items.is_empty()
             && self.next_cursor.is_some()
             && matches!(self.load, Load::Idle)
             && matches!(self.more_load, MoreLoad::Idle)
             && self.auto_fill_pages < MAX_AUTO_FILL_PAGES;
         let weak_prepaint = weak.clone();
+        let selected_count = self.selected_visible_count();
 
         let load_error_banner = match &self.load {
             Load::Failed(text) => Some(
@@ -5830,8 +5876,10 @@ impl Render for ActivityFeed {
                     ),
             )
             .child(self.tabs(cx))
-            .child(self.toolbar(cx))
-            .when(self.bulk_mode, |root| root.child(self.bulk_banner(cx)))
+            .child(self.toolbar(selected_count, cx))
+            .when(self.bulk_mode, |root| {
+                root.child(self.bulk_banner(selected_count, cx))
+            })
             .child(page)
             .when(
                 self.filter_popover_open

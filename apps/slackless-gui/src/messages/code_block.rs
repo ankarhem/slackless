@@ -1,7 +1,8 @@
 //! Syntax-highlighted code blocks (their model cached with the message) and the hover Copy
-//! button; snippet lines highlight through a bounded LRU cache.
+//! button; code blocks and snippet lines highlight through a bounded O(1) cache.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -56,7 +57,7 @@ impl CodeModel {
     }
 
     fn highlighted(code: String, lang: Lang, language: Option<String>) -> Self {
-        let tokens = crate::syntax::highlight(lang, &code);
+        let tokens = cached_highlight(&code, lang);
         let hash = text_hash(&code);
         Self {
             code: code.into(),
@@ -101,51 +102,110 @@ fn highlight_hash(code: &str, lang: Lang) -> u64 {
     h
 }
 
-/// The highlighted tokens of a snippet line (`selectable_code`), the last 64 kept.
-fn cached_highlight(code: &str, lang: Lang) -> Vec<(usize, TokenKind)> {
-    struct Entry {
-        hash: u64,
+const MAX_HIGHLIGHT_CACHE: usize = 2048;
+const MAX_CACHED_CODE_BYTES: usize = 32 * 1024;
+
+struct HighlightEntry {
+    lang: Lang,
+    code: String,
+    tokens: Vec<(usize, TokenKind)>,
+}
+
+struct HighlightCache {
+    entries: HashMap<u64, HighlightEntry>,
+    order: VecDeque<u64>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl HighlightCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get_or_highlight<R>(
+        &mut self,
+        code: &str,
         lang: Lang,
-        code: String,
-        tokens: Vec<(usize, TokenKind)>,
-    }
-    thread_local! {
-        static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-    }
-    const MAX_ENTRIES: usize = 64;
-    let hash = highlight_hash(code, lang);
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(pos) = cache
-            .iter()
-            .position(|e| e.hash == hash && e.lang == lang && e.code == code)
+        f: impl FnOnce(&[(usize, TokenKind)]) -> R,
+    ) -> R {
+        if code.is_empty() {
+            return f(&[]);
+        }
+        let hash = highlight_hash(code, lang);
+        if let Some(entry) = self
+            .entries
+            .get(&hash)
+            .filter(|e| e.lang == lang && e.code == code)
         {
-            let entry = cache.remove(pos);
-            let tokens = entry.tokens.clone();
-            cache.push(entry);
-            return tokens;
+            let out = f(&entry.tokens);
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return out;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
         }
         let tokens = crate::syntax::highlight(lang, code);
-        if code.len() <= 32 * 1024 {
-            if cache.len() >= MAX_ENTRIES {
-                cache.remove(0);
-            }
-            cache.push(Entry {
-                hash,
+        let out = f(&tokens);
+        if code.len() <= MAX_CACHED_CODE_BYTES {
+            let entry = HighlightEntry {
                 lang,
                 code: code.to_owned(),
-                tokens: tokens.clone(),
-            });
+                tokens,
+            };
+            if let Some(slot) = self.entries.get_mut(&hash) {
+                *slot = entry;
+            } else {
+                while self.entries.len() >= MAX_HIGHLIGHT_CACHE {
+                    let Some(oldest) = self.order.pop_front() else {
+                        break;
+                    };
+                    self.entries.remove(&oldest);
+                }
+                self.order.push_back(hash);
+                self.entries.insert(hash, entry);
+            }
         }
-        tokens
-    })
+        out
+    }
+}
+
+thread_local! {
+    static HIGHLIGHT_CACHE: RefCell<HighlightCache> = RefCell::new(HighlightCache::new());
+}
+
+fn with_cached_highlight<R>(
+    code: &str,
+    lang: Lang,
+    f: impl FnOnce(&[(usize, TokenKind)]) -> R,
+) -> R {
+    HIGHLIGHT_CACHE.with(|cache| cache.borrow_mut().get_or_highlight(code, lang, f))
+}
+
+/// The highlighted tokens of a code block or snippet line, bounded to [`MAX_HIGHLIGHT_CACHE`]
+/// entries with O(1) hash lookup and FIFO ring eviction.
+fn cached_highlight(code: &str, lang: Lang) -> Vec<(usize, TokenKind)> {
+    with_cached_highlight(code, lang, |tokens| tokens.to_vec())
 }
 
 fn highlighted_code_runs(code: &str, lang: Lang, theme: &RunTheme) -> Vec<TextRun> {
     if code.is_empty() {
         return Vec::new();
     }
-    code_runs(&cached_highlight(code, lang), theme)
+    with_cached_highlight(code, lang, |tokens| code_runs(tokens, theme))
 }
 
 /// One selectable monospaced code line/block (used by [`crate::files::SnippetCard`]) that
@@ -168,7 +228,7 @@ pub(crate) fn selectable_code(
         document_order,
         &theme,
     )
-    .with_code_block()
+    .with_line_triple_click()
     .into_any_element()
 }
 
@@ -279,6 +339,7 @@ pub(super) const COPIED_FOR: Duration = Duration::from_secs(2);
 
 impl RenderOnce for CopyCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let owner_view = window.current_view();
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| CopyCodeState::default());
         let CopyCodeState {
             hovered, copied, ..
@@ -324,10 +385,15 @@ impl RenderOnce for CopyCode {
             })
             .on_hover({
                 let state = state.clone();
-                move |hovered, window, cx| {
-                    state.update(cx, |state, _| state.hovered = *hovered);
-                    // Notifying the state alone repaints the transcript one event late.
-                    window.refresh();
+                move |hovered, _window, cx| {
+                    let changed = state.update(cx, |state, _| {
+                        let was = state.hovered;
+                        state.hovered = *hovered;
+                        was != *hovered
+                    });
+                    if changed {
+                        cx.notify(owner_view);
+                    }
                 }
             })
             .on_click(move |_, window, cx| {
@@ -339,13 +405,13 @@ impl RenderOnce for CopyCode {
                     state.copies += 1;
                     state.copies
                 });
-                window.refresh();
+                cx.notify(owner_view);
                 let (state, window) = (state.clone(), window.window_handle());
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(COPIED_FOR).await;
                     state.update(cx, |state, _| state.copied &= state.copies != copy);
                     // A closed window has no button left to update.
-                    let _ = window.update(cx, |_, window, _| window.refresh());
+                    let _ = window.update(cx, |_, _, cx| cx.notify(owner_view));
                 })
                 .detach();
             })
@@ -420,7 +486,9 @@ mod tests {
 
     use gpui_kit::gpui::{Font, Hsla, SharedString};
 
-    use super::{cached_highlight, highlighted_code_runs};
+    use super::{
+        CodeModel, HIGHLIGHT_CACHE, MAX_HIGHLIGHT_CACHE, cached_highlight, highlighted_code_runs,
+    };
     use crate::messages::render::RunTheme;
     use crate::syntax::Lang;
 
@@ -517,5 +585,70 @@ mod tests {
         assert!(huge.len() > 32 * 1024);
         let tokens = cached_highlight(&huge, Lang::Rust);
         assert_eq!(tokens.iter().map(|(l, _)| *l).sum::<usize>(), huge.len());
+    }
+
+    #[test]
+    fn highlight_cache_hits_on_repeat_and_does_not_thrash_past_64_distinct_lines() {
+        HIGHLIGHT_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.order.clear();
+            cache.hits = 0;
+            cache.misses = 0;
+        });
+
+        let stats = || {
+            HIGHLIGHT_CACHE.with(|cache| {
+                let c = cache.borrow();
+                (c.entries.len(), c.order.len(), c.hits, c.misses)
+            })
+        };
+
+        // Repeated calls through both `cached_highlight` and `CodeModel::new` hit the cache.
+        let block = "fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }";
+        let first = cached_highlight(block, Lang::Rust);
+        let (_, _, hits, misses) = stats();
+        assert_eq!((hits, misses), (0, 1));
+
+        let second = cached_highlight(block, Lang::Rust);
+        assert_eq!(first, second);
+        let model = CodeModel::new(block.to_owned(), Some("rust".to_owned()));
+        assert_eq!(model.tokens, first);
+        let (_, _, hits, misses) = stats();
+        assert_eq!(
+            (hits, misses),
+            (2, 1),
+            "repeated highlight and CodeModel::new must hit the cache without re-highlighting"
+        );
+
+        // 200 distinct lines (> old 64-entry cap) must stay resident without thrashing.
+        let lines: Vec<String> = (0..200)
+            .map(|i| format!("let line_{i}: usize = {i} * 2;"))
+            .collect();
+        for line in &lines {
+            let tokens = cached_highlight(line, Lang::Rust);
+            assert_eq!(tokens.iter().map(|(l, _)| *l).sum::<usize>(), line.len());
+        }
+        let (entries_after_fill, _, hits_before, misses_before) = stats();
+        assert_eq!(entries_after_fill, 201);
+
+        for line in &lines {
+            let _ = cached_highlight(line, Lang::Rust);
+        }
+        let (_, _, hits_after, misses_after) = stats();
+        assert_eq!(
+            misses_after, misses_before,
+            "re-reading 200 distinct lines must produce zero cache misses"
+        );
+        assert_eq!(hits_after - hits_before, 200);
+
+        // Exceeding MAX_HIGHLIGHT_CACHE evicts cleanly and keeps entries & ring bounded.
+        for i in 0..(MAX_HIGHLIGHT_CACHE + 64) {
+            let code = format!("const EVICT_{i}: u32 = {i};");
+            let _ = cached_highlight(&code, Lang::Rust);
+        }
+        let (entries_len, order_len, _, _) = stats();
+        assert_eq!(entries_len, MAX_HIGHLIGHT_CACHE);
+        assert_eq!(order_len, MAX_HIGHLIGHT_CACHE);
     }
 }

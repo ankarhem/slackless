@@ -316,6 +316,10 @@ pub(super) fn subscribe_workspace(
             |this: &mut App, _, event: &ChannelBrowserEvent, window, cx| {
                 let channel = match event {
                     ChannelBrowserEvent::Join(channel) => {
+                        if !this.fixtures.sample {
+                            this.bridge
+                                .send(ChannelCommand::JoinConversation(channel.clone()));
+                        }
                         if let Some(joined) = this.fixtures.conversation(channel).cloned() {
                             this.sidebar
                                 .update(cx, |sidebar, cx| sidebar.add_channel(joined, cx));
@@ -728,4 +732,117 @@ pub(super) fn subscribe_workspace(
         ),
     ];
     subscriptions
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::base::Root;
+    use slackless_core::auth::Session;
+    use slackless_core::store::Store;
+    use slackless_core::types::{TeamId, User};
+
+    use super::*;
+
+    #[::gpui::test]
+    fn channel_browser_join_sends_join_conversation_command_in_live_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0JOIN");
+        let joined_ch = ChannelId::from("C0GEN");
+        let unjoined_ch = ChannelId::from("C0BROWSE");
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Join Co".into(),
+                    domain: "joinco".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: joined_ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert joined channel");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: unjoined_ch.clone(),
+                    name: Some("random".into()),
+                    is_channel: true,
+                    is_member: false,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert unjoined channel");
+        store
+            .upsert_users(
+                &team_id,
+                &[User {
+                    id: UserId::from("U0ME"),
+                    name: "me".into(),
+                    real_name: Some("Me".into()),
+                    ..Default::default()
+                }],
+            )
+            .expect("upsert users");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://joinco.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, core) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        vcx.update(|_, cx| {
+            let browser = app.read(cx).browser.clone();
+            browser.update(cx, |_, cx| {
+                cx.emit(ChannelBrowserEvent::Join(unjoined_ch.clone()));
+            });
+        });
+        vcx.run_until_parked();
+
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Channel(ChannelCommand::JoinConversation(ch)) if *ch == unjoined_ch
+            )),
+            "ChannelBrowserEvent::Join must send ChannelCommand::JoinConversation, got {cmds:?}"
+        );
+    }
 }

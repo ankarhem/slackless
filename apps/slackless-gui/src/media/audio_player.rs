@@ -4,7 +4,7 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::gpui::{App, BackgroundExecutor, Global, Window};
 use slackless_core::Fetcher;
@@ -31,6 +31,9 @@ const AUDIO_TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// Brief startup grace ticks while `AVPlayer` finishes preparing the audio item.
 const AUDIO_STARTUP_GRACE_TICKS: u32 = 4;
 
+/// Brief settle window after a seek/mute/rate control while paused so the updated control paints.
+const AUDIO_CONTROL_SETTLE_WINDOW: Duration = Duration::from_millis(200);
+
 /// Snapshot of an audio file's inline playback state.
 #[derive(Clone, Debug)]
 pub struct AudioSnapshot {
@@ -51,6 +54,25 @@ struct ActiveAudio {
     player: Option<NativeVideoPlayer>,
     fallback_duration_ms: Option<u64>,
     loading: bool,
+    settle_until: Option<Instant>,
+}
+
+impl ActiveAudio {
+    fn is_actively_rendering(&self) -> bool {
+        if self.loading {
+            return true;
+        }
+        if self
+            .settle_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return true;
+        }
+        self.player.as_ref().is_some_and(|native| {
+            let st = native.state();
+            st.playing && !st.ended && !st.failed
+        })
+    }
 }
 
 #[derive(Default)]
@@ -126,7 +148,9 @@ impl MediaPlayer {
     fn cycle_rate_for(&mut self, file_id: &str) -> Option<f32> {
         let active = self.audio.as_mut().filter(|a| a.file_id == file_id)?;
         let player = active.player.as_ref()?;
-        Some(player.cycle_rate())
+        let rate = player.cycle_rate();
+        active.settle_until = Some(Instant::now() + AUDIO_CONTROL_SETTLE_WINDOW);
+        Some(rate)
     }
 
     fn toggle_mute_for(&mut self, file_id: &str) -> Option<bool> {
@@ -134,6 +158,7 @@ impl MediaPlayer {
         let player = active.player.as_ref()?;
         let next = !player.state().muted;
         player.set_muted(next);
+        active.settle_until = Some(Instant::now() + AUDIO_CONTROL_SETTLE_WINDOW);
         Some(next)
     }
 
@@ -147,6 +172,7 @@ impl MediaPlayer {
             sanitize_secs(secs)
         };
         player.seek(target);
+        active.settle_until = Some(Instant::now() + AUDIO_CONTROL_SETTLE_WINDOW);
         Some(target)
     }
 }
@@ -158,10 +184,12 @@ pub fn audio_state(file_id: &str, cx: &App) -> Option<AudioSnapshot> {
     cx.try_global::<MediaPlayer>()?.snapshot(file_id)
 }
 
-/// Whether an audio clip is loading, playing or paused.
+/// Whether an audio clip is actively playing, loading, or settling after a recent control change.
+/// Paused and ended clips return `false` so transcript panes immediately re-enable `cached_pane`.
 pub(super) fn audio_active(cx: &App) -> bool {
     cx.try_global::<MediaPlayer>()
-        .is_some_and(|player| player.audio.is_some())
+        .and_then(|player| player.audio.as_ref())
+        .is_some_and(ActiveAudio::is_actively_rendering)
 }
 
 /// Pause or resume the currently active audio clip without restarting (`F-CORE-126`).
@@ -181,10 +209,15 @@ pub fn toggle_pause_audio(file_id: &str, window: &mut Window, cx: &mut App) {
             Some((active.generation, active.tick_gen))
         } else {
             // Bumping `tick_gen` immediately terminates any active progress timer loop.
+            active.settle_until = None;
             None
         }
     };
-    refresh_media_views(window, cx);
+    if kick.is_some() {
+        refresh_media_views(window, cx);
+    } else {
+        window.refresh();
+    }
     if let Some((generation, tick_gen)) = kick {
         spawn_audio_progress_loop(generation, tick_gen, window, cx);
     }
@@ -222,7 +255,7 @@ pub fn toggle_audio_mute(file_id: &str, window: &mut Window, cx: &mut App) {
 /// Stop any active audio playback immediately.
 pub fn stop_audio(window: &mut Window, cx: &mut App) {
     cx.default_global::<MediaPlayer>().stop_all();
-    refresh_media_views(window, cx);
+    window.refresh();
 }
 
 fn spawn_audio_progress_loop(generation: u64, tick_gen: u64, window: &mut Window, cx: &mut App) {
@@ -257,7 +290,7 @@ async fn run_audio_progress_loop(
                 let st = player.state();
                 if st.failed || st.ended {
                     mgr.audio = None;
-                    refresh_media_views(window, cx);
+                    window.refresh();
                     return false;
                 }
                 refresh_media_views(window, cx);
@@ -453,6 +486,7 @@ pub fn toggle_audio(
         player: None,
         fallback_duration_ms: duration_ms,
         loading: true,
+        settle_until: None,
     });
     refresh_media_views(window, cx);
 
@@ -617,6 +651,7 @@ mod tests {
             player: None,
             fallback_duration_ms: Some(12_500),
             loading: true,
+            settle_until: None,
         });
         assert!(mgr.snapshot("F_OTHER").is_none());
         let snap = mgr.snapshot("F_AUD1").expect("loading snapshot");
@@ -681,6 +716,7 @@ mod tests {
             player: Some(player),
             fallback_duration_ms: None,
             loading: false,
+            settle_until: None,
         });
 
         let snap0 = mgr.snapshot("F_WAV").expect("initial snapshot");
@@ -729,5 +765,36 @@ mod tests {
         );
         assert!(p_a.file_name().unwrap().to_str().unwrap().ends_with(".mp4"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_audio_does_not_keep_audio_active_while_loading_and_settle_do() {
+        let paused = ActiveAudio {
+            generation: 1,
+            tick_gen: 0,
+            file_id: "F_PAUSED".into(),
+            player: None,
+            fallback_duration_ms: None,
+            loading: false,
+            settle_until: None,
+        };
+        assert!(!paused.is_actively_rendering());
+
+        let loading = ActiveAudio {
+            loading: true,
+            ..paused
+        };
+        assert!(loading.is_actively_rendering());
+
+        let settling = ActiveAudio {
+            generation: 2,
+            tick_gen: 0,
+            file_id: "F_SETTLE".into(),
+            player: None,
+            fallback_duration_ms: None,
+            loading: false,
+            settle_until: Some(Instant::now() + AUDIO_CONTROL_SETTLE_WINDOW),
+        };
+        assert!(settling.is_actively_rendering());
     }
 }

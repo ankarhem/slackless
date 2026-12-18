@@ -69,6 +69,9 @@ impl ChannelBrowser {
 
     /// Live refresh: list the channels in `fixtures`, keeping the typed filter.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        if !self.fixtures.shares_data(&fixtures) {
+            self.joined.clear();
+        }
         self.fixtures = fixtures;
         cx.notify();
     }
@@ -146,5 +149,131 @@ impl Render for ChannelBrowser {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::component::Root;
+    use gpui_kit::gpui::Modifiers;
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn channel_browser_join_stops_propagation_hides_archived_and_clears_joined_on_new_fixtures(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let c_pub = ChannelId::from("C_PUB_UNJOINED");
+        let c_arch = ChannelId::from("C_ARCH_UNJOINED");
+        let c_priv = ChannelId::from("C_PRIV_UNJOINED");
+
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.directory = vec![
+            Conversation {
+                id: c_pub.clone(),
+                name: Some("aaa-public".into()),
+                is_channel: true,
+                is_member: false,
+                is_archived: false,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_arch.clone(),
+                name: Some("bbb-archived".into()),
+                is_channel: true,
+                is_member: false,
+                is_archived: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_priv.clone(),
+                name: Some("ccc-private".into()),
+                is_channel: true,
+                is_private: true,
+                is_member: false,
+                is_archived: false,
+                ..Default::default()
+            },
+        ];
+
+        let fx_arc = Arc::new(fx);
+        let mounted: Rc<RefCell<Option<Entity<ChannelBrowser>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let browser = ChannelBrowser::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(browser.clone());
+            Root::new(browser, window, cx)
+        });
+        let browser = mounted.borrow_mut().take().expect("ChannelBrowser");
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&browser, move |_, ev: &ChannelBrowserEvent, _| match ev {
+                ChannelBrowserEvent::Join(id) => {
+                    ev_sub.borrow_mut().push(format!("join:{}", id.as_str()));
+                }
+                ChannelBrowserEvent::Open(id) => {
+                    ev_sub.borrow_mut().push(format!("open:{}", id.as_str()));
+                }
+            })
+            .detach();
+            let _ = window.draw(cx);
+        });
+
+        // Archived and private unjoined channels must render no Join button; archived shows badge.
+        assert!(
+            vcx.debug_bounds("join-C_ARCH_UNJOINED").is_none(),
+            "archived unjoined channel must not render a Join button"
+        );
+        assert!(
+            vcx.debug_bounds("join-C_ARCH_UNJOINED-archived").is_some(),
+            "archived channel must render an Archived badge"
+        );
+        assert!(
+            vcx.debug_bounds("join-C_PRIV_UNJOINED").is_none(),
+            "private unjoined channel must not render a Join button"
+        );
+
+        // Clicking Join on the public unjoined channel must emit ONLY Join (not Open) and mark joined.
+        let join_pt = vcx
+            .debug_bounds("join-C_PUB_UNJOINED")
+            .expect("public unjoined channel must render Join button")
+            .center();
+        vcx.simulate_click(join_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["join:C_PUB_UNJOINED"],
+            "clicking Join must not bubble to row Open"
+        );
+
+        // `set_fixtures` preserves `joined` when sharing data and clears `joined` on fresh data.
+        browser.update(vcx, |b, cx| {
+            assert!(b.joined.contains(&c_pub));
+            let same = b.fixtures.clone();
+            b.set_fixtures(same, cx);
+            assert!(
+                b.joined.contains(&c_pub),
+                "counts-only/same-data refresh must keep session-local joined overrides"
+            );
+
+            let fresh = Arc::new(crate::fixtures::load());
+            b.set_fixtures(fresh, cx);
+            assert!(
+                b.joined.is_empty(),
+                "fresh snapshot data must clear stale joined overrides"
+            );
+        });
     }
 }

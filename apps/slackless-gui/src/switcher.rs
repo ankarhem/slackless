@@ -71,9 +71,35 @@ enum Pick {
     RemoteUser(usize),
 }
 
+/// Whether a switcher candidate is a channel or a person/DM (used by `#` and `@` prefixes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateKind {
+    Channel,
+    PersonOrDm,
+}
+
+/// Optional leading `#` / `@` scope parsed from the switcher query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryScope {
+    All,
+    Channels,
+    People,
+}
+
+fn parse_query(raw: &str) -> (QueryScope, &str) {
+    if let Some(rest) = raw.strip_prefix('#') {
+        (QueryScope::Channels, rest.trim_start())
+    } else if let Some(rest) = raw.strip_prefix('@') {
+        (QueryScope::People, rest.trim_start())
+    } else {
+        (QueryScope::All, raw)
+    }
+}
+
 /// A conversation or person the filter can match, lowercased once.
 struct Candidate {
     pick: Pick,
+    kind: CandidateKind,
     label: String,
     /// `label` lowercased: what rows of one match quality and frecency sort by.
     sort_key: String,
@@ -93,6 +119,7 @@ struct Candidate {
 impl Candidate {
     fn new(
         pick: Pick,
+        kind: CandidateKind,
         label: String,
         extra_keys: Vec<String>,
         group: u8,
@@ -103,6 +130,7 @@ impl Candidate {
         let name_at = sort_key.len() - sort_key.trim_start_matches("# ").len();
         Self {
             pick,
+            kind,
             label,
             sort_key,
             name_at,
@@ -185,7 +213,9 @@ impl QuickSwitcher {
                         this.schedule_selected_prefetch(cx);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } => this.confirm(cx),
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } => this.confirm(cx),
                     _ => {}
                 },
             )];
@@ -238,14 +268,22 @@ impl QuickSwitcher {
         results: EdgeSearchResults,
         cx: &mut Context<Self>,
     ) {
-        if query.trim().to_lowercase() != self.query {
+        let (_, current_needle) = parse_query(&self.query);
+        let incoming = query.trim().to_lowercase();
+        if incoming != current_needle && incoming != self.query {
             return;
         }
-        self.remote_query = self.query.clone();
+        self.remote_query = current_needle.to_owned();
         self.remote_channels = results.channels;
         self.remote_users = results.users;
         self.rows = None;
         cx.notify();
+    }
+
+    /// Cancel any pending debounced remote-search or speculative-prefetch timers.
+    pub fn cancel_pending(&mut self) {
+        self.remote_debounce = None;
+        self.prefetch_debounce = None;
     }
 
     /// Filter by `query` (lowercased), from the first row.
@@ -262,8 +300,7 @@ impl QuickSwitcher {
         self.remote_query.clear();
         self.remote_channels.clear();
         self.remote_users.clear();
-        self.remote_debounce = None;
-        self.prefetch_debounce = None;
+        self.cancel_pending();
         self.last_prefetched = None;
         self.input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -311,21 +348,24 @@ impl QuickSwitcher {
             self.remote_debounce = None;
             return;
         }
-        let query = self.query.clone();
-        if query.chars().count() < 2 {
+        let (_, needle) = parse_query(&self.query);
+        if needle.chars().count() < 2 {
             self.remote_debounce = None;
             self.remote_query.clear();
             self.remote_channels.clear();
             self.remote_users.clear();
             return;
         }
+        let expected_query = self.query.clone();
+        let search_term = needle.to_owned();
         self.remote_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(180))
                 .await;
             let _ = this.update(cx, |switcher, cx| {
-                if switcher.query == query {
-                    cx.emit(SwitcherEvent::SearchRemote(query));
+                switcher.remote_debounce = None;
+                if switcher.query == expected_query {
+                    cx.emit(SwitcherEvent::SearchRemote(search_term));
                 }
             });
         }));
@@ -363,7 +403,7 @@ impl QuickSwitcher {
             self.candidates
                 .get_or_insert_with(|| candidates(&fixtures).into()),
         );
-        let q = self.query.as_str();
+        let (scope, q) = parse_query(&self.query);
         let remote = if !q.is_empty() && self.remote_query == q {
             self.remote_candidates()
         } else {
@@ -376,6 +416,11 @@ impl QuickSwitcher {
             .iter()
             .chain(&remote)
             .enumerate()
+            .filter(|(_, c)| match scope {
+                QueryScope::All => true,
+                QueryScope::Channels => c.kind == CandidateKind::Channel,
+                QueryScope::People => c.kind == CandidateKind::PersonOrDm,
+            })
             .filter(|(_, c)| !q.is_empty() || c.group != 2)
             .filter_map(|(ix, c)| {
                 let tier = if c.is_mpim {
@@ -429,7 +474,15 @@ impl QuickSwitcher {
                     .as_deref()
                     .map(|n| format!("# {n}"))
                     .unwrap_or_else(|| c.id.to_string());
-                Candidate::new(Pick::RemoteChannel(ix), label, Vec::new(), 2, false, true)
+                Candidate::new(
+                    Pick::RemoteChannel(ix),
+                    CandidateKind::Channel,
+                    label,
+                    Vec::new(),
+                    2,
+                    false,
+                    true,
+                )
             });
         let with_dm = |u: &User| {
             self.fixtures
@@ -448,7 +501,15 @@ impl QuickSwitcher {
             .map(|(ix, u)| {
                 let name = self.fixtures.name_of(u).to_owned();
                 let extra = user_extra_keys(u, &name);
-                Candidate::new(Pick::RemoteUser(ix), name, extra, 3, false, true)
+                Candidate::new(
+                    Pick::RemoteUser(ix),
+                    CandidateKind::PersonOrDm,
+                    name,
+                    extra,
+                    3,
+                    false,
+                    true,
+                )
             });
         channels.chain(people).collect()
     }
@@ -480,6 +541,7 @@ impl QuickSwitcher {
         let Some((target, _)) = matches.get(idx).cloned() else {
             return;
         };
+        self.cancel_pending();
         match target {
             Target::Channel(channel) => cx.emit(SwitcherEvent::Open(channel)),
             Target::RemoteChannel(channel) => cx.emit(SwitcherEvent::OpenRemoteChannel(channel)),
@@ -516,22 +578,33 @@ impl QuickSwitcher {
         cx.stop_propagation();
     }
 
-    fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_enter(&mut self, action: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if action.secondary || action.shift {
+            cx.stop_propagation();
+            return;
+        }
         self.confirm(cx);
         cx.stop_propagation();
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending();
         window.close_dialog(cx);
         cx.stop_propagation();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "down" => self.step(1, cx),
             "up" => self.step(-1, cx),
             "enter" => self.confirm(cx),
-            "escape" => window.close_dialog(cx),
+            "escape" => {
+                self.cancel_pending();
+                window.close_dialog(cx);
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -554,8 +627,15 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
                 .flatten()
                 .map(|u| user_extra_keys(u, &label))
                 .unwrap_or_default();
+            let kind = match c.kind() {
+                ConversationKind::PublicChannel | ConversationKind::PrivateChannel => {
+                    CandidateKind::Channel
+                }
+                ConversationKind::Im | ConversationKind::Mpim => CandidateKind::PersonOrDm,
+            };
             Candidate::new(
                 Pick::Conversation(c.id.clone()),
+                kind,
                 label,
                 extra,
                 0,
@@ -569,7 +649,15 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
             .filter(|(_, c)| !c.is_archived && !known.contains(&c.id))
             .map(|(ix, c)| {
                 let label = fixtures.conversation_label(c);
-                Candidate::new(Pick::Directory(ix), label, Vec::new(), 2, false, false)
+                Candidate::new(
+                    Pick::Directory(ix),
+                    CandidateKind::Channel,
+                    label,
+                    Vec::new(),
+                    2,
+                    false,
+                    false,
+                )
             }),
     );
     all.extend(
@@ -583,7 +671,15 @@ fn candidates(fixtures: &Fixtures) -> Vec<Candidate> {
                     fixtures.name_of(u).to_owned()
                 };
                 let extra = user_extra_keys(u, &name);
-                Candidate::new(Pick::Person(u.id.clone()), name, extra, 1, false, false)
+                Candidate::new(
+                    Pick::Person(u.id.clone()),
+                    CandidateKind::PersonOrDm,
+                    name,
+                    extra,
+                    1,
+                    false,
+                    false,
+                )
             }),
     );
     all
@@ -784,18 +880,21 @@ impl QuickSwitcher {
                                     .text_color(if on { active_fg } else { muted })
                                     .child(kind),
                             )
-                            .on_click(cx.listener(move |_, _, _, cx| match &target_clone {
-                                Target::Channel(channel) => {
-                                    cx.emit(SwitcherEvent::Open(channel.clone()))
-                                }
-                                Target::RemoteChannel(channel) => {
-                                    cx.emit(SwitcherEvent::OpenRemoteChannel(channel.clone()))
-                                }
-                                Target::User(user) => {
-                                    cx.emit(SwitcherEvent::OpenUser(user.clone()))
-                                }
-                                Target::RemoteUser(user) => {
-                                    cx.emit(SwitcherEvent::OpenUser(user.id.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_pending();
+                                match &target_clone {
+                                    Target::Channel(channel) => {
+                                        cx.emit(SwitcherEvent::Open(channel.clone()))
+                                    }
+                                    Target::RemoteChannel(channel) => {
+                                        cx.emit(SwitcherEvent::OpenRemoteChannel(channel.clone()))
+                                    }
+                                    Target::User(user) => {
+                                        cx.emit(SwitcherEvent::OpenUser(user.clone()))
+                                    }
+                                    Target::RemoteUser(user) => {
+                                        cx.emit(SwitcherEvent::OpenUser(user.id.clone()))
+                                    }
                                 }
                             })),
                     )
@@ -855,11 +954,15 @@ impl Render for QuickSwitcher {
                     )
                     .child(
                         Button::new("switcher-close")
+                            .debug_selector(|| "switcher-close".to_owned())
                             .ghost()
                             .with_size(Size::Small)
                             .icon(IconName::X)
                             .tooltip("Close (Esc)")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_pending();
+                                window.close_dialog(cx);
+                            })),
                     ),
             )
             .child(list)
@@ -1557,5 +1660,243 @@ mod tests {
                 assert!(s.remote_users.is_empty());
             });
         });
+    }
+
+    #[gpui::test]
+    fn quick_switcher_filters_leading_hash_and_at_cancels_debounces_and_guards_modifiers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        let u_eng = UserId::from("U_ENG_PERSON");
+        let u_dm = UserId::from("U_ENG_DM");
+        fixtures.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_ENG"),
+                name: Some("eng".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_ENG_PRIV"),
+                name: Some("eng-private".into()),
+                is_channel: true,
+                is_private: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ];
+        fixtures.dms = vec![Conversation {
+            id: ChannelId::from("D_ENG"),
+            is_im: true,
+            user: Some(u_dm.clone()),
+            ..Default::default()
+        }];
+        fixtures.directory = vec![Conversation {
+            id: ChannelId::from("C_ENG_DIR"),
+            name: Some("eng-dir".into()),
+            is_channel: true,
+            is_member: false,
+            ..Default::default()
+        }];
+        fixtures.users_mut().clear();
+        fixtures.users_mut().extend([
+            User {
+                id: u_eng.clone(),
+                name: "eng-alice".into(),
+                real_name: Some("Eng Alice".into()),
+                ..Default::default()
+            },
+            User {
+                id: u_dm,
+                name: "eng-bob".into(),
+                real_name: Some("Eng Bob".into()),
+                ..Default::default()
+            },
+        ]);
+
+        let fixtures = Arc::new(fixtures);
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let switcher = QuickSwitcher::new(fixtures.clone(), window, cx);
+            cx.subscribe(&switcher, move |_, _, ev: &SwitcherEvent, _| match ev {
+                SwitcherEvent::Open(ch) => ev_sub.borrow_mut().push(format!("open:{ch}")),
+                SwitcherEvent::SearchRemote(q) => ev_sub.borrow_mut().push(format!("remote:{q}")),
+                SwitcherEvent::Prefetch(ch) => ev_sub.borrow_mut().push(format!("prefetch:{ch}")),
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(switcher);
+            let host = cx.new(|_| gpui::Empty);
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().expect("QuickSwitcher");
+
+        // 1. Leading `#` restricts matches to channels; leading `@` restricts to people/DMs.
+        switcher.update(vcx, |s, cx| {
+            s.set_query("#eng".into());
+            let ch_matches = s.matches();
+            assert!(!ch_matches.is_empty());
+            assert!(
+                ch_matches.iter().all(|(t, _)| match t {
+                    Target::Channel(id) => id.as_str().starts_with("C_"),
+                    Target::RemoteChannel(_) => true,
+                    Target::User(_) | Target::RemoteUser(_) => false,
+                }),
+                "`#eng` must only match channels, got {:?}",
+                ch_matches.iter().map(|(_, l)| l).collect::<Vec<_>>()
+            );
+            assert!(
+                ch_matches
+                    .iter()
+                    .any(|(t, _)| matches!(t, Target::Channel(id) if id.as_str() == "C_ENG"))
+            );
+            assert!(ch_matches.iter().any(
+                |(t, _)| matches!(t, Target::RemoteChannel(c) if c.id.as_str() == "C_ENG_DIR")
+            ));
+
+            s.set_query("@eng".into());
+            let people_matches = s.matches();
+            assert!(!people_matches.is_empty());
+            assert!(
+                people_matches.iter().all(|(t, _)| match t {
+                    Target::Channel(id) => id.as_str().starts_with("D_"),
+                    Target::User(_) | Target::RemoteUser(_) => true,
+                    Target::RemoteChannel(_) => false,
+                }),
+                "`@eng` must only match people and DMs, got {:?}",
+                people_matches.iter().map(|(_, l)| l).collect::<Vec<_>>()
+            );
+
+            // Remote search under `#eng` strips `#` and still accepts results for `"eng"`.
+            s.set_query("#eng".into());
+            s.set_remote_results(
+                "eng",
+                EdgeSearchResults {
+                    channels: vec![Conversation {
+                        id: ChannelId::from("C_ENG_REM"),
+                        name: Some("eng-remote".into()),
+                        is_channel: true,
+                        ..Default::default()
+                    }],
+                    users: vec![User {
+                        id: UserId::from("U_ENG_REM"),
+                        name: "eng-remote-user".into(),
+                        ..Default::default()
+                    }],
+                },
+                cx,
+            );
+            let with_remote = s.matches();
+            assert!(
+                with_remote.iter().any(
+                    |(t, _)| matches!(t, Target::RemoteChannel(c) if c.id.as_str() == "C_ENG_REM")
+                ),
+                "`#eng` must include matching remote channels"
+            );
+            assert!(
+                with_remote
+                    .iter()
+                    .all(|(t, _)| !matches!(t, Target::RemoteUser(_))),
+                "`#eng` must exclude remote users"
+            );
+        });
+
+        // 2. Mount in dialog: Escape cancels pending remote/prefetch debounces; modified keys in
+        //    `on_key` do not move selection, confirm, or dismiss.
+        vcx.update(|window, cx| {
+            let sw = switcher.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .w(px(560.))
+                    .close_button(false)
+                    .overlay_closable(true)
+                    .child(sw.clone())
+            });
+            switcher.update(cx, |s, cx| {
+                s.open(window, cx);
+                s.set_query("eng".into());
+                s.schedule_remote_search(cx);
+                s.schedule_channel_prefetch(ChannelId::from("C_ENG"), cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Modified keys (cmd-down / shift-enter / cmd-escape) must be ignored by `on_key`.
+        vcx.simulate_keystrokes("cmd-down");
+        vcx.simulate_keystrokes("cmd-enter");
+        vcx.simulate_keystrokes("cmd-escape");
+        assert_eq!(switcher.read_with(vcx, |s, _| s.selected), 0);
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(events.borrow().is_empty());
+
+        // Escape cancels pending debounces before they can fire.
+        vcx.simulate_keystrokes("escape");
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            events.borrow().is_empty(),
+            "Escape dismiss must cancel pending remote & prefetch timers, got {:?}",
+            events.borrow()
+        );
+
+        // Close button also cancels pending debounces.
+        vcx.update(|window, cx| {
+            let sw = switcher.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .w(px(560.))
+                    .close_button(false)
+                    .overlay_closable(true)
+                    .child(sw.clone())
+            });
+            switcher.update(cx, |s, cx| {
+                s.open(window, cx);
+                s.set_query("eng".into());
+                s.schedule_remote_search(cx);
+                s.schedule_channel_prefetch(ChannelId::from("C_ENG"), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let close_pt = vcx
+            .debug_bounds("switcher-close")
+            .expect("switcher-close button")
+            .center();
+        vcx.simulate_click(close_pt, gpui::Modifiers::default());
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            events.borrow().is_empty(),
+            "close button must cancel pending remote & prefetch timers, got {:?}",
+            events.borrow()
+        );
+
+        // Confirm cancels pending debounces while still emitting Open.
+        switcher.update(vcx, |s, cx| {
+            s.set_query("#eng".into());
+            s.schedule_remote_search(cx);
+            s.schedule_channel_prefetch(ChannelId::from("C_ENG_PRIV"), cx);
+            s.confirm(cx);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["open:C_ENG"],
+            "confirm must emit Open and cancel pending debounced search/prefetch timers"
+        );
     }
 }

@@ -384,14 +384,15 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                                         ),
                                         handler: hover_routed.clone(),
                                     },
+                                    window,
                                     cx,
                                 );
                             } else {
-                                crate::hover_card::link_left(&hover_key, cx);
+                                crate::hover_card::link_left(&hover_key, window, cx);
                             }
                         })
                         .on_mouse_down(gpui_kit::gpui::MouseButton::Right, move |_, window, cx| {
-                            crate::hover_card::link_dismiss(cx);
+                            crate::hover_card::link_dismiss(window, cx);
                             crate::actions::set_context_link(
                                 ctx_url.clone(),
                                 ctx_routed.clone(),
@@ -400,7 +401,7 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                             );
                         })
                         .on_click(move |_, window, cx| {
-                            crate::hover_card::link_dismiss(cx);
+                            crate::hover_card::link_dismiss(window, cx);
                             route_link(routed.as_ref(), target.clone(), window, cx)
                         })
                         .child(
@@ -476,14 +477,20 @@ pub(crate) struct Preview(Vec<Segment>);
 
 thread_local! {
     /// The previews built this session, by text, against the workspace data and emoji
-    /// preference the memo holds; a full memo starts over.
+    /// preference the memo holds; least-recently-used entries evict incrementally when full.
     static PREVIEWS: RefCell<Option<PreviewMemo>> = const { RefCell::new(None) };
+}
+
+struct CachedPreview {
+    preview: Rc<Preview>,
+    last_used: u64,
 }
 
 struct PreviewMemo {
     fixtures: Arc<Fixtures>,
     emoji_text: bool,
-    previews: HashMap<String, Rc<Preview>>,
+    previews: HashMap<String, CachedPreview>,
+    tick: u64,
 }
 
 const PREVIEW_MEMO_CAP: usize = 1024;
@@ -502,19 +509,29 @@ pub(crate) fn memoized_preview(text: &str, fixtures: &Arc<Fixtures>, cx: &App) -
                 fixtures: fixtures.clone(),
                 emoji_text,
                 previews: HashMap::new(),
+                tick: 0,
             });
         }
         let Some(known) = memo.as_mut() else {
             unreachable!("set above");
         };
-        if let Some(preview) = known.previews.get(text) {
-            return preview.clone();
+        known.tick += 1;
+        let now = known.tick;
+        if let Some(entry) = known.previews.get_mut(text) {
+            entry.last_used = now;
+            return entry.preview.clone();
         }
         let preview = Rc::new(preview_model(text, fixtures, emoji_text));
-        if known.previews.len() >= PREVIEW_MEMO_CAP {
-            known.previews.clear();
-        }
-        known.previews.insert(text.to_owned(), preview.clone());
+        super::body::evict_lru(&mut known.previews, PREVIEW_MEMO_CAP, |entry| {
+            entry.last_used
+        });
+        known.previews.insert(
+            text.to_owned(),
+            CachedPreview {
+                preview: preview.clone(),
+                last_used: now,
+            },
+        );
         preview
     })
 }

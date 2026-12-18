@@ -948,7 +948,7 @@ pub(super) fn task_card_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> D
             continue;
         }
         if field["type"].as_str() == Some("rich_text")
-            && let Ok(parsed) = serde_json::from_value::<Block>(field.clone())
+            && let Some(parsed) = parse_cached_rich_text_block(field)
         {
             card = card.child(
                 v_flex()
@@ -1937,7 +1937,7 @@ pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 let align = alignments.get(c_ix).copied().unwrap_or("left");
                 let content: AnyElement = match cell["type"].as_str() {
                     Some("rich_text") => {
-                        if let Ok(block) = serde_json::from_value::<Block>(cell.clone()) {
+                        if let Some(block) = parse_cached_rich_text_block(cell) {
                             let cell_ts =
                                 Ts::new(format!("{}-t{ix}r{r_ix}c{c_ix}", kcx.ts.as_str()));
                             let nested = kcx.nested(kcx.fixtures, kcx.kit, &cell_ts);

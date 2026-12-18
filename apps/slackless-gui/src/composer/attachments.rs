@@ -178,13 +178,12 @@ impl Composer {
         cx.notify();
     }
 
-    /// Stage `files` again after a canceled send put them back.
-    pub(crate) fn restore_attachments(
-        &mut self,
-        files: Vec<PendingAttachment>,
-        cx: &mut Context<Self>,
-    ) {
-        self.attachments = files;
+    /// Stage `files` again after a canceled or blocked send put them back.
+    pub fn restore_attachments(&mut self, files: Vec<PendingAttachment>, cx: &mut Context<Self>) {
+        if files.is_empty() {
+            return;
+        }
+        self.attachments.extend(files);
         cx.notify();
     }
 

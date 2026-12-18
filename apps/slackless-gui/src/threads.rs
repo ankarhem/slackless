@@ -17,7 +17,9 @@
 //! Spacing rides the 4px utility scale; the only layout constants are the avatar metrics
 //! copied from `messages.rs`. Typography: body at `text_sm`, meta text at `text_xs`.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,13 +30,15 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, list, px,
 };
 use slackless_core::api::MessageContent;
 use slackless_core::types::{ChannelId, Message, Ts, UserId};
 
 use crate::actions::{self, ActionHandler, ActionSet, MessageAction, MessageChange};
+use crate::blockkit::BlockKitState;
 use crate::composer::{
     AlsoSendTarget, Composer, ComposerEvent, ContextBar, PendingAttachment, TypingNames,
 };
@@ -42,7 +46,8 @@ use crate::emoji::EmojiChoice;
 use crate::fixtures::Fixtures;
 use crate::later::SaveRequest;
 use crate::messages::{
-    DeletedRow, LinkHandler, LinkTarget, editing_avatar, message_row_in_thread, same_group,
+    BodyCache, DeletedRow, LinkHandler, LinkTarget, editing_avatar, message_row_in_thread_cached,
+    same_group,
 };
 use crate::slash::{Invocation, SlashKind};
 
@@ -180,16 +185,75 @@ const TEXT_INSET: f32 = AVATAR_SIZE + AVATAR_GAP;
 /// Recently opened threads cached in memory so reopening a thread renders on frame 0.
 const THREAD_CACHE_MAX: usize = 16;
 
+type CachedThread = (Option<Rc<Message>>, Vec<Rc<Message>>);
+
+/// Virtualized row descriptors for [`ThreadPanel`]'s GPUI `ListState`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThreadListItem {
+    NewDivider,
+    Root(Ts),
+    LoadingReplies,
+    RepliesDivider {
+        reply_count: usize,
+        new_count: usize,
+    },
+    Reply {
+        index: usize,
+        ts: Ts,
+        grouped: bool,
+    },
+    EmptyState,
+}
+
+impl ThreadListItem {
+    /// Compare logical row identity for surgical `ListState` splicing.
+    ///
+    /// Ignores `Reply::index` so deleting/inserting an earlier reply only splices the changed slot
+    /// while preserving later replies' measured heights and scroll anchor, whereas replacing a
+    /// reply at the same index with a different `Ts` invalidates that row.
+    fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NewDivider, Self::NewDivider)
+            | (Self::LoadingReplies, Self::LoadingReplies)
+            | (Self::EmptyState, Self::EmptyState) => true,
+            (Self::Root(a), Self::Root(b)) => a == b,
+            (
+                Self::RepliesDivider {
+                    reply_count: a_rc,
+                    new_count: a_nc,
+                },
+                Self::RepliesDivider {
+                    reply_count: b_rc,
+                    new_count: b_nc,
+                },
+            ) => a_rc == b_rc && a_nc == b_nc,
+            (
+                Self::Reply {
+                    ts: a_ts,
+                    grouped: a_g,
+                    ..
+                },
+                Self::Reply {
+                    ts: b_ts,
+                    grouped: b_g,
+                    ..
+                },
+            ) => a_ts == b_ts && a_g == b_g,
+            _ => false,
+        }
+    }
+}
+
 pub struct ThreadPanel {
     fixtures: Arc<Fixtures>,
     /// `(channel, root ts)` of the open thread.
     thread: Option<(ChannelId, Ts)>,
-    root: Option<Message>,
-    replies: Vec<Message>,
+    root: Option<Rc<Message>>,
+    replies: Vec<Rc<Message>>,
     /// True while waiting for the first SQLite/remote replies load on an uncached live thread.
     loading: bool,
     /// Bounded LRU cache of `(root, replies)` per `(channel, thread_ts)`.
-    cache: std::collections::HashMap<(ChannelId, Ts), (Option<Message>, Vec<Message>)>,
+    cache: std::collections::HashMap<(ChannelId, Ts), CachedThread>,
     cache_lru: Vec<(ChannelId, Ts)>,
     /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
     drafts: std::collections::HashMap<(ChannelId, Ts), String>,
@@ -205,8 +269,16 @@ pub struct ThreadPanel {
     /// Per-message expand/collapse overrides for deleted thread replies.
     toggled_deleted: HashSet<Ts>,
     composer: Entity<Composer>,
-    /// The thread body's scroll, so a linked reply can be scrolled into view.
-    scroll: ScrollHandle,
+    /// Virtualized list state for the thread body, keeping layout O(visible).
+    list_state: ListState,
+    /// Precomputed item descriptors backing `list_state`.
+    list_items: Vec<ThreadListItem>,
+    /// `DisplayPrefs::show_deleted_messages` snapshot used to build `list_items`.
+    list_show_deleted: bool,
+    /// Cached parsed message bodies keyed by `Rc<Message>` allocation.
+    bodies: RefCell<BodyCache>,
+    /// Interactive Block Kit control state for blocks rendered in this thread.
+    kit: Entity<BlockKitState>,
     /// A reply permalink's message, scrolled into view once it is loaded.
     reveal: Option<Ts>,
     /// Target message persistently highlighted with Slack's yellow wash (e.g. opened from an
@@ -238,7 +310,9 @@ impl ThreadPanel {
             let composer = Composer::new("Reply to thread…".into(), fixtures.clone(), window, cx);
             composer.update(cx, |composer, cx| composer.set_scheduling(true, cx));
             let edit_composer = Composer::new_edit(fixtures.clone(), window, cx);
+            let kit = cx.new(|_| BlockKitState::default());
             let subscriptions = vec![
+                cx.observe(&kit, |_, _, cx| cx.notify()),
                 cx.subscribe_in(
                     &composer,
                     window,
@@ -313,7 +387,7 @@ impl ThreadPanel {
                     },
                 ),
             ];
-            ThreadPanel {
+            let mut panel = ThreadPanel {
                 fixtures,
                 thread: None,
                 root: None,
@@ -329,7 +403,11 @@ impl ThreadPanel {
                 saved: HashSet::new(),
                 toggled_deleted: HashSet::new(),
                 composer,
-                scroll: ScrollHandle::new(),
+                list_state: ListState::new(0, ListAlignment::Top, px(400.)),
+                list_items: Vec::new(),
+                list_show_deleted: false,
+                bodies: RefCell::default(),
+                kit,
                 reveal: None,
                 highlighted: None,
                 show_channel_context: false,
@@ -337,7 +415,9 @@ impl ThreadPanel {
                 offline: false,
                 pending_optimistic: Vec::new(),
                 _subscriptions: subscriptions,
-            }
+            };
+            panel.sync_list(false, true);
+            panel
         })
     }
 
@@ -361,7 +441,10 @@ impl ThreadPanel {
 
     /// Clear per-message deleted overrides when the global setting changes.
     pub fn reset_deleted_overrides(&mut self, cx: &mut Context<Self>) {
-        self.toggled_deleted.clear();
+        let had = std::mem::take(&mut self.toggled_deleted);
+        for ts in &had {
+            self.invalidate_item_for_ts(ts);
+        }
         cx.notify();
     }
 
@@ -369,6 +452,7 @@ impl ThreadPanel {
         if !self.toggled_deleted.remove(ts) {
             self.toggled_deleted.insert(ts.clone());
         }
+        self.invalidate_item_for_ts(ts);
         cx.notify();
     }
 
@@ -411,6 +495,9 @@ impl ThreadPanel {
         self.edit_composer.update(cx, |composer, cx| {
             composer.set_fixtures(fixtures.clone(), cx)
         });
+        if !self.fixtures.shares_data(&fixtures) {
+            self.bodies.borrow_mut().clear();
+        }
         self.fixtures = fixtures;
         cx.notify();
     }
@@ -449,7 +536,12 @@ impl ThreadPanel {
             .update(cx, |composer, cx| composer.insert_emoji(choice, window, cx));
     }
 
-    fn cache_put(&mut self, key: (ChannelId, Ts), root: Option<Message>, replies: Vec<Message>) {
+    fn cache_put(
+        &mut self,
+        key: (ChannelId, Ts),
+        root: Option<Rc<Message>>,
+        replies: Vec<Rc<Message>>,
+    ) {
         self.cache.insert(key.clone(), (root, replies));
         self.cache_lru.retain(|k| k != &key);
         self.cache_lru.push(key);
@@ -464,6 +556,63 @@ impl ThreadPanel {
     fn sync_cache(&mut self) {
         if let Some(key) = self.thread.clone() {
             self.cache_put(key, self.root.clone(), self.replies.clone());
+        }
+    }
+
+    /// Recompute `list_items` from the open thread state and synchronize `list_state` via surgical
+    /// splices (preserving scroll position) or a full reset when switching threads.
+    fn sync_list(&mut self, show_deleted: bool, reset_scroll: bool) {
+        let new_items = build_list_items(
+            self.root.as_deref(),
+            &self.replies,
+            self.loading,
+            self.unread_after.as_ref(),
+            show_deleted,
+        );
+        let prefs_changed = self.list_show_deleted != show_deleted;
+        self.list_show_deleted = show_deleted;
+        if reset_scroll || self.list_items.len() != self.list_state.item_count() {
+            self.list_items = new_items;
+            self.list_state.reset(self.list_items.len());
+            return;
+        }
+        let same_identities = self.list_items.len() == new_items.len()
+            && self
+                .list_items
+                .iter()
+                .zip(new_items.iter())
+                .all(|(a, b)| a.same_identity(b));
+        if same_identities && !prefs_changed {
+            self.list_items = new_items;
+            return;
+        }
+        let splices = diff_thread_list_splices(&self.list_items, &new_items);
+        self.list_items = new_items;
+        for (range, count) in splices {
+            self.list_state.splice(range, count);
+        }
+    }
+
+    /// Resolve the index of `ts` (root or visible reply) in `self.list_items`.
+    fn item_index_for_ts(&self, ts: &Ts) -> Option<usize> {
+        self.list_items.iter().position(|item| match item {
+            ThreadListItem::Root(item_ts) | ThreadListItem::Reply { ts: item_ts, .. } => {
+                item_ts == ts
+            }
+            ThreadListItem::NewDivider
+            | ThreadListItem::LoadingReplies
+            | ThreadListItem::RepliesDivider { .. }
+            | ThreadListItem::EmptyState => false,
+        })
+    }
+
+    /// Invalidate cached height/layer state for the single row matching `ts` without moving the
+    /// user's scroll anchor.
+    fn invalidate_item_for_ts(&self, ts: &Ts) {
+        if let Some(ix) = self.item_index_for_ts(ts)
+            && ix < self.list_state.item_count()
+        {
+            self.list_state.splice(ix..ix + 1, 1);
         }
     }
 
@@ -489,6 +638,7 @@ impl ThreadPanel {
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
         }
+        let prev_root = self.root.clone();
         let cached = self.cache.get(&key).cloned();
         let fixture_root = self
             .fixtures
@@ -497,12 +647,22 @@ impl ThreadPanel {
             .and_then(|history| history.iter().find(|m| m.ts == thread_ts))
             .cloned();
         if let Some((cached_root, cached_replies)) = cached {
-            self.root = seed_root.or(cached_root).or(fixture_root);
+            self.root = match (seed_root, cached_root) {
+                (Some(seed), Some(cached_rc)) if cached_rc.as_ref() == &seed => Some(cached_rc),
+                (Some(seed), _) => Some(Rc::new(seed)),
+                (None, Some(cached_rc)) => Some(cached_rc),
+                (None, None) => fixture_root.map(Rc::new),
+            };
             self.replies = cached_replies;
             self.loading = false;
         } else {
-            self.root = seed_root.or(fixture_root);
-            self.replies = self.fixtures.threads.get(&key).cloned().unwrap_or_default();
+            self.root = seed_root.or(fixture_root).map(Rc::new);
+            self.replies = self
+                .fixtures
+                .threads
+                .get(&key)
+                .map(|replies| replies.iter().cloned().map(Rc::new).collect())
+                .unwrap_or_default();
             self.loading = !self.fixtures.sample && self.replies.is_empty();
         }
         let target = AlsoSendTarget::for_channel(&self.fixtures, &channel);
@@ -510,10 +670,22 @@ impl ThreadPanel {
             .update(cx, |composer, cx| composer.set_also_send(target, cx));
         self.thread = Some(key);
         self.reply_hint = false;
-        self.editing = None;
+        let prev_editing = self.editing.take();
         self.unread_after = None;
         self.reveal = None;
         self.highlighted = None;
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_list(show_deleted, switching);
+        if !switching {
+            if let Some(ts) = prev_editing {
+                self.invalidate_item_for_ts(&ts);
+            }
+            if let (Some(prev), Some(next)) = (&prev_root, &self.root)
+                && prev.as_ref() != next.as_ref()
+            {
+                self.invalidate_item_for_ts(&next.ts);
+            }
+        }
         cx.notify();
     }
 
@@ -606,31 +778,67 @@ impl ThreadPanel {
             true => messages.into_iter().skip(1).collect(),
             false => messages,
         };
-        if loaded_root.is_some() {
-            self.root = loaded_root;
+        let mut updated_existing_ts: Vec<Ts> = Vec::new();
+        if let Some(root_msg) = loaded_root {
+            match self.root.as_ref() {
+                Some(existing) if existing.as_ref() == &root_msg => {}
+                Some(_) => {
+                    updated_existing_ts.push(root_msg.ts.clone());
+                    self.root = Some(Rc::new(root_msg));
+                }
+                None => {
+                    self.root = Some(Rc::new(root_msg));
+                }
+            }
         }
         if !loaded_replies.is_empty() || !self.loading {
-            self.replies = loaded_replies;
+            let old_by_ts: std::collections::HashMap<Ts, Rc<Message>> = self
+                .replies
+                .iter()
+                .map(|m| (m.ts.clone(), m.clone()))
+                .collect();
+            self.replies = loaded_replies
+                .into_iter()
+                .map(|msg| match old_by_ts.get(&msg.ts) {
+                    Some(existing) if existing.as_ref() == &msg => existing.clone(),
+                    Some(_) => {
+                        updated_existing_ts.push(msg.ts.clone());
+                        Rc::new(msg)
+                    }
+                    None => Rc::new(msg),
+                })
+                .collect();
             self.pending_optimistic
                 .retain(|(c, t, _)| !(c == &key.0 && t == &key.1));
         }
         self.loading = false;
         self.cache_put(key, self.root.clone(), self.replies.clone());
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_list(show_deleted, false);
+        for ts in &updated_existing_ts {
+            self.invalidate_item_for_ts(ts);
+        }
         cx.notify();
     }
 
     /// Mark or unmark `ts` saved (the Later list changed elsewhere).
     pub fn set_saved(&mut self, ts: &Ts, saved: bool, cx: &mut Context<Self>) {
-        if saved {
-            self.saved.insert(ts.clone());
+        let changed = if saved {
+            self.saved.insert(ts.clone())
         } else {
-            self.saved.remove(ts);
+            self.saved.remove(ts)
+        };
+        if changed {
+            self.invalidate_item_for_ts(ts);
         }
         cx.notify();
     }
 
     pub fn replace_saved(&mut self, saved: HashSet<Ts>, cx: &mut Context<Self>) {
-        self.saved = saved;
+        let prev = std::mem::replace(&mut self.saved, saved);
+        for ts in prev.symmetric_difference(&self.saved) {
+            self.invalidate_item_for_ts(ts);
+        }
         cx.notify();
     }
 
@@ -649,10 +857,10 @@ impl ThreadPanel {
             return;
         };
         let fixtures = self.fixtures.clone();
-        let Some(message) = self.message_at_mut(ts) else {
+        let Some(message) = self.message_at(ts).cloned() else {
             return;
         };
-        let request = actions::build_save_request(&fixtures, channel, message, saved, due);
+        let request = actions::build_save_request(&fixtures, channel, &message, saved, due);
         actions::notify(title, request.text.clone(), window, cx);
         cx.emit(ThreadPanelEvent::Later(request));
         self.set_saved(ts, saved, cx);
@@ -701,6 +909,7 @@ impl ThreadPanel {
             .is_some_and(|message| actions::add_reaction(message, &me, name));
         if added {
             self.sync_cache();
+            self.invalidate_item_for_ts(ts);
             self.post(
                 MessageChange::React {
                     ts: ts.clone(),
@@ -736,10 +945,12 @@ impl ThreadPanel {
             message.blocks = content.blocks.clone();
             message.attachments = content.attachments.clone();
             let optimistic_ts = message.ts.clone();
-            self.replies.push(message);
+            self.replies.push(Rc::new(message));
             self.pending_optimistic
                 .push((channel.clone(), thread_ts.clone(), optimistic_ts));
             self.sync_cache();
+            let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+            self.sync_list(show_deleted, false);
         }
         self.reply_hint = false;
         let broadcast = self
@@ -764,9 +975,12 @@ impl ThreadPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = (channel.clone(), thread_ts.clone());
+        let message = Rc::new(message);
         if self.thread.as_ref() == Some(&key) {
             self.replies.push(message);
             self.sync_cache();
+            let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+            self.sync_list(show_deleted, false);
             cx.notify();
             return true;
         }
@@ -798,6 +1012,8 @@ impl ThreadPanel {
             {
                 self.replies.remove(pos);
                 self.sync_cache();
+                let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+                self.sync_list(show_deleted, false);
             }
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(text, cx));
@@ -810,11 +1026,21 @@ impl ThreadPanel {
         }
     }
 
+    fn message_at(&self, ts: &Ts) -> Option<&Rc<Message>> {
+        if self.root.as_ref().is_some_and(|root| &root.ts == ts) {
+            return self.root.as_ref();
+        }
+        self.replies.iter().find(|message| &message.ts == ts)
+    }
+
     fn message_at_mut(&mut self, ts: &Ts) -> Option<&mut Message> {
         if self.root.as_ref().is_some_and(|root| &root.ts == ts) {
-            return self.root.as_mut();
+            return self.root.as_mut().map(Rc::make_mut);
         }
-        self.replies.iter_mut().find(|message| &message.ts == ts)
+        self.replies
+            .iter_mut()
+            .find(|message| &message.ts == ts)
+            .map(Rc::make_mut)
     }
 
     fn run_action(
@@ -833,6 +1059,7 @@ impl ThreadPanel {
                     .map(|message| actions::toggle_reaction(message, &me, &name));
                 if let Some(add) = toggled {
                     self.sync_cache();
+                    self.invalidate_item_for_ts(ts);
                     self.post(
                         MessageChange::React {
                             ts: ts.clone(),
@@ -860,7 +1087,7 @@ impl ThreadPanel {
                 }
             }
             MessageAction::CopyText => {
-                if let Some(message) = self.message_at_mut(ts).cloned() {
+                if let Some(message) = self.message_at(ts).cloned() {
                     actions::copy_message_text(&self.fixtures, &message, window, cx);
                 }
             }
@@ -896,7 +1123,7 @@ impl ThreadPanel {
                 let Some((channel, _)) = self.thread.clone() else {
                     return;
                 };
-                let Some(message) = self.message_at_mut(ts).cloned() else {
+                let Some(message) = self.message_at(ts).cloned() else {
                     return;
                 };
                 let this = cx.entity().downgrade();
@@ -944,6 +1171,7 @@ impl ThreadPanel {
                     .unwrap_or_default();
                 actions::notify_pin_toggled(pinned, preview, window, cx);
                 self.sync_cache();
+                self.invalidate_item_for_ts(ts);
                 self.post(
                     MessageChange::Pin {
                         ts: ts.clone(),
@@ -954,7 +1182,8 @@ impl ThreadPanel {
                 cx.notify();
             }
             MessageAction::Delete => {
-                let Some(message) = self.message_at_mut(ts).map(|message| message.clone()) else {
+                let Some(message) = self.message_at(ts).map(|message| Message::clone(message))
+                else {
                     return;
                 };
                 let fixtures = self.fixtures.clone();
@@ -973,6 +1202,8 @@ impl ThreadPanel {
                 let target = ts.clone();
                 self.replies.retain(|m| m.ts != target);
                 self.sync_cache();
+                let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+                self.sync_list(show_deleted, false);
                 cx.notify();
             }
             MessageAction::OpenProfile(user) => cx.emit(ThreadPanelEvent::OpenProfile(user)),
@@ -1016,7 +1247,7 @@ impl ThreadPanel {
                 };
                 if let Some((images, index)) = crate::image_viewer::collect_viewer_images(
                     &self.fixtures,
-                    self.root.iter().chain(&self.replies),
+                    self.root.iter().chain(&self.replies).map(Rc::as_ref),
                     ts,
                     &origin,
                 ) {
@@ -1030,7 +1261,7 @@ impl ThreadPanel {
             MessageAction::BlockAction { action, attachment } => {
                 let live = !self.fixtures.sample;
                 if let Some((channel, _)) = self.thread.clone()
-                    && let Some(message) = self.message_at_mut(ts).cloned()
+                    && let Some(message) = self.message_at(ts).cloned()
                     && let Some(change) = actions::dispatch_block_action(
                         live, &message, &channel, action, attachment, window, cx,
                     )
@@ -1041,7 +1272,7 @@ impl ThreadPanel {
             MessageAction::AttachmentAction(click) => {
                 let live = !self.fixtures.sample;
                 if let Some((channel, _)) = self.thread.clone()
-                    && let Some(message) = self.message_at_mut(ts).cloned()
+                    && let Some(message) = self.message_at(ts).cloned()
                     && let Some(change) = actions::dispatch_attachment_action(
                         live, &message, &channel, click, window, cx,
                     )
@@ -1055,33 +1286,45 @@ impl ThreadPanel {
     /// Edit `ts` in place: swap the row body for the shared WYSIWYG edit composer, focused
     /// with the caret at the end.
     fn begin_edit(&mut self, ts: Ts, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(message) = self.message_at_mut(&ts).cloned() else {
+        let Some(message) = self.message_at(&ts).cloned() else {
             return;
         };
+        let prev_editing = self.editing.replace(ts.clone());
         self.reply_hint = false;
-        self.editing = Some(ts);
         self.edit_composer.update(cx, |composer, cx| {
             composer.load_message(&message, window, cx);
         });
+        if let Some(prev) = prev_editing {
+            self.invalidate_item_for_ts(&prev);
+        }
+        self.invalidate_item_for_ts(&ts);
         cx.notify();
     }
 
     fn save_edit(&mut self, content: MessageContent, cx: &mut Context<Self>) {
-        let Some(ts) = self.editing.clone() else {
+        let Some(ts) = self.editing.take() else {
             return;
         };
         let me = self.fixtures.self_user.clone();
         if let Some(message) = self.message_at_mut(&ts) {
             actions::apply_edit(message, &me, content.clone());
             self.sync_cache();
-            self.post(MessageChange::Edit { ts, content }, cx);
+            self.post(
+                MessageChange::Edit {
+                    ts: ts.clone(),
+                    content,
+                },
+                cx,
+            );
         }
-        self.editing = None;
+        self.invalidate_item_for_ts(&ts);
         cx.notify();
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        self.editing = None;
+        if let Some(ts) = self.editing.take() {
+            self.invalidate_item_for_ts(&ts);
+        }
         cx.notify();
     }
 
@@ -1095,7 +1338,7 @@ impl ThreadPanel {
             .replies
             .last()
             .map_or_else(|| thread_ts.clone(), |reply| reply.ts.clone());
-        let Some(root) = self.root.as_mut() else {
+        let Some(root) = self.root.as_mut().map(Rc::make_mut) else {
             return;
         };
         let subscribed = root.subscribed != Some(true);
@@ -1112,7 +1355,9 @@ impl ThreadPanel {
 
     /// Summon the reply box: dismiss any inline edit and show the hint above the composer.
     fn prompt_reply(&mut self, cx: &mut Context<Self>) {
-        self.editing = None;
+        if let Some(ts) = self.editing.take() {
+            self.invalidate_item_for_ts(&ts);
+        }
         self.reply_hint = true;
         cx.notify();
     }
@@ -1127,6 +1372,8 @@ impl ThreadPanel {
             .map(|m| m.ts.clone())
             .unwrap_or_else(|| crate::threads_cards::ts_just_before(&ts));
         self.unread_after = Some(ts);
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_list(show_deleted, false);
         if let Some((channel, thread_ts)) = self.thread.clone() {
             cx.emit(ThreadPanelEvent::MarkThreadRead {
                 channel,
@@ -1150,9 +1397,12 @@ impl ThreadPanel {
                 .update(cx, |composer, cx| composer.load_draft("", cx));
             self.root = None;
             self.replies.clear();
+            self.bodies.borrow_mut().clear();
             self.editing = None;
             self.unread_after = None;
             self.reply_hint = false;
+            let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+            self.sync_list(show_deleted, true);
             cx.emit(ThreadPanelEvent::Close);
             cx.notify();
             return;
@@ -1166,10 +1416,13 @@ impl ThreadPanel {
             self.unread_after = None;
         }
         self.saved.remove(ts);
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_list(show_deleted, false);
         cx.notify();
     }
 
     /// Replies at or after the unread marker: the fixture-mode "N new" hint.
+    #[cfg(test)]
     fn unread_new_count(&self) -> usize {
         match &self.unread_after {
             Some(mark) => self
@@ -1213,7 +1466,7 @@ impl ThreadPanel {
     /// being edited, the card is replaced by the inline edit draft.
     fn thread_message_row(
         &self,
-        message: &Message,
+        message: &Rc<Message>,
         is_root: bool,
         grouped: bool,
         cx: &mut Context<Self>,
@@ -1316,9 +1569,11 @@ impl ThreadPanel {
         let thread_bg = crate::theme::thread_root(cx);
 
         // Like Slack, a reply continuing the previous author's run drops its avatar and name.
-        let card = message_row_in_thread(
+        let card = message_row_in_thread_cached(
             &self.fixtures,
             message,
+            &self.bodies,
+            Some(&self.kit),
             Some(&handler),
             Some(&links),
             grouped.then(|| row_group.clone()),
@@ -1399,15 +1654,108 @@ impl ThreadPanel {
         })
         .into_any_element()
     }
+
+    /// Render a single virtualized row for `self.list_state`.
+    fn render_list_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.list_items.get(ix) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        match item {
+            ThreadListItem::NewDivider => div()
+                .w_full()
+                .px_2()
+                .pb_1()
+                .child(crate::messages::new_messages_divider(cx))
+                .into_any_element(),
+            ThreadListItem::Root(_) => match self.root.as_ref() {
+                Some(root) => div()
+                    .w_full()
+                    .pb_1()
+                    .child(self.thread_message_row(root, true, false, cx))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            ThreadListItem::LoadingReplies => div()
+                .w_full()
+                .px_4()
+                .py_2()
+                .text_xs()
+                .text_color(muted)
+                .child("Loading replies…")
+                .into_any_element(),
+            ThreadListItem::RepliesDivider {
+                reply_count,
+                new_count,
+            } => {
+                let replies = match *reply_count {
+                    1 => "1 reply".to_owned(),
+                    n => format!("{n} replies"),
+                };
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pt_1()
+                    .pb_2()
+                    .child(div().text_xs().text_color(muted).child(replies))
+                    .when(*new_count > 0, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger)
+                                .child(format!("{new_count} new")),
+                        )
+                    })
+                    .child(div().flex_1().h(px(1.)).bg(border))
+                    .into_any_element()
+            }
+            ThreadListItem::Reply { index, grouped, .. } => match self.replies.get(*index) {
+                Some(message) => div()
+                    .w_full()
+                    .pb_1()
+                    .child(self.thread_message_row(message, false, *grouped, cx))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            ThreadListItem::EmptyState => self.empty_state(cx).py_12().into_any_element(),
+        }
+    }
 }
 
 impl Render for ThreadPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_list(show_deleted, false);
+        if let Some(reveal_ts) = self.reveal.clone()
+            && let Some(ix) = self.item_index_for_ts(&reveal_ts)
+        {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            self.reveal = None;
+        }
+        let thread_ref = self.thread.as_ref();
+        let perf_items = self.list_items.len();
+        let _perf = crate::perf::RenderTimer::start("ThreadPanel", move || match thread_ref {
+            Some((ch, ts)) => format!(
+                "channel={} thread_ts={} items={perf_items}",
+                ch.as_str(),
+                ts.as_str()
+            ),
+            None => format!("thread=none items={perf_items}"),
+        });
+
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
         let background = theme.background;
-        let danger = theme.danger;
         // Slack's header menu ("More actions"): follow or unfollow the thread, and copy its
         // link. Its other rows (AI summary, thread huddle, split view, new window) have
         // nothing behind them here, so they are left out.
@@ -1601,99 +1949,22 @@ impl Render for ThreadPanel {
                     ),
             );
 
-        // The body's rows; `revealed` is the index of the row a permalink asked to show.
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut revealed = None;
-        match self.root.as_ref() {
-            Some(root) => {
-                if self.unread_after.as_ref() == Some(&root.ts) {
-                    rows.push(
-                        div()
-                            .px_2()
-                            .child(crate::messages::new_messages_divider(cx))
-                            .into_any_element(),
-                    );
-                }
-                if self.reveal.as_ref() == Some(&root.ts) {
-                    revealed = Some(rows.len());
-                }
-                rows.push(
-                    self.thread_message_row(root, true, false, cx)
-                        .into_any_element(),
-                );
-                // Slack's "16 replies ——" rule under the root; none before the first reply.
-                let new_count = self.unread_new_count();
-                let replies = match self.replies.len() {
-                    1 => "1 reply".to_owned(),
-                    n => format!("{n} replies"),
-                };
-                if self.loading && self.replies.is_empty() {
-                    rows.push(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Loading replies…")
-                            .into_any_element(),
-                    );
-                } else if !self.replies.is_empty() {
-                    rows.push(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .px_4()
-                            .py_1()
-                            .child(div().text_xs().text_color(muted).child(replies))
-                            .when(new_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(danger)
-                                        .child(format!("{new_count} new")),
-                                )
-                            })
-                            .child(div().flex_1().h(px(1.)).bg(border))
-                            .into_any_element(),
-                    );
-                }
-                let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
-                let shown =
-                    visible_replies(&self.replies, self.unread_after.as_ref(), show_deleted);
-                for (message, divider, grouped) in shown {
-                    if divider {
-                        rows.push(
-                            div()
-                                .px_2()
-                                .child(crate::messages::new_messages_divider(cx))
-                                .into_any_element(),
-                        );
-                    }
-                    if self.reveal.as_ref() == Some(&message.ts) {
-                        revealed = Some(rows.len());
-                    }
-                    rows.push(
-                        self.thread_message_row(message, false, grouped, cx)
-                            .into_any_element(),
-                    );
-                }
-            }
-            None => rows.push(self.empty_state(cx).into_any_element()),
-        }
-        if let Some(ix) = revealed {
-            self.scroll.scroll_to_item(ix);
-            self.reveal = None;
-        }
         let body = v_flex()
             .id("thread-body")
             .flex_1()
             .min_h_0()
-            .gap_1()
-            .pb_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .children(rows);
+            .w_full()
+            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+            .child(
+                list(
+                    self.list_state.clone(),
+                    cx.processor(|this, ix, _window, cx| this.render_list_item(ix, cx)),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pb_1(),
+            );
 
         let outbox_strip = self.thread.as_ref().and_then(|(ch, root_ts)| {
             let panel_retry = cx.entity().downgrade();
@@ -1766,24 +2037,113 @@ impl Render for ThreadPanel {
     }
 }
 
-/// The replies a thread shows, in order, each with whether the "new" divider sits above it and
-/// whether it groups under the reply before it. A hidden deleted reply leaves no trace: the next
-/// shown reply takes its divider and groups against the reply before the deleted one.
-fn visible_replies<'a>(
-    replies: &'a [Message],
+/// Build the virtualized item sequence for the thread body.
+fn build_list_items(
+    root: Option<&Message>,
+    replies: &[Rc<Message>],
+    loading: bool,
     unread_after: Option<&Ts>,
     show_deleted: bool,
-) -> Vec<(&'a Message, bool, bool)> {
+) -> Vec<ThreadListItem> {
+    let Some(root) = root else {
+        return vec![ThreadListItem::EmptyState];
+    };
+    let mut items = Vec::with_capacity(replies.len() + 3);
+    if unread_after == Some(&root.ts) {
+        items.push(ThreadListItem::NewDivider);
+    }
+    items.push(ThreadListItem::Root(root.ts.clone()));
+    let new_count = match unread_after {
+        Some(mark) => replies.iter().filter(|message| message.ts >= *mark).count(),
+        None => 0,
+    };
+    if loading && replies.is_empty() {
+        items.push(ThreadListItem::LoadingReplies);
+    } else if !replies.is_empty() {
+        items.push(ThreadListItem::RepliesDivider {
+            reply_count: replies.len(),
+            new_count,
+        });
+    }
+    for (index, message, divider, grouped) in visible_replies(replies, unread_after, show_deleted) {
+        if divider {
+            items.push(ThreadListItem::NewDivider);
+        }
+        items.push(ThreadListItem::Reply {
+            index,
+            ts: message.ts.clone(),
+            grouped,
+        });
+    }
+    items
+}
+
+/// Compute minimal `ListState::splice` ranges transforming `old` into `new` while preserving
+/// existing reply rows (and therefore the user's scroll position) across common updates such as
+/// appending, deleting, or replacing a reply, or marking unread.
+fn diff_thread_list_splices(
+    old: &[ThreadListItem],
+    new: &[ThreadListItem],
+) -> Vec<(Range<usize>, usize)> {
+    if old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| a.same_identity(b)) {
+        return Vec::new();
+    }
+    let mut splices = Vec::new();
+    let mut start = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a.same_identity(b))
+        .count();
+    if matches!(
+        (old.get(start), new.get(start)),
+        (
+            Some(ThreadListItem::RepliesDivider { .. }),
+            Some(ThreadListItem::RepliesDivider { .. }),
+        )
+    ) {
+        splices.push((start..start + 1, 1));
+        start += 1;
+        start += old[start..]
+            .iter()
+            .zip(new[start..].iter())
+            .take_while(|(a, b)| a.same_identity(b))
+            .count();
+    }
+    let max_suffix = (old.len() - start).min(new.len() - start);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a.same_identity(b))
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    if start < old_end || start < new_end {
+        splices.push((start..old_end, new_end - start));
+    }
+    splices
+}
+
+/// The replies a thread shows, in order, each with its index in `replies`, whether the "new"
+/// divider sits above it, and whether it groups under the reply before it. A hidden deleted reply
+/// leaves no trace: the next shown reply takes its divider and groups against the reply before the
+/// deleted one.
+fn visible_replies<'a, M: std::borrow::Borrow<Message>>(
+    replies: &'a [M],
+    unread_after: Option<&Ts>,
+    show_deleted: bool,
+) -> Vec<(usize, &'a Message, bool, bool)> {
     let mut shown = Vec::with_capacity(replies.len());
     let mut previous: Option<&Message> = None;
     let mut divider = false;
-    for message in replies {
+    for (index, raw) in replies.iter().enumerate() {
+        let message = raw.borrow();
         divider |= unread_after == Some(&message.ts);
         if !show_deleted && crate::messages::is_deleted_ghost(message) {
             continue;
         }
         let grouped = !divider && previous.is_some_and(|prev| same_group(prev, message));
-        shown.push((message, std::mem::take(&mut divider), grouped));
+        shown.push((index, message, std::mem::take(&mut divider), grouped));
         previous = Some(message);
     }
     shown
@@ -1816,7 +2176,7 @@ mod tests {
         let shape = |unread_after: Option<&Ts>, show_deleted| {
             visible_replies(&replies, unread_after, show_deleted)
                 .into_iter()
-                .map(|(message, divider, grouped)| (message.ts.as_str(), divider, grouped))
+                .map(|(_, message, divider, grouped)| (message.ts.as_str(), divider, grouped))
                 .collect::<Vec<_>>()
         };
         let (first, last) = ("1700000005.000100", "1700000020.000100");
@@ -1837,8 +2197,6 @@ mod tests {
             ]
         );
     }
-
-    use std::cell::RefCell;
 
     use super::*;
     use gpui_kit::gpui::TestAppContext;
@@ -1965,7 +2323,7 @@ mod tests {
                 // 2. LRU cache eviction past THREAD_CACHE_MAX (16).
                 for i in 0..(THREAD_CACHE_MAX + 3) {
                     let k = (ch.clone(), Ts::from(format!("1700001{i:03}.000100")));
-                    p.cache_put(k, Some(root_msg.clone()), Vec::new());
+                    p.cache_put(k, Some(Rc::new(root_msg.clone())), Vec::new());
                 }
                 assert_eq!(p.cache.len(), THREAD_CACHE_MAX);
                 assert_eq!(p.cache_lru.len(), THREAD_CACHE_MAX);
@@ -1977,8 +2335,8 @@ mod tests {
                 // Re-seed our thread in cache and reopen -> instant cache hit (`loading == false`).
                 p.cache_put(
                     (ch.clone(), root_ts.clone()),
-                    Some(root_msg.clone()),
-                    vec![reply1.clone(), reply2.clone()],
+                    Some(Rc::new(root_msg.clone())),
+                    vec![Rc::new(reply1.clone()), Rc::new(reply2.clone())],
                 );
                 p.open(ch.clone(), root_ts.clone(), None, cx);
                 assert!(!p.loading);
@@ -2919,5 +3277,372 @@ mod tests {
             "reply Forward must include thread_ts, got {:?}",
             forwarded.borrow()
         );
+    }
+
+    #[test]
+    fn thread_list_items_sequence_and_diff_splices() {
+        let root_ts = Ts::from("1700000000.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(UserId::from("U0ALICE")),
+            text: "root".into(),
+            ..Default::default()
+        };
+        let mk_reply = |ts: &str, user: &str| {
+            Rc::new(Message {
+                ts: Ts::from(ts),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from(user)),
+                text: "reply".into(),
+                ..Default::default()
+            })
+        };
+
+        // 1. Empty state when no root is selected.
+        assert_eq!(
+            build_list_items(None, &[], false, None, false),
+            vec![ThreadListItem::EmptyState]
+        );
+
+        // 2. Loading replies placeholder when root is present and replies are loading.
+        assert_eq!(
+            build_list_items(Some(&root), &[], true, None, false),
+            vec![
+                ThreadListItem::Root(root_ts.clone()),
+                ThreadListItem::LoadingReplies,
+            ]
+        );
+
+        // 3. Root + RepliesDivider + grouped/ungrouped replies + deleted ghost handling + NewDivider.
+        let r0 = mk_reply("1700000005.000100", "U0ALICE");
+        let r1 = mk_reply("1700000010.000100", "U0ALICE");
+        let mut ghost_msg = Message {
+            ts: Ts::from("1700000015.000100"),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(UserId::from("U0BOB")),
+            text: "deleted".into(),
+            ..Default::default()
+        };
+        ghost_msg.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        let ghost = Rc::new(ghost_msg);
+        let r3 = mk_reply("1700000020.000100", "U0ALICE");
+        let replies = vec![r0.clone(), r1.clone(), ghost.clone(), r3.clone()];
+
+        // Hidden deleted ghost leaves r3 grouped under r1.
+        assert_eq!(
+            build_list_items(Some(&root), &replies, false, None, false),
+            vec![
+                ThreadListItem::Root(root_ts.clone()),
+                ThreadListItem::RepliesDivider {
+                    reply_count: 4,
+                    new_count: 0,
+                },
+                ThreadListItem::Reply {
+                    index: 0,
+                    ts: r0.ts.clone(),
+                    grouped: false,
+                },
+                ThreadListItem::Reply {
+                    index: 1,
+                    ts: r1.ts.clone(),
+                    grouped: true,
+                },
+                ThreadListItem::Reply {
+                    index: 3,
+                    ts: r3.ts.clone(),
+                    grouped: true,
+                },
+            ]
+        );
+
+        // Showing deleted messages includes ghost at index 2 and breaks grouping on r3.
+        assert_eq!(
+            build_list_items(Some(&root), &replies, false, None, true),
+            vec![
+                ThreadListItem::Root(root_ts.clone()),
+                ThreadListItem::RepliesDivider {
+                    reply_count: 4,
+                    new_count: 0,
+                },
+                ThreadListItem::Reply {
+                    index: 0,
+                    ts: r0.ts.clone(),
+                    grouped: false,
+                },
+                ThreadListItem::Reply {
+                    index: 1,
+                    ts: r1.ts.clone(),
+                    grouped: true,
+                },
+                ThreadListItem::Reply {
+                    index: 2,
+                    ts: ghost.ts.clone(),
+                    grouped: false,
+                },
+                ThreadListItem::Reply {
+                    index: 3,
+                    ts: r3.ts.clone(),
+                    grouped: false,
+                },
+            ]
+        );
+
+        // NewDivider before root and before a reply (breaking grouping on that reply).
+        assert_eq!(
+            build_list_items(Some(&root), &replies[..2], false, Some(&root_ts), false),
+            vec![
+                ThreadListItem::NewDivider,
+                ThreadListItem::Root(root_ts.clone()),
+                ThreadListItem::RepliesDivider {
+                    reply_count: 2,
+                    new_count: 2,
+                },
+                ThreadListItem::Reply {
+                    index: 0,
+                    ts: r0.ts.clone(),
+                    grouped: false,
+                },
+                ThreadListItem::Reply {
+                    index: 1,
+                    ts: r1.ts.clone(),
+                    grouped: true,
+                },
+            ]
+        );
+        assert_eq!(
+            build_list_items(Some(&root), &replies[..2], false, Some(&r1.ts), false),
+            vec![
+                ThreadListItem::Root(root_ts.clone()),
+                ThreadListItem::RepliesDivider {
+                    reply_count: 2,
+                    new_count: 1,
+                },
+                ThreadListItem::Reply {
+                    index: 0,
+                    ts: r0.ts.clone(),
+                    grouped: false,
+                },
+                ThreadListItem::NewDivider,
+                ThreadListItem::Reply {
+                    index: 1,
+                    ts: r1.ts.clone(),
+                    grouped: false,
+                },
+            ]
+        );
+
+        // 4. diff_thread_list_splices preserves existing replies across tail appends.
+        let before = build_list_items(Some(&root), &replies[..2], false, None, false);
+        let r2_live = mk_reply("1700000012.000100", "U0BOB");
+        let after = build_list_items(
+            Some(&root),
+            &[r0.clone(), r1.clone(), r2_live],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(diff_thread_list_splices(&before, &before), vec![]);
+        assert_eq!(
+            diff_thread_list_splices(&before, &after),
+            vec![(1..2, 1), (4..4, 1)]
+        );
+
+        // Loading -> loaded replaces only LoadingReplies while preserving Root.
+        let loading_items = build_list_items(Some(&root), &[], true, None, false);
+        assert_eq!(
+            diff_thread_list_splices(&loading_items, &before),
+            vec![(1..2, 3)]
+        );
+
+        // 5. Deleting a middle reply splices ONLY that reply's exact slot (preserving tail rows).
+        let m0 = mk_reply("1700000100.000100", "U0ALICE");
+        let m1 = mk_reply("1700000200.000100", "U0BOB");
+        let m2 = mk_reply("1700000300.000100", "U0CAROL");
+        let m3 = mk_reply("1700000400.000100", "U0DAVE");
+        let four = build_list_items(
+            Some(&root),
+            &[m0.clone(), m1.clone(), m2.clone(), m3.clone()],
+            false,
+            None,
+            false,
+        );
+        let without_m1 = build_list_items(
+            Some(&root),
+            &[m0.clone(), m2.clone(), m3.clone()],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            diff_thread_list_splices(&four, &without_m1),
+            vec![(1..2, 1), (3..4, 0)],
+            "deleting r1 must remove slot 3..4 directly and keep r2..r3 intact"
+        );
+
+        // 6. Replacing a reply at the same index with a different Ts splices that exact slot.
+        let m1_replacement = mk_reply("1700000205.000100", "U0BOB");
+        let replaced_m1 = build_list_items(
+            Some(&root),
+            &[m0, m1_replacement, m2, m3],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            diff_thread_list_splices(&four, &replaced_m1),
+            vec![(3..4, 1)],
+            "replacing a reply at the same index with a new Ts must invalidate slot 3..4"
+        );
+    }
+
+    #[gpui::test]
+    fn thread_panel_virtualized_reveal_append_preserves_scroll_and_rc_make_mut_invalidates(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(480.), px(420.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_ts = Ts::from("1700050000.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "virtualized thread root".into(),
+            ..Default::default()
+        };
+        let mut msgs = vec![root.clone()];
+        for i in 1..=25_u32 {
+            msgs.push(Message {
+                ts: Ts::from(format!("1700050{i:03}.000100")),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(if i % 2 == 1 {
+                    me.clone()
+                } else {
+                    UserId::from("U0OTHER")
+                }),
+                text: format!("reply number {i}"),
+                ..Default::default()
+            });
+        }
+        let r0_ts = msgs[1].ts.clone();
+        let r24_ts = msgs[25].ts.clone();
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                // Initially empty state -> 1 item.
+                assert_eq!(p.list_items, vec![ThreadListItem::EmptyState]);
+                assert_eq!(p.list_state.item_count(), 1);
+
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                assert_eq!(
+                    p.list_items,
+                    vec![
+                        ThreadListItem::Root(root_ts.clone()),
+                        ThreadListItem::LoadingReplies,
+                    ]
+                );
+                assert_eq!(p.list_state.item_count(), 2);
+
+                // Reveal for an unloaded ts stays pending until set_thread supplies it.
+                p.reveal(r24_ts.clone(), cx);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(panel.read(cx).reveal, Some(r24_ts.clone()));
+
+            // Load 25 replies: list_items has Root + RepliesDivider + 25 replies = 27 items.
+            panel.update(cx, |p, cx| {
+                p.set_thread(ch.clone(), root_ts.clone(), msgs.clone(), cx);
+                assert_eq!(p.list_items.len(), 27);
+                assert_eq!(p.list_state.item_count(), 27);
+                assert_eq!(p.item_index_for_ts(&root_ts), Some(0));
+                assert_eq!(p.item_index_for_ts(&r0_ts), Some(2));
+                assert_eq!(p.item_index_for_ts(&r24_ts), Some(26));
+                assert_eq!(p.item_index_for_ts(&Ts::from("9999999999.000000")), None);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            // Reveal resolved r24_ts, cleared self.reveal, and scrolled down past index 0.
+            assert_eq!(panel.read(cx).reveal, None);
+            assert!(
+                panel.read(cx).list_state.logical_scroll_top().item_ix > 0,
+                "reveal must scroll the virtualized list down to the target reply"
+            );
+
+            // Pin scroll at item 8, then append a reply: count grows without resetting scroll.
+            panel.update(cx, |p, _| {
+                p.list_state.scroll_to(ListOffset {
+                    item_ix: 8,
+                    offset_in_item: px(0.),
+                });
+            });
+            let _ = window.draw(cx);
+            assert_eq!(panel.read(cx).list_state.logical_scroll_top().item_ix, 8);
+
+            panel.update(cx, |p, cx| {
+                p.reply(MessageContent::plain("appended reply"), cx);
+                assert_eq!(p.list_items.len(), 28);
+                assert_eq!(p.list_state.item_count(), 28);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(
+                panel.read(cx).list_state.logical_scroll_top().item_ix,
+                8,
+                "appending a reply must preserve the current scroll anchor"
+            );
+
+            // Rc::make_mut on reaction/edit updates the Rc allocation (for BodyCache invalidation)
+            // while read-only CopyText keeps the existing Rc pointer intact.
+            panel.update(cx, |p, cx| {
+                let ptr_before = Rc::as_ptr(&p.replies[0]);
+                p.run_action(&r0_ts, MessageAction::CopyText, window, cx);
+                assert_eq!(
+                    Rc::as_ptr(&p.replies[0]),
+                    ptr_before,
+                    "read-only action must not clone Rc<Message>"
+                );
+
+                p.add_reaction(&r0_ts, "fire", cx);
+                let ptr_after_react = Rc::as_ptr(&p.replies[0]);
+                assert_ne!(
+                    ptr_after_react, ptr_before,
+                    "add_reaction must detach Rc via Rc::make_mut so BodyCache invalidates"
+                );
+                assert!(p.replies[0].reactions.iter().any(|r| r.name == "fire"));
+                let cached_r0 = &p.cache.get(&(ch.clone(), root_ts.clone())).unwrap().1[0];
+                assert!(Rc::ptr_eq(&p.replies[0], cached_r0));
+
+                p.run_action(&r0_ts, MessageAction::Edit, window, cx);
+                p.save_edit(MessageContent::plain("edited via rc make_mut"), cx);
+                let ptr_after_edit = Rc::as_ptr(&p.replies[0]);
+                assert_ne!(
+                    ptr_after_edit, ptr_after_react,
+                    "save_edit must detach Rc via Rc::make_mut so BodyCache invalidates"
+                );
+                assert_eq!(p.replies[0].text, "edited via rc make_mut");
+                let cached_r0 = &p.cache.get(&(ch.clone(), root_ts.clone())).unwrap().1[0];
+                assert!(Rc::ptr_eq(&p.replies[0], cached_r0));
+            });
+        });
     }
 }

@@ -9,7 +9,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _, IntoElement as _,
     ObjectFit, ParentElement as _, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, img, px, rgb, uniform_list,
+    Styled as _, StyledImage as _, Window, div, image_cache, img, px, rgb, uniform_list,
 };
 use slackless_core::api::GifItem;
 
@@ -42,15 +42,11 @@ pub(super) fn filter_gif_presets(query: &str) -> Vec<(&'static str, &'static str
         .collect()
 }
 
-/// Evict a single GIF URL's decoded frames and Metal textures from GPUI's window & asset cache.
-pub(crate) fn evict_gif_asset(url: &str, window: &mut Window, cx: &mut gpui_kit::gpui::App) {
-    let source = ImageSource::from(url.to_owned());
-    if let ImageSource::Resource(ref resource) = source
-        && let Some(Ok(data)) = window.get_asset::<gpui_kit::gpui::ImgResourceLoader>(resource, cx)
-    {
-        let _ = window.drop_image(data);
-    }
-    source.remove_asset(cx);
+/// Remove a single GIF URL from GPUI's global asset map without triggering a speculative HTTP fetch
+/// (never call `window.get_asset` during eviction — in GPUI 0.3.0 it starts an unstoppable
+/// background download for any URL not yet loaded).
+pub(crate) fn evict_gif_asset(url: &str, _window: &mut Window, cx: &mut gpui_kit::gpui::App) {
+    ImageSource::from(url.to_owned()).remove_asset(cx);
 }
 
 impl EmojiPicker {
@@ -91,12 +87,9 @@ impl EmojiPicker {
         for url in self.stale_gif_urls.drain(..) {
             evict_gif_asset(&url, window, cx);
         }
-        for gif in self.gif_results.drain(..) {
-            evict_gif_asset(&gif.still_url, window, cx);
-            if gif.preview_url != gif.still_url {
-                evict_gif_asset(&gif.preview_url, window, cx);
-            }
-        }
+        self.gif_results.clear();
+        self.gif_cache
+            .update(cx, |cache, cx| cache.clear(Some(window), cx));
     }
 
     pub(super) fn request_gifs(&mut self, debounce: bool, cx: &mut Context<Self>) {
@@ -181,6 +174,7 @@ impl EmojiPicker {
                                     el.child(
                                         div().absolute().inset_0().child(
                                             crate::media::Picture::new(gif.preview_url.clone())
+                                                .image_cache(self.gif_cache.clone())
                                                 .fit(ObjectFit::Cover)
                                                 .radius(px(6.)),
                                         ),
@@ -254,17 +248,24 @@ impl EmojiPicker {
 
         if !self.gif_results.is_empty() {
             let row_count = self.gif_results.len().div_ceil(3);
-            return uniform_list(
-                "gif-grid",
-                row_count,
-                cx.processor(|this, range: Range<usize>, _, cx| this.render_gif_rows(range, cx)),
-            )
-            .h(body_h)
-            .px_4()
-            .pt_3()
-            .pb_2()
-            .track_scroll(&self.gif_grid)
-            .into_any_element();
+            return image_cache(self.gif_cache.clone())
+                .w_full()
+                .h(body_h)
+                .child(
+                    uniform_list(
+                        "gif-grid",
+                        row_count,
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            this.render_gif_rows(range, cx)
+                        }),
+                    )
+                    .size_full()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .track_scroll(&self.gif_grid),
+                )
+                .into_any_element();
         }
 
         if !self.fixtures.sample && self.gif_loaded_query.is_some() {

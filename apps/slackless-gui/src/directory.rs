@@ -231,13 +231,13 @@ pub(crate) fn reconcile_usergroups_from_server(
         let mut edited = state.edited_groups.get_mut(workspace);
         let mut enabled = state.enabled_groups.get_mut(workspace);
         for group in groups {
-            if !group.is_deleted() {
-                if let Some(map) = disabled.as_mut() {
-                    map.remove(&group.id);
-                }
-                if let Some(set) = enabled.as_mut() {
-                    set.remove(&group.id);
-                }
+            if !group.is_deleted()
+                && let Some(map) = disabled.as_mut()
+            {
+                map.remove(&group.id);
+            }
+            if let Some(set) = enabled.as_mut() {
+                set.remove(&group.id);
             }
             if let Some(map) = edited.as_mut() {
                 map.remove(&group.id);
@@ -914,5 +914,127 @@ mod tests {
             let _ = window.draw(cx);
             assert!(view.read(cx).tab == DirectoryTab::People);
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn reconcile_usergroups_from_server_clears_enabled_override_when_deleted(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let ws1 = TeamId::from("T1");
+        let g_deleted = Usergroup {
+            id: UsergroupId::from("S_DEL"),
+            handle: "deprecated".into(),
+            name: "Deprecated".into(),
+            date_delete: 1_700_000_000,
+            ..Default::default()
+        };
+        let mut fx = crate::fixtures::load();
+        fx.usergroups = vec![g_deleted.clone()];
+
+        cx.update(|cx| {
+            record_usergroup_enabled(&ws1, &g_deleted.id, cx);
+            let (_, _, enabled_before) = live_overrides(&ws1, cx).expect("live overrides");
+            assert!(enabled_before.contains(&g_deleted.id));
+
+            // Server confirms the group is still deleted (`date_delete > 0`): optimistic override clears.
+            reconcile_usergroups_from_server(&ws1, std::slice::from_ref(&g_deleted), cx);
+            let (disabled, edited, enabled_after) =
+                live_overrides(&ws1, cx).expect("live overrides");
+            assert!(
+                !enabled_after.contains(&g_deleted.id),
+                "reconciling a server-deleted usergroup must clear stale enabled_groups override"
+            );
+            let (visible, disabled_count) =
+                usergroups(&fx, &disabled, &edited, &enabled_after, "", false);
+            assert!(visible.is_empty());
+            assert_eq!(disabled_count, 1);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_channel_join_does_not_bubble_and_archived_hides_join(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let c_pub = ChannelId::from("C_DIR_PUB");
+        let c_arch = ChannelId::from("C_DIR_ARCH");
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.directory = vec![
+            Conversation {
+                id: c_pub.clone(),
+                name: Some("aaa-dir-public".into()),
+                is_channel: true,
+                is_member: false,
+                is_archived: false,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_arch.clone(),
+                name: Some("bbb-dir-archived".into()),
+                is_channel: true,
+                is_member: false,
+                is_archived: true,
+                ..Default::default()
+            },
+        ];
+
+        let fx_arc = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = DirectoryView::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DirectoryView");
+
+        let events: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &DirectoryEvent, _| match ev {
+                DirectoryEvent::Join(c) => {
+                    ev_sub.borrow_mut().push(format!("join:{}", c.as_str()));
+                }
+                DirectoryEvent::Open(c) => {
+                    ev_sub.borrow_mut().push(format!("open:{}", c.as_str()));
+                }
+                _ => {}
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.tab = DirectoryTab::Channels;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            vcx.debug_bounds("directory-join-C_DIR_ARCH").is_none(),
+            "archived unjoined channel must render no Join button in Directory"
+        );
+        assert!(
+            vcx.debug_bounds("directory-join-C_DIR_ARCH-archived")
+                .is_some(),
+            "archived channel must render Archived badge in Directory"
+        );
+
+        let join_pt = vcx
+            .debug_bounds("directory-join-C_DIR_PUB")
+            .expect("public unjoined channel must render Join button in Directory")
+            .center();
+        vcx.simulate_click(join_pt, gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["join:C_DIR_PUB"],
+            "clicking Directory Join button must emit only Join and not bubble to Open"
+        );
     }
 }

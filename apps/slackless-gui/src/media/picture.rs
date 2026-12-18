@@ -2,14 +2,16 @@
 //! plus instant `thumb_tiny` base64 blur placeholders while remote images load.
 
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Corners, EntityId, Global, Image, ImageSource, ImgResourceLoader, IntoElement,
-    ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Styled as _, StyledImage as _,
-    Window, canvas, div, img, px,
+    AnyElement, AnyImageCache, App, Corners, ElementId, Entity, EntityId, Global, Image,
+    ImageCache, ImageSource, ImgResourceLoader, InteractiveElement as _, IntoElement, ObjectFit,
+    Pixels, RenderImage, RenderOnce, Resource, Styled as _, StyledImage as _, Window, canvas, div,
+    img, px,
 };
 
 /// Decode a standard or URL-safe Base64 string (ignoring ASCII whitespace, tolerant of optional
@@ -120,6 +122,7 @@ pub struct Picture {
     corners: Corners<Pixels>,
     placeholder: Option<ImageSource>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
+    cache: Option<AnyImageCache>,
 }
 
 /// Animation redraw grid for full GIF attachments (20 fps — silky smooth, 33% lighter than 30 fps).
@@ -154,7 +157,15 @@ impl Picture {
             corners: Corners::all(px(0.)),
             placeholder: None,
             fallback: None,
+            cache: None,
         }
+    }
+
+    /// Route resource loading (including animated GIF probing) through an explicit [`ImageCache`]
+    /// such as [`crate::media::BoundedImageCache`] instead of GPUI's global asset map.
+    pub fn image_cache<I: ImageCache>(mut self, cache: Entity<I>) -> Self {
+        self.cache = Some(cache.into());
+        self
     }
 
     pub fn fit(mut self, fit: ObjectFit) -> Self {
@@ -193,109 +204,178 @@ impl Picture {
     }
 }
 
+fn copy_object_fit(fit: &ObjectFit) -> ObjectFit {
+    match fit {
+        ObjectFit::Fill => ObjectFit::Fill,
+        ObjectFit::Contain => ObjectFit::Contain,
+        ObjectFit::Cover => ObjectFit::Cover,
+        ObjectFit::ScaleDown => ObjectFit::ScaleDown,
+        ObjectFit::None => ObjectFit::None,
+    }
+}
+
+fn hash_resource(resource: &Resource) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    resource.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Returns `false` when `resource` has a static-only image extension (GPUI only decodes
+/// multi-frame animations for GIF and WebP). Static images skip `window.use_asset` completely so
+/// `img(...)` loads them exclusively through the active ancestor [`crate::media::BoundedImageCache`].
+fn resource_might_be_animated(resource: &Resource) -> bool {
+    let raw = match resource {
+        Resource::Uri(uri) => uri.as_ref(),
+        Resource::Path(path) => path.to_str().unwrap_or_default(),
+        Resource::Embedded(path) => path.as_ref(),
+    };
+    let path = raw.split(['?', '#']).next().unwrap_or(raw);
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return true;
+    };
+    !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "avif"
+    )
+}
+
+fn static_img(
+    source: ImageSource,
+    fit: ObjectFit,
+    corners: Corners<Pixels>,
+    fallback: Option<Box<dyn Fn() -> AnyElement>>,
+) -> AnyElement {
+    img(source)
+        .size_full()
+        .object_fit(fit)
+        .rounded_tl(corners.top_left)
+        .rounded_tr(corners.top_right)
+        .rounded_bl(corners.bottom_left)
+        .rounded_br(corners.bottom_right)
+        .when_some(fallback, |image, fallback| image.with_fallback(fallback))
+        .into_any_element()
+}
+
+fn paint_animated(data: Arc<RenderImage>, fit: ObjectFit, corners: Corners<Pixels>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            // Pause animated GIFs/emojis whenever the window is unfocused (0% background CPU;
+            // GPUI repaints automatically on window activation, resuming animations seamlessly).
+            let is_small_emoji = bounds.size.width <= px(48.) && bounds.size.height <= px(48.);
+            let tick = if is_small_emoji { TICK_EMOJI } else { TICK_GIF };
+            let epoch = cx.default_global::<Clock>().epoch;
+            let ticks = epoch.elapsed().as_nanos() / tick.as_nanos();
+            let at = Duration::from_nanos((ticks * tick.as_nanos()) as u64);
+            let (frame, shows_for) = frame_at(&data, at);
+            let display = crate::preferences::display_prefs(cx);
+            let window_active = window.is_window_active();
+            let frozen = !display.animate_emoji
+                || display.reduce_motion
+                || cx.reduce_motion()
+                || !window_active;
+            let frame = if frozen { 0 } else { frame };
+            let image_bounds = fit.get_bounds(bounds, data.size(frame));
+            if let Err(e) = window.paint_image(bounds, image_bounds, corners, data, frame, false) {
+                tracing::warn!("could not paint an animated image: {e}");
+            }
+            // Only an active, visible picture schedules its next frame.
+            if !frozen && window.content_mask().bounds.intersects(&bounds) {
+                schedule(
+                    epoch + at + shows_for.max(tick),
+                    tick,
+                    window.current_view(),
+                    cx,
+                );
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+fn render_probed_resource<E>(
+    loaded: Option<Result<Arc<RenderImage>, E>>,
+    fit: ObjectFit,
+    corners: Corners<Pixels>,
+    placeholder: Option<ImageSource>,
+    fallback: Option<Box<dyn Fn() -> AnyElement>>,
+) -> AnyElement {
+    match loaded {
+        Some(Ok(data)) if data.frame_count() > 1 => paint_animated(data, fit, corners),
+        Some(Ok(data)) => static_img(ImageSource::Render(data), fit, corners, fallback),
+        Some(Err(_)) => fallback.map_or_else(|| div().size_full().into_any_element(), |fb| fb()),
+        None => match placeholder {
+            Some(placeholder) => static_img(placeholder, fit, corners, None),
+            None => div().size_full().into_any_element(),
+        },
+    }
+}
+
 impl RenderOnce for Picture {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let resource_state = match &self.source {
-            ImageSource::Resource(resource) => {
-                Some(window.use_asset::<ImgResourceLoader>(resource, cx))
-            }
-            _ => None,
-        };
-        let is_loading = matches!(resource_state, Some(None));
-        let loaded = match &self.source {
-            ImageSource::Resource(_) => resource_state.and_then(|s| s.and_then(Result::ok)),
-            ImageSource::Render(data) => Some(data.clone()),
-            _ => None,
-        };
-        // Still images, and any image while it loads or fails, stay GPUI's own img.
         let corners = self.corners;
-        let Some(data) = loaded.filter(|data| data.frame_count() > 1) else {
-            if is_loading && let Some(placeholder) = self.placeholder {
-                let placeholder_fit = match &self.fit {
-                    ObjectFit::Fill => ObjectFit::Fill,
-                    ObjectFit::Contain => ObjectFit::Contain,
-                    ObjectFit::Cover => ObjectFit::Cover,
-                    ObjectFit::ScaleDown => ObjectFit::ScaleDown,
-                    ObjectFit::None => ObjectFit::None,
-                };
-                return div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        img(placeholder)
-                            .size_full()
-                            .object_fit(placeholder_fit)
-                            .rounded_tl(corners.top_left)
-                            .rounded_tr(corners.top_right)
-                            .rounded_bl(corners.bottom_left)
-                            .rounded_br(corners.bottom_right),
-                    )
-                    .child(
-                        img(self.source)
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(self.fit)
-                            .rounded_tl(corners.top_left)
-                            .rounded_tr(corners.top_right)
-                            .rounded_bl(corners.bottom_left)
-                            .rounded_br(corners.bottom_right)
-                            .when_some(self.fallback, |image, fallback| {
-                                image.with_fallback(fallback)
-                            }),
-                    )
-                    .into_any_element();
-            }
-            return img(self.source)
-                .size_full()
-                .object_fit(self.fit)
-                .rounded_tl(corners.top_left)
-                .rounded_tr(corners.top_right)
-                .rounded_bl(corners.bottom_left)
-                .rounded_br(corners.bottom_right)
-                .when_some(self.fallback, |image, fallback| {
-                    image.with_fallback(fallback)
-                })
-                .into_any_element();
-        };
         let fit = self.fit;
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
-                // Pause animated GIFs/emojis whenever the window is unfocused (0% background CPU;
-                // GPUI repaints automatically on window activation, resuming animations seamlessly).
-                let is_small_emoji = bounds.size.width <= px(48.) && bounds.size.height <= px(48.);
-                let tick = if is_small_emoji { TICK_EMOJI } else { TICK_GIF };
-                let epoch = cx.default_global::<Clock>().epoch;
-                let ticks = epoch.elapsed().as_nanos() / tick.as_nanos();
-                let at = Duration::from_nanos((ticks * tick.as_nanos()) as u64);
-                let (frame, shows_for) = frame_at(&data, at);
-                let display = crate::preferences::display_prefs(cx);
-                let window_active = window.is_window_active();
-                let frozen = !display.animate_emoji
-                    || display.reduce_motion
-                    || cx.reduce_motion()
-                    || !window_active;
-                let frame = if frozen { 0 } else { frame };
-                let image_bounds = fit.get_bounds(bounds, data.size(frame));
-                if let Err(e) =
-                    window.paint_image(bounds, image_bounds, corners, data, frame, false)
-                {
-                    tracing::warn!("could not paint an animated image: {e}");
-                }
-                // Only an active, visible picture schedules its next frame.
-                if !frozen && window.content_mask().bounds.intersects(&bounds) {
-                    schedule(
-                        epoch + at + shows_for.max(tick),
-                        tick,
-                        window.current_view(),
-                        cx,
+        let placeholder = self.placeholder;
+        let fallback = self.fallback;
+        let cache = self.cache;
+
+        match self.source {
+            ImageSource::Render(data) if data.frame_count() > 1 => {
+                paint_animated(data, fit, corners)
+            }
+            ImageSource::Resource(resource) => {
+                if let Some(cache) = cache {
+                    return render_probed_resource(
+                        cache.load(&resource, window, cx),
+                        fit,
+                        corners,
+                        placeholder,
+                        fallback,
                     );
                 }
-            },
-        )
-        .size_full()
-        .into_any_element()
+                if resource_might_be_animated(&resource) {
+                    if let Some(default_cache) = super::default_image_cache(cx) {
+                        let loaded =
+                            default_cache.update(cx, |c, cx| c.load(&resource, window, cx));
+                        return render_probed_resource(loaded, fit, corners, placeholder, fallback);
+                    }
+                    return render_probed_resource(
+                        window.use_asset::<ImgResourceLoader>(&resource, cx),
+                        fit,
+                        corners,
+                        placeholder,
+                        fallback,
+                    );
+                }
+                if let Some(placeholder) = placeholder {
+                    let resource_hash = hash_resource(&resource);
+                    let placeholder_fit = copy_object_fit(&fit);
+                    return img(ImageSource::Resource(resource))
+                        .id(ElementId::from(("picture-img", resource_hash)))
+                        .size_full()
+                        .object_fit(fit)
+                        .rounded_tl(corners.top_left)
+                        .rounded_tr(corners.top_right)
+                        .rounded_bl(corners.bottom_left)
+                        .rounded_br(corners.bottom_right)
+                        .with_loading(move || {
+                            img(placeholder.clone())
+                                .size_full()
+                                .object_fit(copy_object_fit(&placeholder_fit))
+                                .rounded_tl(corners.top_left)
+                                .rounded_tr(corners.top_right)
+                                .rounded_bl(corners.bottom_left)
+                                .rounded_br(corners.bottom_right)
+                                .into_any_element()
+                        })
+                        .when_some(fallback, |image, fallback| image.with_fallback(fallback))
+                        .into_any_element();
+                }
+                static_img(ImageSource::Resource(resource), fit, corners, fallback)
+            }
+            other => static_img(other, fit, corners, fallback),
+        }
     }
 }
 
@@ -454,6 +534,31 @@ mod tests {
         assert!(thumb_tiny_source(Some(&huge)).is_none());
     }
 
+    #[test]
+    fn resource_might_be_animated_classifies_static_vs_animated_urls() {
+        for static_url in [
+            "https://files.slack.com/files-tmb/T1-F1/photo_720.jpg",
+            "https://files.slack.com/files-tmb/T1-F1/shot_480.PNG?t=123",
+            "https://avatars.slack-edge.com/2024-01-01/abc_72.jpeg#v=2",
+            "https://example.com/icon.svg",
+        ] {
+            assert!(
+                !resource_might_be_animated(&Resource::Uri(static_url.into())),
+                "{static_url} should be treated as static"
+            );
+        }
+        for anim_url in [
+            "https://files.slack.com/files-tmb/T1-F1/party_480.gif",
+            "https://media.giphy.com/media/abc/200w.webp?cid=1",
+            "https://media.tenor.com/abc/no-extension",
+        ] {
+            assert!(
+                resource_might_be_animated(&Resource::Uri(anim_url.into())),
+                "{anim_url} may be animated"
+            );
+        }
+    }
+
     #[gpui_kit::gpui::test]
     fn animated_picture_paints_and_coalesces_redraw_schedule_and_placeholder_renders(
         cx: &mut gpui_kit::TestAppContext,
@@ -560,6 +665,79 @@ mod tests {
             let (moved_at, kept_views) = cx.global::<Clock>().next.clone().expect("moved slot");
             assert!(moved_at < first_at);
             assert_eq!(kept_views, vec![v1, v2]);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn animated_and_extensionless_pictures_route_through_default_bounded_image_cache(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{
+            AppContext as _, Context, IntoElement, ParentElement as _, Render, Resource,
+            Styled as _, Window, div, px,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let gif_res = Resource::Uri("https://example.invalid/party.gif".into());
+        let no_ext_res = Resource::Uri("https://example.invalid/media/no-ext".into());
+
+        struct DefaultCacheHost {
+            gif: Resource,
+            no_ext: Resource,
+        }
+        impl Render for DefaultCacheHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .child(Picture::new(ImageSource::Resource(self.gif.clone()))),
+                    )
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .child(Picture::new(ImageSource::Resource(self.no_ext.clone()))),
+                    )
+            }
+        }
+
+        let cache = cx.update(|cx| {
+            let cache = super::super::BoundedImageCache::new(
+                super::super::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            super::super::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let gif_for_host = gif_res.clone();
+        let no_ext_for_host = no_ext_res.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| DefaultCacheHost {
+                gif: gif_for_host,
+                no_ext: no_ext_for_host,
+            });
+            Root::new(host, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                cache.read(cx).contains(&gif_res),
+                "GIF Picture without explicit cache must route through default BoundedImageCache"
+            );
+            assert!(
+                cache.read(cx).contains(&no_ext_res),
+                "extensionless Picture without explicit cache must route through default BoundedImageCache"
+            );
+            cache.update(cx, |c, cx| c.clear(Some(window), cx));
+            assert!(!cache.read(cx).contains(&gif_res));
+            assert!(!cache.read(cx).contains(&no_ext_res));
         });
     }
 }

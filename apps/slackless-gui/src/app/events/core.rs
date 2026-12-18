@@ -465,22 +465,40 @@ impl App {
                 }
             }
             Event::BotProfileLoaded { bot_id, profile } => {
-                self.ws
-                    .bots
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(bot_id.clone(), profile.clone());
-                self.notify_people_views(cx);
+                let changed = {
+                    let mut map = self.ws.bots.write().unwrap_or_else(PoisonError::into_inner);
+                    if map.get(bot_id) == Some(profile) {
+                        false
+                    } else {
+                        map.insert(bot_id.clone(), profile.clone());
+                        true
+                    }
+                };
+                if changed {
+                    self.notify_people_views(window, cx);
+                }
             }
             Event::Presence { users, presence } => {
-                // Every snapshot shares this map: update it in place and repaint the views that
-                // draw people, with no store reload however often presence changes.
-                self.ws
-                    .presence
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend(users.iter().map(|user| (user.clone(), presence.clone())));
-                self.notify_people_views(cx);
+                // Every snapshot shares this map: update it in place and repaint the active views
+                // that draw people only when at least one user's presence actually changed.
+                let changed = {
+                    let mut map = self
+                        .ws
+                        .presence
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut any_changed = false;
+                    for user in users {
+                        if map.get(user) != Some(presence) {
+                            map.insert(user.clone(), presence.clone());
+                            any_changed = true;
+                        }
+                    }
+                    any_changed
+                };
+                if changed {
+                    self.notify_people_views(window, cx);
+                }
             }
             Event::DndPaused { user, paused } => {
                 self.ws.peer_dnd_paused.insert(user.clone(), *paused);
@@ -843,6 +861,7 @@ impl App {
                 self.emoji_picker.update(cx, |picker, cx| {
                     picker.set_gif_results(query, gifs.clone(), cx);
                 });
+                crate::popout::notify_gif_results(query.clone(), gifs.clone(), cx);
             }
             Event::SavedLoaded(Ok(items)) => {
                 let ws = self.workspace;
@@ -1043,29 +1062,38 @@ impl App {
         }
     }
 
-    /// Repaint the views that draw people (presence dots, bot badges) after `ws.presence` or
-    /// `ws.bots` changed in place; every other cached pane stays as it is, where a window
-    /// refresh would re-render all of them.
-    fn notify_people_views(&mut self, cx: &mut Context<Self>) {
-        macro_rules! notify {
-            ($($view:expr),* $(,)?) => {$(
-                $view.update(cx, |_, cx| cx.notify());
-            )*};
+    /// Repaint the currently mounted views that draw people (presence dots, bot badges) after
+    /// `ws.presence` or `ws.bots` changed in place; unmounted tabs re-render fresh on switch and
+    /// every other cached pane stays untouched.
+    fn notify_people_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |_, cx| cx.notify());
+        if self.transcript_visible(cx) {
+            self.messages.update(cx, |_, cx| cx.notify());
         }
-        notify!(
-            self.sidebar,
-            self.messages,
-            self.thread,
-            self.threads,
-            self.unreads,
-            self.activity,
-            self.profile,
-            self.directory,
-            self.details,
-            self.tools_page,
-            self.huddles,
-            self.results,
-        );
+        if self.thread_visible() {
+            self.thread.update(cx, |_, cx| cx.notify());
+        }
+        if matches!(self.right_pane, RightPane::Profile { .. }) {
+            self.profile.update(cx, |_, cx| cx.notify());
+        }
+        if window.has_active_dialog(cx) {
+            self.details.update(cx, |_, cx| cx.notify());
+        }
+        match self.page {
+            MainPage::Threads => self.threads.update(cx, |_, cx| cx.notify()),
+            MainPage::Unreads => self.unreads.update(cx, |_, cx| cx.notify()),
+            MainPage::Activity => self.activity.update(cx, |_, cx| cx.notify()),
+            MainPage::Directory => self.directory.update(cx, |_, cx| cx.notify()),
+            MainPage::Tools => self.tools_page.update(cx, |_, cx| cx.notify()),
+            MainPage::Huddles => self.huddles.update(cx, |_, cx| cx.notify()),
+            MainPage::Search => self.results.update(cx, |_, cx| cx.notify()),
+            MainPage::Channel
+            | MainPage::CatchUp
+            | MainPage::Drafts
+            | MainPage::Later
+            | MainPage::Compose
+            | MainPage::Files => {}
+        }
     }
 
     fn on_counts_event(
@@ -1678,18 +1706,22 @@ impl App {
                 }
                 // Once, even when the same DM is announced twice.
                 if let Some(pending) = app.pending_dm.take_if(|waiting| waiting.users == users) {
-                    app.submit(
-                        messaging::OutgoingMessage {
-                            channel,
-                            thread_ts: None,
-                            broadcast: false,
-                            content: pending.content,
-                            files: None,
-                            origin: messaging::OutgoingOrigin::External,
-                        },
-                        window,
-                        cx,
-                    );
+                    if !pending.files.is_empty() {
+                        app.upload_files(channel, None, pending.content, pending.files, window, cx);
+                    } else if let Some(content) = pending.content {
+                        app.submit(
+                            messaging::OutgoingMessage {
+                                channel,
+                                thread_ts: None,
+                                broadcast: false,
+                                content,
+                                files: None,
+                                origin: messaging::OutgoingOrigin::External,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                 }
             });
         })

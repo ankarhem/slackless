@@ -401,8 +401,8 @@ pub fn remote_cards(view: SlackThreads) -> Vec<ThreadCard> {
 /// `"Linus Brännström, Jira, and David Michaelsen"` or `"Veljko Rajic and you"`.
 pub(crate) fn participant_summary(fixtures: &Fixtures, card: &ThreadCard) -> String {
     let me = &fixtures.self_user;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut names: Vec<&str> = Vec::new();
     let mut saw_me = false;
 
     for msg in std::iter::once(&card.root).chain(&card.replies) {
@@ -410,38 +410,37 @@ pub(crate) fn participant_summary(fixtures: &Fixtures, card: &ThreadCard) -> Str
             if u == me {
                 saw_me = true;
             } else {
-                let name = fixtures.user_name(u).to_owned();
-                if !name.is_empty() && seen.insert(name.clone()) {
+                let name = fixtures.user_name(u);
+                if !name.is_empty() && seen.insert(name) {
                     names.push(name);
                 }
             }
-        } else if let Some(bot) = msg.username.as_deref().filter(|s| !s.is_empty()) {
-            let name = bot.to_owned();
-            if seen.insert(name.clone()) {
-                names.push(name);
-            }
+        } else if let Some(bot) = msg.username.as_deref().filter(|s| !s.is_empty())
+            && seen.insert(bot)
+        {
+            names.push(bot);
         }
     }
     for u in &card.root.reply_users {
         if u == me {
             saw_me = true;
         } else {
-            let name = fixtures.user_name(u).to_owned();
-            if !name.is_empty() && seen.insert(name.clone()) {
+            let name = fixtures.user_name(u);
+            if !name.is_empty() && seen.insert(name) {
                 names.push(name);
             }
         }
     }
     if saw_me {
-        names.push("you".to_owned());
+        names.push("you");
     }
     format_name_list(&names)
 }
 
-fn format_name_list(names: &[String]) -> String {
+fn format_name_list(names: &[&str]) -> String {
     match names.len() {
         0 => String::new(),
-        1 => names[0].clone(),
+        1 => names[0].to_owned(),
         2 => format!("{} and {}", names[0], names[1]),
         3 => format!("{}, {}, and {}", names[0], names[1], names[2]),
         n => {
@@ -467,6 +466,7 @@ struct ThreadMsgRenderArgs<'a> {
     grouped: Option<SharedString>,
     is_first_in_card: bool,
     saved_set: &'a HashSet<Ts>,
+    quick_reactions: &'a Rc<Vec<String>>,
     editing: Option<&'a (ChannelId, Ts, Entity<TextareaState>)>,
     links: &'a LinkHandler,
 }
@@ -487,6 +487,7 @@ fn render_thread_message(
         grouped,
         is_first_in_card,
         saved_set,
+        quick_reactions,
         editing,
         links,
     } = args;
@@ -560,7 +561,7 @@ fn render_thread_message(
         in_thread: msg.ts != card.thread_ts,
     };
     let row_body = message_row_linked(fixtures, msg, Some(&handler), Some(links), grouped, cx);
-    let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+    let quick = Rc::clone(quick_reactions);
     let hover_fixtures = fixtures.clone();
     let menu_handler = handler.clone();
     let row_key = key.clone();
@@ -605,9 +606,11 @@ pub(super) struct ThreadCardRenderArgs<'a> {
     pub fixtures: &'a Arc<Fixtures>,
     pub ix: usize,
     pub card: &'a ThreadCard,
+    pub participants: SharedString,
     pub active: bool,
     pub expanded: bool,
     pub saved_set: &'a HashSet<Ts>,
+    pub quick_reactions: &'a Rc<Vec<String>>,
     pub editing: Option<&'a (ChannelId, Ts, Entity<TextareaState>)>,
     pub composer: &'a Entity<Composer>,
 }
@@ -629,9 +632,11 @@ pub(super) fn card_view(
         fixtures,
         ix,
         card,
+        participants,
         active,
         expanded,
         saved_set,
+        quick_reactions,
         editing,
         composer,
     } = args;
@@ -681,7 +686,6 @@ pub(super) fn card_view(
                 .into_any_element(),
         }
     };
-    let participants = participant_summary(fixtures, card);
     let open = (card.channel.clone(), card.thread_ts.clone());
     let open_list_item = card
         .list_item
@@ -715,6 +719,7 @@ pub(super) fn card_view(
             grouped: None,
             is_first_in_card: true,
             saved_set,
+            quick_reactions,
             editing,
             links: &links,
         },
@@ -752,6 +757,7 @@ pub(super) fn card_view(
                 grouped,
                 is_first_in_card: false,
                 saved_set,
+                quick_reactions,
                 editing,
                 links: &links,
             },
@@ -931,17 +937,14 @@ mod tests {
     #[test]
     fn format_name_list_handles_various_counts() {
         assert_eq!(format_name_list(&[]), "");
-        assert_eq!(format_name_list(&["Alice".into()]), "Alice");
+        assert_eq!(format_name_list(&["Alice"]), "Alice");
+        assert_eq!(format_name_list(&["Alice", "you"]), "Alice and you");
         assert_eq!(
-            format_name_list(&["Alice".into(), "you".into()]),
-            "Alice and you"
-        );
-        assert_eq!(
-            format_name_list(&["Alice".into(), "Bob".into(), "Cara".into()]),
+            format_name_list(&["Alice", "Bob", "Cara"]),
             "Alice, Bob, and Cara"
         );
         assert_eq!(
-            format_name_list(&["A".into(), "B".into(), "C".into(), "D".into(), "E".into()]),
+            format_name_list(&["A", "B", "C", "D", "E"]),
             "A, B, C, and 2 others"
         );
     }

@@ -779,6 +779,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.close_link_hover_card(cx);
+        self.link_hover.trigger = None;
         let unchanged = self.profile_hover.trigger.as_ref() == Some(&trigger);
         let same_open_card = self
             .profile_hover
@@ -905,11 +906,12 @@ impl App {
         trigger: hover_card::LinkTrigger,
         cx: &mut Context<Self>,
     ) {
-        // Close any open profile hover card so two hover cards never overlap.
+        // Cancel any pending or open profile hover card so two hover cards never overlap.
+        self.profile_hover.dwell = None;
+        self.profile_hover.grace = None;
+        self.profile_hover.inside = false;
+        self.profile_hover.trigger = None;
         if self.profile_hover.card.take().is_some() {
-            self.profile_hover.inside = false;
-            self.profile_hover.grace = None;
-            self.profile_hover.dwell = None;
             cx.notify();
         }
         let unchanged = self.link_hover.trigger.as_ref() == Some(&trigger);
@@ -1064,5 +1066,140 @@ fn profile_update(
             status_expiration: Some(0),
             ..Default::default()
         },
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Inspect `(profile_trigger, profile_card, link_trigger, link_card)` presence in tests.
+    pub(crate) fn hover_state_for_test(&self) -> (bool, bool, bool, bool) {
+        (
+            self.profile_hover.trigger.is_some(),
+            self.profile_hover.card.is_some(),
+            self.link_hover.trigger.is_some(),
+            self.link_hover.card.is_some(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::gpui::test]
+    fn link_hover_entered_before_dwell_cancels_pending_profile_hover_and_vice_versa(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let fx = fixtures::load();
+        let peer = fx
+            .people()
+            .find(|u| u.id != fx.self_user && !u.is_bot)
+            .expect("peer user")
+            .id
+            .clone();
+
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+
+        let profile_trigger = hover_card::Trigger {
+            key: SharedString::from("mention-1"),
+            user: peer,
+            anchor: gpui::Bounds::default(),
+        };
+        let link_trigger = hover_card::LinkTrigger {
+            key: SharedString::from("link-1"),
+            url: SharedString::from("https://example.com/docs"),
+            anchor: gpui::Bounds::default(),
+            handler: None,
+        };
+
+        // 1. Start profile dwell, then enter a link trigger before DWELL_MS elapses.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.profile_hover_entered(profile_trigger.clone(), cx);
+                assert!(app.profile_hover.dwell.is_some());
+                assert!(app.profile_hover.trigger.is_some());
+                assert!(app.profile_hover.card.is_none());
+            });
+        });
+        vcx.executor()
+            .advance_clock(Duration::from_millis(hover_card::DWELL_MS / 2));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.link_hover_entered(link_trigger.clone(), cx);
+                assert!(
+                    app.profile_hover.dwell.is_none(),
+                    "entering a link trigger must unconditionally cancel pending profile dwell"
+                );
+                assert!(app.profile_hover.trigger.is_none());
+                assert!(app.profile_hover.grace.is_none());
+                assert!(!app.profile_hover.inside);
+                assert!(app.link_hover.dwell.is_some());
+            });
+        });
+
+        // Wait past DWELL_MS: only the link hover card may open (never both overlapping).
+        vcx.executor()
+            .advance_clock(Duration::from_millis(hover_card::DWELL_MS + 50));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(
+                app.profile_hover.card.is_none(),
+                "cancelled profile dwell must not open a profile hover card"
+            );
+            assert!(
+                app.link_hover.card.as_ref() == Some(&link_trigger),
+                "link hover card must open once its dwell completes"
+            );
+        });
+
+        // 2. Entering a profile trigger closes the link card and clears `link_hover.trigger`,
+        //    so moving back onto the same link trigger re-arms its dwell cleanly.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.profile_hover_entered(profile_trigger.clone(), cx);
+                assert!(app.link_hover.card.is_none());
+                assert!(app.link_hover.dwell.is_none());
+                assert!(
+                    app.link_hover.trigger.is_none(),
+                    "profile_hover_entered must clear link_hover.trigger"
+                );
+            });
+        });
+
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.link_hover_entered(link_trigger.clone(), cx);
+                assert!(
+                    app.link_hover.dwell.is_some(),
+                    "re-entering the same link trigger after profile hover must arm dwell"
+                );
+            });
+        });
+        vcx.executor()
+            .advance_clock(Duration::from_millis(hover_card::DWELL_MS + 50));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(app.profile_hover.card.is_none());
+            assert!(app.link_hover.card.as_ref() == Some(&link_trigger));
+        });
     }
 }

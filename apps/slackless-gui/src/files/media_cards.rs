@@ -1,14 +1,15 @@
 //! Inline audio player cards, video cards, and expandable clip transcripts (`F-CORE-129`).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Div, FontWeight, Global, ImageSource, ImgResourceLoader,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, Div, FontWeight, Global, ImageSource, InteractiveElement as _, IntoElement,
+    MouseButton, ObjectFit, ParentElement as _, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{ChannelId, File, FileId, TranscriptCue, Ts, UserId};
 
@@ -22,6 +23,9 @@ use super::meta::{
     resolve_video_preview_size, video_dimensions, video_playback_url, video_poster_url,
 };
 
+/// Maximum number of per-file clip transcripts cached in [`ClipTranscriptStore`].
+const MAX_CLIP_TRANSCRIPT_ENTRIES: usize = 64;
+
 /// Cached clip transcript state (`F-CORE-129`), stored globally so expanded transcripts
 /// survive virtualized message list scrolling.
 #[derive(Clone, Default)]
@@ -31,6 +35,7 @@ struct ClipTranscriptState {
     text: Option<String>,
     cues: Vec<TranscriptCue>,
     error: Option<String>,
+    last_used: u64,
 }
 
 /// Snapshot of a file's cached WebVTT transcript fetch status shared between inline clip cards
@@ -46,25 +51,45 @@ pub(crate) struct ClipTranscriptStatus {
 #[derive(Default)]
 struct ClipTranscriptStore {
     entries: HashMap<FileId, ClipTranscriptState>,
+    clock: u64,
 }
 
 impl Global for ClipTranscriptStore {}
 
+impl ClipTranscriptStore {
+    fn entry_mut(&mut self, file_id: FileId) -> &mut ClipTranscriptState {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if !self.entries.contains_key(&file_id) {
+            while self.entries.len() >= MAX_CLIP_TRANSCRIPT_ENTRIES {
+                let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&victim);
+            }
+        }
+        let entry = self.entries.entry(file_id).or_default();
+        entry.last_used = tick;
+        entry
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn set_clip_transcript_expanded(file_id: FileId, expanded: bool, cx: &mut App) {
     cx.default_global::<ClipTranscriptStore>()
-        .entries
-        .entry(file_id)
-        .or_default()
+        .entry_mut(file_id)
         .expanded = expanded;
 }
 
 #[cfg(test)]
 pub(crate) fn set_clip_transcript_error(file_id: FileId, error: Option<String>, cx: &mut App) {
     cx.default_global::<ClipTranscriptStore>()
-        .entries
-        .entry(file_id)
-        .or_default()
+        .entry_mut(file_id)
         .error = error;
 }
 
@@ -90,7 +115,7 @@ pub(crate) fn fetch_clip_vtt_if_needed(
 ) {
     let should_fetch = {
         let store = cx.default_global::<ClipTranscriptStore>();
-        let entry = store.entries.entry(file_id.clone()).or_default();
+        let entry = store.entry_mut(file_id.clone());
         if entry.text.is_none() && entry.cues.is_empty() && !entry.loading {
             entry.loading = true;
             entry.error = None;
@@ -105,7 +130,7 @@ pub(crate) fn fetch_clip_vtt_if_needed(
     window.refresh();
     let Some(fut) = crate::media::fetch(vtt_url, cx) else {
         let store = cx.default_global::<ClipTranscriptStore>();
-        let entry = store.entries.entry(file_id).or_default();
+        let entry = store.entry_mut(file_id);
         entry.loading = false;
         entry.error = Some("Transcript requires a signed-in workspace.".to_owned());
         window.refresh();
@@ -116,7 +141,7 @@ pub(crate) fn fetch_clip_vtt_if_needed(
         let res = fut.await;
         cx.update(|cx| {
             let store = cx.default_global::<ClipTranscriptStore>();
-            let entry = store.entries.entry(file_id).or_default();
+            let entry = store.entry_mut(file_id);
             entry.loading = false;
             match res {
                 Ok(bytes) => {
@@ -210,7 +235,7 @@ fn clip_transcript_section(
                     .on_click(move |_, window, cx| {
                         let expanded_now = {
                             let store = cx.default_global::<ClipTranscriptStore>();
-                            let entry = store.entries.entry(click_id.clone()).or_default();
+                            let entry = store.entry_mut(click_id.clone());
                             entry.expanded = !entry.expanded;
                             entry.expanded
                         };
@@ -571,7 +596,7 @@ pub(super) fn audio_card(fixtures: &Fixtures, file: &File, order_base: u64, cx: 
                 .when(has_wave && !active, |col| {
                     let total = wave.len();
                     col.child(h_flex().items_center().gap(px(2.)).h(px(18.)).children(
-                        wave.into_iter().enumerate().map(|(ix, amp)| {
+                        wave.iter().copied().enumerate().map(|(ix, amp)| {
                             let filled = (ix as f32 / total.max(1) as f32) <= progress;
                             let h = (4. + amp * 13.).clamp(4., 17.);
                             div()
@@ -661,18 +686,47 @@ fn inline_transport_button(
         .child(Icon::new(icon).size(px(icon_size)).text_color(fg))
 }
 
-/// Decoded image dimensions from GPUI's asset cache when available (lets video previews without
-/// Slack dimension metadata size to the poster's true aspect ratio as soon as it loads).
-fn loaded_image_dims(
-    source: &ImageSource,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<(i64, i64)> {
+/// Cache parsed PNG dimensions by `gpui::Image::id()` in a bounded thread-local map so repeated
+/// renders never re-parse PNG headers synchronously on the UI thread.
+fn cached_png_image_dims(img: &gpui_kit::gpui::Image) -> Option<(i64, i64)> {
+    type PngDimsCache = (HashMap<u64, Option<(i64, i64)>>, VecDeque<u64>);
+    const MAX_PNG_DIMS_ENTRIES: usize = 256;
+    thread_local! {
+        static CACHE: RefCell<PngDimsCache> =
+            RefCell::new((HashMap::new(), VecDeque::new()));
+    }
+    let id = img.id();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&dims) = cache.0.get(&id) {
+            return dims;
+        }
+        let dims = image::ImageReader::with_format(
+            std::io::Cursor::new(&img.bytes),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .ok()
+        .and_then(|(w, h)| (w > 0 && h > 0).then_some((i64::from(w), i64::from(h))));
+        if cache.0.len() >= MAX_PNG_DIMS_ENTRIES
+            && let Some(oldest) = cache.1.pop_front()
+        {
+            cache.0.remove(&oldest);
+        }
+        cache.0.insert(id, dims);
+        cache.1.push_back(id);
+        dims
+    })
+}
+
+/// Decoded image dimensions from the workspace [`crate::media::BoundedImageCache`] when already
+/// loaded (lets video previews without Slack dimension metadata size to the poster's true aspect
+/// ratio without triggering a duplicate fetch or leaking into GPUI's global `App::loading_assets`).
+fn loaded_image_dims(source: &ImageSource, cx: &App) -> Option<(i64, i64)> {
     match source {
         ImageSource::Resource(resource) => {
-            let data = window
-                .use_asset::<ImgResourceLoader>(resource, cx)
-                .and_then(Result::ok)?;
+            let cache = crate::media::default_image_cache(cx)?;
+            let data = cache.read(cx).peek(resource).and_then(Result::ok)?;
             let sz = data.size(0);
             let (w, h) = (i64::from(sz.width.0), i64::from(sz.height.0));
             (w > 0 && h > 0).then_some((w, h))
@@ -683,13 +737,7 @@ fn loaded_image_dims(
             (w > 0 && h > 0).then_some((w, h))
         }
         ImageSource::Image(img) if img.format == gpui_kit::gpui::ImageFormat::Png => {
-            let (w, h) = image::ImageReader::with_format(
-                std::io::Cursor::new(&img.bytes),
-                image::ImageFormat::Png,
-            )
-            .into_dimensions()
-            .ok()?;
-            (w > 0 && h > 0).then_some((i64::from(w), i64::from(h)))
+            cached_png_image_dims(img)
         }
         _ => None,
     }
@@ -741,20 +789,24 @@ struct VideoFrame {
 }
 
 impl RenderOnce for VideoFrame {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let file = self.file;
         let id_str = file.id.to_string();
-        let poster_dims = self
-            .poster_source
-            .as_ref()
-            .and_then(|src| loaded_image_dims(src, window, cx));
         let snap = crate::media::inline_video_snapshot(&id_str, cx);
+        let snap_dims = snap
+            .as_ref()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| (s.width, s.height));
+        let file_dims = video_dimensions(&file);
+        let poster_dims = if snap_dims.is_some() || file_dims.is_some() {
+            None
+        } else {
+            self.poster_source
+                .as_ref()
+                .and_then(|src| loaded_image_dims(src, cx))
+        };
         let theme = cx.theme();
-        let (w, h) = resolve_video_preview_size(
-            video_dimensions(&file),
-            poster_dims,
-            snap.as_ref().map(|s| (s.width, s.height)),
-        );
+        let (w, h) = resolve_video_preview_size(file_dims, poster_dims, snap_dims);
         let duration_label = self.meta_duration_ms.map(format_duration);
         let group = SharedString::from(format!("video-tile-{}", file.id));
 
@@ -1214,4 +1266,61 @@ pub(super) fn video_card(
             on_open: on_open.cloned(),
         })
         .children(clip_transcript_section(fixtures, file, order_base, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_transcript_store_caps_lru_at_64_entries() {
+        let mut store = ClipTranscriptStore::default();
+        for i in 0..MAX_CLIP_TRANSCRIPT_ENTRIES {
+            store.entry_mut(FileId::from(format!("C{i}"))).expanded = true;
+        }
+        assert_eq!(store.entries.len(), MAX_CLIP_TRANSCRIPT_ENTRIES);
+
+        // Touch C0 so C1 becomes the least-recently-used entry.
+        store.entry_mut(FileId::from("C0")).text = Some("kept".into());
+        store.entry_mut(FileId::from("C_NEW")).expanded = true;
+
+        assert_eq!(store.entries.len(), MAX_CLIP_TRANSCRIPT_ENTRIES);
+        assert!(store.entries.contains_key(&FileId::from("C0")));
+        assert!(!store.entries.contains_key(&FileId::from("C1")));
+        assert!(store.entries.contains_key(&FileId::from("C_NEW")));
+    }
+
+    #[test]
+    fn cached_png_image_dims_parses_and_caches_by_image_id() {
+        let mut buf = Vec::new();
+        let img_data = image::RgbaImage::new(24, 12);
+        img_data
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        let img = gpui_kit::gpui::Image::from_bytes(gpui_kit::gpui::ImageFormat::Png, buf);
+        assert_eq!(cached_png_image_dims(&img), Some((24, 12)));
+        assert_eq!(cached_png_image_dims(&img), Some((24, 12)));
+    }
+
+    #[gpui_kit::gpui::test]
+    fn loaded_image_dims_peeks_default_cache_without_fetching(cx: &mut gpui_kit::TestAppContext) {
+        let resource = gpui_kit::Resource::Uri("https://example.invalid/video_poster.jpg".into());
+        let source = ImageSource::Resource(resource.clone());
+        cx.update(|cx| {
+            // Without a registered default cache, probing returns None cleanly.
+            assert_eq!(loaded_image_dims(&source, cx), None);
+
+            // With a registered default cache, probing is non-fetching (never inserts into cache).
+            let cache = crate::media::BoundedImageCache::new(
+                crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            crate::media::set_default_image_cache(cache.clone(), cx);
+            assert_eq!(loaded_image_dims(&source, cx), None);
+            assert!(
+                !cache.read(cx).contains(&resource),
+                "loaded_image_dims must peek without starting a fetch or inserting a cache entry"
+            );
+        });
+    }
 }

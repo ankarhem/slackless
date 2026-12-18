@@ -51,6 +51,7 @@ mod menu_bar;
 mod messages;
 mod new_message;
 mod outbox;
+mod perf;
 mod pins;
 mod popout;
 mod preferences;

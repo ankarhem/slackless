@@ -50,6 +50,7 @@ impl Composer {
         if self.edit_mode {
             return;
         }
+        let draft_gen = self.draft_gen;
         let this = cx.entity().downgrade();
         let filename = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -175,14 +176,18 @@ impl Composer {
                                             );
                                             if let Some(this) = this.upgrade() {
                                                 this.update(cx, |composer, cx| {
-                                                    composer.attachments.push(
-                                                        PendingAttachment::new(
-                                                            name,
-                                                            content.into_bytes(),
-                                                            None,
-                                                        ),
-                                                    );
-                                                    cx.notify();
+                                                    if composer.draft_gen == draft_gen
+                                                        && !composer.edit_mode
+                                                    {
+                                                        composer.attachments.push(
+                                                            PendingAttachment::new(
+                                                                name,
+                                                                content.into_bytes(),
+                                                                None,
+                                                            ),
+                                                        );
+                                                        cx.notify();
+                                                    }
                                                 });
                                             }
                                             window.close_dialog(cx);

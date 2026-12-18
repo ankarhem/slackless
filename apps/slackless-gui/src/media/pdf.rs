@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{App, BackgroundExecutor, Global, RenderImage, Window};
+use gpui_kit::gpui::{App, BackgroundExecutor, EntityId, Global, RenderImage, Window};
 use slackless_core::huddle::{PdfDoc, PdfPageText, RenderedPdfBgra};
 
 use super::audio_player::fetch_cached_media;
@@ -77,11 +77,18 @@ struct PdfRenderCache {
     page_counts: HashMap<String, u32>,
     thumb_in_flight: HashSet<String>,
     thumb_failed: HashSet<String>,
+    thumb_waiters: HashMap<String, Vec<EntityId>>,
 }
 
 impl Global for PdfRenderCache {}
 
 impl PdfRenderCache {
+    fn register_thumb_waiter(&mut self, file_id: &str, view: EntityId) {
+        let waiters = self.thumb_waiters.entry(file_id.to_owned()).or_default();
+        if !waiters.contains(&view) {
+            waiters.push(view);
+        }
+    }
     fn get_page(&mut self, key: &PdfPageKey) -> Option<CachedPdfPage> {
         let hit = self.pages.get(key).cloned()?;
         if let Some(pos) = self.order.iter().position(|k| k == key) {
@@ -153,6 +160,7 @@ impl PdfRenderCache {
         self.page_counts.clear();
         self.thumb_in_flight.clear();
         self.thumb_failed.clear();
+        self.thumb_waiters.clear();
         self.pages.drain().map(|(_, page)| page).collect()
     }
 }
@@ -293,6 +301,13 @@ pub fn cached_pdf_inline_thumb(file_id: &str, cx: &App) -> Option<Arc<RenderImag
         .map(|p| p.image.clone())
 }
 
+/// Whether local PDF page-1 thumbnail rasterization failed for `file_id` (lets cards whose remote
+/// thumbnail also failed collapse the empty preview box cleanly).
+pub fn pdf_inline_thumb_failed(file_id: &str, cx: &App) -> bool {
+    cx.try_global::<PdfRenderCache>()
+        .is_some_and(|cache| cache.thumb_failed.contains(file_id))
+}
+
 /// Lazily fetch and rasterize page 1 of a PDF file for its inline chat attachment card when
 /// Slack did not provide a decodable PNG preview thumbnail.
 pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Window, cx: &mut App) {
@@ -305,22 +320,25 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
         max_w: INLINE_PDF_THUMB_W,
         max_h: INLINE_PDF_THUMB_H,
     };
-    let gen_id = {
+    {
         let cache = cx.default_global::<PdfRenderCache>();
-        if cache.pages.contains_key(&key)
-            || cache.thumb_in_flight.contains(&file_id)
-            || cache.thumb_failed.contains(&file_id)
-        {
+        if cache.pages.contains_key(&key) || cache.thumb_failed.contains(&file_id) {
             return;
         }
+        if cache.thumb_in_flight.contains(&file_id) {
+            cache.register_thumb_waiter(&file_id, window.current_view());
+            return;
+        }
+    }
+    let Some(fetcher) = active_fetcher(cx) else {
+        return;
+    };
+    let owner_view = window.current_view();
+    let gen_id = {
+        let cache = cx.default_global::<PdfRenderCache>();
+        cache.register_thumb_waiter(&file_id, owner_view);
         cache.thumb_in_flight.insert(file_id.clone());
         cache.generation
-    };
-    let Some(fetcher) = active_fetcher(cx) else {
-        cx.default_global::<PdfRenderCache>()
-            .thumb_in_flight
-            .remove(&file_id);
-        return;
     };
     let win = window.window_handle();
     let fid = file_id.clone();
@@ -344,13 +362,14 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
             Err(err) => Err(err),
         };
         cx.update(|cx| {
-            let evicted = {
+            let (evicted, waiters) = {
                 let cache = cx.default_global::<PdfRenderCache>();
                 if cache.generation != gen_id {
                     return;
                 }
                 cache.thumb_in_flight.remove(&fid);
-                match rendered {
+                let waiters = cache.thumb_waiters.remove(&fid).unwrap_or_default();
+                let evicted = match rendered {
                     Ok((count, page)) => {
                         cache.page_counts.insert(fid.clone(), count);
                         cache.insert_page(key, page)
@@ -359,14 +378,19 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
                         cache.thumb_failed.insert(fid);
                         Vec::new()
                     }
-                }
+                };
+                (evicted, waiters)
             };
-            let _ = win.update(cx, |_, window, _| {
-                for old in &evicted {
-                    evict_pdf_image(old.image.clone(), Some(window));
-                }
-                window.refresh();
-            });
+            if !evicted.is_empty() {
+                let _ = win.update(cx, |_, window, _| {
+                    for old in &evicted {
+                        evict_pdf_image(old.image.clone(), Some(window));
+                    }
+                });
+            }
+            for view_id in waiters {
+                cx.notify(view_id);
+            }
         });
     })
     .detach();
@@ -630,6 +654,75 @@ mod tests {
                 cached_pdf_page("F_EVICT", 0, INLINE_PDF_THUMB_W, INLINE_PDF_THUMB_H, cx).is_none()
             );
             assert_eq!(pdf_cache_usage(cx), (0, 0));
+        });
+    }
+
+    #[gpui::test]
+    fn thumb_waiters_deduplicates_multiple_views_and_clears_on_workspace_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, IntoElement, Render, div};
+
+        struct PdfRequesterHost;
+        impl Render for PdfRequesterHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                request_pdf_inline_thumb(
+                    "F_MULTI".into(),
+                    "https://example.invalid/multi.pdf".into(),
+                    window,
+                    cx,
+                );
+                div()
+            }
+        }
+
+        let (root, vcx) = cx.add_window_view(|_, _| PdfRequesterHost);
+        vcx.update(|window, cx| {
+            let v1 = cx.new(|_| gpui::Empty).entity_id();
+            let v2 = cx.new(|_| gpui::Empty).entity_id();
+            let root_id = root.entity_id();
+
+            {
+                let cache = cx.default_global::<PdfRenderCache>();
+                cache.thumb_in_flight.insert("F_MULTI".into());
+                cache.register_thumb_waiter("F_MULTI", v1);
+                cache.register_thumb_waiter("F_MULTI", v2);
+                cache.register_thumb_waiter("F_MULTI", v1);
+                assert_eq!(
+                    cache.thumb_waiters.get("F_MULTI").map(Vec::as_slice),
+                    Some(&[v1, v2][..]),
+                    "register_thumb_waiter must keep multiple distinct EntityIds without duplicates"
+                );
+            }
+
+            // Drawing the host twice while in-flight appends the host's view once without duplicates.
+            root.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            root.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            assert_eq!(
+                cx.default_global::<PdfRenderCache>()
+                    .thumb_waiters
+                    .get("F_MULTI")
+                    .map(Vec::as_slice),
+                Some(&[v1, v2, root_id][..]),
+                "in-flight request_pdf_inline_thumb must append current_view without duplicates"
+            );
+
+            assert!(!pdf_inline_thumb_failed("F_MULTI", cx));
+            cx.default_global::<PdfRenderCache>()
+                .thumb_failed
+                .insert("F_MULTI".into());
+            assert!(pdf_inline_thumb_failed("F_MULTI", cx));
+
+            clear_pdf_cache(window, cx);
+            assert!(!pdf_inline_thumb_failed("F_MULTI", cx));
+            assert!(
+                cx.default_global::<PdfRenderCache>()
+                    .thumb_waiters
+                    .is_empty(),
+                "clear_pdf_cache must clear thumb_waiters"
+            );
         });
     }
 }

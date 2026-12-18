@@ -18,7 +18,7 @@ use slackless_core::types::{Block, ChannelId, Message, Ts};
 use super::super::code_block::code_block;
 use super::super::{LinkHandler, LinkTarget, route_link};
 use super::body::{
-    BodyCache, BodyModel, BodyPart, Container, MrkdwnBlock, containers, memoized_mrkdwn,
+    BodyCache, BodyModel, BodyPart, Container, MrkdwnBlock, memoized_containers, memoized_mrkdwn,
 };
 use super::cards::render_huddle_thread_card;
 use super::inline::{RunTheme, jumbomoji_elements, render_segments};
@@ -329,7 +329,8 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
 }
 
 /// One block of a message (or attachment): `rich_text` here, everything else through
-/// [`blockkit::block`]. Modeled for this render (attachments and nested blocks have no cache).
+/// [`blockkit::block`]. `rich_text` containers are memoized across frames so attachments,
+/// tables, and nested cards render without re-parsing on every scroll frame.
 pub(crate) fn render_block(
     block: &Block,
     ix: usize,
@@ -340,16 +341,14 @@ pub(crate) fn render_block(
     match block {
         Block::RichText(rich) => {
             let (key, order) = kcx.text_theme();
+            let modeled = memoized_containers(
+                &rich.elements,
+                kcx.fixtures,
+                display_prefs(cx).emoji_text_mode,
+                edited,
+            );
             render_containers(
-                &containers(
-                    &rich.elements,
-                    kcx.fixtures,
-                    TextOpts {
-                        emoji_text: display_prefs(cx).emoji_text_mode,
-                        verbatim: false,
-                    },
-                    edited,
-                ),
+                &modeled,
                 &RunTheme::body(cx, key.into(), order, kcx.links.clone()),
             )
         }

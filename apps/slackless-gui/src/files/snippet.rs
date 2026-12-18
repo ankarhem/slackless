@@ -1,6 +1,9 @@
 //! Collapsible line-numbered code snippet card with lazy full-file fetching.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -14,27 +17,222 @@ use slackless_core::types::{File, FileId};
 
 use super::meta::{
     SNIPPET_COLLAPSED_LINES, download_url, extra_usize, file_name, snippet_hidden_lines,
-    snippet_is_truncated, snippet_lines, snippet_visible_and_omitted, text_lines,
+    snippet_is_truncated, snippet_visible_and_omitted,
 };
+
+/// Maximum number of per-file snippet states retained in [`SnippetStore`].
+pub(super) const MAX_SNIPPET_STORE_ENTRIES: usize = 64;
+/// Maximum byte length per `SelectableParagraph` chunk inside a snippet card. Kept under
+/// `messages::code_block::cached_highlight`'s 32 KiB cache cap so syntax tokens stay cached
+/// across frames while turning a 1,000-line snippet into 1–3 paragraphs instead of 1,000.
+const SNIPPET_CHUNK_MAX_BYTES: usize = 24 * 1024;
+/// Maximum number of pre-chunked snippet layouts kept in the thread-local render cache.
+const MAX_LAYOUT_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Default)]
 pub(super) struct SnippetCardState {
     pub(super) expanded: bool,
     pub(super) copied: bool,
     pub(super) loading: bool,
-    pub(super) full_text: Option<String>,
+    pub(super) full_text: Option<Arc<str>>,
     pub(super) error: Option<String>,
+    last_used: u64,
 }
 
-/// Persistent per-file snippet state stored as a GPUI [`Global`] so expanded snippets and
-/// fetched full-file text survive when virtualized [`crate::messages::MessageList`] rows scroll
-/// out of view and back in.
+/// Persistent per-file snippet state stored as a GPUI [`Global`] (bounded LRU of 64 entries) so
+/// expanded snippets and fetched full-file text survive when virtualized
+/// [`crate::messages::MessageList`] rows scroll out of view and back in.
 #[derive(Default)]
 pub(super) struct SnippetStore {
     pub(super) entries: HashMap<FileId, SnippetCardState>,
+    clock: u64,
 }
 
 impl Global for SnippetStore {}
+
+impl SnippetStore {
+    pub(super) fn entry_mut(&mut self, file_id: FileId) -> &mut SnippetCardState {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if !self.entries.contains_key(&file_id) {
+            while self.entries.len() >= MAX_SNIPPET_STORE_ENTRIES {
+                let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&victim);
+            }
+        }
+        let entry = self.entries.entry(file_id).or_default();
+        entry.last_used = tick;
+        entry
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+}
+
+struct SnippetChunk {
+    gutter: SharedString,
+    code: SharedString,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreparedKey {
+    file_id: FileId,
+    is_full_text: bool,
+    expanded: bool,
+    len: usize,
+    edge_hash: u64,
+}
+
+struct PreparedSnippet {
+    key: PreparedKey,
+    total_lines: usize,
+    visible_count: usize,
+    omitted_lines: usize,
+    lang: crate::syntax::Lang,
+    chunks: Arc<[SnippetChunk]>,
+}
+
+thread_local! {
+    static SNIPPET_LAYOUT_CACHE: RefCell<Vec<Arc<PreparedSnippet>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Clear cached snippet state and pre-split snippet layouts (e.g. on workspace switch).
+#[allow(dead_code)]
+pub(crate) fn clear_snippet_store(cx: &mut App) {
+    if cx.has_global::<SnippetStore>() {
+        cx.global_mut::<SnippetStore>().clear();
+    }
+    SNIPPET_LAYOUT_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn snippet_edge_hash(text: &str, filetype: Option<&str>, name: Option<&str>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    feed(filetype.unwrap_or_default().as_bytes());
+    feed(name.unwrap_or_default().as_bytes());
+    let bytes = text.as_bytes();
+    if bytes.len() <= 256 {
+        feed(bytes);
+    } else {
+        feed(&bytes[..128]);
+        feed(&bytes[bytes.len() - 128..]);
+    }
+    h
+}
+
+fn build_prepared_snippet(
+    key: PreparedKey,
+    file: &File,
+    text: &str,
+    expanded: bool,
+) -> PreparedSnippet {
+    let trimmed = text.trim_end_matches(['\n', '\r']);
+    let total_lines = trimmed.lines().count();
+    let (visible_count, omitted_lines) = snippet_visible_and_omitted(total_lines, expanded);
+    let gutter_digits = visible_count.max(1).to_string().len().max(2);
+
+    let mut sample = String::new();
+    for (i, line) in trimmed.lines().take(10).enumerate() {
+        if i > 0 {
+            sample.push('\n');
+        }
+        sample.push_str(line);
+    }
+    let lang = crate::syntax::Lang::detect(
+        file.filetype.as_deref(),
+        file.name.as_deref().or(file.title.as_deref()),
+        &sample,
+    );
+
+    let mut chunks = Vec::new();
+    let mut code_buf = String::new();
+    let mut gutter_buf = String::new();
+    let mut lines_in_chunk = 0usize;
+
+    for (ix, line) in trimmed.lines().take(visible_count).enumerate() {
+        let next_len = code_buf.len() + usize::from(lines_in_chunk > 0) + line.len();
+        if lines_in_chunk > 0 && next_len > SNIPPET_CHUNK_MAX_BYTES {
+            chunks.push(SnippetChunk {
+                gutter: SharedString::from(std::mem::take(&mut gutter_buf)),
+                code: SharedString::from(std::mem::take(&mut code_buf)),
+            });
+            lines_in_chunk = 0;
+        }
+        if lines_in_chunk > 0 {
+            gutter_buf.push('\n');
+            code_buf.push('\n');
+        }
+        let _ = write!(gutter_buf, "{:>width$}", ix + 1, width = gutter_digits);
+        code_buf.push_str(line);
+        lines_in_chunk += 1;
+    }
+    if lines_in_chunk > 0 {
+        chunks.push(SnippetChunk {
+            gutter: SharedString::from(gutter_buf),
+            code: SharedString::from(code_buf),
+        });
+    }
+
+    PreparedSnippet {
+        key,
+        total_lines,
+        visible_count,
+        omitted_lines,
+        lang,
+        chunks: Arc::from(chunks),
+    }
+}
+
+fn prepare_snippet(
+    file: &File,
+    text: &str,
+    is_full_text: bool,
+    expanded: bool,
+) -> Arc<PreparedSnippet> {
+    let key = PreparedKey {
+        file_id: file.id.clone(),
+        is_full_text,
+        expanded,
+        len: text.len(),
+        edge_hash: snippet_edge_hash(
+            text,
+            file.filetype.as_deref(),
+            file.name.as_deref().or(file.title.as_deref()),
+        ),
+    };
+    SNIPPET_LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+            let hit = cache.remove(pos);
+            let cloned = hit.clone();
+            cache.push(hit);
+            return cloned;
+        }
+        let built = Arc::new(build_prepared_snippet(key, file, text, expanded));
+        if cache.len() >= MAX_LAYOUT_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(built.clone());
+        built
+    })
+}
 
 /// Slack's collapsible line-numbered code snippet card (`Chalk_Custom.terminal`, etc.):
 /// shows 5 lines collapsed with a centered `Show more (N lines)` toggle plus Copy & Download.
@@ -48,7 +246,8 @@ pub(super) struct SnippetCard {
 }
 
 impl RenderOnce for SnippetCard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let owner_view = window.current_view();
         let file = self.file;
         let order_base = self.order_base;
         let file_id = file.id.clone();
@@ -59,23 +258,34 @@ impl RenderOnce for SnippetCard {
             loading,
             full_text,
             error,
+            ..
         } = cx
             .try_global::<SnippetStore>()
             .and_then(|store| store.entries.get(&file_id))
             .cloned()
             .unwrap_or_default();
         let theme = cx.theme();
-        let preview_lines = snippet_lines(&file);
-        let is_truncated = snippet_is_truncated(&file, preview_lines.len());
         let has_full_text = full_text.is_some();
-        let lines = match &full_text {
-            Some(full) => text_lines(full),
-            None => preview_lines,
+        let active_text = full_text
+            .as_deref()
+            .unwrap_or_else(|| file.preview.as_deref().unwrap_or_default());
+        let prepared = prepare_snippet(&file, active_text, has_full_text, expanded);
+        let preview_line_count = if has_full_text {
+            file.preview
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches(['\n', '\r'])
+                .lines()
+                .count()
+        } else {
+            prepared.total_lines
         };
-        let hidden_lines = snippet_hidden_lines(&file, lines.len(), has_full_text);
-        let can_expand = lines.len() > SNIPPET_COLLAPSED_LINES || hidden_lines > 0 || is_truncated;
-        let (visible_count, omitted_lines) = snippet_visible_and_omitted(lines.len(), expanded);
-        let gutter_digits = visible_count.max(1).to_string().len().max(2);
+        let is_truncated = snippet_is_truncated(&file, preview_line_count);
+        let total_lines = prepared.total_lines;
+        let visible_count = prepared.visible_count;
+        let omitted_lines = prepared.omitted_lines;
+        let hidden_lines = snippet_hidden_lines(&file, total_lines, has_full_text);
+        let can_expand = total_lines > SNIPPET_COLLAPSED_LINES || hidden_lines > 0 || is_truncated;
         let title = file
             .title
             .clone()
@@ -88,10 +298,12 @@ impl RenderOnce for SnippetCard {
         let dl_url = download_url(&file);
         let fetch_url = file.url_private.clone().or_else(|| dl_url.clone());
         let name = file_name(&file);
-        let fallback_copy = full_text
-            .clone()
-            .or_else(|| file.preview.clone())
-            .unwrap_or_default();
+        let copy_full_text = full_text;
+        let copy_preview = if copy_full_text.is_some() {
+            None
+        } else {
+            file.preview.clone()
+        };
         let code_bg = crate::theme::code_block_background(cx);
         let border = theme.border;
         let fg = theme.foreground;
@@ -128,26 +340,31 @@ impl RenderOnce for SnippetCard {
             .child(if copied { "Copied" } else { "Copy" })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
+                let fallback_text = || {
+                    copy_full_text
+                        .as_deref()
+                        .map(str::to_owned)
+                        .or_else(|| copy_preview.clone())
+                        .unwrap_or_default()
+                };
                 if needs_copy_fetch
                     && let Some(fut) = copy_fetch_url
                         .clone()
                         .and_then(|url| crate::media::fetch(url, cx))
                 {
                     let fid = copy_file_id.clone();
-                    let fallback = fallback_copy.clone();
+                    let fallback = fallback_text();
                     window
                         .spawn(cx, async move |cx| {
                             let res = fut.await;
-                            let _ = cx.update(|window, cx| {
+                            let _ = cx.update(|_, cx| {
                                 let text = match res {
                                     Ok(bytes) => {
                                         let decoded = String::from_utf8_lossy(&bytes).into_owned();
                                         let entry = cx
                                             .default_global::<SnippetStore>()
-                                            .entries
-                                            .entry(fid.clone())
-                                            .or_default();
-                                        entry.full_text = Some(decoded.clone());
+                                            .entry_mut(fid.clone());
+                                        entry.full_text = Some(Arc::from(decoded.as_str()));
                                         entry.loading = false;
                                         entry.error = None;
                                         decoded
@@ -155,24 +372,18 @@ impl RenderOnce for SnippetCard {
                                     Err(_) => fallback,
                                 };
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                cx.default_global::<SnippetStore>()
-                                    .entries
-                                    .entry(fid)
-                                    .or_default()
-                                    .copied = true;
-                                window.refresh();
+                                cx.default_global::<SnippetStore>().entry_mut(fid).copied = true;
+                                cx.notify(owner_view);
                             });
                         })
                         .detach();
                     return;
                 }
-                cx.write_to_clipboard(ClipboardItem::new_string(fallback_copy.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(fallback_text()));
                 cx.default_global::<SnippetStore>()
-                    .entries
-                    .entry(copy_file_id.clone())
-                    .or_default()
+                    .entry_mut(copy_file_id.clone())
                     .copied = true;
-                window.refresh();
+                cx.notify(owner_view);
             });
 
         let dl_btn = dl_url.map(|url| {
@@ -241,52 +452,52 @@ impl RenderOnce for SnippetCard {
             );
 
         let line_key = format!("snippet-{id_str}");
-        let sample = lines
-            .iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let lang = crate::syntax::Lang::detect(
-            file.filetype.as_deref(),
-            file.name.as_deref().or(file.title.as_deref()),
-            &sample,
-        );
+        let mut code_rows = v_flex().min_w_full();
+        for (chunk_ix, chunk) in prepared.chunks.iter().enumerate() {
+            let code_el: AnyElement = if chunk.code.is_empty() {
+                div().whitespace_nowrap().child(" ").into_any_element()
+            } else {
+                div()
+                    .whitespace_nowrap()
+                    .child(crate::messages::selectable_code(
+                        &line_key,
+                        chunk_ix,
+                        chunk.code.to_string(),
+                        prepared.lang,
+                        order_base + chunk_ix as u64,
+                        cx,
+                    ))
+                    .into_any_element()
+            };
+            code_rows = code_rows.child(
+                h_flex()
+                    .flex_none()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(muted.opacity(0.65))
+                            .child(chunk.gutter.clone()),
+                    )
+                    .child(div().flex_none().child(code_el)),
+            );
+        }
         let mut code_body = v_flex()
             .w_full()
             .px_2p5()
             .py_2()
             .font_family(mono)
             .text_size(px(12.))
-            .line_height(px(18.));
-        for (ix, line) in lines.iter().take(visible_count).enumerate() {
-            let num = format!("{:>width$}", ix + 1, width = gutter_digits);
-            let line_el: AnyElement = if line.is_empty() {
-                div().flex_1().min_w_0().child(" ").into_any_element()
-            } else {
+            .line_height(px(18.))
+            .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(crate::messages::selectable_code(
-                        &line_key,
-                        ix,
-                        line.clone(),
-                        lang,
-                        order_base + ix as u64,
-                        cx,
-                    ))
-                    .into_any_element()
-            };
-            code_body = code_body.child(
-                h_flex()
+                    .id(SharedString::from(format!("snippet-code-{id_str}")))
                     .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap_3()
-                    .child(div().flex_none().text_color(muted.opacity(0.65)).child(num))
-                    .child(line_el),
+                    .overflow_x_scroll()
+                    .child(code_rows),
             );
-        }
         if expanded && loading {
             code_body = code_body.child(
                 div()
@@ -314,15 +525,14 @@ impl RenderOnce for SnippetCard {
                     .text_color(muted)
                     .child(Icon::new(IconName::Info).size(px(12.)).text_color(muted))
                     .child(format!(
-                        "Showing first {visible_count} of {} lines ({omitted_lines} more not shown) \u{2014} copy or download for the full file.",
-                        lines.len()
+                        "Showing first {visible_count} of {total_lines} lines ({omitted_lines} more not shown) \u{2014} copy or download for the full file."
                     )),
             )
         } else if expanded && !loading && is_truncated && !has_full_text && error.is_none() {
             let total = extra_usize(&file, "lines")
                 .or_else(|| extra_usize(&file, "lines_more").map(|m| visible_count + m))
-                .unwrap_or(lines.len())
-                .max(lines.len());
+                .unwrap_or(total_lines)
+                .max(total_lines);
             Some(
                 h_flex()
                     .w_full()
@@ -380,13 +590,11 @@ impl RenderOnce for SnippetCard {
                         .hover(move |b| b.bg(secondary_hover))
                         .child(label)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |_, _, cx| {
                             let should_fetch = {
                                 let entry = cx
                                     .default_global::<SnippetStore>()
-                                    .entries
-                                    .entry(toggle_file_id.clone())
-                                    .or_default();
+                                    .entry_mut(toggle_file_id.clone());
                                 entry.expanded = !entry.expanded;
                                 let fetch = entry.expanded
                                     && is_truncated
@@ -397,35 +605,30 @@ impl RenderOnce for SnippetCard {
                                 }
                                 fetch
                             };
-                            window.refresh();
+                            cx.notify(owner_view);
                             if should_fetch {
                                 if let Some(fut) = expand_fetch_url
                                     .clone()
                                     .and_then(|url| crate::media::fetch(url, cx))
                                 {
                                     cx.default_global::<SnippetStore>()
-                                        .entries
-                                        .entry(toggle_file_id.clone())
-                                        .or_default()
+                                        .entry_mut(toggle_file_id.clone())
                                         .loading = true;
-                                    window.refresh();
+                                    cx.notify(owner_view);
                                     let fid = toggle_file_id.clone();
-                                    let win_handle = window.window_handle();
                                     cx.spawn(async move |cx| {
                                         let res = fut.await;
                                         cx.update(|cx| {
                                             let entry = cx
                                                 .default_global::<SnippetStore>()
-                                                .entries
-                                                .entry(fid)
-                                                .or_default();
+                                                .entry_mut(fid);
                                             entry.loading = false;
                                             match res {
                                                 Ok(bytes) => {
-                                                    entry.full_text = Some(
-                                                        String::from_utf8_lossy(&bytes)
-                                                            .into_owned(),
-                                                    );
+                                                    let decoded =
+                                                        String::from_utf8_lossy(&bytes);
+                                                    entry.full_text =
+                                                        Some(Arc::from(decoded.as_ref()));
                                                     entry.error = None;
                                                 }
                                                 Err(err) => {
@@ -434,22 +637,18 @@ impl RenderOnce for SnippetCard {
                                                     ));
                                                 }
                                             }
-                                            let _ = win_handle.update(cx, |_, window, _| {
-                                                window.refresh();
-                                            });
+                                            cx.notify(owner_view);
                                         });
                                     })
                                     .detach();
                                 } else {
                                     cx.default_global::<SnippetStore>()
-                                        .entries
-                                        .entry(toggle_file_id.clone())
-                                        .or_default()
+                                        .entry_mut(toggle_file_id.clone())
                                         .error = Some(
                                         "Full snippet requires a live Slack session (showing preview)."
                                             .to_owned(),
                                     );
-                                    window.refresh();
+                                    cx.notify(owner_view);
                                 }
                             }
                         }),
@@ -468,5 +667,76 @@ impl RenderOnce for SnippetCard {
             .child(code_body)
             .children(truncation_notice)
             .children(toggle_row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_store_caps_lru_at_64_entries_and_evicts_least_recently_used() {
+        let mut store = SnippetStore::default();
+        for i in 0..MAX_SNIPPET_STORE_ENTRIES {
+            let entry = store.entry_mut(FileId::from(format!("F{i}")));
+            entry.expanded = true;
+            entry.full_text = Some(Arc::from(format!("body-{i}")));
+        }
+        assert_eq!(store.entries.len(), MAX_SNIPPET_STORE_ENTRIES);
+
+        // Touch F0 so F1 becomes the least-recently-used entry.
+        store.entry_mut(FileId::from("F0")).copied = true;
+
+        // Inserting one more entry must evict F1 and keep F0.
+        store.entry_mut(FileId::from("F_NEW")).expanded = true;
+        assert_eq!(store.entries.len(), MAX_SNIPPET_STORE_ENTRIES);
+        assert!(store.entries.contains_key(&FileId::from("F0")));
+        assert!(
+            !store.entries.contains_key(&FileId::from("F1")),
+            "least-recently-used entry F1 should be evicted"
+        );
+        assert!(store.entries.contains_key(&FileId::from("F_NEW")));
+
+        store.clear();
+        assert!(store.entries.is_empty());
+    }
+
+    #[test]
+    fn prepare_snippet_caches_and_chunks_large_snippets_into_few_paragraphs() {
+        let big_text: String = (1..=600)
+            .map(|n| {
+                format!("let value_{n:04} = \"payload-{n:04}-0123456789abcdef0123456789abcdef\";\n")
+            })
+            .collect();
+        assert!(big_text.len() > SNIPPET_CHUNK_MAX_BYTES);
+        let file = File {
+            id: FileId::from("F_CHUNK_TEST"),
+            name: Some("large.rs".into()),
+            filetype: Some("rust".into()),
+            ..Default::default()
+        };
+
+        let first = prepare_snippet(&file, &big_text, true, true);
+        let second = prepare_snippet(&file, &big_text, true, true);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated renders must reuse cached PreparedSnippet without re-splitting"
+        );
+        assert_eq!(first.total_lines, 600);
+        assert_eq!(first.visible_count, 600);
+        assert_eq!(first.omitted_lines, 0);
+        assert!(
+            first.chunks.len() >= 2 && first.chunks.len() <= 8,
+            "600-line snippet should split into a handful of chunks, got {}",
+            first.chunks.len()
+        );
+        for chunk in first.chunks.iter() {
+            assert!(chunk.code.len() <= SNIPPET_CHUNK_MAX_BYTES);
+            assert_eq!(
+                chunk.code.lines().count(),
+                chunk.gutter.lines().count(),
+                "gutter line count must match code chunk line count"
+            );
+        }
     }
 }

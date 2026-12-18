@@ -372,7 +372,11 @@ impl NewMessageView {
             })
             .collect();
         if !users.is_empty() {
-            cx.emit(NewMessageEvent::OpenDm { users, content });
+            cx.emit(NewMessageEvent::OpenDm {
+                users,
+                content: Some(content),
+                files: Vec::new(),
+            });
         }
     }
 

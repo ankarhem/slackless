@@ -1811,3 +1811,380 @@ fn live_list_detail_cell_editors_subtasks_bulk_archive_and_share_access_work(
         clear_ui_store(cx);
     });
 }
+
+#[gpui::test]
+fn list_find_clear_emits_input_change_and_resets_subscribed_host_query(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, Subscription, Window};
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::component::input::InputEvent;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    let fixtures = std::sync::Arc::new(crate::fixtures::load());
+    let data = SlackListData {
+        file_id: "F0FCLR".into(),
+        title: "Searchable Tasks".into(),
+        description: String::new(),
+        columns: vec![SlackListColumn {
+            id: "C_TITLE".into(),
+            key: "task".into(),
+            name: "Task".into(),
+            kind: "text".into(),
+            is_primary: true,
+            choices: Vec::new(),
+        }],
+        rows: vec![
+            SlackListRow {
+                id: "R1".into(),
+                cells: HashMap::from([(
+                    "C_TITLE".into(),
+                    SlackListCellValue::Text("Alpha".into()),
+                )]),
+            },
+            SlackListRow {
+                id: "R2".into(),
+                cells: HashMap::from([("C_TITLE".into(), SlackListCellValue::Text("Beta".into()))]),
+            },
+        ],
+    };
+
+    struct SubscribedListHost {
+        data: SlackListData,
+        fixtures: std::sync::Arc<crate::fixtures::Fixtures>,
+        search: Entity<TextareaState>,
+        query: String,
+        _sub: Subscription,
+    }
+    impl Render for SubscribedListHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let ok = Ok(self.data.clone());
+            live_list_view(
+                Some(&ok),
+                &self.fixtures,
+                &self.query,
+                Some(&self.search),
+                None,
+                ListActions::default(),
+                cx,
+            )
+        }
+    }
+
+    let host_slot: Rc<RefCell<Option<Entity<SubscribedListHost>>>> = Rc::new(RefCell::new(None));
+    let host_in = host_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(800.)),
+        move |window, cx| {
+            let search = cx.new(|cx| {
+                let mut st = TextareaState::new(window, cx);
+                st.set_value("Alpha", window, cx);
+                st
+            });
+            let host = cx.new(|cx| {
+                let sub = cx.subscribe(
+                    &search,
+                    |this: &mut SubscribedListHost, input, event: &InputEvent, cx| {
+                        if let InputEvent::Change = event {
+                            this.query = input.read(cx).value().to_string();
+                            cx.notify();
+                        }
+                    },
+                );
+                SubscribedListHost {
+                    data,
+                    fixtures,
+                    search,
+                    query: "Alpha".to_owned(),
+                    _sub: sub,
+                }
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let host = host_slot.borrow_mut().take().expect("SubscribedListHost");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(vcx.debug_bounds("list-live-row-0").is_some());
+    assert!(vcx.debug_bounds("list-live-row-1").is_none());
+
+    let clear_pt = vcx
+        .debug_bounds("list-find-clear")
+        .expect("list-find-clear button must render when query is non-empty")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(host.read(cx).query, "");
+        assert_eq!(host.read(cx).search.read(cx).value(), "");
+        clear_ui_store(cx);
+    });
+    assert!(vcx.debug_bounds("list-find-clear").is_none());
+    assert!(vcx.debug_bounds("list-live-row-1").is_some());
+}
+
+#[gpui::test]
+fn list_detail_drawer_toggles_multi_user_assignees_and_rejects_non_finite_numbers(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, Window};
+    use gpui_kit::VisualTestContext;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    let fixtures = std::sync::Arc::new(crate::fixtures::load());
+    let mut assignable = fixtures
+        .people()
+        .filter(|u| !u.deleted && !u.is_bot)
+        .map(|u| u.id.clone());
+    let u0 = assignable.next().expect("at least 1 assignable user");
+    let u1 = assignable.next().expect("at least 2 assignable users");
+    drop(assignable);
+
+    let data = SlackListData {
+        file_id: "F0DETB".into(),
+        title: "Detail Regression List".into(),
+        description: String::new(),
+        columns: vec![
+            SlackListColumn {
+                id: "C_TITLE".into(),
+                key: "title".into(),
+                name: "Task".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_OWNER".into(),
+                key: "assignee".into(),
+                name: "Owner".into(),
+                kind: "user".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "C_SCORE".into(),
+                key: "score".into(),
+                name: "Score".into(),
+                kind: "number".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+        ],
+        rows: vec![SlackListRow {
+            id: "R1".into(),
+            cells: HashMap::from([
+                (
+                    "C_TITLE".into(),
+                    SlackListCellValue::Text("Ship fix".into()),
+                ),
+                (
+                    "C_OWNER".into(),
+                    SlackListCellValue::Users(vec![u0.clone()]),
+                ),
+                ("C_SCORE".into(), SlackListCellValue::Number("10".into())),
+            ]),
+        }],
+    };
+
+    struct DetailBugHost {
+        data: SlackListData,
+        fixtures: std::sync::Arc<crate::fixtures::Fixtures>,
+        updates: Rc<RefCell<Vec<(String, ListCellInput)>>>,
+    }
+    impl Render for DetailBugHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let updates = self.updates.clone();
+            let ok = Ok(self.data.clone());
+            live_list_view(
+                Some(&ok),
+                &self.fixtures,
+                "",
+                None,
+                None,
+                ListActions {
+                    on_update_cell: Some(Rc::new(move |rid, input, _, _| {
+                        updates.borrow_mut().push((rid, input));
+                    })),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let updates: Rc<RefCell<Vec<(String, ListCellInput)>>> = Rc::new(RefCell::new(Vec::new()));
+    let updates_in = updates.clone();
+    let host_slot: Rc<RefCell<Option<Entity<DetailBugHost>>>> = Rc::new(RefCell::new(None));
+    let host_in = host_slot.clone();
+    let data_init = data.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1200.), gpui::px(900.)),
+        move |window, cx| {
+            let host = cx.new(|_| DetailBugHost {
+                data: data_init,
+                fixtures,
+                updates: updates_in,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let host = host_slot.borrow_mut().take().expect("DetailBugHost");
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        select_list_record("F0DETB", "R1", &data, cx);
+        let _ = window.draw(cx);
+    });
+
+    // 1. Selecting a second user appends to existing assignees instead of overwriting them.
+    let usr_pt = vcx
+        .debug_bounds("list-det-usr-1")
+        .expect("list-det-usr-1")
+        .center();
+    vcx.simulate_click(usr_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    {
+        let log = updates.borrow();
+        let last = log.last().expect("second-user update");
+        assert_eq!(last.0, "R1");
+        assert_eq!(last.1.column_id, "C_OWNER");
+        assert!(
+            matches!(&last.1.value, ListCellInputValue::Users(ids) if ids == &[u0.clone(), u1.clone()]),
+            "adding second assignee must preserve first assignee; got {:?}",
+            last.1.value
+        );
+    }
+
+    // 2. Clicking a checked user toggles them out while preserving the remaining assignee.
+    vcx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.data.rows[0].cells.insert(
+                "C_OWNER".into(),
+                SlackListCellValue::Users(vec![u0.clone(), u1.clone()]),
+            );
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let usr_pt2 = vcx
+        .debug_bounds("list-det-usr-1")
+        .expect("list-det-usr-1")
+        .center();
+    vcx.simulate_click(usr_pt2, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    {
+        let log = updates.borrow();
+        let last = log.last().expect("remove-first-user update");
+        assert!(
+            matches!(&last.1.value, ListCellInputValue::Users(ids) if ids == std::slice::from_ref(&u1)),
+            "unchecking first user must keep second user; got {:?}",
+            last.1.value
+        );
+    }
+
+    // 3. Unchecking the last remaining assignee emits `ListCellInputValue::Clear`.
+    vcx.update(|window, cx| {
+        host.update(cx, |h, cx| {
+            h.data.rows[0].cells.insert(
+                "C_OWNER".into(),
+                SlackListCellValue::Users(vec![u1.clone()]),
+            );
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    let usr_pt3 = vcx
+        .debug_bounds("list-det-usr-1")
+        .expect("list-det-usr-1")
+        .center();
+    vcx.simulate_click(usr_pt3, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    {
+        let log = updates.borrow();
+        let last = log.last().expect("clear-assignee update");
+        assert!(
+            matches!(last.1.value, ListCellInputValue::Clear),
+            "unchecking the final assignee must emit Clear; got {:?}",
+            last.1.value
+        );
+    }
+
+    // 4. Numeric detail save rejects non-finite `"NaN"`/`"inf"`/`"-inf"` from `Number` and accepts finite floats.
+    for (raw, expect_num) in [
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+        ("42.5", Some(42.5)),
+    ] {
+        vcx.update(|window, cx| {
+            let inp = cx.new(|cx| {
+                let mut st = TextareaState::new(window, cx);
+                st.set_value(raw, window, cx);
+                st
+            });
+            mutate_panel(
+                "F0DETB",
+                |s| s.editing_cell = Some(("R1".into(), "C_SCORE".into(), inp)),
+                window,
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        let save_pt = vcx
+            .debug_bounds("list-det-save-2")
+            .expect("list-det-save-2")
+            .center();
+        vcx.simulate_click(save_pt, Modifiers::default());
+        vcx.run_until_parked();
+        let log = updates.borrow();
+        let last = log.last().expect("score save update");
+        assert_eq!(last.1.column_id, "C_SCORE");
+        match expect_num {
+            Some(expected) => assert!(
+                matches!(&last.1.value, ListCellInputValue::Number(nums) if nums == &[expected]),
+                "finite float {raw:?} must emit Number({expected}); got {:?}",
+                last.1.value
+            ),
+            None => assert!(
+                matches!(&last.1.value, ListCellInputValue::Text(s) if s == raw),
+                "non-finite {raw:?} must be rejected from Number and fall back to Text; got {:?}",
+                last.1.value
+            ),
+        }
+    }
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}

@@ -136,24 +136,55 @@ pub(crate) fn render_channel_row(
             .filter(|t| !t.value.is_empty())
             .map_or_else(String::new, |t| format!(" \u{b7} {}", t.value))
     );
-    let action = if spec.is_member {
-        h_flex()
-            .flex_none()
-            .gap_1()
-            .items_center()
-            .text_xs()
-            .text_color(success)
-            .child(Icon::new(IconName::Check).text_color(success).size(px(14.)))
-            .child("Joined")
-            .into_any_element()
-    } else {
-        let btn = Button::new(spec.join_id).primary().label("Join");
+    let action: Option<AnyElement> = if channel.is_archived {
+        let archived_id = SharedString::from(format!("{}-archived", spec.join_id));
+        let archived_selector = archived_id.clone();
+        Some(
+            div()
+                .id(archived_id)
+                .debug_selector(move || archived_selector.to_string())
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme.secondary)
+                .text_xs()
+                .text_color(muted)
+                .child("Archived")
+                .into_any_element(),
+        )
+    } else if spec.is_member {
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .text_color(success)
+                .child(Icon::new(IconName::Check).text_color(success).size(px(14.)))
+                .child("Joined")
+                .into_any_element(),
+        )
+    } else if channel.kind() == ConversationKind::PublicChannel {
+        let join_selector = spec.join_id.clone();
+        let btn = Button::new(spec.join_id)
+            .debug_selector(move || join_selector.to_string())
+            .primary()
+            .label("Join");
         let btn = if spec.compact_join {
             btn.with_size(Size::Small)
         } else {
             btn
         };
-        btn.on_click(on_join).into_any_element()
+        Some(
+            btn.on_click(move |ev, window, cx| {
+                cx.stop_propagation();
+                on_join(ev, window, cx);
+            })
+            .into_any_element(),
+        )
+    } else {
+        None
     };
 
     let name = channel.name.clone().unwrap_or_default();
@@ -207,7 +238,7 @@ pub(crate) fn render_channel_row(
             );
     }
 
-    row.child(action).on_click(on_open).into_any_element()
+    row.children(action).on_click(on_open).into_any_element()
 }
 
 /// Extract embedded member IDs from `Usergroup.extra["users"]` when present.

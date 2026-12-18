@@ -9,8 +9,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, h_resizable, resizable_panel};
 use gpui_kit::gpui::{
-    Background, ClickEvent, Focusable as _, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, StatefulInteractiveElement as _, canvas,
+    Background, ClickEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, StatefulInteractiveElement as _, canvas,
 };
 use slackless_core::{CollabCommand, HuddleCommand, HuddleControlCommand, WorkspaceCommand};
 
@@ -312,10 +312,17 @@ impl PopoutWindow {
         }
         // Strict top-down overlay dismissal: one Escape dismisses only the top-most layer.
         if self.picker.take().is_some() {
+            if let Some(emoji_picker) = &self.emoji_picker {
+                emoji_picker.update(cx, |picker, cx| picker.release_gifs(window, cx));
+            }
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.editing.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -330,20 +337,26 @@ impl PopoutWindow {
             self.huddle_draw_points.clear();
             self.huddle_draw_local_segments.clear();
             self.huddle_draw_local_item.clear();
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.huddle_topic_editing.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.huddle_popover.is_some() {
             self.close_share_modal(cx);
             self.close_huddle_popovers();
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.huddle_drawer.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -363,6 +376,7 @@ impl PopoutWindow {
             let pal = HuddlePalette::for_theme(false, cx);
             return v_flex()
                 .id("popout-huddle-ended")
+                .track_focus(&self.focus)
                 .size_full()
                 .bg(pal.drawer_bg)
                 .text_color(pal.drawer_fg)
@@ -748,6 +762,7 @@ impl PopoutWindow {
 
         v_flex()
             .id("popout-huddle-root")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .bg(pal.stage_solid)

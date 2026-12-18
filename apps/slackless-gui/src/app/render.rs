@@ -13,10 +13,19 @@ pub(crate) fn cached_pane<V: Render>(view: Entity<V>) -> AnyElement {
         .into_any_element()
 }
 
+/// Workspace-scoped byte-budgeted image cache shared across all views in the main window and
+/// cleared automatically whenever `App::workspace_epoch` advances on workspace switch.
+struct WorkspaceImageCache {
+    epoch: u64,
+    cache: Entity<crate::media::BoundedImageCache>,
+}
+
+impl gpui::Global for WorkspaceImageCache {}
+
 /// A pane that can show an inline media card (a transcript, a thread, a page of results): a
-/// [`cached_pane`], except while a clip is loaded. The media ticks then redraw the root, so the
-/// pane re-renders with it: its card shows the newest frame and the card's viewport probe,
-/// which decides the mini-player, sees every frame.
+/// [`cached_pane`], except while a clip is actively playing, loading, or settling after a seek.
+/// The media ticks then redraw the root, so the pane re-renders with it: its card shows the
+/// newest frame and the card's viewport probe, which decides the mini-player, sees every frame.
 pub(crate) fn media_pane<V: Render>(view: Entity<V>, cx: &gpui::App) -> AnyElement {
     if crate::media::inline_media_active(cx) {
         view.into_any_element()
@@ -1073,8 +1082,23 @@ impl App {
                             })
                             .ok();
                     });
-                let panel =
-                    pins::pins_panel(&self.fixtures, pinned, title, close, Some(on_action), cx);
+                let this_link = cx.weak_entity();
+                let on_link: crate::messages::LinkHandler = Rc::new(move |target, window, cx| {
+                    this_link
+                        .update(cx, |app, cx| {
+                            app.open_link(target, window, cx);
+                        })
+                        .ok();
+                });
+                let panel = pins::pins_panel(
+                    &self.fixtures,
+                    pinned,
+                    title,
+                    close,
+                    Some(on_action),
+                    Some(on_link),
+                    cx,
+                );
                 Some(wrap(panel.into_any_element()))
             }
         }
@@ -1092,10 +1116,23 @@ impl App {
                 this.check_for_updates(true, cx);
             }),
         )
-        .on_action(
-            cx.listener(|this, _: &crate::menu_bar::DownloadUpdate, _, cx| {
-                this.install_available_update(cx);
-            }),
+        .when(
+            !matches!(
+                self.update_state,
+                crate::updater::UpdateState::Downloading(_)
+            ),
+            |root| {
+                root.on_action(
+                    cx.listener(|this, _: &crate::menu_bar::DownloadUpdate, _, cx| {
+                        if !matches!(
+                            this.update_state,
+                            crate::updater::UpdateState::Downloading(_)
+                        ) {
+                            this.install_available_update(cx);
+                        }
+                    }),
+                )
+            },
         )
         .on_action(
             cx.listener(|this, _: &crate::menu_bar::CloseWindow, window, cx| {
@@ -1975,6 +2012,35 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page;
+        let right_pane = self.right_pane;
+        let _perf = crate::perf::RenderTimer::start("App", move || {
+            format!("page={page:?} right={right_pane:?}")
+        });
+        let media_image_cache = {
+            let epoch = self.workspace_epoch;
+            if let Some(existing) = cx.try_global::<WorkspaceImageCache>() {
+                let cache = existing.cache.clone();
+                if existing.epoch != epoch {
+                    cache.update(cx, |c, cx| c.clear(Some(window), cx));
+                    crate::files::clear_snippet_store(cx);
+                    cx.global_mut::<WorkspaceImageCache>().epoch = epoch;
+                    crate::media::set_default_image_cache(cache.clone(), cx);
+                }
+                cache
+            } else {
+                let cache = crate::media::BoundedImageCache::new(
+                    crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                    cx,
+                );
+                cx.set_global(WorkspaceImageCache {
+                    epoch,
+                    cache: cache.clone(),
+                });
+                crate::media::set_default_image_cache(cache.clone(), cx);
+                cache
+            }
+        };
         if self.page != self.window_title_page {
             self.window_title_page = self.page;
             self.sync_window_title_in(window);
@@ -2203,7 +2269,9 @@ impl Render for App {
             .when_some(self.huddle_dock.clone(), |root, dock| {
                 root.child(div().flex_none().w_full().px_1().pb_1().child(dock))
             });
-        self.render_overlays(root, window, cx)
+        gpui::image_cache(media_image_cache)
+            .size_full()
+            .child(self.render_overlays(root, window, cx))
     }
 }
 

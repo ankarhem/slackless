@@ -368,8 +368,12 @@ impl SearchView {
                 let finished = done_result.lock().ok().and_then(|mut g| g.take());
                 let keep = this
                     .update(cx, |view, cx| {
-                        if let Some(line) = latest {
+                        let mut changed = false;
+                        if let Some(line) = latest
+                            && view.semantic_status_note.as_deref() != Some(line.as_str())
+                        {
                             view.semantic_status_note = Some(line);
+                            changed = true;
                         }
                         if let Some(res) = finished {
                             view.semantic_downloading = false;
@@ -388,7 +392,9 @@ impl SearchView {
                             cx.notify();
                             false
                         } else {
-                            cx.notify();
+                            if changed {
+                                cx.notify();
+                            }
                             true
                         }
                     })

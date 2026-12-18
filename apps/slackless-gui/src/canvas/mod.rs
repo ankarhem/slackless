@@ -233,6 +233,10 @@ pub(super) struct CanvasUiState {
     pub(super) emoji_popover_open: bool,
     /// Editor `+ Insert` slash palette visibility (`F-COLLAB-143`).
     pub(super) slash_menu_open: bool,
+    /// Start byte offset of a typed `/` slash query dismissed via `X` (or unavailable `/file`),
+    /// matching `Composer::dismissed` so the palette stays closed until the slash query moves or
+    /// disappears (`F-COLLAB-143`).
+    pub(super) slash_dismissed_at: Option<usize>,
     /// Checklist block currently showing the inline "+ Add item" input (`F-COLLAB-135`).
     pub(super) adding_checklist_block: Option<usize>,
     pub(super) checklist_add_input: Option<Entity<TextareaState>>,
@@ -275,6 +279,7 @@ impl Default for CanvasUiState {
             pinned_tab: false,
             emoji_popover_open: false,
             slash_menu_open: false,
+            slash_dismissed_at: None,
             adding_checklist_block: None,
             checklist_add_input: None,
         }
@@ -318,6 +323,38 @@ pub(super) fn mutate_ui(
     window.refresh();
 }
 
+/// Lazily create and store the canvas root's [`FocusHandle`] so keyboard navigation works
+/// without callers manually pre-seeding `focus_handle`.
+pub(super) fn ensure_focus_handle(key: &str, cx: &mut App) -> FocusHandle {
+    if let Some(fh) = cx
+        .try_global::<CanvasUiStore>()
+        .and_then(|s| s.panels.get(key))
+        .and_then(|p| p.focus_handle.clone())
+    {
+        return fh;
+    }
+    let fh = cx.focus_handle();
+    cx.default_global::<CanvasUiStore>()
+        .panels
+        .entry(key.to_owned())
+        .or_default()
+        .focus_handle = Some(fh.clone());
+    fh
+}
+
+/// Clear a dismissed `/` slash palette position once the active slash query moves or disappears.
+pub(super) fn sync_slash_dismissal(key: &str, slash_start: Option<usize>, cx: &mut App) {
+    if !cx.has_global::<CanvasUiStore>() {
+        return;
+    }
+    if let Some(panel) = cx.global_mut::<CanvasUiStore>().panels.get_mut(key)
+        && panel.slash_dismissed_at.is_some()
+        && panel.slash_dismissed_at != slash_start
+    {
+        panel.slash_dismissed_at = None;
+    }
+}
+
 /// Cycle the active canvas's keyboard focus region (`F6` / `Shift+F6`, `F-COLLAB-194`).
 pub fn cycle_canvas_focus_region(
     key: &str,
@@ -326,11 +363,17 @@ pub fn cycle_canvas_focus_region(
     window: &mut Window,
     cx: &mut App,
 ) -> CanvasFocusRegion {
+    let fh = ensure_focus_handle(key, cx);
     let mut next = CanvasFocusRegion::Header;
     mutate_ui(
         key,
         |s| {
-            next = cycle_region(s.keyboard.region, forward, has_outline, s.comments_open);
+            next = cycle_region(
+                s.keyboard.region,
+                forward,
+                has_outline && !s.reader_mode,
+                s.comments_open,
+            );
             s.keyboard.region = next;
             if next == CanvasFocusRegion::Document && s.keyboard.focused_block.is_none() {
                 s.keyboard.focused_block = Some(0);
@@ -339,6 +382,7 @@ pub fn cycle_canvas_focus_region(
         window,
         cx,
     );
+    fh.focus(window, cx);
     next
 }
 

@@ -5,7 +5,39 @@
 //! CLI symlink installation to [`slackless_core::domain::updater`], while handling the relaunch
 //! of the running GUI app once it has quit.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", test))]
+static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard preventing concurrent in-process update installations.
+struct InstallGuard;
+
+impl InstallGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if INSTALL_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("An update installation is already in progress.".to_owned());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn next_stage_dir(parent: &Path) -> PathBuf {
+    let seq = STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".slackless-update-{}-{seq}", std::process::id()))
+}
 
 pub use slackless_core::domain::updater::{
     RELEASES_REPO, ReleaseInfo, UpdateChannel, current_app_bundle, dir_in_path, is_newer_version,
@@ -51,9 +83,11 @@ pub enum CliInstallStatus {
 }
 
 /// Best writable symlink path for the `slackless` CLI (`/usr/local/bin/slackless` when writable,
-/// else `~/.local/bin/slackless`).
+/// else `~/.local/bin/slackless`). Display-only fallback when the home directory cannot be
+/// resolved; installation uses [`resolve_cli_link_path`] directly and fails rather than writing to
+/// a relative path.
 pub fn cli_link_path() -> PathBuf {
-    resolve_cli_link_path().unwrap_or_else(|| PathBuf::from(".local/bin/slackless"))
+    resolve_cli_link_path().unwrap_or_else(|| PathBuf::from("~/.local/bin/slackless"))
 }
 
 /// Locate the matching `slackless` CLI executable embedded inside the running `Slackless.app`.
@@ -94,26 +128,70 @@ pub fn cli_install_status() -> CliInstallStatus {
     }
 }
 
+fn install_cli_symlink_in(
+    bundle: Option<PathBuf>,
+    link_path: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let bundle = bundle
+        .ok_or_else(|| "Slackless.app does not contain a bundled CLI executable".to_owned())?;
+    let link = link_path
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "Cannot determine CLI install directory".to_owned())?;
+    install_cli_symlink_at(&bundle, &link)
+}
+
 /// Create or refresh the `slackless` CLI symlink in the best writable `$PATH` directory
 /// (`/usr/local/bin/slackless` or `~/.local/bin/slackless`), pointing directly to the bundled CLI
 /// inside `Slackless.app`.
 pub fn install_cli_symlink() -> Result<PathBuf, String> {
-    let bundle = current_app_bundle()
-        .ok_or_else(|| "Slackless.app does not contain a bundled CLI executable".to_owned())?;
-    let link = cli_link_path();
-    install_cli_symlink_at(&bundle, &link)
+    install_cli_symlink_in(current_app_bundle(), resolve_cli_link_path())
+}
+
+fn looks_like_slackless_target(target: &Path) -> bool {
+    let file_matches = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("slackless") || n.eq_ignore_ascii_case("slackless.exe")
+        });
+    let app_bundle_matches = target.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Slackless.app"))
+    });
+    file_matches || app_bundle_matches
+}
+
+fn uninstall_cli_symlink_in(dirs: &[PathBuf]) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for dir in dirs {
+        let link = dir.join("slackless");
+        let Ok(meta) = std::fs::symlink_metadata(&link) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Ok(target) = std::fs::read_link(&link)
+            && !looks_like_slackless_target(&target)
+        {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(&link)
+            && first_err.is_none()
+        {
+            first_err = Some(format!("cannot remove {}: {e}", link.display()));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Remove any installed `slackless` CLI symlink across standard bin directories.
 pub fn uninstall_cli_symlink() -> Result<(), String> {
-    for dir in cli_candidate_dirs() {
-        let link = dir.join("slackless");
-        if std::fs::symlink_metadata(&link).is_ok() {
-            std::fs::remove_file(&link)
-                .map_err(|e| format!("cannot remove {}: {e}", link.display()))?;
-        }
-    }
-    Ok(())
+    uninstall_cli_symlink_in(&cli_candidate_dirs())
 }
 
 /// Returns `true` when running a local development build (`0.1.0` or `*-dev`) rather than a
@@ -158,6 +236,7 @@ pub fn check_for_update_on(channel: UpdateChannel) -> Result<Option<ReleaseInfo>
 /// Caller should quit the app (`cx.quit()`) upon `Ok(())`. On `Err` the swap was rolled back (or
 /// never attempted), so the app keeps running and can show the error.
 pub fn install_update(release: &ReleaseInfo) -> Result<(), String> {
+    let _guard = InstallGuard::try_acquire()?;
     platform_install::install_update(release)
 }
 
@@ -203,7 +282,7 @@ mod platform_install {
             .map_err(|e| format!("cannot write to {}: {e}", parent.display()))?;
 
         // Stage next to the target so the swap is a same-volume rename.
-        let stage_dir = parent.join(format!(".slackless-update-{}", std::process::id()));
+        let stage_dir = super::next_stage_dir(parent);
         let _ = std::fs::remove_dir_all(&stage_dir);
         std::fs::create_dir_all(&stage_dir).map_err(|e| {
             format!(
@@ -439,5 +518,158 @@ mod tests {
                 "Keep message scrolling smooth over hover actions",
             ]
         );
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "slackless-updater-test-{name}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn concurrent_install_guard_rejects_second_install_and_releases_on_drop() {
+        let parent = TestTempDir::new("install-guard");
+        let first_stage = next_stage_dir(&parent.0);
+        let second_stage = next_stage_dir(&parent.0);
+        assert_ne!(
+            first_stage, second_stage,
+            "staging directories must have monotonic unique suffixes"
+        );
+        std::fs::create_dir_all(&first_stage).expect("create staging dir");
+        let sentinel = first_stage.join("archive.part");
+        std::fs::write(&sentinel, b"in-flight-download").expect("write sentinel");
+
+        let dummy_release = ReleaseInfo {
+            version: "2026.12.18-01".to_owned(),
+            html_url: "https://example.com/release".to_owned(),
+            asset_name: "Slackless-2026.12.18-01-macos-arm64.app.tar.gz".to_owned(),
+            download_url: "https://example.com/archive.tar.gz".to_owned(),
+            sha256_url: None,
+            notes: Vec::new(),
+            is_prerelease: false,
+        };
+
+        let guard = InstallGuard::try_acquire().expect("first guard acquires cleanly");
+        let err = install_update(&dummy_release)
+            .expect_err("second concurrent install_update must be rejected");
+        assert_eq!(err, "An update installation is already in progress.");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("first staging dir must remain untouched"),
+            b"in-flight-download"
+        );
+
+        drop(guard);
+        let reacquired = InstallGuard::try_acquire()
+            .expect("dropping the first guard must release the install lock");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn uninstall_cli_symlink_never_deletes_regular_file() {
+        let dir = TestTempDir::new("regular-file");
+        let binary = dir.0.join("slackless");
+        std::fs::write(&binary, b"user-installed-binary").expect("write regular binary");
+
+        uninstall_cli_symlink_in(std::slice::from_ref(&dir.0)).expect("skip regular file cleanly");
+        assert!(binary.is_file(), "regular binary must never be deleted");
+        assert_eq!(
+            std::fs::read(&binary).expect("read preserved binary"),
+            b"user-installed-binary"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_cli_symlink_continues_past_missing_or_unwritable_dir_and_skips_unrelated_symlink()
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = TestTempDir::new("uninstall-multi");
+        let missing_dir = root.0.join("missing");
+        let unwritable_dir = root.0.join("unwritable");
+        let unrelated_dir = root.0.join("unrelated");
+        let user_dir = root.0.join("local-bin");
+        std::fs::create_dir_all(&unwritable_dir).expect("create unwritable dir");
+        std::fs::create_dir_all(&unrelated_dir).expect("create unrelated dir");
+        std::fs::create_dir_all(&user_dir).expect("create user dir");
+
+        let slackless_target = root.0.join("Slackless.app/Contents/MacOS/slackless");
+        let other_target = root.0.join("other-tool/bin/cli");
+
+        let blocked_link = unwritable_dir.join("slackless");
+        symlink(&slackless_target, &blocked_link).expect("symlink in unwritable dir");
+
+        let unrelated_link = unrelated_dir.join("slackless");
+        symlink(&other_target, &unrelated_link).expect("unrelated symlink");
+
+        let user_link = user_dir.join("slackless");
+        symlink(&slackless_target, &user_link).expect("symlink in user dir");
+
+        // Make first existing dir read-only so unlinking inside it fails for non-root users.
+        std::fs::set_permissions(&unwritable_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555");
+
+        let result = uninstall_cli_symlink_in(&[
+            missing_dir,
+            unwritable_dir.clone(),
+            unrelated_dir,
+            user_dir,
+        ]);
+
+        // Restore write bit immediately so TestTempDir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&unwritable_dir, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            std::fs::symlink_metadata(&user_link).is_err(),
+            "slackless symlink in second writable dir must still be removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&unrelated_link).is_ok(),
+            "symlink targeting an unrelated binary must not be deleted"
+        );
+        // When the blocked symlink could not be removed (standard non-root runs), an error is
+        // surfaced while still having cleaned up the later candidate directory.
+        if std::fs::symlink_metadata(&blocked_link).is_ok() {
+            assert!(
+                result.is_err(),
+                "unremovable slackless symlink should report an error"
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn install_cli_symlink_errors_when_install_dir_unavailable() {
+        let root = TestTempDir::new("install-no-home");
+        let bundle = root.0.join("Slackless.app");
+        let bundled_cli = bundle.join("Contents/MacOS/slackless");
+        std::fs::create_dir_all(bundled_cli.parent().expect("parent")).expect("create bundle");
+        std::fs::write(&bundled_cli, b"#!/bin/sh\n").expect("write bundled cli");
+
+        let err = install_cli_symlink_in(Some(bundle.clone()), None)
+            .expect_err("missing install directory must return Err instead of relative fallback");
+        assert_eq!(err, "Cannot determine CLI install directory");
+
+        let rel_err =
+            install_cli_symlink_in(Some(bundle), Some(PathBuf::from(".local/bin/slackless")))
+                .expect_err("relative install path must be rejected");
+        assert_eq!(rel_err, "Cannot determine CLI install directory");
     }
 }

@@ -888,6 +888,11 @@ impl Composer {
         self.editor.load(from_mrkdwn(draft, &*self.fixtures));
         self.is_stale = true;
         self.link_open = false;
+        self.dismissed = None;
+        self.typing_sent = None;
+        self.misspellings.clear();
+        self.spell_guesses = None;
+        self.spell_typing_end = None;
         self.attachments.clear();
         self.upload_warning = None;
         self.selected_slash_target = None;

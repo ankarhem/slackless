@@ -477,8 +477,10 @@ impl DraftsView {
     }
 
     pub fn show(&mut self, tab: DraftsTab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        cx.notify();
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
     }
 
     fn entries(&self) -> Vec<&Entry> {
@@ -505,6 +507,7 @@ impl Render for DraftsView {
             theme.accent,
         );
         let now = now_secs();
+        let offset_secs = crate::messages::local_offset_now();
 
         let ws = self.workspace;
         let tabs = [
@@ -563,12 +566,15 @@ impl Render for DraftsView {
             .enumerate()
             .map(|(ix, entry)| {
                 let stamp = match tab {
-                    DraftsTab::Scheduled => format!("Sends {}", when_label(entry.at, now)),
-                    _ => when_label(entry.at, now),
+                    DraftsTab::Scheduled => {
+                        format!(
+                            "Sends {}",
+                            when_label_with_offset(entry.at, now, offset_secs)
+                        )
+                    }
+                    _ => when_label_with_offset(entry.at, now, offset_secs),
                 };
                 let (workspace, channel) = (entry.workspace, entry.channel.clone());
-                let entry_for_send = entry.clone();
-                let entry_for_cancel = entry.clone();
                 let actions = match tab {
                     DraftsTab::Drafts => {
                         let del_ch = channel.clone();
@@ -585,30 +591,34 @@ impl Render for DraftsView {
                                 })),
                         )
                     }
-                    DraftsTab::Scheduled => h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new(("scheduled-send", ix))
-                                .debug_selector(|| format!("scheduled-send-{ix}"))
-                                .ghost()
-                                .with_size(Size::Small)
-                                .label("Send now")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.send_scheduled_now(&entry_for_send, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("scheduled-cancel", ix))
-                                .debug_selector(|| format!("scheduled-cancel-{ix}"))
-                                .ghost()
-                                .with_size(Size::Small)
-                                .label("Cancel")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.cancel_scheduled_entry(&entry_for_cancel, cx);
-                                })),
-                        ),
+                    DraftsTab::Scheduled => {
+                        let entry_for_send = entry.clone();
+                        let entry_for_cancel = entry.clone();
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("scheduled-send", ix))
+                                    .debug_selector(|| format!("scheduled-send-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Send now")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.send_scheduled_now(&entry_for_send, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("scheduled-cancel", ix))
+                                    .debug_selector(|| format!("scheduled-cancel-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_scheduled_entry(&entry_for_cancel, cx);
+                                    })),
+                            )
+                    }
                     DraftsTab::Sent => h_flex(),
                 };
                 h_flex()

@@ -8,15 +8,17 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::gpui::{
     App, AppContext as _, ClipboardItem, Context, Focusable as _, Pixels, Point, Window,
 };
-use slackless_core::api::MessageContent;
-use slackless_core::types::{ChannelId, Message, Ts};
+use slackless_core::api::{GifItem, MessageContent};
+use slackless_core::types::{Attachment, Block, ChannelId, Message, MessageSubtype, Team, Ts};
 use slackless_core::{CollabCommand, MessagingCommand};
 
 use crate::actions::{self, MessageAction, MessageChange};
 use crate::composer;
+use crate::drafts::SendLater;
 use crate::emoji::{EmojiChoice, PickerTab};
 use crate::image_viewer::{self, ImageOrigin, ImageViewer, ViewerEvent};
 use crate::later::SaveRequest;
+use crate::slash::{Invocation, SlashKind};
 
 use super::{JumpHandler, PopoutKind, PopoutPickerTarget, PopoutWindow};
 
@@ -29,6 +31,42 @@ struct Outgoing {
     broadcast: bool,
 }
 
+/// Reconstruct a staged [`GifItem`] from the Block Kit `image` attachment created by
+/// [`GifItem::to_attachment`], preserving full metadata from `cached` when its `preview_url`
+/// matches.
+fn extract_staged_gif(attachments: &[Attachment], cached: Option<&GifItem>) -> Option<GifItem> {
+    for att in attachments {
+        if att.fallback.as_deref() != Some("shared a GIF") {
+            continue;
+        }
+        for block in &att.blocks {
+            if let Block::Unknown { r#type, raw } = block
+                && r#type == "image"
+                && let Some(image_url) = raw.get("image_url").and_then(|v| v.as_str())
+                && !image_url.is_empty()
+            {
+                if let Some(prev) = cached.filter(|g| g.preview_url == image_url) {
+                    return Some(prev.clone());
+                }
+                let title = raw
+                    .get("alt_text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s != "GIF")
+                    .unwrap_or_default()
+                    .to_owned();
+                return Some(GifItem {
+                    id: String::new(),
+                    title,
+                    still_url: image_url.to_owned(),
+                    preview_url: image_url.to_owned(),
+                    url: image_url.to_owned(),
+                });
+            }
+        }
+    }
+    None
+}
+
 impl PopoutWindow {
     pub(super) fn open_picker(
         &mut self,
@@ -37,11 +75,23 @@ impl PopoutWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_picker_tab(target, position, PickerTab::Emoji, window, cx);
+    }
+
+    pub(super) fn open_picker_tab(
+        &mut self,
+        target: PopoutPickerTarget,
+        position: Point<Pixels>,
+        tab: PickerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(emoji_picker) = &self.emoji_picker else {
             return;
         };
+        let show_gifs = matches!(target, PopoutPickerTarget::Composer);
         emoji_picker.update(cx, |picker, cx| {
-            picker.open_tab(PickerTab::Emoji, false, window, cx);
+            picker.open_tab(tab, show_gifs, window, cx);
         });
         self.picker = Some((target, position));
         cx.notify();
@@ -91,6 +141,259 @@ impl PopoutWindow {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn pick_gif(&mut self, gif: &GifItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, _)) = self.picker.take() else {
+            return;
+        };
+        if let Some(emoji_picker) = &self.emoji_picker {
+            emoji_picker.update(cx, |picker, cx| picker.release_gifs(window, cx));
+        }
+        if matches!(target, PopoutPickerTarget::Composer)
+            && let Some(composer) = &self.composer
+        {
+            self.last_staged_gif = Some(gif.clone());
+            composer.update(cx, |c, cx| c.stage_gif(gif.clone(), window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn run_giphy(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, _)) = self.picker.take() else {
+            return;
+        };
+        if let Some(emoji_picker) = &self.emoji_picker {
+            emoji_picker.update(cx, |picker, cx| picker.release_gifs(window, cx));
+        }
+        let trimmed = query.trim();
+        if matches!(target, PopoutPickerTarget::Composer)
+            && !trimmed.is_empty()
+            && let Some(invocation) = crate::slash::parse(&format!("/giphy {trimmed}"))
+        {
+            self.handle_slash_command(&invocation, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn send_typing(&self, cx: &App) {
+        if !self.fixtures.sample
+            && let Some((channel, thread_ts)) = self.send_target(cx)
+        {
+            (self.send)(MessagingCommand::Typing { channel, thread_ts }.into());
+        }
+    }
+
+    pub(super) fn handle_schedule(
+        &mut self,
+        text: &str,
+        when: SendLater,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.fixtures.sample
+            && !matches!(self.kind, PopoutKind::Huddle { .. })
+            && let Some((channel, thread_ts)) = self.send_target(cx)
+        {
+            let post_at = when.at(crate::drafts::now_secs());
+            self.schedule_message_at(
+                channel,
+                thread_ts,
+                text,
+                post_at,
+                when.label().to_lowercase(),
+                window,
+                cx,
+            );
+            return;
+        }
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |c, cx| c.load_draft(text, cx));
+        }
+        actions::notify(
+            "Schedule unavailable",
+            "Scheduled send requires a live conversation or thread window. Your draft was restored.",
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_schedule_custom(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.fixtures.sample
+            && !matches!(self.kind, PopoutKind::Huddle { .. })
+            && let Some((channel, thread_ts)) = self.send_target(cx)
+        {
+            let this = cx.entity().downgrade();
+            let text_owned = text.to_owned();
+            crate::later::open_custom_datetime_dialog(
+                "Schedule message",
+                "Choose a local date and 24-hour time to send your message.",
+                "Schedule message",
+                window,
+                cx,
+                move |post_at, ds, ts, window, cx| {
+                    let _ = this.update(cx, |win, cx| {
+                        if let Some(composer) = &win.composer {
+                            composer.update(cx, |c, cx| c.load_draft("", cx));
+                        }
+                        win.schedule_message_at(
+                            channel.clone(),
+                            thread_ts.clone(),
+                            &text_owned,
+                            post_at,
+                            format!("on {ds} at {ts}"),
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            );
+            return;
+        }
+        if let Some(composer) = &self.composer
+            && composer.read(cx).text().trim().is_empty()
+        {
+            composer.update(cx, |c, cx| c.load_draft(text, cx));
+        }
+        actions::notify(
+            "Schedule unavailable",
+            "Scheduled send requires a live conversation or thread window.",
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_message_at(
+        &mut self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        text: &str,
+        post_at: u64,
+        when_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut content = composer::content_of(text, &self.fixtures);
+        composer::apply_outgoing_transforms(&mut content, &self.fixtures, cx);
+        (self.send)(
+            MessagingCommand::ScheduleMessage {
+                channel,
+                post_at,
+                content,
+                thread_ts,
+            }
+            .into(),
+        );
+        actions::notify(
+            "Message scheduled",
+            format!("Sends {when_label}."),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn handle_slash_command(
+        &mut self,
+        invocation: &Invocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_builtin_shrug = invocation
+            .command
+            .is_some_and(|cmd| cmd.kind == SlashKind::Shrug)
+            && invocation.app_id.is_none()
+            && invocation.app_name.is_none();
+        if is_builtin_shrug {
+            let text = composer::format_shrug(&invocation.args);
+            self.send_content_guarded(MessageContent::plain(text), Some(window), cx);
+            return;
+        }
+        let is_main_window_only = invocation.command.is_some_and(|cmd| {
+            matches!(
+                cmd.kind,
+                SlashKind::Away | SlashKind::Status | SlashKind::Dnd
+            )
+        }) && invocation.app_id.is_none()
+            && invocation.app_name.is_none();
+        if !self.fixtures.sample
+            && !is_main_window_only
+            && let Some((channel, thread_ts)) = self.send_target(cx)
+        {
+            (self.send)(
+                MessagingCommand::RunCommand {
+                    channel,
+                    command: format!("/{}", invocation.name),
+                    args: invocation.args.clone(),
+                    thread_ts,
+                    app_id: if invocation.force_builtin {
+                        None
+                    } else {
+                        invocation.app_id.clone()
+                    },
+                }
+                .into(),
+            );
+            return;
+        }
+        let raw = if invocation.args.is_empty() {
+            format!("/{}", invocation.name)
+        } else {
+            format!("/{} {}", invocation.name, invocation.args)
+        };
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |c, cx| c.load_draft(&raw, cx));
+        }
+        actions::notify(
+            &format!("/{}", invocation.name),
+            "This slash command is only available in the main window. Your draft was restored.",
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn edit_last_own(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_editable_own = |m: &Message| {
+            m.user.as_ref() == Some(&self.fixtures.self_user)
+                && !m.is_ephemeral
+                && m.subtype != Some(MessageSubtype::HuddleThread)
+        };
+        let target = match &self.kind {
+            PopoutKind::Conversation { channel, .. } | PopoutKind::Thread { channel, .. } => self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| is_editable_own(m))
+                .cloned()
+                .map(|msg| (channel.clone(), msg)),
+            PopoutKind::Huddle { .. } => self.huddle_thread_target(cx).and_then(|(ch, _)| {
+                self.huddle_thread_local
+                    .iter()
+                    .rev()
+                    .chain(self.huddle_thread_store_msgs.iter().rev())
+                    .find(|m| is_editable_own(m))
+                    .cloned()
+                    .or_else(|| {
+                        self.huddle_state_entity().and_then(|st| {
+                            self.huddle_thread_messages(st.read(cx).session())
+                                .into_iter()
+                                .rev()
+                                .find(|m| is_editable_own(m))
+                        })
+                    })
+                    .map(|msg| (ch, msg))
+            }),
+            _ => None,
+        };
+        if let Some((ch, last_own)) = target {
+            self.start_edit(ch, &last_own, window, cx);
+        }
     }
 
     pub(super) fn start_edit(
@@ -238,7 +541,32 @@ impl PopoutWindow {
         if let Some(viewer) = self.image_viewer.take() {
             viewer.update(cx, |v, cx| v.evict_assets(window, cx));
             self._viewer_sub = None;
+            self.focus.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Resolve the Slack permalink for `message` in `channel`, preserving
+    /// `?thread_ts=...&cid=...` whenever the message is a reply inside a thread
+    /// (pop-out Thread, Huddle thread drawer, or a threaded reply with `thread_ts != ts`).
+    fn message_permalink(&self, channel: &ChannelId, message: &Message, cx: &App) -> String {
+        let thread_root = match &self.kind {
+            PopoutKind::Thread { thread_ts, .. } => Some(thread_ts.clone()),
+            PopoutKind::Huddle { .. } => self
+                .huddle_thread_target(cx)
+                .and_then(|(_, root)| root)
+                .or_else(|| message.thread_ts.clone()),
+            _ => message.thread_ts.clone(),
+        };
+        if let Some(root) = thread_root.filter(|root| *root != message.ts) {
+            if let Some(team) = self.fixtures.own_team() {
+                actions::thread_permalink(team, channel, &root, &message.ts)
+            } else {
+                let fallback = Team::default();
+                actions::thread_permalink(&fallback, channel, &root, &message.ts)
+            }
+        } else {
+            actions::permalink(&self.fixtures, channel, &message.ts)
         }
     }
 
@@ -287,13 +615,14 @@ impl PopoutWindow {
                 jump(channel, Some(thread_ts), true, cx);
             }
             MessageAction::CopyLink => {
-                actions::copy_link(&self.fixtures, &channel, &ts, window, cx);
+                let link = self.message_permalink(&channel, &message, cx);
+                actions::copy_url(&link, window, cx);
             }
             MessageAction::CopyText => {
                 actions::copy_message_text(&self.fixtures, &message, window, cx);
             }
             MessageAction::Forward => {
-                let link = actions::permalink(&self.fixtures, &channel, &ts);
+                let link = self.message_permalink(&channel, &message, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
                 actions::notify(
                     "Link copied",
@@ -590,10 +919,11 @@ impl PopoutWindow {
                                 .update(cx, |win, cx| win.guard_broadcast(outgoing, window, cx));
                         }
                     },
-                    move |_, cx| {
+                    move |window, cx| {
                         if let Some(outgoing) = pending.take() {
-                            let _ = this_cancel
-                                .update(cx, |win, cx| win.restore_outgoing_draft(outgoing, cx));
+                            let _ = this_cancel.update(cx, |win, cx| {
+                                win.restore_outgoing_draft(outgoing, window, cx)
+                            });
                         }
                     },
                 );
@@ -603,12 +933,20 @@ impl PopoutWindow {
         self.guard_broadcast(outgoing, window, cx);
     }
 
-    /// Put a canceled pop-out send's text and staged files back into the composer (unless it was
-    /// a broadcast repost of an existing reply, which was never typed in the composer).
-    fn restore_outgoing_draft(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+    /// Put a canceled pop-out send's text, staged files, and staged GIF back into the composer
+    /// (unless it was a broadcast repost of an existing reply, which was never typed in the
+    /// composer).
+    fn restore_outgoing_draft(
+        &mut self,
+        outgoing: Outgoing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if outgoing.broadcast {
             return;
         }
+        let staged_gif =
+            extract_staged_gif(&outgoing.content.attachments, self.last_staged_gif.as_ref());
         if let Some(composer) = &self.composer {
             let files: Vec<composer::PendingAttachment> = outgoing
                 .files
@@ -620,12 +958,16 @@ impl PopoutWindow {
                 if !files.is_empty() {
                     composer.restore_attachments(files, cx);
                 }
+                if let Some(gif) = staged_gif {
+                    composer.stage_gif(gif, window, cx);
+                }
             });
         }
     }
 
     /// [`Self::send_guarded`] once the text holds no secret: ask before a broadcast goes out, as
-    /// the main window does; canceling puts the text and staged files back in the composer.
+    /// the main window does; canceling puts the text, staged files, and staged GIF back in the
+    /// composer.
     fn guard_broadcast(&mut self, outgoing: Outgoing, window: &mut Window, cx: &mut Context<Self>) {
         let guard = self.send_target(cx).and_then(|(channel, _)| {
             crate::app::broadcast_guard(
@@ -652,10 +994,11 @@ impl PopoutWindow {
                     let _ = this_send.update(cx, |win, cx| win.deliver(outgoing, cx));
                 }
             },
-            move |_, cx| {
+            move |window, cx| {
                 if let Some(outgoing) = pending.take() {
-                    let _ =
-                        this_cancel.update(cx, |win, cx| win.restore_outgoing_draft(outgoing, cx));
+                    let _ = this_cancel.update(cx, |win, cx| {
+                        win.restore_outgoing_draft(outgoing, window, cx)
+                    });
                 }
             },
             window,
@@ -664,6 +1007,7 @@ impl PopoutWindow {
     }
 
     fn deliver(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+        self.last_staged_gif = None;
         if outgoing.files.is_empty() {
             self.deliver_content(outgoing.content, outgoing.broadcast, cx);
         } else {

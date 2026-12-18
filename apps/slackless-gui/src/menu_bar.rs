@@ -31,6 +31,7 @@ actions!(
         About,
         CheckForUpdates,
         DownloadUpdate,
+        DownloadingUpdate,
         Quit,
         Hide,
         HideOthers,
@@ -111,7 +112,13 @@ pub fn set(bar: &MenuBar, cx: &mut App) {
         MenuItem::action(bar.update_label.clone(), CheckForUpdates),
     ];
     if let Some(download_label) = &bar.download_update_label {
-        app_items.push(MenuItem::action(download_label.clone(), DownloadUpdate));
+        let item = if is_downloading_update_label(download_label.as_ref()) {
+            // Unhandled action so GPUI greys out the in-progress item and clicks are a no-op.
+            MenuItem::action(download_label.clone(), DownloadingUpdate)
+        } else {
+            MenuItem::action(download_label.clone(), DownloadUpdate)
+        };
+        app_items.push(item);
     }
     app_items.extend([
         MenuItem::separator(),
@@ -222,10 +229,30 @@ pub fn set(bar: &MenuBar, cx: &mut App) {
     ]);
 }
 
+/// Returns `true` when the download menu item represents an already in-flight download.
+fn is_downloading_update_label(label: &str) -> bool {
+    label.starts_with("Downloading ")
+}
+
 /// Back and Forward (greyed out with nowhere to go: the root handles them only then).
 fn back_forward() -> [MenuItem; 2] {
     [
         MenuItem::action("Back", NavigateBack),
         MenuItem::action("Forward", NavigateForward),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloading_update_label_is_detected_for_inert_menu_item() {
+        assert!(is_downloading_update_label(
+            "Downloading Update (2026.12.02-01)\u{2026}"
+        ));
+        assert!(!is_downloading_update_label(
+            "Download Update (2026.12.02-01)\u{2026}"
+        ));
+    }
 }

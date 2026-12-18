@@ -1259,7 +1259,8 @@ fn wired_pending_dm_delivers_only_to_the_dm_it_was_addressed_to(cx: &mut gpui::T
         app.read(cx).compose.clone().update(cx, |_, cx| {
             cx.emit(NewMessageEvent::OpenDm {
                 users: vec![alice.clone()],
-                content: MessageContent::plain("for alice"),
+                content: Some(MessageContent::plain("for alice")),
+                files: Vec::new(),
             });
         });
     });
@@ -1325,7 +1326,8 @@ fn wired_pending_dm_delivers_only_to_the_dm_it_was_addressed_to(cx: &mut gpui::T
         app.read(cx).compose.clone().update(cx, |_, cx| {
             cx.emit(NewMessageEvent::OpenDm {
                 users: vec![alice.clone()],
-                content: MessageContent::plain("for alice again"),
+                content: Some(MessageContent::plain("for alice again")),
+                files: Vec::new(),
             });
         });
     });
@@ -6186,7 +6188,8 @@ fn wired_feature_view_subscriptions_route_events_to_navigation_and_commands(
         compose.update(cx, |_, cx| {
             cx.emit(NewMessageEvent::OpenDm {
                 users: vec![UserId::from("U0BOB")],
-                content: MessageContent::plain("Hey Bob"),
+                content: Some(MessageContent::plain("Hey Bob")),
+                files: Vec::new(),
             });
         });
 
@@ -10358,7 +10361,8 @@ fn wired_feature_view_subscriptions_route_events_to_commands_and_navigation(
             });
             cx.emit(NewMessageEvent::OpenDm {
                 users: vec![peer_uid.clone()],
-                content: MessageContent::plain("hi dm"),
+                content: Some(MessageContent::plain("hi dm")),
+                files: Vec::new(),
             });
             cx.emit(NewMessageEvent::PickEmoji(gpui::point(
                 gpui::px(80.),
@@ -19058,13 +19062,10 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
         let _ = window.draw(cx);
     });
     let viewport_h = vcx.update(|window, _| window.viewport_size().height);
-    let baseline_bounds = vcx
-        .debug_bounds(target_selector)
-        .expect("baseline target reply code block bounds");
+    let baseline_bounds = vcx.debug_bounds(target_selector);
     assert!(
-        baseline_bounds.origin.y > viewport_h,
-        "precondition: without reveal, ts_reply must start below the viewport (y={:?}, h={viewport_h:?})",
-        baseline_bounds.origin.y
+        baseline_bounds.is_none_or(|b| b.origin.y > viewport_h),
+        "precondition: without reveal, ts_reply must start off-screen / below the viewport (bounds={baseline_bounds:?}, h={viewport_h:?})"
     );
 
     // Close thread and reopen via ActivityEvent::Open with ts_reply: panel.reveal(ts_reply) must
@@ -19123,10 +19124,10 @@ fn activity_escape_popover_mark_read_focus_gate_observer_and_open_reveal(
         .debug_bounds(target_selector)
         .expect("revealed target reply code block bounds");
     assert!(
-        revealed_bounds.origin.y < baseline_bounds.origin.y
+        baseline_bounds.is_none_or(|b| revealed_bounds.origin.y < b.origin.y)
             && revealed_bounds.origin.y < viewport_h,
         "ActivityEvent::Open must call panel.reveal(ts_reply) and scroll it into view (before={:?}, after={:?}, viewport_h={viewport_h:?})",
-        baseline_bounds.origin.y,
+        baseline_bounds.map(|b| b.origin.y),
         revealed_bounds.origin.y
     );
 

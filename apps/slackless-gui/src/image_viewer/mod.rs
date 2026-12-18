@@ -106,6 +106,9 @@ pub struct ImageViewer {
     show_pdf_minimap: bool,
     /// The shown video's transcript drawer while it is open.
     transcript: Option<(Entity<ViewerTranscript>, Subscription)>,
+    /// Bounded LRU image cache scoped to this viewer instance so closing drops Metal GPU textures
+    /// for viewed images without ever triggering downloads of unviewed gallery entries.
+    image_cache: Entity<crate::media::BoundedImageCache>,
     selection_pane: crate::messages::SelectionPaneId,
 }
 
@@ -134,6 +137,8 @@ impl ImageViewer {
                 .step(1.)
                 .default_value(FIT_INDEX as f32)
         });
+        let image_cache =
+            crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
         let viewer = cx.new(|cx| {
             let _subscription = cx.subscribe(&slider, |viewer: &mut Self, _, event, cx| {
                 if let SliderEvent::Change(SliderValue::Single(step)) = event {
@@ -157,6 +162,7 @@ impl ImageViewer {
                 show_transcript: false,
                 show_pdf_minimap: true,
                 transcript: None,
+                image_cache,
                 selection_pane: crate::messages::SelectionPaneId::new(),
             }
         });

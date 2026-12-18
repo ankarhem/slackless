@@ -83,6 +83,9 @@ impl App {
     /// failure), then relaunch once this app has quit (`F-SHELL-163`).
     pub(in crate::app) fn install_available_update(&mut self, cx: &mut Context<Self>) {
         use crate::updater::UpdateState;
+        if matches!(self.update_state, UpdateState::Downloading(_)) {
+            return;
+        }
         let Some(release) = (match &self.update_state {
             UpdateState::Available(r) => Some(r.clone()),
             _ => self.available_update.clone(),

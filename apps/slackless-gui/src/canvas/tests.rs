@@ -3796,3 +3796,506 @@ fn canvas_section_context_menu_alt_text_and_fixture_share_actions_work(
         crate::canvas::clear_ui_store(cx);
     });
 }
+
+#[gpui::test]
+fn canvas_outline_and_find_clear_emit_input_change_events_to_host(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        AppContext as _, Context, Modifiers, ParentElement as _, Styled as _, Subscription,
+    };
+    use gpui_kit::base::Root;
+    use gpui_kit::component::input::{InputEvent, TextareaState};
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    let doc = CanvasDoc::from_markdown(
+        "Deploy Plan".into(),
+        "Live".into(),
+        "# Deployment\n\nPrimary launch steps.\n\n## Rollback Steps\n\nRevert traffic safely.",
+    );
+
+    struct SubscribedCanvasHost {
+        doc: CanvasDoc,
+        search: gpui::Entity<TextareaState>,
+        query: String,
+        _sub: Subscription,
+    }
+    impl Render for SubscribedCanvasHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let ok = Ok(self.doc.clone());
+            gpui::div().size_full().child(live_canvas_view(
+                "F0SUBQ",
+                Some(&ok),
+                &self.query,
+                Some(&self.search),
+                CanvasActions::default(),
+                cx,
+            ))
+        }
+    }
+
+    let host_slot: Rc<RefCell<Option<gpui::Entity<SubscribedCanvasHost>>>> =
+        Rc::new(RefCell::new(None));
+    let host_in = host_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(980.), gpui::px(900.)),
+        move |window, cx| {
+            let search = cx.new(|cx| TextareaState::new(window, cx));
+            let host = cx.new(|cx| {
+                let sub = cx.subscribe(
+                    &search,
+                    |this: &mut SubscribedCanvasHost, input, event: &InputEvent, cx| {
+                        if let InputEvent::Change = event {
+                            this.query = input.read(cx).value().to_string();
+                            cx.notify();
+                        }
+                    },
+                );
+                SubscribedCanvasHost {
+                    doc,
+                    search,
+                    query: String::new(),
+                    _sub: sub,
+                }
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            Root::new(host, window, cx)
+        },
+    );
+    let host = host_slot.borrow_mut().take().expect("SubscribedCanvasHost");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(host.read(cx).query, "");
+    });
+    assert!(vcx.debug_bounds("canvas-find-clear").is_none());
+
+    // Clicking an Outline heading updates both the textarea AND emits InputEvent::Change to the host.
+    let outline_pt = vcx
+        .debug_bounds("canvas-outline-1")
+        .expect("canvas-outline-1")
+        .center();
+    vcx.simulate_click(outline_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(host.read(cx).query, "Rollback Steps");
+        assert_eq!(host.read(cx).search.read(cx).value(), "Rollback Steps");
+    });
+
+    // Clicking Find Clear (`X`) empties the textarea AND emits InputEvent::Change to clear host query.
+    let clear_pt = vcx
+        .debug_bounds("canvas-find-clear")
+        .expect("canvas-find-clear")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(host.read(cx).query, "");
+        assert_eq!(host.read(cx).search.read(cx).value(), "");
+        crate::canvas::clear_ui_store(cx);
+    });
+    assert!(vcx.debug_bounds("canvas-find-clear").is_none());
+}
+
+#[gpui::test]
+fn canvas_production_f6_reader_mode_and_block_click_drive_keyboard_navigation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, Modifiers, ParentElement as _, Styled as _};
+    use gpui_kit::base::Root;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    let html = r#"<html><body>
+        <h1 id="temp:C:h1">Deployment Checklist</h1>
+        <h2 id="temp:C:h2">Verification</h2>
+        <ul id="temp:C:cl1" class="checklist"><li data-checked="false">Run smoke tests</li></ul>
+        <p id="temp:C:p1">Monitor error rate.</p>
+    </body></html>"#;
+    let doc = CanvasDoc::from_html("Deployment Checklist".into(), html);
+    let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+    let edits_in = edits.clone();
+
+    struct ProdKbHost {
+        doc: CanvasDoc,
+        edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+    }
+    impl Render for ProdKbHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let edits_cb = self.edits.clone();
+            let actions = CanvasActions {
+                on_edit: Some(Rc::new(move |op, _, _| edits_cb.borrow_mut().push(op))),
+                ..Default::default()
+            };
+            let ok = Ok(self.doc.clone());
+            gpui::div().size_full().child(live_canvas_view(
+                "F0KBP",
+                Some(&ok),
+                "",
+                None,
+                actions,
+                cx,
+            ))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(980.), gpui::px(900.)),
+        move |window, cx| {
+            let host = cx.new(|_| ProdKbHost {
+                doc,
+                edits: edits_in,
+            });
+            Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Without manually seeding `focus_handle`, production `cycle_canvas_focus_region` creates
+    //    and focuses the canvas root so Up/Down/'.'/Escape/Enter work immediately.
+    vcx.update(|window, cx| {
+        window.activate_window();
+        let _ = window.draw(cx);
+        assert!(crate::canvas::ui_state("F0KBP", cx).focus_handle.is_none());
+        assert_eq!(
+            cycle_canvas_focus_region("F0KBP", true, true, window, cx),
+            CanvasFocusRegion::Outline
+        );
+        assert_eq!(
+            cycle_canvas_focus_region("F0KBP", true, true, window, cx),
+            CanvasFocusRegion::Document
+        );
+        assert!(crate::canvas::ui_state("F0KBP", cx).focus_handle.is_some());
+        let _ = window.draw(cx);
+    });
+
+    vcx.simulate_keystrokes("down down");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| crate::canvas::ui_state("F0KBP", cx).keyboard.focused_block),
+        Some(2),
+        "Down arrow must advance focused_block after production cycle_canvas_focus_region"
+    );
+    vcx.simulate_keystrokes(".");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| crate::canvas::ui_state("F0KBP", cx)
+            .keyboard
+            .section_menu_block),
+        Some(2),
+        "'.' must open inline section actions without pre-seeded focus_handle"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| crate::canvas::ui_state("F0KBP", cx)
+            .keyboard
+            .section_menu_block),
+        None
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        edits.borrow().len(),
+        1,
+        "Enter on focused checklist block must toggle checklist item"
+    );
+
+    // 2. Reader Mode F6 skips the hidden Outline region in both `cycle_canvas_focus_region` and
+    //    the in-canvas `F6` key handler.
+    vcx.update(|window, cx| {
+        crate::canvas::mutate_ui(
+            "F0KBP",
+            |s| {
+                s.reader_mode = true;
+                s.keyboard.region = CanvasFocusRegion::Header;
+            },
+            window,
+            cx,
+        );
+        assert_eq!(
+            cycle_canvas_focus_region("F0KBP", true, true, window, cx),
+            CanvasFocusRegion::Document,
+            "Reader Mode cycle_canvas_focus_region must skip hidden Outline"
+        );
+        assert_eq!(
+            cycle_canvas_focus_region("F0KBP", true, true, window, cx),
+            CanvasFocusRegion::Header
+        );
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("f6");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| crate::canvas::ui_state("F0KBP", cx).keyboard.region),
+        CanvasFocusRegion::Document,
+        "Reader Mode F6 keystroke must skip hidden Outline"
+    );
+
+    // 3. Clicking a non-input canvas block also lazily creates & focuses the canvas root.
+    vcx.update(|window, cx| {
+        window.blur(cx);
+        crate::canvas::mutate_ui(
+            "F0KBP",
+            |s| {
+                s.focus_handle = None;
+                s.reader_mode = false;
+                s.keyboard = CanvasKeyboardState::default();
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let blk0_pt = vcx
+        .debug_bounds("canvas-blk-F0KBP-0")
+        .expect("canvas-blk-F0KBP-0")
+        .center();
+    vcx.simulate_click(blk0_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = crate::canvas::ui_state("F0KBP", cx);
+        assert!(st.focus_handle.is_some());
+        assert_eq!(st.keyboard.region, CanvasFocusRegion::Document);
+        assert_eq!(st.keyboard.focused_block, Some(0));
+    });
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| crate::canvas::ui_state("F0KBP", cx).keyboard.focused_block),
+        Some(1)
+    );
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn canvas_slash_palette_dismisses_cleanly_and_undo_preserves_toolbar_snapshot_after_typing(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, Modifiers, ParentElement as _, Styled as _};
+    use gpui_kit::base::Root;
+    use gpui_kit::component::input::InputEvent;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    let doc = CanvasDoc::from_markdown("Editor Bugs".into(), "Live".into(), "alpha");
+
+    struct SlashUndoHost {
+        doc: CanvasDoc,
+    }
+    impl Render for SlashUndoHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let ok = Ok(self.doc.clone());
+            gpui::div().size_full().child(live_canvas_view(
+                "F0EDBUG",
+                Some(&ok),
+                "",
+                None,
+                CanvasActions {
+                    on_edit: Some(Rc::new(|_, _, _| {})),
+                    ..Default::default()
+                },
+                cx,
+            ))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(980.), gpui::px(1100.)),
+        move |window, cx| {
+            let host = cx.new(|_| SlashUndoHost { doc });
+            Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Enter edit mode through the header Edit button (which wires the slash-dismissal subscription).
+    let edit_btn = vcx
+        .debug_bounds("canvas-edit-toggle-F0EDBUG")
+        .expect("canvas-edit-toggle-F0EDBUG")
+        .center();
+    vcx.simulate_click(edit_btn, Modifiers::default());
+    vcx.run_until_parked();
+    let editor = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        crate::canvas::ui_state("F0EDBUG", cx)
+            .editor
+            .expect("canvas editor state")
+    });
+
+    // 1. Typing `/h1` opens the slash palette; clicking `X` dismisses it while `/h1` stays in buffer.
+    vcx.update(|window, cx| {
+        editor.update(cx, |st, cx| {
+            st.set_value("/h1".to_owned(), window, cx);
+            st.set_selected_range(3..3, cx);
+            cx.emit(InputEvent::Change);
+        });
+        let _ = window.draw(cx);
+    });
+    let close_pt = vcx
+        .debug_bounds("canvas-slash-close-F0EDBUG")
+        .expect("slash palette close button must render for /h1")
+        .center();
+    vcx.simulate_click(close_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = crate::canvas::ui_state("F0EDBUG", cx);
+        assert!(!st.slash_menu_open);
+        assert_eq!(st.slash_dismissed_at, Some(0));
+        assert_eq!(editor.read(cx).value(), "/h1");
+    });
+    assert!(
+        vcx.debug_bounds("canvas-slash-close-F0EDBUG").is_none(),
+        "dismissed slash palette must stay closed while /h1 remains in buffer"
+    );
+
+    // Clearing the slash query resets dismissal; `/file` with `on_upload_file: None` also dismisses.
+    vcx.update(|window, cx| {
+        editor.update(cx, |st, cx| {
+            st.set_value("plain".to_owned(), window, cx);
+            st.set_selected_range(5..5, cx);
+            cx.emit(InputEvent::Change);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(
+            crate::canvas::ui_state("F0EDBUG", cx).slash_dismissed_at,
+            None
+        );
+        editor.update(cx, |st, cx| {
+            st.set_value("/file".to_owned(), window, cx);
+            st.set_selected_range(5..5, cx);
+            cx.emit(InputEvent::Change);
+        });
+        let _ = window.draw(cx);
+    });
+    let file_pt = vcx
+        .debug_bounds("canvas-slash-item-F0EDBUG-file")
+        .expect("slash /file item must render")
+        .center();
+    vcx.simulate_click(file_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(editor.read(cx).value(), "/file");
+    });
+    assert!(
+        vcx.debug_bounds("canvas-slash-close-F0EDBUG").is_none(),
+        "clicking /file without an upload handler must dismiss the slash palette"
+    );
+
+    // 2. Undo after manual typing preserves the intermediate toolbar snapshot and Redo restores both.
+    vcx.update(|window, cx| {
+        editor.update(cx, |st, cx| {
+            st.set_value("alpha".to_owned(), window, cx);
+            st.set_selected_range(0..5, cx);
+        });
+        crate::canvas::mutate_ui(
+            "F0EDBUG",
+            |s| {
+                s.undo_stack = vec!["alpha".to_owned()];
+                s.redo_stack.clear();
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+    let bold_pt = vcx
+        .debug_bounds("canvas-inl-F0EDBUG-bold")
+        .expect("bold button")
+        .center();
+    vcx.simulate_click(bold_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(editor.read(cx).value(), "**alpha**");
+        // Simulate manual typing without pushing a toolbar snapshot.
+        editor.update(cx, |st, cx| {
+            st.set_value("**alpha** typed".to_owned(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    let click_btn = |vcx: &mut gpui_kit::VisualTestContext, sel: &'static str| {
+        let pt = vcx.debug_bounds(sel).expect(sel).center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+
+    click_btn(&mut vcx, "canvas-undo-F0EDBUG");
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "**alpha**",
+        "First Undo after manual typing must restore the intermediate toolbar snapshot"
+    );
+    click_btn(&mut vcx, "canvas-undo-F0EDBUG");
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "alpha",
+        "Second Undo must restore the original pre-toolbar snapshot"
+    );
+    click_btn(&mut vcx, "canvas-redo-F0EDBUG");
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "**alpha**"
+    );
+    click_btn(&mut vcx, "canvas-redo-F0EDBUG");
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "**alpha** typed"
+    );
+
+    // Single-snapshot undo_stack + manual typing still enables Undo and restores the base snapshot.
+    vcx.update(|window, cx| {
+        crate::canvas::mutate_ui(
+            "F0EDBUG",
+            |s| {
+                s.undo_stack = vec!["base".to_owned()];
+                s.redo_stack.clear();
+            },
+            window,
+            cx,
+        );
+        editor.update(cx, |st, cx| {
+            st.set_value("base manual".to_owned(), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    click_btn(&mut vcx, "canvas-undo-F0EDBUG");
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "base",
+        "Undo must be enabled when manual typing diverges from a single-entry undo_stack"
+    );
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}

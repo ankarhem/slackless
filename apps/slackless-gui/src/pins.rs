@@ -1,6 +1,7 @@
 //! The pinned-messages panel (docs/research/api-reactions-saved.md: `pins.list`): the right
 //! column the Pins tab and the bookmarks bar's "N Pinned" chip open (exclusive with the
-//! thread and profile panels), listing the pinned messages with the shared [`message_row`].
+//! thread and profile panels), listing the pinned messages with the shared
+//! [`message_row_in_thread`].
 //!
 //! Live mode lists the conversation's `pins.list` messages, fetched each time the panel
 //! opens; file pins are left to the Files & links tab. Fixture mode derives a conversation's
@@ -21,7 +22,7 @@ use slackless_core::types::{ChannelId, Message};
 
 use crate::actions::{ActionHandler, MessageAction};
 use crate::fixtures::Fixtures;
-use crate::messages::message_row;
+use crate::messages::{LinkHandler, message_row_in_thread};
 use crate::tab_views::{Loaded, state_line};
 
 /// At most this many fixture pins per conversation.
@@ -67,6 +68,7 @@ pub fn pins_panel(
     label: &str,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_action: Option<PinActionHandler>,
+    on_link: Option<LinkHandler>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -82,7 +84,9 @@ pub fn pins_panel(
                 },
             ) as ActionHandler
         });
+        let card_selector = format!("pin-card-{}", message.ts.as_str());
         v_flex()
+            .debug_selector(move || card_selector.clone())
             .mx_3()
             .rounded_md()
             .border_1()
@@ -98,7 +102,14 @@ pub fn pins_panel(
                     .child(Icon::new(IconName::Pin).text_color(muted).size(px(12.)))
                     .child("Pinned"),
             )
-            .child(message_row(fixtures, message, handler.as_ref(), cx))
+            .child(message_row_in_thread(
+                fixtures,
+                message,
+                handler.as_ref(),
+                on_link.as_ref(),
+                None,
+                cx,
+            ))
     };
     let body = match pins {
         None => state_line("Loading pinned messages…", muted),
@@ -193,6 +204,7 @@ mod tests {
                     "#ops",
                     |_, _| {},
                     Some(Rc::clone(&self.on_action)),
+                    None,
                     cx,
                 )
             }
@@ -217,5 +229,107 @@ mod tests {
             [MessageAction::AttachmentAction(c)]
                 if c.callback_id == "alert_1" && c.action["name"] == "ack"
         ));
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_routes_mentions_channels_and_urls_through_link_handler(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, point};
+        use slackless_core::types::UserId;
+
+        use crate::messages::LinkTarget;
+
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        let pins: Vec<Message> = serde_json::from_str(
+            r#"[
+              {
+                "ts": "1700000200.000100",
+                "user": "U0ALICE",
+                "text": "<@U0ALICE>"
+              },
+              {
+                "ts": "1700000200.000200",
+                "user": "U0ALICE",
+                "text": "<#C0ENG|engineering>"
+              },
+              {
+                "ts": "1700000200.000300",
+                "user": "U0ALICE",
+                "text": "<https://example.com/runbook|https://example.com/runbook>"
+              }
+            ]"#,
+        )
+        .expect("parse pinned link messages");
+
+        let routed: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let routed_in = Rc::clone(&routed);
+        let on_link: LinkHandler = Rc::new(move |target, _, _| {
+            routed_in.borrow_mut().push(target);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            pins: Loaded<Message>,
+            on_link: LinkHandler,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                pins_panel(
+                    &self.fixtures,
+                    Some(&self.pins),
+                    "#ops",
+                    |_, _| {},
+                    None,
+                    Some(Rc::clone(&self.on_link)),
+                    cx,
+                )
+            }
+        }
+
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures: fx_in,
+                pins: Ok(pins),
+                on_link,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        let click_pin_body = |selector: &'static str, vcx: &mut gpui::VisualTestContext| {
+            let bounds = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("pinned card {selector} rendered"));
+            let before = routed.borrow().len();
+            // Body line sits immediately above the card's 1px border + 4px bottom padding,
+            // to the right of the 36px avatar gutter + 12px gap.
+            for dy in [13., 10., 16., 20.] {
+                let pt = point(bounds.origin.x + px(56.), bounds.bottom() - px(dy));
+                vcx.simulate_click(pt, Modifiers::default());
+                vcx.run_until_parked();
+                if routed.borrow().len() > before {
+                    return;
+                }
+            }
+            panic!(
+                "clicking pinned body for {selector} did not invoke on_link (bounds={bounds:?})"
+            );
+        };
+
+        click_pin_body("pin-card-1700000200.000100", vcx);
+        click_pin_body("pin-card-1700000200.000200", vcx);
+        click_pin_body("pin-card-1700000200.000300", vcx);
+
+        assert_eq!(
+            routed.borrow().as_slice(),
+            &[
+                LinkTarget::Profile(UserId::from("U0ALICE")),
+                LinkTarget::Channel(ChannelId::from("C0ENG")),
+                LinkTarget::Url("https://example.com/runbook".into()),
+            ]
+        );
     }
 }

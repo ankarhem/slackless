@@ -581,9 +581,11 @@ impl FilesPage {
                 })
                 .child(chip.label(self.section))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.chip = chip;
-                    this.refilter();
-                    cx.notify();
+                    if this.chip != chip {
+                        this.chip = chip;
+                        this.refilter();
+                        cx.notify();
+                    }
                 }))
         }))
     }
@@ -713,9 +715,11 @@ impl Render for FilesPage {
                             .checked(choice == current_sort)
                             .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |page, cx| {
-                                    page.sort = choice;
-                                    page.refilter();
-                                    cx.notify();
+                                    if page.sort != choice {
+                                        page.sort = choice;
+                                        page.refilter();
+                                        cx.notify();
+                                    }
                                 });
                             }),
                     );
@@ -906,7 +910,7 @@ impl Render for FilesPage {
             let row_ctx = FileRowCtx {
                 self_user: &self.fixtures.self_user,
                 favorites: &self.favorites,
-                collections: &self.collections,
+                has_collections: !self.collections.is_empty(),
                 page: cx.weak_entity(),
             };
             v_flex()
@@ -1177,7 +1181,7 @@ fn open_new_collection_dialog(
 struct FileRowCtx<'a> {
     self_user: &'a UserId,
     favorites: &'a HashSet<String>,
-    collections: &'a [FileCollection],
+    has_collections: bool,
     page: gpui_kit::gpui::WeakEntity<FilesPage>,
 }
 
@@ -1193,7 +1197,7 @@ fn file_row(
 ) -> Stateful<Div> {
     let self_user = row_ctx.self_user;
     let starred = row_ctx.favorites.contains(file.id.as_str());
-    let collections = row_ctx.collections;
+    let has_collections = row_ctx.has_collections;
     let page = row_ctx.page.clone();
     let theme = cx.theme();
     let (icon, tile) = file_icon(file, cx);
@@ -1224,17 +1228,7 @@ fn file_row(
             });
         });
 
-    let collection_btn = (!collections.is_empty()).then(|| {
-        let cols: Vec<(String, String, bool)> = collections
-            .iter()
-            .map(|c| {
-                (
-                    c.id.clone(),
-                    c.name.clone(),
-                    c.file_ids.iter().any(|id| id == &file_id),
-                )
-            })
-            .collect();
+    let collection_btn = has_collections.then(|| {
         let page_col = page.clone();
         let fid_col = file_id.clone();
         Button::new(SharedString::from(format!("files-col-menu-{file_id}")))
@@ -1243,13 +1237,27 @@ fn file_row(
             .with_size(Size::XSmall)
             .icon(IconName::FolderPlus)
             .tooltip("Add to collection")
-            .dropdown_menu(move |mut menu, _, _| {
-                for (cid, name, in_col) in &cols {
+            .dropdown_menu(move |mut menu, _, cx| {
+                let cols: Vec<(String, String, bool)> = page_col
+                    .upgrade()
+                    .map(|p| {
+                        p.read(cx)
+                            .collections
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.id.clone(),
+                                    c.name.clone(),
+                                    c.file_ids.iter().any(|id| id == &fid_col),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (cid, name, in_col) in cols {
                     let page_col = page_col.clone();
                     let fid_col = fid_col.clone();
-                    let cid = cid.clone();
-                    let in_col = *in_col;
-                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(in_col).on_click(
+                    menu = menu.item(PopupMenuItem::new(name).checked(in_col).on_click(
                         move |_, _, cx| {
                             let _ = page_col.update(cx, |_, cx| {
                                 cx.emit(FilesPageEvent::ToggleFavorite {
@@ -1378,15 +1386,28 @@ fn file_row(
     }
     if crate::files::is_pdf(file) && crate::files::download_url(file).is_some() {
         let hover = theme.accent;
-        let pdf_file = file.clone();
+        let fid_pdf = file.id.clone();
         return row
             .cursor_pointer()
             .hover(move |row| row.bg(hover))
             .on_click(move |_, _, cx| {
-                let _ = page.update(cx, |_, cx| {
-                    cx.emit(FilesPageEvent::OpenPdf {
-                        file: Box::new(pdf_file.clone()),
-                    });
+                let _ = page.update(cx, |p, cx| {
+                    let found = p.rows[p.section.source().index()]
+                        .files
+                        .iter()
+                        .find(|f| f.id == fid_pdf)
+                        .or_else(|| {
+                            p.rows
+                                .iter()
+                                .flat_map(|r| r.files.iter())
+                                .find(|f| f.id == fid_pdf)
+                        })
+                        .cloned();
+                    if let Some(pdf_file) = found {
+                        cx.emit(FilesPageEvent::OpenPdf {
+                            file: Box::new(pdf_file),
+                        });
+                    }
                 });
             });
     }
@@ -1462,20 +1483,14 @@ fn sort_visible_files(files: &[File], indices: &mut [usize], sort: FilesSort) {
             let tb = files[b].created.or(files[b].timestamp).unwrap_or(0);
             ta.cmp(&tb)
         }),
-        FilesSort::Name => indices.sort_by(|&a, &b| {
-            let na = files[a]
+        FilesSort::Name => indices.sort_by_cached_key(|&ix| {
+            files[ix]
                 .title
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or(files[a].name.as_deref())
-                .unwrap_or(files[a].id.as_str());
-            let nb = files[b]
-                .title
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(files[b].name.as_deref())
-                .unwrap_or(files[b].id.as_str());
-            na.to_lowercase().cmp(&nb.to_lowercase())
+                .or(files[ix].name.as_deref())
+                .unwrap_or(files[ix].id.as_str())
+                .to_lowercase()
         }),
         FilesSort::Largest => {
             indices.sort_by(|&a, &b| files[b].size.unwrap_or(0).cmp(&files[a].size.unwrap_or(0)))

@@ -1060,6 +1060,15 @@ fn native_huddle_dock_invite_banner_and_audio_preferences_work_end_to_end(
                 window,
                 cx,
             );
+            assert!(
+                app.huddle_state
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .raised_hands()
+                    .contains(&inviter),
+                "HandRaise(true) must insert inviter into raised_hands"
+            );
             app.on_core_event(
                 &Event::Huddle(HuddleEvent::Data(
                     slackless_core::huddle::HuddleDataEvent::StickyEmoji {
@@ -1173,7 +1182,10 @@ fn native_huddle_dock_invite_banner_and_audio_preferences_work_end_to_end(
             let state = app.huddle_state.as_ref().unwrap().read(cx);
             let video_store = state.video_store();
             assert_eq!(video_store.read(cx).frames().len(), 2);
-            assert!(state.raised_hands().contains(&inviter));
+            assert!(
+                !state.raised_hands().contains(&inviter),
+                "non-hand StickyEmoji replaces inviter's raised hand"
+            );
             assert_eq!(
                 state.sticky_emojis().get(&inviter).map(String::as_str),
                 Some("coffee")

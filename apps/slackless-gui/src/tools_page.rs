@@ -109,7 +109,7 @@ impl ToolsPage {
     }
 
     fn needle(&self, cx: &Context<Self>) -> String {
-        self.filter.read(cx).value().trim().to_ascii_lowercase()
+        self.filter.read(cx).value().trim().to_lowercase()
     }
 
     fn apps(&self, needle: &str) -> Vec<(Option<UserId>, String, String)> {
@@ -143,10 +143,10 @@ impl ToolsPage {
         }
         list.retain(|(_, name, title)| {
             needle.is_empty()
-                || name.to_ascii_lowercase().contains(needle)
-                || title.to_ascii_lowercase().contains(needle)
+                || name.to_lowercase().contains(needle)
+                || title.to_lowercase().contains(needle)
         });
-        list.sort_by_key(|a| a.1.to_ascii_lowercase());
+        list.sort_by_key(|a| a.1.to_lowercase());
         list
     }
 
@@ -194,9 +194,9 @@ impl ToolsPage {
         cmds.into_iter()
             .filter(|(name, usage, desc, _)| {
                 needle.is_empty()
-                    || name.to_ascii_lowercase().contains(needle)
-                    || usage.to_ascii_lowercase().contains(needle)
-                    || desc.to_ascii_lowercase().contains(needle)
+                    || name.to_lowercase().contains(needle)
+                    || usage.to_lowercase().contains(needle)
+                    || desc.to_lowercase().contains(needle)
             })
             .map(|(name, usage, desc, _)| (name, usage, desc))
             .collect()
@@ -277,7 +277,7 @@ impl ToolsPage {
                     || self
                         .fixtures
                         .conversation_label(c)
-                        .to_ascii_lowercase()
+                        .to_lowercase()
                         .contains(needle)
             })
             .collect()
@@ -291,8 +291,8 @@ impl ToolsPage {
             .filter(|t| Some(&t.id) != own)
             .filter(|t| {
                 needle.is_empty()
-                    || t.name.to_ascii_lowercase().contains(needle)
-                    || t.domain.to_ascii_lowercase().contains(needle)
+                    || t.name.to_lowercase().contains(needle)
+                    || t.domain.to_lowercase().contains(needle)
             })
             .collect()
     }
@@ -1407,5 +1407,114 @@ mod tests {
             events.borrow().contains(&"refresh"),
             "switching workspace on Connect tab must emit RefreshConnectInvites"
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn tools_page_unicode_case_insensitive_search(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.teams = vec![
+            Team {
+                id: TeamId::from("T_OWN"),
+                name: "Own".into(),
+                domain: "own".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T_OST"),
+                name: "Östergötland".into(),
+                domain: "ostergotland".into(),
+                ..Default::default()
+            },
+        ];
+        fx.set_rail_workspaces(vec![fx.teams[0].clone()]);
+        fx.users_mut().push(User {
+            id: UserId::from("U_CAFE"),
+            name: "cafe-bot".into(),
+            real_name: Some("Café Assistant".into()),
+            is_app_user: true,
+            profile: Profile {
+                title: Some("Östergötland concierge".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fx.app_commands.push(AppCommand {
+            name: "/café".into(),
+            usage: "[Örebro]".into(),
+            description: "Order Café".into(),
+            app_id: Some("A_CAFE".into()),
+            app_name: Some("Café".into()),
+        });
+        fx.channels.push(Conversation {
+            id: ChannelId::from("C_OST"),
+            name: Some("Östergötland-Ops".into()),
+            is_channel: true,
+            is_ext_shared: true,
+            ..Default::default()
+        });
+
+        let fx_arc = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = ToolsPage::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(page.clone());
+            Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("ToolsPage");
+
+        vcx.update(|window, cx| {
+            let filter = page.read(cx).filter.clone();
+
+            // Uppercase Unicode needle `Ö` lowercases to `ö` and matches `Östergötland`.
+            filter.update(cx, |s, cx| s.set_value("Ö", window, cx));
+            page.update(cx, |p, cx| {
+                let needle = p.needle(cx);
+                assert_eq!(needle, "ö");
+                assert!(
+                    p.external_orgs(&needle)
+                        .iter()
+                        .any(|t| t.name == "Östergötland")
+                );
+                assert!(
+                    p.connect_channels(&needle)
+                        .iter()
+                        .any(|c| c.id.as_str() == "C_OST")
+                );
+                assert!(
+                    p.apps(&needle)
+                        .iter()
+                        .any(|(uid, _, _)| uid.as_ref().map(|u| u.as_str()) == Some("U_CAFE"))
+                );
+                assert!(
+                    p.slash_commands(&needle)
+                        .iter()
+                        .any(|(name, _, _)| name == "/café")
+                );
+            });
+
+            // Lowercase `é` and uppercase `É` both match `Café`.
+            filter.update(cx, |s, cx| s.set_value("É", window, cx));
+            page.update(cx, |p, cx| {
+                let needle = p.needle(cx);
+                assert_eq!(needle, "é");
+                assert!(
+                    p.apps(&needle)
+                        .iter()
+                        .any(|(_, name, _)| name == "Café Assistant")
+                );
+                assert!(
+                    p.slash_commands(&needle)
+                        .iter()
+                        .any(|(name, _, _)| name == "/café")
+                );
+            });
+        });
     }
 }

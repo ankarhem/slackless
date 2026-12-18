@@ -7,9 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{
-    Bounds, Context, ImageSource, Pixels, RenderImage, ScrollHandle, Task, Window,
-};
+use gpui_kit::gpui::{Bounds, Context, Pixels, RenderImage, ScrollHandle, Task, Window};
 use slackless_core::huddle::{NativeVideoPlayer, PdfDoc, PdfPageText};
 
 use super::{ImageViewer, ViewerMedia};
@@ -210,15 +208,7 @@ impl ImageViewer {
         for img in active_pdf_pages {
             crate::media::evict_pdf_image(img, Some(window));
         }
-        for entry in self.images.iter() {
-            if let ImageSource::Resource(ref resource) = entry.source {
-                if let Some(Ok(data)) =
-                    window.get_asset::<gpui_kit::gpui::ImgResourceLoader>(resource, cx)
-                {
-                    let _ = window.drop_image(data);
-                }
-                entry.source.remove_asset(cx);
-            }
-        }
+        self.image_cache
+            .update(cx, |cache, cx| cache.clear(Some(window), cx));
     }
 }

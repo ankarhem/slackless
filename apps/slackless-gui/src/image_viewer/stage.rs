@@ -57,6 +57,7 @@ impl ImageViewer {
             .justify_center()
             .child(
                 crate::media::Picture::new(source.clone())
+                    .image_cache(self.image_cache.clone())
                     .fit(ObjectFit::Contain)
                     .radius(px(8.)),
             )
@@ -178,6 +179,7 @@ impl ImageViewer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let fg = theme::media_overlay_foreground();
+        let image_cache = self.image_cache.clone();
         let poster = poster_source_if_present(&self.current().source);
         let (loading_doc, page_dims, error) = match self.pdf_playback() {
             Some(pb) => (pb.loading_doc, pb.page_dims.clone(), pb.error.clone()),
@@ -195,6 +197,7 @@ impl ImageViewer {
                 .when_some(poster, |el, src| {
                     el.child(
                         crate::media::Picture::new(src)
+                            .image_cache(image_cache.clone())
                             .fit(ObjectFit::Contain)
                             .radius(px(6.)),
                     )
@@ -233,6 +236,7 @@ impl ImageViewer {
                 .when_some(poster, |el, src| {
                     el.child(
                         crate::media::Picture::new(src)
+                            .image_cache(image_cache.clone())
                             .fit(ObjectFit::Contain)
                             .radius(px(6.)),
                     )
@@ -397,6 +401,7 @@ impl ImageViewer {
                     } else if let Some(src) = page_poster {
                         card.child(
                             crate::media::Picture::new(src)
+                                .image_cache(image_cache.clone())
                                 .fit(ObjectFit::Contain)
                                 .radius(px(5.)),
                         )
