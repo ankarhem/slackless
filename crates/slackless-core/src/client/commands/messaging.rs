@@ -2,16 +2,36 @@
 //! scheduled messages, pins, bookmarks, and saved/Later command handlers.
 
 use super::super::*;
-use super::offline::{enqueue_and_flush_outbox, park_transient_send};
+use super::offline::{enqueue_and_flush_outbox, has_active_outbox_reaction, park_transient_send};
 use crate::api::{
     ActionContainer, ActivityEntry, AttachmentActionPayload, DraftHandle, MessageContent,
     SavedMark, new_client_msg_id,
 };
 use crate::outbox::{OutboxPayload, is_transient_send_error};
-use crate::reducer::update_conversation_last_read_monotonic;
+use crate::reducer::{update_conversation_last_read, update_conversation_last_read_monotonic};
 
 /// Prune idle `draft_locks` entries once the per-channel lock map exceeds this threshold.
 const DRAFT_LOCKS_PRUNE_THRESHOLD: usize = 64;
+
+/// RAII guard decrementing `Core::draft_in_flight[channel]` unconditionally when a `sync_draft`
+/// task exits (normal return, early return, error, cancellation, or panic).
+struct DraftInFlightGuard {
+    map: Arc<Mutex<HashMap<ChannelId, usize>>>,
+    channel: ChannelId,
+}
+
+impl Drop for DraftInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.channel) {
+            if *count <= 1 {
+                guard.remove(&self.channel);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
 
 impl<B: Backend> Core<B> {
     pub(super) fn open_thread(&self, channel: ChannelId, thread_ts: Ts) {
@@ -113,6 +133,27 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let flush = self.outbox_flush();
         self.spawn("reactions.add", async move {
+            let (ws_chk, ch_chk, ts_chk, name_chk) = (
+                ctx.workspace.clone(),
+                channel.clone(),
+                ts.clone(),
+                name.clone(),
+            );
+            let has_queued = with_store(&ctx.store, move |s| {
+                has_active_outbox_reaction(s, &ws_chk, &ch_chk, &ts_chk, &name_chk)
+            })
+            .await
+            .unwrap_or(false);
+            if has_queued {
+                enqueue_and_flush_outbox(
+                    &flush,
+                    channel,
+                    None,
+                    OutboxPayload::ReactionAdd { ts, name },
+                )
+                .await?;
+                return Ok(());
+            }
             match ctx
                 .backend
                 .add_reaction(channel.clone(), ts.clone(), name.clone())
@@ -139,6 +180,27 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let flush = self.outbox_flush();
         self.spawn("reactions.remove", async move {
+            let (ws_chk, ch_chk, ts_chk, name_chk) = (
+                ctx.workspace.clone(),
+                channel.clone(),
+                ts.clone(),
+                name.clone(),
+            );
+            let has_queued = with_store(&ctx.store, move |s| {
+                has_active_outbox_reaction(s, &ws_chk, &ch_chk, &ts_chk, &name_chk)
+            })
+            .await
+            .unwrap_or(false);
+            if has_queued {
+                enqueue_and_flush_outbox(
+                    &flush,
+                    channel,
+                    None,
+                    OutboxPayload::ReactionRemove { ts, name },
+                )
+                .await?;
+                return Ok(());
+            }
             match ctx
                 .backend
                 .remove_reaction(channel.clone(), ts.clone(), name.clone())
@@ -273,8 +335,48 @@ impl<B: Backend> Core<B> {
             return;
         }
         let ctx = self.ctx();
-        self.spawn("conversations.mark", async move {
-            mark_read_and_store(&ctx, channel, ts).await
+        let my_seq = self.mark_read_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mark_read_latest = Arc::clone(&self.mark_read_latest);
+        {
+            mark_read_latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel.clone(), my_seq);
+        }
+        self.spawn_ordered(&self.sections_order, "conversations.mark", async move {
+            fn is_superseded(
+                latest: &Mutex<HashMap<ChannelId, u64>>,
+                channel: &ChannelId,
+                my_seq: u64,
+            ) -> bool {
+                latest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(channel)
+                    .copied()
+                    != Some(my_seq)
+            }
+            if is_superseded(&mark_read_latest, &channel, my_seq) {
+                return Ok(());
+            }
+            let (ws_chk, ch_chk) = (ctx.workspace.clone(), channel.clone());
+            let allow_rewind = with_store(&ctx.store, move |s| {
+                Ok(s.conversation(&ws_chk, &ch_chk)?
+                    .and_then(|conv| conv.last_read))
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|cur| ts < cur);
+            if is_superseded(&mark_read_latest, &channel, my_seq) {
+                return Ok(());
+            }
+            ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
+            if is_superseded(&mark_read_latest, &channel, my_seq) {
+                return Ok(());
+            }
+            persist_mark_read(&ctx, channel, ts, allow_rewind).await;
+            Ok(())
         });
     }
 
@@ -310,8 +412,74 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         self.spawn("users.markAllRead", async move {
             ctx.backend.mark_all_read().await?;
-            ctx.events
-                .emit(Event::Counts(Box::new(ctx.backend.counts().await?)));
+            let counts = ctx.backend.counts().await?;
+            let updates: HashMap<ChannelId, (Option<Ts>, Option<Ts>, u32, bool)> = counts
+                .channels
+                .iter()
+                .chain(&counts.ims)
+                .chain(&counts.mpims)
+                .map(|entry| {
+                    (
+                        entry.id.clone(),
+                        (
+                            entry.last_read.clone(),
+                            entry.latest.clone(),
+                            entry.effective_mentions(),
+                            entry.is_unread(),
+                        ),
+                    )
+                })
+                .collect();
+            let ws = ctx.workspace.clone();
+            if let Err(err) = with_store(&ctx.store, move |s| {
+                for mut conv in s.conversations(&ws)? {
+                    let mut changed = false;
+                    if let Some((last_read, latest, mentions, is_unread)) = updates.get(&conv.id) {
+                        if let Some(lt) = latest
+                            && conv.latest.as_ref().is_none_or(|cur| lt > cur.ts())
+                        {
+                            conv.latest = Some(crate::types::conversation::Latest::Ts(lt.clone()));
+                            changed = true;
+                        }
+                        let target_last_read = last_read.clone().or_else(|| {
+                            (!is_unread)
+                                .then(|| conv.latest.as_ref().map(|l| l.ts().clone()))
+                                .flatten()
+                        });
+                        if let Some(lr) = target_last_read
+                            && conv.last_read.as_ref().is_none_or(|cur| lr > *cur)
+                        {
+                            conv.last_read = Some(lr);
+                            changed = true;
+                        }
+                        let target_unread = Some(*mentions);
+                        if conv.unread_count_display != target_unread {
+                            conv.unread_count_display = target_unread;
+                            changed = true;
+                        }
+                    } else {
+                        if conv.unread_count_display != Some(0) {
+                            conv.unread_count_display = Some(0);
+                            changed = true;
+                        }
+                        if let Some(latest_ts) = conv.latest.as_ref().map(|l| l.ts().clone())
+                            && conv.last_read.as_ref().is_none_or(|cur| latest_ts > *cur)
+                        {
+                            conv.last_read = Some(latest_ts);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        s.upsert_conversation(&ws, &conv)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            {
+                tracing::warn!(%err, "failed to persist conversations after users.markAllRead");
+            }
+            ctx.events.emit(Event::Counts(Box::new(counts)));
             Ok(())
         });
     }
@@ -495,6 +663,7 @@ impl<B: Backend> Core<B> {
         let draft_sync_seq = Arc::clone(&self.draft_sync_seq);
         let draft_dirty_seq = Arc::clone(&self.draft_dirty_seq);
         let draft_pending_seq = Arc::clone(&self.draft_pending_seq);
+        let draft_in_flight = Arc::clone(&self.draft_in_flight);
         self.spawn("drafts.list", async move {
             let start_seq = draft_sync_seq.load(Ordering::Acquire);
             let mut drafts = ctx.backend.drafts_list().await?;
@@ -514,10 +683,14 @@ impl<B: Backend> Core<B> {
                 let pending = draft_pending_seq
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let in_flight = draft_in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let is_locally_modified = |ch: &ChannelId| {
                     let dirty_seq = dirty.get(ch).copied().unwrap_or(0);
                     let pending_seq = pending.get(ch).copied().unwrap_or(0);
-                    dirty_seq > start_seq || pending_seq > start_seq || pending_seq > dirty_seq
+                    let active = in_flight.get(ch).copied().unwrap_or(0);
+                    dirty_seq > start_seq || pending_seq > start_seq || active > 0
                 };
                 let mut guard = cloud_drafts.lock().unwrap_or_else(PoisonError::into_inner);
                 // Keep any channel modified or queued by a concurrent `sync_draft` while
@@ -541,9 +714,10 @@ impl<B: Backend> Core<B> {
         let draft_dirty_seq = Arc::clone(&self.draft_dirty_seq);
         let draft_pending_seq = Arc::clone(&self.draft_pending_seq);
         let draft_locks = Arc::clone(&self.draft_locks);
-        // Record our sequence number synchronously before spawning so a later `sync_draft`
-        // for the same channel can never be overwritten or resurrected by an older task waking
-        // up later on a multi-threaded executor.
+        // Record our sequence number and in-flight count synchronously before spawning so a later
+        // `sync_draft` for the same channel can never be overwritten or resurrected by an older
+        // task waking up later on a multi-threaded executor, and `fetch_cloud_drafts` protects
+        // in-flight writes without permanently blackholing completed no-op/failed syncs.
         let my_seq = self.draft_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
         {
             let mut pending = self
@@ -552,6 +726,17 @@ impl<B: Backend> Core<B> {
                 .unwrap_or_else(PoisonError::into_inner);
             pending.insert(channel.clone(), my_seq);
         }
+        {
+            let mut active = self
+                .draft_in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *active.entry(channel.clone()).or_insert(0) += 1;
+        }
+        let in_flight_guard = DraftInFlightGuard {
+            map: Arc::clone(&self.draft_in_flight),
+            channel: channel.clone(),
+        };
         let channel_lock = {
             let mut locks = self
                 .draft_locks
@@ -567,6 +752,7 @@ impl<B: Backend> Core<B> {
             )
         };
         self.spawn("drafts.sync", async move {
+            let _in_flight = in_flight_guard;
             let _permit = channel_lock.lock().await;
             let superseded = draft_pending_seq
                 .lock()
@@ -759,10 +945,22 @@ impl<B: Backend> Core<B> {
     pub(super) fn save_file(&self, file_id: String, date_due: Option<u64>) {
         let ctx = self.ctx();
         self.spawn("saved.add(file)", async move {
-            match ctx.backend.save_file(file_id, date_due).await {
+            match ctx.backend.save_file(file_id.clone(), date_due).await {
                 Ok(()) => {}
                 Err(ApiError::Slack(ref error))
-                    if error == "already_saved" || error == "already_exists" => {}
+                    if error == "already_saved" || error == "already_exists" =>
+                {
+                    if let Some(due) = date_due {
+                        ctx.backend
+                            .saved_update(
+                                ChannelId::from(file_id.as_str()),
+                                Ts::new(String::new()),
+                                None,
+                                Some(Some(due)),
+                            )
+                            .await?;
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
             reload_saved(&ctx.backend, &ctx.events).await
@@ -837,22 +1035,36 @@ pub(super) async fn post_message_and_store<B: Backend>(
 }
 
 /// Mark a conversation read on Slack and mirror `last_read` into the local store. Shared by
-/// online [`Core::mark_read`] and offline queue flushing.
+/// offline queue flushing (passing `allow_rewind = true` for queued Mark Unread rewinds).
 pub(super) async fn mark_read_and_store<B: Backend>(
     ctx: &TaskCtx<B>,
     channel: ChannelId,
     ts: Ts,
+    allow_rewind: bool,
 ) -> Result<(), CoreError> {
     ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
+    persist_mark_read(ctx, channel, ts, allow_rewind).await;
+    Ok(())
+}
+
+async fn persist_mark_read<B: Backend>(
+    ctx: &TaskCtx<B>,
+    channel: ChannelId,
+    ts: Ts,
+    allow_rewind: bool,
+) {
     let ws = ctx.workspace.clone();
     if let Err(err) = with_store(&ctx.store, move |s| {
-        update_conversation_last_read_monotonic(s, &ws, &channel, ts)
+        if allow_rewind {
+            update_conversation_last_read(s, &ws, &channel, ts, None)
+        } else {
+            update_conversation_last_read_monotonic(s, &ws, &channel, ts)
+        }
     })
     .await
     {
         tracing::warn!(%err, "failed to persist last_read after conversations.mark");
     }
-    Ok(())
 }
 
 async fn reload_bookmarks<B: Backend>(
@@ -931,5 +1143,292 @@ impl crate::domain::mrkdwn::Directory for KnownEmojiDirectory<'_> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ClientCounts, CloudDraft, ConversationCounts};
+    use crate::client::regression_test_support::{
+        RegressionBackend, new_core, next_event, wait_until,
+    };
+    use crate::types::Conversation;
+    use crate::types::conversation::Latest;
+
+    #[tokio::test]
+    async fn empty_sync_draft_without_prior_handle_does_not_blackhole_fetch_cloud_drafts() {
+        let backend = RegressionBackend::default();
+        let c1 = ChannelId::from("C1");
+        let (mut core, _store, mut rx) = new_core(backend.clone()).await;
+
+        // 1. Dispatch SyncDraft(C1, "") with no prior cloud draft handle.
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: c1.clone(),
+            text: String::new(),
+        }))
+        .await;
+        wait_until(
+            "empty SyncDraft finished and cleared in-flight counter",
+            || {
+                core.tasks.active_count() == 0
+                    && !core.draft_in_flight.lock().unwrap().contains_key(&c1)
+            },
+        )
+        .await;
+
+        // 2. Seed a remote draft for C1 and dispatch FetchCloudDrafts.
+        backend.state.lock().unwrap().cloud_drafts.push(CloudDraft {
+            id: "DrRemote1".into(),
+            channel: c1.clone(),
+            thread_ts: None,
+            text: "from phone".into(),
+            blocks: Vec::new(),
+            updated_secs: Some(1_700_000_000),
+            last_updated_ts: Some("100.0000000".into()),
+        });
+        core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+            .await;
+
+        let Event::CloudDrafts(drafts) = next_event(&mut rx).await else {
+            panic!("expected Event::CloudDrafts");
+        };
+        assert_eq!(
+            drafts.len(),
+            1,
+            "C1 must not be blackholed after no-op empty SyncDraft"
+        );
+        assert_eq!(drafts[0].channel, c1);
+        assert_eq!(drafts[0].text, "from phone");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn online_mark_read_rewinds_last_read_and_clears_zero_unread_count() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        store
+            .lock()
+            .unwrap()
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Latest::Ts(Ts::from("1700000100.000100"))),
+                    unread_count_display: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c1.clone(),
+            ts: Ts::from("1700000049.000100"),
+        }))
+        .await;
+        wait_until("online Mark Unread persisted to SQLite", || {
+            store
+                .lock()
+                .unwrap()
+                .conversation(&ws, &c1)
+                .unwrap()
+                .and_then(|c| c.last_read)
+                == Some(Ts::from("1700000049.000100"))
+        })
+        .await;
+
+        let conv = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &c1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.last_read, Some(Ts::from("1700000049.000100")));
+        assert_eq!(conv.unread_count_display, None);
+        assert_eq!(
+            backend.state.lock().unwrap().mark_calls,
+            vec![(c1, Ts::from("1700000049.000100"))]
+        );
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn save_file_already_saved_with_due_date_calls_saved_update() {
+        let backend = RegressionBackend::default();
+        backend.state.lock().unwrap().save_file_error = Some("already_saved".into());
+        let (mut core, _store, mut rx) = new_core(backend.clone()).await;
+
+        core.handle(Command::Messaging(MessagingCommand::SaveFile {
+            file_id: "F42".into(),
+            date_due: Some(1_700_009_999),
+        }))
+        .await;
+        assert!(matches!(
+            next_event(&mut rx).await,
+            Event::SavedLoaded(Ok(_))
+        ));
+
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(
+                st.save_file_calls,
+                vec![("F42".into(), Some(1_700_009_999))]
+            );
+            assert_eq!(
+                st.saved_update_calls,
+                vec![(
+                    ChannelId::from("F42"),
+                    Ts::new(String::new()),
+                    None,
+                    Some(Some(1_700_009_999))
+                )]
+            );
+        }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reaction_queues_behind_active_outbox_reaction_in_fifo_order() {
+        let backend = RegressionBackend::default();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.fail_next_add_reaction_transient = true;
+            st.reaction_gate = Some(Arc::clone(&gate));
+        }
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let ts = Ts::from("1700000010.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        // 1. AddReaction fails transiently and parks in outbox as Pending.
+        core.handle(Command::Messaging(MessagingCommand::AddReaction {
+            channel: c1.clone(),
+            ts: ts.clone(),
+            name: "thumbsup".into(),
+        }))
+        .await;
+        wait_until("transient AddReaction parked in outbox", || {
+            store.lock().unwrap().list_outbox(&ws).unwrap().len() == 1
+        })
+        .await;
+
+        // 2. RemoveReaction for the same target must queue behind the parked AddReaction instead
+        //    of overtaking it over HTTP.
+        core.handle(Command::Messaging(MessagingCommand::RemoveReaction {
+            channel: c1.clone(),
+            ts: ts.clone(),
+            name: "thumbsup".into(),
+        }))
+        .await;
+        wait_until("RemoveReaction queued behind AddReaction", || {
+            store.lock().unwrap().list_outbox(&ws).unwrap().len() == 2
+        })
+        .await;
+        assert!(
+            backend.state.lock().unwrap().reaction_events.is_empty(),
+            "RemoveReaction must not overtake the pending AddReaction"
+        );
+
+        // Release the gate on AddReaction: AddReaction finishes first, then RemoveReaction.
+        gate.notify_one();
+        wait_until("both reactions delivered in FIFO order", || {
+            backend.state.lock().unwrap().reaction_events.len() == 2
+                && store.lock().unwrap().list_outbox(&ws).unwrap().is_empty()
+        })
+        .await;
+        let events = backend.state.lock().unwrap().reaction_events.clone();
+        assert_eq!(
+            events,
+            vec![
+                ("add", c1.clone(), ts.clone(), "thumbsup".to_owned()),
+                ("remove", c1, ts, "thumbsup".to_owned()),
+            ]
+        );
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mark_all_read_persists_cleared_unreads_and_last_read_to_sqlite() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let d1 = ChannelId::from("D1");
+        backend.state.lock().unwrap().counts = ClientCounts {
+            channels: vec![ConversationCounts {
+                id: c1.clone(),
+                last_read: Some(Ts::from("1700000500.000100")),
+                latest: Some(Ts::from("1700000500.000100")),
+                mention_count: 0,
+                dm_count: 0,
+                has_unreads: false,
+                ..Default::default()
+            }],
+            ims: vec![ConversationCounts {
+                id: d1.clone(),
+                last_read: Some(Ts::from("1700000600.000100")),
+                latest: Some(Ts::from("1700000600.000100")),
+                mention_count: 0,
+                dm_count: 0,
+                has_unreads: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (mut core, store, mut rx) = new_core(backend.clone()).await;
+
+        {
+            let mut s = store.lock().unwrap();
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Latest::Ts(Ts::from("1700000500.000100"))),
+                    unread_count_display: Some(4),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: d1.clone(),
+                    last_read: Some(Ts::from("1700000200.000100")),
+                    latest: Some(Latest::Ts(Ts::from("1700000600.000100"))),
+                    unread_count_display: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
+            .await;
+        assert!(matches!(next_event(&mut rx).await, Event::Counts(_)));
+
+        let stored_c1 = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &c1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_c1.last_read, Some(Ts::from("1700000500.000100")));
+        assert_eq!(stored_c1.unread_count_display, Some(0));
+
+        let stored_d1 = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &d1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_d1.last_read, Some(Ts::from("1700000600.000100")));
+        assert_eq!(stored_d1.unread_count_display, Some(0));
+        assert_eq!(backend.state.lock().unwrap().mark_all_read_calls, 1);
+        core.shutdown().await;
     }
 }

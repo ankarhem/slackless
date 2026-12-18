@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use super::io::BoxFuture;
 use crate::audio::{AmbientMusicPlayer, AudioEngine, AudioSharedState};
 use crate::backend::{CameraHandle, VideoFrameSink};
-use crate::content_share::ContentShareSession;
+use crate::content_share::{ContentShareEndedCallback, ContentShareSession};
 use crate::metrics::HuddlePerfCounters;
 use crate::rtc::InboundAudioPacket;
 use crate::video::start_camera_capture;
@@ -30,6 +30,27 @@ pub(super) enum AudioSwitch<A, I> {
     },
 }
 
+/// Queued camera request waiting for an in-flight camera op to finish.
+pub(super) enum PendingCameraOp {
+    Start {
+        generation: u64,
+        device_index: Option<usize>,
+        blur: bool,
+        compact: bool,
+    },
+    Stop,
+}
+
+/// Queued screen-share request waiting for an in-flight `#content` op to finish.
+pub(super) enum PendingScreenShareOp {
+    Start {
+        generation: u64,
+        source_id: String,
+        share_audio: bool,
+    },
+    Stop,
+}
+
 /// Result of a device operation the event loop moved off itself, delivered on `bg_done_tx`.
 pub(super) enum BackgroundDone<M: MediaDevices> {
     AudioSwitch {
@@ -42,11 +63,17 @@ pub(super) enum BackgroundDone<M: MediaDevices> {
         generation: u64,
         result: Result<M::Camera>,
     },
+    /// A background camera stop (or superseded camera cleanup) completed.
+    CameraOpFinished,
     ScreenShareStart {
         generation: u64,
         source_id: String,
         result: Result<M::ScreenShare>,
     },
+    /// A background screen-share stop (or superseded `#content` cleanup) completed.
+    ScreenShareOpFinished,
+    /// The running `#content` session terminated unexpectedly without an explicit stop request.
+    ScreenShareEnded { generation: u64 },
 }
 
 /// Local hardware and media-pipeline effectors owned by an active huddle session.
@@ -105,7 +132,8 @@ pub(super) trait MediaDevices: 'static {
     fn set_camera_target_bitrate(&mut self, bps: u32);
 
     /// Stop the running share (if any) and start sharing `source_id` (a whole second Chime
-    /// handshake); resolves with the share, not yet installed.
+    /// handshake); resolves with the share, not yet installed. `on_ended` fires if the started
+    /// session terminates without an explicit stop.
     fn start_screen_share(
         &mut self,
         creds: HuddleCredentials,
@@ -113,6 +141,7 @@ pub(super) trait MediaDevices: 'static {
         share_audio: bool,
         on_preview: VideoFrameSink,
         perf: Arc<HuddlePerfCounters>,
+        on_ended: ContentShareEndedCallback,
     ) -> BoxFuture<'static, Result<Self::ScreenShare>>;
 
     /// System-audio loopback device feeding the share, if any.
@@ -326,11 +355,20 @@ impl MediaDevices for LiveMediaDevices {
         share_audio: bool,
         on_preview: VideoFrameSink,
         perf: Arc<HuddlePerfCounters>,
+        on_ended: ContentShareEndedCallback,
     ) -> BoxFuture<'static, Result<ContentShareSession>> {
         let prev = self.content_share.take();
         Box::pin(async move {
             Self::stop_detached_share(prev).await;
-            ContentShareSession::start(creds, source_id, share_audio, on_preview, perf).await
+            ContentShareSession::start(
+                creds,
+                source_id,
+                share_audio,
+                on_preview,
+                perf,
+                Some(on_ended),
+            )
+            .await
         })
     }
 

@@ -6737,3 +6737,122 @@ fn history_floor_anchor_guard_prev_run_merge_and_unverified_tail_rules() {
         .unwrap();
     assert_eq!(store.history_tail(&ws(), &ch_s2).unwrap(), Some(t(51)));
 }
+
+#[test]
+fn older_overlapping_page_does_not_verify_unverified_tail() {
+    let base = 1_700_000_000_i64;
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+    let mk = |i: i64, text: &str| Message {
+        ts: t(i),
+        user: Some(UserId::from("U1")),
+        text: text.into(),
+        ..Default::default()
+    };
+
+    let mut store = Store::open_in_memory().unwrap();
+    let ch = ChannelId::from("C_OLDER_OVERLAP");
+    let seed: Vec<Message> = (10..=20_i64).map(|i| mk(i, &format!("seed-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch, &seed, base + 500)
+        .unwrap();
+    store.mark_history_tails_unverified(&ws()).unwrap();
+
+    // Overlapping older page [5..=12] ends strictly before cur.tail (20): even with
+    // `may_verify_tail = true`, it must lower floor to 5 while keeping `tail_verified = false`.
+    let older: Vec<Message> = (5..=12_i64).map(|i| mk(i, &format!("older-{i}"))).collect();
+    store
+        .upsert_history_page_with_verification(&ws(), &ch, &older, base + 600, true)
+        .unwrap();
+    let state = store
+        .history_floor_state(&ws(), &ch)
+        .unwrap()
+        .expect("floor state");
+    assert_eq!(state.floor, t(5));
+    assert_eq!(state.tail, t(20));
+    assert!(
+        !state.tail_verified,
+        "older overlapping page ending before cur.tail must not verify tail"
+    );
+
+    // Because tail is still unverified, a live message T26 must NOT advance tail across the gap.
+    store
+        .upsert_message(&ws(), &ch, &mk(26, "live-26"))
+        .unwrap();
+    let after_live = store
+        .history_floor_state(&ws(), &ch)
+        .unwrap()
+        .expect("floor state after live");
+    assert_eq!(after_live.tail, t(20));
+    assert!(!after_live.tail_verified);
+
+    // Once a real tail page reaches >= cur.tail (20) with `may_verify_tail = true`, tail verifies.
+    let tail_page: Vec<Message> = (18..=20_i64).map(|i| mk(i, &format!("tail-{i}"))).collect();
+    store
+        .upsert_history_page_with_verification(&ws(), &ch, &tail_page, base + 700, true)
+        .unwrap();
+    let verified = store
+        .history_floor_state(&ws(), &ch)
+        .unwrap()
+        .expect("verified state");
+    assert_eq!(verified.floor, t(5));
+    assert_eq!(verified.tail, t(20));
+    assert!(verified.tail_verified);
+
+    // Now live T27 advances tail normally.
+    store
+        .upsert_message(&ws(), &ch, &mk(27, "live-27"))
+        .unwrap();
+    assert_eq!(store.history_tail(&ws(), &ch).unwrap(), Some(t(27)));
+}
+
+#[test]
+fn upsert_message_on_empty_channel_does_not_create_verified_tail() {
+    let base = 1_700_000_000_i64;
+    let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+    let mk = |i: i64, text: &str| Message {
+        ts: t(i),
+        user: Some(UserId::from("U1")),
+        text: text.into(),
+        ..Default::default()
+    };
+
+    let mut store = Store::open_in_memory().unwrap();
+    let ch = ChannelId::from("C_SINGLE_LIVE");
+
+    store
+        .upsert_message(&ws(), &ch, &mk(50, "single-preview"))
+        .unwrap();
+    let state = store.history_floor_state(&ws(), &ch).unwrap();
+    assert!(
+        state.as_ref().is_none_or(|st| !st.tail_verified),
+        "single upsert_message on empty channel must not create tail_verified = true; got {state:?}"
+    );
+
+    // A second live observation must not advance the unverified tail across an unproven gap.
+    store
+        .upsert_message(&ws(), &ch, &mk(55, "live-after-preview"))
+        .unwrap();
+    let state_after = store.history_floor_state(&ws(), &ch).unwrap();
+    assert!(
+        state_after.as_ref().is_none_or(|st| !st.tail_verified),
+        "live messages must remain unverified until a contiguous history page lands"
+    );
+    assert_ne!(
+        store.history_tail(&ws(), &ch).unwrap(),
+        Some(t(55)),
+        "unverified tail must not advance on live message"
+    );
+
+    // Once a real history page covers [40..=55], the floor lowers to 40 and tail verifies.
+    let page: Vec<Message> = (40..=55_i64).map(|i| mk(i, &format!("p-{i}"))).collect();
+    store
+        .upsert_history_page(&ws(), &ch, &page, base + 1_000)
+        .unwrap();
+    let verified = store
+        .history_floor_state(&ws(), &ch)
+        .unwrap()
+        .expect("verified state");
+    assert_eq!(verified.floor, t(40));
+    assert_eq!(verified.tail, t(55));
+    assert!(verified.tail_verified);
+}

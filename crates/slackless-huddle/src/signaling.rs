@@ -477,6 +477,7 @@ pub fn build_content_subscribe_frame(
     creds: &HuddleCredentials,
     sdp_offer: &str,
     wants_compressed_sdp: bool,
+    audio_muted: bool,
 ) -> Result<SdkSignalFrame> {
     let (plain, compressed) = if wants_compressed_sdp {
         (None, Some(deflate_sdp(sdp_offer)?))
@@ -521,7 +522,7 @@ pub fn build_content_subscribe_frame(
             compressed_sdp_offer: compressed,
             audio_host: Some(creds.audio_host_url.clone()),
             audio_checkin: Some(false),
-            audio_muted: Some(true),
+            audio_muted: Some(audio_muted),
             video_subscription_configuration: Vec::new(),
         }),
         ..Default::default()
@@ -1467,8 +1468,9 @@ mod tests {
         };
         let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
 
-        // 1. Plain & compressed content subscribe frames carry both express audio + video descriptors.
-        let plain = build_content_subscribe_frame(&creds, offer, false).unwrap();
+        // 1. Plain & compressed content subscribe frames carry both express audio + video descriptors,
+        //    and reflect whether system audio is shared (`audio_muted: false`) or video-only (`true`).
+        let plain = build_content_subscribe_frame(&creds, offer, false, true).unwrap();
         assert_eq!(plain.r#type, Some(sdk_signal_frame::Type::Subscribe as i32));
         let sub = plain.sub.as_ref().expect("sub payload");
         assert_eq!(sub.sdp_offer.as_deref(), Some(offer));
@@ -1488,9 +1490,16 @@ mod tests {
         assert_eq!(sub.send_streams[1].width, Some(1920));
         assert_eq!(sub.send_streams[1].height, Some(1200));
 
-        let compressed = build_content_subscribe_frame(&creds, offer, true).unwrap();
+        let with_audio = build_content_subscribe_frame(&creds, offer, false, false).unwrap();
+        assert_eq!(
+            with_audio.sub.as_ref().expect("sub payload").audio_muted,
+            Some(false)
+        );
+
+        let compressed = build_content_subscribe_frame(&creds, offer, true, true).unwrap();
         let csub = compressed.sub.as_ref().expect("compressed sub payload");
         assert!(csub.sdp_offer.is_none());
+        assert_eq!(csub.audio_muted, Some(true));
         let raw = csub.compressed_sdp_offer.as_ref().expect("deflated offer");
         assert!(!raw.is_empty());
 

@@ -119,6 +119,7 @@ impl<B: Backend> Core<B> {
                     let mut hit_start = false;
                     let mut oldest_contiguous: Option<Ts> = latest.clone();
                     for _ in 0..MAX_CONTIGUOUS_PAGES {
+                        let from_top = latest.is_none() && cursor.is_none();
                         let fetched_at = now_epoch_secs();
                         let page = wait_out_rate_limits(|| {
                             ctx.backend.history_page(
@@ -143,13 +144,17 @@ impl<B: Backend> Core<B> {
                         let target = channel.clone();
                         let ws = ctx.workspace.clone();
                         let items = page.items;
+                        let conn_epoch = Arc::clone(&ctx.conn_epoch);
                         with_store(&ctx.store, move |s| {
-                            s.upsert_contiguous_history_page(
+                            let may_verify_tail =
+                                from_top && conn_epoch.load(Ordering::SeqCst) == epoch;
+                            s.upsert_contiguous_history_page_with_verification(
                                 &ws,
                                 &target,
                                 &items,
                                 fetched_at,
                                 page_anchor.as_ref(),
+                                may_verify_tail,
                             )
                         })
                         .await?;
@@ -251,15 +256,13 @@ impl<B: Backend> Core<B> {
                         let fetched_at = now_epoch_secs();
                         let target = channel.clone();
                         let ws = ctx.workspace.clone();
-                        let conn_epoch = Arc::clone(&ctx.conn_epoch);
                         with_store(&ctx.store, move |s| {
-                            let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
                             s.upsert_history_page_with_verification(
                                 &ws,
                                 &target,
                                 &window_items,
                                 fetched_at,
-                                may_verify_tail,
+                                false,
                             )
                         })
                         .await?;
@@ -344,7 +347,8 @@ impl<B: Backend> Core<B> {
                                 return Ok(None);
                             };
                             if to_check.last().is_some_and(|newest| newest.ts >= floor) {
-                                let may_verify_tail = conn_epoch.load(Ordering::SeqCst) == epoch;
+                                let may_verify_tail =
+                                    reached_tail && conn_epoch.load(Ordering::SeqCst) == epoch;
                                 s.upsert_history_page_with_verification(
                                     &ws,
                                     &ch_store,
@@ -426,12 +430,13 @@ impl<B: Backend> Core<B> {
                                 || s.history_floor(&ws, &ch_store)?
                                     .is_some_and(|floor| anchor >= floor);
                             if contiguous {
-                                s.upsert_contiguous_history_page(
+                                s.upsert_contiguous_history_page_with_verification(
                                     &ws,
                                     &ch_store,
                                     &to_store,
                                     fetched_at,
                                     Some(&anchor),
+                                    false,
                                 )?;
                             }
                             Ok(())
@@ -587,40 +592,48 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn set_notify_level(&self, channel: ChannelId, level: NotifyLevel) {
         let ctx = self.ctx();
-        self.spawn("users.prefs.setNotifications", async move {
-            for &(name, value) in level.writes() {
-                ctx.backend
-                    .set_notification_pref(channel.clone(), name, value)
-                    .await?;
-            }
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
-                let mut prefs = s.prefs(&ws)?.unwrap_or_default();
-                crate::notify::set_notify_level(&mut prefs, &channel, level);
-                s.replace_prefs(&ws, &prefs)
-            })
-            .await?;
-            ctx.events.emit(Event::SidebarChanged);
-            Ok(())
-        });
+        self.spawn_ordered(
+            &self.sections_order,
+            "users.prefs.setNotifications",
+            async move {
+                for &(name, value) in level.writes() {
+                    ctx.backend
+                        .set_notification_pref(channel.clone(), name, value)
+                        .await?;
+                }
+                let ws = ctx.workspace.clone();
+                with_store(&ctx.store, move |s| {
+                    let mut prefs = s.prefs(&ws)?.unwrap_or_default();
+                    crate::notify::set_notify_level(&mut prefs, &channel, level);
+                    s.replace_prefs(&ws, &prefs)
+                })
+                .await?;
+                ctx.events.emit(Event::SidebarChanged);
+                Ok(())
+            },
+        );
     }
 
     pub(super) fn set_global_notification_pref(&self, name: String, value: String, sync: bool) {
         let ctx = self.ctx();
-        self.spawn("users.prefs.setNotifications(global)", async move {
-            ctx.backend
-                .set_global_notification_pref(name.clone(), value.clone(), sync)
+        self.spawn_ordered(
+            &self.sections_order,
+            "users.prefs.setNotifications(global)",
+            async move {
+                ctx.backend
+                    .set_global_notification_pref(name.clone(), value.clone(), sync)
+                    .await?;
+                let ws = ctx.workspace.clone();
+                with_store(&ctx.store, move |s| {
+                    let mut prefs = s.prefs(&ws)?.unwrap_or_default();
+                    crate::notify::set_global_notification_pref(&mut prefs, &name, &value);
+                    s.replace_prefs(&ws, &prefs)
+                })
                 .await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
-                let mut prefs = s.prefs(&ws)?.unwrap_or_default();
-                crate::notify::set_global_notification_pref(&mut prefs, &name, &value);
-                s.replace_prefs(&ws, &prefs)
-            })
-            .await?;
-            ctx.events.emit(Event::SidebarChanged);
-            Ok(())
-        });
+                ctx.events.emit(Event::SidebarChanged);
+                Ok(())
+            },
+        );
     }
 
     pub(super) fn leave_conversation(&self, channel: ChannelId) {
@@ -1146,7 +1159,7 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn set_user_pref(&self, name: String, value: String) {
         let ctx = self.ctx();
-        self.spawn("users.prefs.set", async move {
+        self.spawn_ordered(&self.sections_order, "users.prefs.set", async move {
             ctx.backend
                 .set_user_pref(name.clone(), value.clone())
                 .await?;
@@ -1680,4 +1693,162 @@ fn dnd_answer(
 /// is not told: a snooze too long (asked again a day at a time), or no snooze left to end.
 fn dnd_refusal_recovered(error: &crate::api::ApiError) -> bool {
     matches!(error, crate::api::ApiError::Slack(code) if code == "too_long" || code == "snooze_not_active")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::{FakeBackend, fake_core_parts};
+
+    #[tokio::test]
+    async fn pref_mutations_serialize_through_ordered_queue() {
+        let fake = FakeBackend::default();
+        let (store, events, mut rx) = fake_core_parts();
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_NOTIFY");
+        let media_tx = mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY).0;
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        // Block the shared ordering chain so we can verify pref mutations wait in FIFO order.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        *core
+            .sections_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate_rx);
+
+        core.set_notify_level(ch.clone(), NotifyLevel::Muted);
+        core.set_notify_level(ch.clone(), NotifyLevel::Everything);
+        core.set_global_notification_pref(
+            "global_channels_in_activity".into(),
+            "true".into(),
+            false,
+        );
+        core.set_user_pref("display_real_names".into(), "true".into());
+
+        // Give spawned tasks a chance to poll; none may run before the gate releases.
+        tokio::task::yield_now().await;
+        assert!(
+            fake.notification_calls().is_empty(),
+            "ordered pref writes must wait for prior queued work"
+        );
+
+        drop(gate_tx);
+
+        // Expect 4 SidebarChanged events (one per mutation, in strict order).
+        for _ in 0..4 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.next())
+                .await
+                .expect("SidebarChanged within timeout")
+                .expect("event stream open");
+            assert_eq!(ev, Event::SidebarChanged);
+        }
+
+        let calls = fake.notification_calls();
+        let muted_writes = NotifyLevel::Muted.writes();
+        let everything_writes = NotifyLevel::Everything.writes();
+        assert_eq!(
+            calls.len(),
+            muted_writes.len() + everything_writes.len(),
+            "expected Muted writes followed by Everything writes"
+        );
+        for (i, &(name, value)) in muted_writes.iter().enumerate() {
+            assert_eq!(calls[i], (ch.clone(), name, value));
+        }
+        for (i, &(name, value)) in everything_writes.iter().enumerate() {
+            assert_eq!(calls[muted_writes.len() + i], (ch.clone(), name, value));
+        }
+
+        let prefs = store.lock().unwrap().prefs(&ws).unwrap().expect("prefs");
+        assert_eq!(
+            crate::notify::notify_levels(&prefs)
+                .get(&ch)
+                .copied()
+                .unwrap_or(NotifyLevel::Everything),
+            NotifyLevel::Everything,
+            "the newer notify level must win in stored prefs"
+        );
+        assert_eq!(prefs["display_real_names"], serde_json::json!(true));
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_history_after_hitting_floor_before_tail_does_not_verify_tail() {
+        let base = 1_700_000_000_i64;
+        let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            user: Some(UserId::from("U1")),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_AFTER_UNVERIFIED");
+        let fake = FakeBackend::default();
+        // FakeBackend::history_page_after returns 2 messages per page with a next_cursor when more
+        // remain: after=T7 yields [T8, T10] with `reached_tail = false` (T15, T20 remain).
+        fake.set_channel_history(
+            ch.clone(),
+            vec![mk(&ch, 8), mk(&ch, 10), mk(&ch, 15), mk(&ch, 20)],
+        );
+
+        let (store, events, mut rx) = fake_core_parts();
+        {
+            let mut s = store.lock().unwrap();
+            s.upsert_history_page(&ws, &ch, &[mk(&ch, 10), mk(&ch, 20)], base + 500)
+                .unwrap();
+            s.mark_history_tails_unverified(&ws).unwrap();
+        }
+
+        let media_tx = mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY).0;
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        core.fetch_history_after(ch.clone(), t(7), 1);
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.next())
+            .await
+            .expect("HistoryNewerLoaded within timeout")
+            .expect("event stream open");
+        match ev {
+            Event::HistoryNewerLoaded {
+                connected_to_store,
+                reached_tail,
+                ..
+            } => {
+                assert_eq!(connected_to_store, Some(t(8)));
+                assert!(!reached_tail);
+            }
+            other => panic!("expected HistoryNewerLoaded, got {other:?}"),
+        }
+
+        let state = store
+            .lock()
+            .unwrap()
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .expect("floor state");
+        assert_eq!(state.floor, t(8));
+        assert_eq!(state.tail, t(20));
+        assert!(
+            !state.tail_verified,
+            "forward scroll page with reached_tail = false must not verify tail"
+        );
+
+        core.shutdown().await;
+    }
 }

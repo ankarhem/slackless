@@ -567,8 +567,17 @@ pub(crate) struct Core<B: Backend> {
     /// before spawning so older tasks that wake after a newer write bail out instead of
     /// clobbering or resurrecting deleted drafts).
     draft_pending_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
+    /// Per-channel count of currently active `sync_draft` tasks (incremented synchronously before
+    /// spawning and decremented unconditionally via an RAII drop guard) so `fetch_cloud_drafts`
+    /// protects in-flight syncs without permanently blackholing channels on no-op or failed syncs.
+    draft_in_flight: Arc<Mutex<HashMap<ChannelId, usize>>>,
     /// Per-channel async mutexes serializing `SyncDraft` so concurrent edits never double-create.
     draft_locks: Arc<Mutex<HashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Monotonic sequence bumped on every outbound `mark_read` call.
+    mark_read_seq: Arc<AtomicU64>,
+    /// Per-channel latest `mark_read_seq` dispatched so an older in-flight `conversations.mark`
+    /// finishing out of order never overwrites a newer read/unread cursor in SQLite.
+    mark_read_latest: Arc<Mutex<HashMap<ChannelId, u64>>>,
     /// The last do-not-disturb write still running: the next waits for it (see `spawn_ordered`).
     dnd_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// The last sidebar star or section move still running: the next waits for it.
@@ -595,6 +604,9 @@ pub(crate) struct Core<B: Backend> {
     outbox_flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// Scheduled re-flush of the outbox after a transient send failure while connected.
     outbox_retry: OutboxRetry,
+    /// Outbox row ids already confirmed delivered to Slack whose SQLite deletion failed
+    /// transiently, so subsequent flush passes retry deletion instead of replaying duplicates.
+    outbox_delivered_ids: Arc<Mutex<HashSet<i64>>>,
     /// True Stealth Mode: suppresses outbound typing, read-cursor updates, and active presence
     /// (shared atomically with background offline-queue flushers).
     stealth_mode: Arc<AtomicBool>,
@@ -719,7 +731,10 @@ impl<B: Backend> Core<B> {
             draft_sync_seq: Arc::new(AtomicU64::new(0)),
             draft_dirty_seq: Arc::new(Mutex::new(HashMap::new())),
             draft_pending_seq: Arc::new(Mutex::new(HashMap::new())),
+            draft_in_flight: Arc::new(Mutex::new(HashMap::new())),
             draft_locks: Arc::new(Mutex::new(HashMap::new())),
+            mark_read_seq: Arc::new(AtomicU64::new(0)),
+            mark_read_latest: Arc::new(Mutex::new(HashMap::new())),
             dnd_order: Arc::new(Mutex::new(None)),
             sections_order: Arc::new(Mutex::new(None)),
             is_offline: false,
@@ -730,6 +745,7 @@ impl<B: Backend> Core<B> {
             offline_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_retry: OutboxRetry::default(),
+            outbox_delivered_ids: Arc::new(Mutex::new(HashSet::new())),
             stealth_mode: Arc::new(AtomicBool::new(false)),
             save_huddle_transcripts: Arc::new(AtomicBool::new(true)),
             huddle: Arc::new(Mutex::new(HuddleSlot::default())),
@@ -876,3 +892,468 @@ pub(super) fn spawn_tracked<F>(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(in crate::client) mod regression_test_support {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures::StreamExt;
+    use futures::channel::mpsc::{self, UnboundedReceiver};
+
+    use super::tests::{FakeBackend, fake_core_parts};
+    use super::{
+        ApiError, Core, Event, HUDDLE_MEDIA_CHANNEL_CAPACITY, HuddleMediaSender, SharedStore,
+    };
+    use crate::api::{
+        self, ActivityEntry, ActivityFeed, ActivityFeedFilter, ChannelBookmark, ClientCounts,
+        CloudDraft, FilesFilter, MessageContent, Page, PinnedItem, PostedMessage, SavedItem,
+        SavedMark, ScheduledMessage, ScheduledMessageCreated, SectionCreated, ThreadsView,
+        UploadFile, UserBoot,
+    };
+    use crate::backend::{
+        ChannelsBackend, CollabBackend, FilesBackend, HuddleBackend, MessagingBackend,
+        UsersBackend, WorkspaceBackend,
+    };
+    use crate::types::{
+        ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team, TeamId, Ts, User,
+        UserId, UserPresence,
+    };
+
+    fn test_media_tx() -> HuddleMediaSender {
+        mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY).0
+    }
+
+    pub(in crate::client) async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub(in crate::client) async fn next_event(rx: &mut UnboundedReceiver<Event>) -> Event {
+        tokio::time::timeout(Duration::from_secs(3), rx.next())
+            .await
+            .expect("timed out waiting for event")
+            .expect("event stream closed")
+    }
+
+    pub(in crate::client) async fn new_core(
+        backend: RegressionBackend,
+    ) -> (
+        Core<RegressionBackend>,
+        SharedStore,
+        UnboundedReceiver<Event>,
+    ) {
+        let (store, events, rx) = fake_core_parts();
+        let core = Core::new(
+            backend,
+            Arc::clone(&store),
+            TeamId::from("T1"),
+            events,
+            test_media_tx(),
+        )
+        .await;
+        (core, store, rx)
+    }
+
+    type SavedUpdateCall = (ChannelId, Ts, Option<SavedMark>, Option<Option<u64>>);
+
+    #[derive(Default)]
+    pub(crate) struct RegressionState {
+        pub cloud_drafts: Vec<CloudDraft>,
+        pub mark_calls: Vec<(ChannelId, Ts)>,
+        pub mark_all_read_calls: usize,
+        pub counts: ClientCounts,
+        pub save_file_calls: Vec<(String, Option<u64>)>,
+        pub save_file_error: Option<String>,
+        pub saved_update_calls: Vec<SavedUpdateCall>,
+        pub posted_messages: Vec<(ChannelId, String)>,
+        pub reaction_events: Vec<(&'static str, ChannelId, Ts, String)>,
+        pub reaction_gate: Option<Arc<tokio::sync::Notify>>,
+        pub fail_next_add_reaction_transient: bool,
+        pub info_response: Option<Conversation>,
+        pub members_gate: Option<Arc<tokio::sync::Notify>>,
+        pub members_entered: usize,
+    }
+
+    /// Thin wrapper over [`FakeBackend`] allowing focused regression tests in sibling modules to
+    /// inspect and control specific backend endpoints without editing `client/tests.rs`.
+    #[derive(Clone, Default)]
+    pub(crate) struct RegressionBackend {
+        inner: FakeBackend,
+        pub state: Arc<Mutex<RegressionState>>,
+    }
+
+    impl WorkspaceBackend for RegressionBackend {
+        async fn user_boot(&self) -> api::Result<UserBoot> {
+            self.inner.user_boot().await
+        }
+        async fn counts(&self) -> api::Result<ClientCounts> {
+            Ok(self.state.lock().unwrap().counts.clone())
+        }
+        async fn users(&self) -> api::Result<Vec<User>> {
+            self.inner.users().await
+        }
+        async fn channel_sections(&self) -> api::Result<Vec<ChannelSection>> {
+            self.inner.channel_sections().await
+        }
+        async fn custom_emoji(&self) -> api::Result<HashMap<String, String>> {
+            self.inner.custom_emoji().await
+        }
+        async fn dm_list(&self) -> api::Result<Vec<Conversation>> {
+            self.inner.dm_list().await
+        }
+        async fn channel_memberships(&self) -> api::Result<Vec<Conversation>> {
+            self.inner.channel_memberships().await
+        }
+        async fn team_info(&self, team: TeamId) -> api::Result<Team> {
+            self.inner.team_info(team).await
+        }
+    }
+
+    impl MessagingBackend for RegressionBackend {
+        async fn history_page(
+            &self,
+            channel: ChannelId,
+            latest: Option<Ts>,
+            cursor: Option<String>,
+        ) -> api::Result<Page<Message>> {
+            self.inner.history_page(channel, latest, cursor).await
+        }
+        async fn replies_page(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            cursor: Option<String>,
+        ) -> api::Result<Page<Message>> {
+            self.inner.replies_page(channel, thread_ts, cursor).await
+        }
+        async fn messages_list(
+            &self,
+            ids: Vec<(ChannelId, Vec<Ts>)>,
+        ) -> api::Result<HashMap<ChannelId, Vec<Message>>> {
+            self.inner.messages_list(ids).await
+        }
+        async fn latest_message(&self, channel: ChannelId) -> api::Result<Option<Message>> {
+            self.inner.latest_message(channel).await
+        }
+        async fn recent_history(
+            &self,
+            channel: ChannelId,
+            limit: u32,
+        ) -> api::Result<Vec<Message>> {
+            self.inner.recent_history(channel, limit).await
+        }
+        async fn post_message(
+            &self,
+            channel: ChannelId,
+            content: MessageContent,
+            thread_ts: Option<Ts>,
+            _broadcast: bool,
+            client_msg_id: Option<String>,
+        ) -> api::Result<PostedMessage> {
+            let mut st = self.state.lock().unwrap();
+            let seq = st.posted_messages.len() + 1;
+            st.posted_messages
+                .push((channel.clone(), content.text.clone()));
+            let ts = Ts::from(format!("1700000{seq:03}.000100").as_str());
+            Ok(PostedMessage {
+                channel,
+                ts: ts.clone(),
+                message: Some(Message {
+                    ts,
+                    thread_ts,
+                    text: content.text,
+                    ..Default::default()
+                }),
+                client_msg_id,
+            })
+        }
+        async fn add_reaction(&self, channel: ChannelId, ts: Ts, name: String) -> api::Result<()> {
+            let (fail, gate) = {
+                let mut st = self.state.lock().unwrap();
+                if st.fail_next_add_reaction_transient {
+                    st.fail_next_add_reaction_transient = false;
+                    (true, None)
+                } else {
+                    (false, st.reaction_gate.clone())
+                }
+            };
+            if fail {
+                return Err(ApiError::Status {
+                    status: 503,
+                    body: "unavailable".into(),
+                });
+            }
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .reaction_events
+                .push(("add", channel, ts, name));
+            Ok(())
+        }
+        async fn remove_reaction(
+            &self,
+            channel: ChannelId,
+            ts: Ts,
+            name: String,
+        ) -> api::Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .reaction_events
+                .push(("remove", channel, ts, name));
+            Ok(())
+        }
+        async fn threads_view(&self) -> api::Result<ThreadsView> {
+            self.inner.threads_view().await
+        }
+        async fn activity_feed(
+            &self,
+            cursor: Option<String>,
+            filter: ActivityFeedFilter,
+        ) -> api::Result<ActivityFeed> {
+            self.inner.activity_feed(cursor, filter).await
+        }
+        async fn activity_mark_read(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+            self.inner.activity_mark_read(entries).await
+        }
+        async fn activity_mark_unread(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+            self.inner.activity_mark_unread(entries).await
+        }
+        async fn activity_archive(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+            self.inner.activity_archive(entries).await
+        }
+        async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
+            self.state.lock().unwrap().mark_calls.push((channel, ts));
+            Ok(())
+        }
+        async fn mark_thread_read(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            ts: Ts,
+        ) -> api::Result<()> {
+            self.inner.mark_thread_read(channel, thread_ts, ts).await
+        }
+        async fn mark_all_read(&self) -> api::Result<()> {
+            self.state.lock().unwrap().mark_all_read_calls += 1;
+            Ok(())
+        }
+        async fn set_thread_subscribed(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            last_read: Ts,
+            subscribed: bool,
+        ) -> api::Result<()> {
+            self.inner
+                .set_thread_subscribed(channel, thread_ts, last_read, subscribed)
+                .await
+        }
+        async fn pins(&self, channel: ChannelId) -> api::Result<Vec<PinnedItem>> {
+            self.inner.pins(channel).await
+        }
+        async fn set_pinned(&self, channel: ChannelId, ts: Ts, pinned: bool) -> api::Result<()> {
+            self.inner.set_pinned(channel, ts, pinned).await
+        }
+        async fn bookmarks(&self, channel: ChannelId) -> api::Result<Vec<ChannelBookmark>> {
+            self.inner.bookmarks(channel).await
+        }
+        async fn add_bookmark(
+            &self,
+            channel: ChannelId,
+            title: String,
+            url: String,
+        ) -> api::Result<()> {
+            self.inner.add_bookmark(channel, title, url).await
+        }
+        async fn schedule_message(
+            &self,
+            channel: ChannelId,
+            post_at: u64,
+            content: MessageContent,
+            thread_ts: Option<Ts>,
+        ) -> api::Result<ScheduledMessageCreated> {
+            self.inner
+                .schedule_message(channel, post_at, content, thread_ts)
+                .await
+        }
+        async fn scheduled_messages(&self) -> api::Result<Vec<ScheduledMessage>> {
+            self.inner.scheduled_messages().await
+        }
+        async fn delete_scheduled_message(
+            &self,
+            channel: ChannelId,
+            scheduled_message_id: String,
+        ) -> api::Result<()> {
+            self.inner
+                .delete_scheduled_message(channel, scheduled_message_id)
+                .await
+        }
+        async fn drafts_list(&self) -> api::Result<Vec<CloudDraft>> {
+            Ok(self.state.lock().unwrap().cloud_drafts.clone())
+        }
+        async fn saved_list(&self, _filter: &'static str) -> api::Result<Vec<SavedItem>> {
+            Ok(Vec::new())
+        }
+        async fn saved_update(
+            &self,
+            channel: ChannelId,
+            ts: Ts,
+            mark: Option<SavedMark>,
+            date_due: Option<Option<u64>>,
+        ) -> api::Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .saved_update_calls
+                .push((channel, ts, mark, date_due));
+            Ok(())
+        }
+        async fn save_file(&self, file_id: String, date_due: Option<u64>) -> api::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.save_file_calls.push((file_id, date_due));
+            if let Some(err) = st.save_file_error.clone() {
+                return Err(ApiError::Slack(err));
+            }
+            Ok(())
+        }
+    }
+
+    impl ChannelsBackend for RegressionBackend {
+        async fn conversation_info(&self, channel: ChannelId) -> api::Result<Conversation> {
+            if let Some(conv) = self.state.lock().unwrap().info_response.clone() {
+                return Ok(conv);
+            }
+            self.inner.conversation_info(channel).await
+        }
+        async fn conversation_members(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+            let gate = {
+                let mut st = self.state.lock().unwrap();
+                st.members_entered += 1;
+                st.members_gate.clone()
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            self.inner.conversation_members(channel).await
+        }
+        async fn leave_conversation(&self, channel: ChannelId) -> api::Result<()> {
+            self.inner.leave_conversation(channel).await
+        }
+        async fn move_channel(
+            &self,
+            insert: Option<(String, ChannelId)>,
+            remove: Option<(String, ChannelId)>,
+        ) -> api::Result<()> {
+            self.inner.move_channel(insert, remove).await
+        }
+        async fn join_conversation(&self, channel: ChannelId) -> api::Result<Conversation> {
+            self.inner.join_conversation(channel).await
+        }
+        async fn set_topic(&self, channel: ChannelId, topic: String) -> api::Result<Conversation> {
+            self.inner.set_topic(channel, topic).await
+        }
+        async fn set_purpose(
+            &self,
+            channel: ChannelId,
+            purpose: String,
+        ) -> api::Result<Conversation> {
+            self.inner.set_purpose(channel, purpose).await
+        }
+        async fn channel_managers(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+            self.inner.channel_managers(channel).await
+        }
+        async fn open_dm(&self, users: Vec<UserId>) -> api::Result<Conversation> {
+            self.inner.open_dm(users).await
+        }
+        async fn create_section(&self, name: String) -> api::Result<SectionCreated> {
+            self.inner.create_section(name).await
+        }
+        async fn rename_section(
+            &self,
+            section: String,
+            name: String,
+            emoji: String,
+        ) -> api::Result<()> {
+            self.inner.rename_section(section, name, emoji).await
+        }
+        async fn delete_section(&self, section: String) -> api::Result<()> {
+            self.inner.delete_section(section).await
+        }
+        async fn set_starred(&self, channel: ChannelId, starred: bool) -> api::Result<()> {
+            self.inner.set_starred(channel, starred).await
+        }
+        async fn create_channel(
+            &self,
+            name: String,
+            is_private: bool,
+        ) -> api::Result<Conversation> {
+            self.inner.create_channel(name, is_private).await
+        }
+    }
+
+    impl UsersBackend for RegressionBackend {
+        async fn user_info(&self, user: UserId) -> api::Result<User> {
+            self.inner.user_info(user).await
+        }
+        async fn user_presence(&self, user: UserId) -> api::Result<UserPresence> {
+            self.inner.user_presence(user).await
+        }
+        async fn set_notification_pref(
+            &self,
+            channel: ChannelId,
+            name: &'static str,
+            value: &'static str,
+        ) -> api::Result<()> {
+            self.inner.set_notification_pref(channel, name, value).await
+        }
+        async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
+            self.inner.dnd_info(user).await
+        }
+        async fn self_dnd_info(&self) -> api::Result<DndStatus> {
+            self.inner.self_dnd_info().await
+        }
+        async fn set_dnd_snooze(&self, minutes: u32) -> api::Result<DndStatus> {
+            self.inner.set_dnd_snooze(minutes).await
+        }
+        async fn end_dnd_snooze(&self) -> api::Result<DndStatus> {
+            self.inner.end_dnd_snooze().await
+        }
+    }
+
+    impl FilesBackend for RegressionBackend {
+        async fn files(&self, filter: FilesFilter) -> api::Result<Vec<File>> {
+            self.inner.files(filter).await
+        }
+        async fn upload_files(
+            &self,
+            channel: ChannelId,
+            thread_ts: Option<Ts>,
+            content: Option<MessageContent>,
+            files: Vec<UploadFile>,
+        ) -> api::Result<Vec<File>> {
+            self.inner
+                .upload_files(channel, thread_ts, content, files)
+                .await
+        }
+    }
+
+    impl CollabBackend for RegressionBackend {
+        async fn create_canvas(&self, channel: ChannelId) -> api::Result<String> {
+            self.inner.create_canvas(channel).await
+        }
+    }
+
+    impl HuddleBackend for RegressionBackend {}
+}

@@ -432,7 +432,6 @@ impl Conversation {
             topic,
             purpose,
             user,
-            latest,
             last_read,
             unread_count,
             unread_count_display,
@@ -446,6 +445,22 @@ impl Conversation {
             priority,
             properties,
         );
+        if let Some(fresh_latest) = &fresh.latest {
+            let should_replace = match &self.latest {
+                None => true,
+                Some(existing) => {
+                    fresh_latest.ts() > existing.ts()
+                        || (fresh_latest.ts() == existing.ts()
+                            && matches!(
+                                (existing, fresh_latest),
+                                (Latest::Ts(_), Latest::Message(_))
+                            ))
+                }
+            };
+            if should_replace {
+                self.latest = Some(fresh_latest.clone());
+            }
+        }
         macro_rules! flagged {
             ($(($field:ident, $bit:ident)),* $(,)?) => {$(
                 if fresh.present_flags.contains($bit) {
@@ -1157,6 +1172,78 @@ mod tests {
         assert_eq!(
             stored.pending_connected_team_ids,
             vec![TeamId::from("T0PEND")]
+        );
+    }
+
+    #[test]
+    fn merge_never_regresses_latest_and_upgrades_equal_ts_to_message() {
+        let newer_msg = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "newer".into(),
+            ..Default::default()
+        };
+        let older_msg = Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "older".into(),
+            ..Default::default()
+        };
+
+        // 1. Stale `fresh.latest` with older ts must never regress stored `latest`.
+        let mut conv = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Message(Box::new(newer_msg.clone()))),
+            ..Default::default()
+        };
+        let stale = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Message(Box::new(older_msg))),
+            ..Default::default()
+        };
+        conv.merge(&stale);
+        assert_eq!(
+            conv.latest,
+            Some(Latest::Message(Box::new(newer_msg.clone())))
+        );
+
+        // 2. Equal ts bare `Latest::Ts` must not downgrade a stored `Latest::Message`.
+        let bare_same = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Ts(Ts::from("1700000200.000100"))),
+            ..Default::default()
+        };
+        conv.merge(&bare_same);
+        assert_eq!(
+            conv.latest,
+            Some(Latest::Message(Box::new(newer_msg.clone())))
+        );
+
+        // 3. Equal ts `Latest::Message` upgrades a stored bare `Latest::Ts`.
+        let mut bare_stored = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Ts(Ts::from("1700000200.000100"))),
+            ..Default::default()
+        };
+        let rich_same = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Message(Box::new(newer_msg.clone()))),
+            ..Default::default()
+        };
+        bare_stored.merge(&rich_same);
+        assert_eq!(
+            bare_stored.latest,
+            Some(Latest::Message(Box::new(newer_msg)))
+        );
+
+        // 4. Strictly newer `fresh.latest` advances stored `latest`.
+        let newest = Conversation {
+            id: ChannelId::from("C1"),
+            latest: Some(Latest::Ts(Ts::from("1700000300.000100"))),
+            ..Default::default()
+        };
+        bare_stored.merge(&newest);
+        assert_eq!(
+            bare_stored.latest,
+            Some(Latest::Ts(Ts::from("1700000300.000100")))
         );
     }
 }

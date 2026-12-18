@@ -221,11 +221,26 @@ pub fn detect_provider_setup(provider: TranscriptionProvider) -> ProviderSetupSt
     }
 }
 
+fn match_whisper_bin_override(path: &Path, names: &[&str]) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let stem = match file_name.rfind('.') {
+        Some(dot) if file_name[dot..].eq_ignore_ascii_case(".exe") => &file_name[..dot],
+        _ => file_name,
+    };
+    names
+        .iter()
+        .any(|expected| stem.eq_ignore_ascii_case(expected))
+        .then(|| path.to_path_buf())
+}
+
 fn find_whisper_binary(names: &[&str]) -> Option<PathBuf> {
     if let Ok(env_bin) = std::env::var("SLACKLESS_WHISPER_BIN") {
         let pb = PathBuf::from(env_bin.trim());
-        if pb.is_file() {
-            return Some(pb);
+        if let Some(matched) = match_whisper_bin_override(&pb, names) {
+            return Some(matched);
         }
     }
     for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
@@ -1711,6 +1726,22 @@ fn init_stt_backend(
     server_child: Arc<Mutex<Option<Child>>>,
     cancel_startup: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::result::Result<ActiveSttBackend, String> {
+    init_stt_backend_with(
+        provider,
+        setup,
+        server_child,
+        cancel_startup,
+        find_whisper_binary,
+    )
+}
+
+fn init_stt_backend_with(
+    provider: TranscriptionProvider,
+    setup: &ProviderSetupStatus,
+    server_child: Arc<Mutex<Option<Child>>>,
+    cancel_startup: Arc<std::sync::atomic::AtomicBool>,
+    mut find_bin: impl FnMut(&[&str]) -> Option<PathBuf>,
+) -> std::result::Result<ActiveSttBackend, String> {
     match provider {
         TranscriptionProvider::SlackBuiltIn => {
             Err("Slack built-in provider does not support local transcription.".to_owned())
@@ -1719,17 +1750,23 @@ fn init_stt_backend(
             .map(|model| ActiveSttBackend::Parakeet(Box::new(model)))
             .map_err(|err| format!("failed to load Parakeet v3 model: {err}")),
         TranscriptionProvider::WhisperTurbo => {
-            if let Some(server_bin) = find_whisper_binary(&["whisper-server"])
-                && let Some(srv) = spawn_whisper_server(
+            if cancel_startup.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("local Whisper transcription startup cancelled".to_owned());
+            }
+            if let Some(server_bin) = find_bin(&["whisper-server"]) {
+                if let Some(srv) = spawn_whisper_server(
                     &server_bin,
                     &setup.model_path,
                     server_child,
-                    cancel_startup,
-                )
-            {
-                return Ok(srv);
+                    Arc::clone(&cancel_startup),
+                ) {
+                    return Ok(srv);
+                }
+                if cancel_startup.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("local Whisper transcription startup cancelled".to_owned());
+                }
             }
-            let cli_bin = setup.binary_path.clone().ok_or_else(|| {
+            let cli_bin = find_bin(&["whisper-cli", "whisper-cpp"]).ok_or_else(|| {
                 "failed to initialize local Whisper transcription backend".to_owned()
             })?;
             Ok(ActiveSttBackend::WhisperCli {
@@ -3438,6 +3475,180 @@ mod tests {
         assert_eq!(fb_cues[0].text, "Fallback utterance");
         assert!((fb_cues[0].start_secs - 2.0).abs() < 1e-6);
         assert!((fb_cues[0].end_secs - 3.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whisper_bin_override_matches_requested_role_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-whisper-override-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let cli = dir.join("whisper-cli");
+        let server = dir.join("whisper-server");
+        let server_exe = dir.join("whisper-server.EXE");
+        let cpp_exe = dir.join("whisper-cpp.exe");
+        let missing = dir.join("missing-whisper-server");
+        for p in [&cli, &server, &server_exe, &cpp_exe] {
+            std::fs::write(p, b"bin").expect("write dummy bin");
+        }
+
+        assert_eq!(match_whisper_bin_override(&cli, &["whisper-server"]), None);
+        assert_eq!(
+            match_whisper_bin_override(&cli, &["whisper-cli", "whisper-cpp"]),
+            Some(cli.clone())
+        );
+        assert_eq!(
+            match_whisper_bin_override(&server, &["whisper-cli", "whisper-cpp"]),
+            None
+        );
+        assert_eq!(
+            match_whisper_bin_override(&server, &["whisper-server"]),
+            Some(server.clone())
+        );
+        assert_eq!(
+            match_whisper_bin_override(&server_exe, &["whisper-server"]),
+            Some(server_exe.clone())
+        );
+        assert_eq!(
+            match_whisper_bin_override(&cpp_exe, &["whisper-cli", "whisper-cpp"]),
+            Some(cpp_exe.clone())
+        );
+        assert_eq!(
+            match_whisper_bin_override(&missing, &["whisper-server"]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_stt_backend_bails_on_cancel_and_never_wraps_whisper_server_as_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-whisper-init-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let fake_server = dir.join("whisper-server");
+        std::fs::write(&fake_server, "#!/bin/sh\nexit 1\n").expect("write fake whisper-server");
+        std::fs::set_permissions(&fake_server, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake whisper-server");
+
+        let fake_cli = dir.join("whisper-cli");
+        std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").expect("write fake whisper-cli");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake whisper-cli");
+
+        let model = dir.join("ggml-tiny.bin");
+        std::fs::write(&model, b"model").expect("write dummy model");
+
+        let setup_with_server = ProviderSetupStatus {
+            provider: TranscriptionProvider::WhisperTurbo,
+            model_ready: true,
+            binary_ready: true,
+            model_path: model.clone(),
+            binary_path: Some(fake_server.clone()),
+            disk_bytes: 5,
+            download_size_hint: "",
+        };
+
+        // (a) When cancel_startup is true (either immediately or during server startup),
+        // init_stt_backend must return Err instead of falling back to WhisperCli.
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let res = init_stt_backend(
+            TranscriptionProvider::WhisperTurbo,
+            &setup_with_server,
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&cancelled),
+        );
+        assert!(
+            res.is_err(),
+            "cancelled init must not fall back to WhisperCli"
+        );
+
+        // Simulate cancellation racing right as whisper-server lookup returns.
+        let cancel_mid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flip = Arc::clone(&cancel_mid);
+        let server_clone = fake_server.clone();
+        let cli_clone = fake_cli.clone();
+        let res_mid = init_stt_backend_with(
+            TranscriptionProvider::WhisperTurbo,
+            &setup_with_server,
+            Arc::new(Mutex::new(None)),
+            cancel_mid,
+            move |names| {
+                if names.contains(&"whisper-server") {
+                    cancel_flip.store(true, std::sync::atomic::Ordering::Release);
+                    Some(server_clone.clone())
+                } else {
+                    Some(cli_clone.clone())
+                }
+            },
+        );
+        assert!(
+            res_mid.is_err(),
+            "cancel_startup set while spawning whisper-server must bail instead of falling back"
+        );
+
+        // (b) When setup.binary_path is whisper-server and server startup fails with no CLI
+        // binary installed, init_stt_backend must return Err and never wrap whisper-server in WhisperCli.
+        let server_only = fake_server.clone();
+        let res_no_cli = init_stt_backend_with(
+            TranscriptionProvider::WhisperTurbo,
+            &setup_with_server,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            move |names| {
+                if names.contains(&"whisper-server") {
+                    Some(server_only.clone())
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(
+            res_no_cli.is_err(),
+            "failed whisper-server must not wrap setup.binary_path (whisper-server) as WhisperCli"
+        );
+
+        // When a real whisper-cli binary IS available, fallback must resolve that CLI binary
+        // rather than setup.binary_path (whisper-server).
+        let server_fb = fake_server.clone();
+        let cli_fb = fake_cli.clone();
+        let res_cli_fb = init_stt_backend_with(
+            TranscriptionProvider::WhisperTurbo,
+            &setup_with_server,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            move |names| {
+                if names.contains(&"whisper-server") {
+                    Some(server_fb.clone())
+                } else {
+                    Some(cli_fb.clone())
+                }
+            },
+        );
+        match res_cli_fb {
+            Ok(ActiveSttBackend::WhisperCli { ref bin, .. }) => {
+                assert_eq!(
+                    bin, &fake_cli,
+                    "CLI fallback must use whisper-cli, not whisper-server"
+                );
+            }
+            other => panic!(
+                "expected WhisperCli fallback using whisper-cli, got {}",
+                other.is_ok()
+            ),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

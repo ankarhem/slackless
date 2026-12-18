@@ -6369,18 +6369,19 @@ async fn hydrate_prefetches_unread_dms_before_channels_and_skips_up_to_date_stor
     }
 
     let (store, events, mut rx) = fake_core_parts();
-    // Pre-seed D_UPTODATE with ts 50.0 so it is skipped.
+    // Pre-seed D_UPTODATE with a verified history page up to ts 50.0 so it is skipped.
     store
         .lock()
         .unwrap()
-        .upsert_message(
+        .upsert_history_page(
             &TeamId::from("T1"),
             &ChannelId::from("D_UPTODATE"),
-            &Message {
+            &[Message {
                 ts: Ts::from("50.0"),
                 text: "already stored".into(),
                 ..Default::default()
-            },
+            }],
+            0,
         )
         .unwrap();
 
@@ -12703,11 +12704,11 @@ async fn reconnect_prefetch_fetches_missed_messages_even_when_live_rtm_arrived_f
     fake.state.lock().unwrap().history = vec![live.clone(), missed.clone()];
     let (store, events, mut rx) = fake_core_parts();
     let ws = TeamId::from("T1");
-    // Simulate a live RTM message (ts=3.0) already stored before reconnect counts (latest=2.0) runs.
+    // Simulate verified history up to ts=3.0 already stored before reconnect counts (latest=2.0) runs.
     store
         .lock()
         .unwrap()
-        .upsert_message(&ws, &c1(), &live)
+        .upsert_history_page(&ws, &c1(), std::slice::from_ref(&live), 0)
         .unwrap();
     let mut core = Core::new(
         fake.clone(),

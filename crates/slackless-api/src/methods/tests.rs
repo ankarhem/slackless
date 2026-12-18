@@ -503,13 +503,15 @@ fn parses_saved_list_wire_payload() {
     }))
     .unwrap();
     let parsed = parse_saved_list(wire, "saved");
-    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed.len(), 4);
     assert_eq!(parsed[0].channel.as_str(), "C01");
     assert_eq!(parsed[0].state, SavedItemState::InProgress);
     assert_eq!(parsed[0].date_due, Some(1700003600));
     assert_eq!(parsed[1].state, SavedItemState::Completed);
     assert_eq!(parsed[1].date_due, None);
     assert_eq!(parsed[2].state, SavedItemState::Archived);
+    assert_eq!(parsed[3].channel.as_str(), "F04");
+    assert_eq!(parsed[3].ts.as_str(), "");
 }
 
 /// Any one archive signal makes a saved item archived and any one completion signal makes it

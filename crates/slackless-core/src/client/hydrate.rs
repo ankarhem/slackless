@@ -276,7 +276,7 @@ async fn run_hydrate<B: Backend>(
                     .map(|entry| entry.id.clone()),
             );
             let targets = select_prefetch_targets(&counts);
-            prefetched_channels.extend(targets.iter().map(|(id, _)| id.clone()));
+            prefetched_channels.extend(targets.iter().map(|t| t.channel.clone()));
             if !targets.is_empty() {
                 let events = ctx.events.clone();
                 let ctx_pre = ctx.clone();
@@ -650,21 +650,50 @@ fn spawn_fetch_dm_previews<B: Backend>(
     });
 }
 
+/// One unread conversation selected for recent-history prefetching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PrefetchTarget {
+    pub channel: ChannelId,
+    pub latest: Option<Ts>,
+    pub last_read: Option<Ts>,
+}
+
+impl From<(ChannelId, Option<Ts>)> for PrefetchTarget {
+    fn from((channel, latest): (ChannelId, Option<Ts>)) -> Self {
+        Self {
+            channel,
+            latest,
+            last_read: None,
+        }
+    }
+}
+
+impl From<(ChannelId, Option<Ts>, Option<Ts>)> for PrefetchTarget {
+    fn from((channel, latest, last_read): (ChannelId, Option<Ts>, Option<Ts>)) -> Self {
+        Self {
+            channel,
+            latest,
+            last_read,
+        }
+    }
+}
+
 /// Select up to 25 unread conversations to prefetch, prioritizing DMs, then mentions, then
 /// newest activity.
-pub(super) fn select_prefetch_targets(
-    counts: &crate::api::ClientCounts,
-) -> Vec<(ChannelId, Option<Ts>)> {
+pub(super) fn select_prefetch_targets(counts: &crate::api::ClientCounts) -> Vec<PrefetchTarget> {
     /// Cap per hydrate/reconnect pass so workspaces with hundreds of muted unread channels
     /// stay well within Slack's Tier-3 rate limits.
     const MAX_PREFETCH: usize = 25;
 
-    let mut targets: Vec<(ChannelId, Option<Ts>, u32, bool)> = Vec::new();
+    let mut targets: Vec<(PrefetchTarget, u32, bool)> = Vec::new();
     for entry in counts.ims.iter().chain(&counts.mpims) {
         if entry.is_unread() {
             targets.push((
-                entry.id.clone(),
-                entry.latest.clone(),
+                PrefetchTarget {
+                    channel: entry.id.clone(),
+                    latest: entry.latest.clone(),
+                    last_read: entry.last_read.clone(),
+                },
                 entry.effective_mentions(),
                 true,
             ));
@@ -673,8 +702,11 @@ pub(super) fn select_prefetch_targets(
     for entry in &counts.channels {
         if entry.is_unread() {
             targets.push((
-                entry.id.clone(),
-                entry.latest.clone(),
+                PrefetchTarget {
+                    channel: entry.id.clone(),
+                    latest: entry.latest.clone(),
+                    last_read: entry.last_read.clone(),
+                },
                 entry.effective_mentions(),
                 false,
             ));
@@ -682,50 +714,64 @@ pub(super) fn select_prefetch_targets(
     }
     // Prioritize DMs and mentions first, then newest activity first.
     targets.sort_by(|a, b| {
-        b.3.cmp(&a.3)
-            .then_with(|| b.2.cmp(&a.2))
+        b.2.cmp(&a.2)
             .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.0.latest.cmp(&a.0.latest))
     });
     targets.truncate(MAX_PREFETCH);
-    targets
-        .into_iter()
-        .map(|(id, latest, _, _)| (id, latest))
-        .collect()
+    targets.into_iter().map(|(target, _, _)| target).collect()
 }
 
-/// Prefetch recent history for unread `targets` whose local SQLite archive is behind `latest`.
-/// When `force_recent` is `true` (e.g. after a websocket reconnect), only skip a channel if
-/// `latest` itself is already stored locally (rather than trusting `local_newest >= latest`,
-/// which a single live RTM message arriving right after reconnect can satisfy while leaving an
-/// offline gap underneath).
-pub(super) async fn prefetch_targets<B: Backend>(
+/// Prefetch recent history for unread `targets` whose local SQLite archive does not cover the
+/// unread span `[last_read, latest]`. When `force_recent` is `true` (e.g. after a websocket
+/// reconnect), only skip a channel if `latest` itself is already stored locally and the stored
+/// contiguous span covers both `last_read` and `latest` (rather than trusting `local_newest >=
+/// latest`, which a single live RTM message or DM preview can satisfy while leaving unread history
+/// underneath).
+pub(super) async fn prefetch_targets<B: Backend, T: Into<PrefetchTarget>>(
     ctx: TaskCtx<B>,
-    targets: Vec<(ChannelId, Option<Ts>)>,
+    targets: Vec<T>,
     force_recent: bool,
     counts_epoch: u64,
 ) -> Result<(), CoreError> {
     let mut fetched = 0usize;
-    for (channel, latest) in targets {
+    for target in targets {
+        let PrefetchTarget {
+            channel,
+            latest,
+            last_read,
+        } = target.into();
         if let Some(ref latest_ts) = latest
             && !latest_ts.as_str().is_empty()
         {
             let (ws_check, ch_check) = (ctx.workspace.clone(), channel.clone());
             let target_ts = latest_ts.clone();
+            let last_read_ts = last_read.filter(|ts| !ts.as_str().is_empty());
             let conn_epoch = Arc::clone(&ctx.conn_epoch);
             let already_present = with_store(&ctx.store, move |s| {
                 let state = s.history_floor_state(&ws_check, &ch_check)?;
+                let covers_unreads = |st: &crate::store::HistoryFloorState| {
+                    st.tail >= target_ts && last_read_ts.as_ref().is_none_or(|lr| st.floor <= *lr)
+                };
+                let can_promote_unverified = |st: &crate::store::HistoryFloorState| {
+                    st.tail_verified
+                        || st.floor < st.tail
+                        || last_read_ts.as_ref().is_some_and(|lr| st.floor <= *lr)
+                };
                 if force_recent || state.as_ref().is_some_and(|st| !st.tail_verified) {
                     let has_msg = s.message(&ws_check, &ch_check, &target_ts)?.is_some();
-                    let tail_covers = state.as_ref().is_some_and(|st| st.tail >= target_ts);
+                    let span_covers = state
+                        .as_ref()
+                        .is_some_and(|st| covers_unreads(st) && can_promote_unverified(st));
                     let counts_current = conn_epoch.load(Ordering::SeqCst) == counts_epoch;
-                    if has_msg && tail_covers && counts_current {
+                    if has_msg && span_covers && counts_current {
                         s.mark_history_tail_verified(&ws_check, &ch_check)?;
                         Ok(true)
                     } else {
                         Ok(false)
                     }
                 } else {
-                    Ok(state.is_some_and(|st| st.tail >= target_ts))
+                    Ok(state.as_ref().is_some_and(covers_unreads))
                 }
             })
             .await?;
@@ -900,13 +946,13 @@ pub(super) async fn load_saved_items<B: Backend>(
     }
     let missing = items
         .iter()
-        .filter(|item| item.message.is_none())
+        .filter(|item| item.message.is_none() && !item.ts.as_str().is_empty())
         .map(|item| (item.channel.clone(), item.ts.clone()))
         .collect::<Vec<_>>();
     let lookup = hydrate_messages_batch(backend, events, missing).await;
     if !lookup.is_empty() {
         for item in &mut items {
-            if item.message.is_none() {
+            if item.message.is_none() && !item.ts.as_str().is_empty() {
                 item.message = lookup
                     .get(&(item.channel.clone(), item.ts.clone()))
                     .cloned();
@@ -990,5 +1036,627 @@ pub(super) async fn resolve_teams<B: Backend>(
             ctx.events.emit(Event::SidebarChanged);
         }
         Err(e) => ctx.events.report("team.info store", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ClientCounts, ConversationCounts};
+    use crate::client::tests::{FakeBackend, fake_core_parts};
+
+    #[tokio::test]
+    async fn prefetch_targets_does_not_skip_unread_channel_with_only_latest_message_stored() {
+        let base = 1_700_000_000_i64;
+        let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            user: Some(UserId::from("U1")),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        let ws = TeamId::from("T1");
+        let ch_live = ChannelId::from("C_LIVE_ONLY");
+        let ch_partial = ChannelId::from("C_PARTIAL_PAGE");
+
+        let counts = ClientCounts {
+            channels: vec![
+                ConversationCounts {
+                    id: ch_live.clone(),
+                    last_read: Some(t(40)),
+                    latest: Some(t(50)),
+                    has_unreads: true,
+                    ..Default::default()
+                },
+                ConversationCounts {
+                    id: ch_partial.clone(),
+                    last_read: Some(t(40)),
+                    latest: Some(t(50)),
+                    has_unreads: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let targets = select_prefetch_targets(&counts);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].last_read, Some(t(40)));
+        assert_eq!(targets[1].last_read, Some(t(40)));
+
+        let fake = FakeBackend::default();
+        // Backend recent_history serves full [35..=50].
+        for i in (35..=50_i64).rev() {
+            fake.push_message(mk(&ch_live, i));
+        }
+
+        let (store, events, mut rx) = fake_core_parts();
+        {
+            let mut s = store.lock().unwrap();
+            // Case 1: Only a single live/DM-preview message T50 is stored.
+            s.upsert_message(&ws, &ch_live, &mk(&ch_live, 50)).unwrap();
+            // Case 2: Even a verified 1-message page [T50] does not cover last_read=T40.
+            s.upsert_history_page(&ws, &ch_partial, &[mk(&ch_partial, 50)], base + 600)
+                .unwrap();
+        }
+
+        let media_tx = mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY).0;
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        prefetch_targets(
+            core.ctx(),
+            targets.clone(),
+            false,
+            core.conn_epoch.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+
+        let mut changed = HashSet::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::StoreChanged { channel } = ev {
+                changed.insert(channel);
+            }
+        }
+        assert!(
+            changed.contains(&ch_live),
+            "unread channel with only live T50 must not be skipped by prefetch_targets"
+        );
+        assert!(
+            changed.contains(&ch_partial),
+            "unread channel with floor T50 > last_read T40 must not be skipped by prefetch_targets"
+        );
+        {
+            let s = store.lock().unwrap();
+            assert!(
+                s.message(&ws, &ch_live, &t(45)).unwrap().is_some(),
+                "unread message T45 must be recovered for ch_live"
+            );
+            assert!(
+                s.message(&ws, &ch_partial, &t(45)).unwrap().is_some(),
+                "unread message T45 must be recovered for ch_partial"
+            );
+            let st = s.history_floor_state(&ws, &ch_live).unwrap().unwrap();
+            assert_eq!(st.floor, t(35));
+            assert_eq!(st.tail, t(50));
+            assert!(st.tail_verified);
+        }
+
+        // Now that [T35..=T50] covers [last_read=T40, latest=T50] with tail_verified = true,
+        // a second prefetch pass skips both channels without emitting StoreChanged.
+        prefetch_targets(
+            core.ctx(),
+            targets,
+            false,
+            core.conn_epoch.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+        let mut second_changed = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::StoreChanged { channel } = ev {
+                second_changed.push(channel);
+            }
+        }
+        assert!(
+            second_changed.is_empty(),
+            "channels whose verified floor <= last_read and tail >= latest should be skipped; got {second_changed:?}"
+        );
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prefetch_targets_does_not_skip_never_read_channel_with_single_unverified_message() {
+        let base = 1_700_000_000_i64;
+        let t = |i: i64| Ts::from(format!("{}.000100", base + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            user: Some(UserId::from("U1")),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_NEVER_READ");
+
+        let counts = ClientCounts {
+            channels: vec![ConversationCounts {
+                id: ch.clone(),
+                last_read: None,
+                latest: Some(t(20)),
+                has_unreads: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let targets = select_prefetch_targets(&counts);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].last_read, None);
+
+        let fake = FakeBackend::default();
+        for i in (10..=20_i64).rev() {
+            fake.push_message(mk(&ch, i));
+        }
+
+        let (store, events, mut rx) = fake_core_parts();
+        {
+            let mut s = store.lock().unwrap();
+            // Only a single live/preview message T20 is stored (unverified floor == tail == T20).
+            s.upsert_message(&ws, &ch, &mk(&ch, 20)).unwrap();
+            let before = s.history_floor_state(&ws, &ch).unwrap().unwrap();
+            assert_eq!(before.floor, t(20));
+            assert_eq!(before.tail, t(20));
+            assert!(!before.tail_verified);
+        }
+
+        let media_tx = mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY).0;
+        let mut core = Core::new(
+            fake.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        prefetch_targets(
+            core.ctx(),
+            targets,
+            false,
+            core.conn_epoch.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+
+        let mut changed = HashSet::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::StoreChanged { channel } = ev {
+                changed.insert(channel);
+            }
+        }
+        assert!(
+            changed.contains(&ch),
+            "never-read channel with only single unverified message must not be skipped"
+        );
+        {
+            let s = store.lock().unwrap();
+            assert!(
+                s.message(&ws, &ch, &t(15)).unwrap().is_some(),
+                "earlier message T15 must be fetched for never-read channel"
+            );
+            let after = s.history_floor_state(&ws, &ch).unwrap().unwrap();
+            assert_eq!(after.floor, t(10));
+            assert_eq!(after.tail, t(20));
+            assert!(after.tail_verified);
+        }
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn load_saved_items_skips_file_items_when_calling_messages_list() {
+        use crate::api::{
+            self, ActivityEntry, ActivityFeed, ActivityFeedFilter, ChannelBookmark, FilesFilter,
+            MessageContent, Page, PinnedItem, PostedMessage, SavedItem, SavedItemState,
+            ScheduledMessage, ScheduledMessageCreated, SectionCreated, ThreadsView, UploadFile,
+            UserBoot,
+        };
+        use crate::backend::{
+            ChannelsBackend, CollabBackend, FilesBackend, HuddleBackend, MessagingBackend,
+            UsersBackend, WorkspaceBackend,
+        };
+        use crate::types::{
+            ChannelSection, Conversation, DndStatus, File, Team, User, UserPresence,
+        };
+
+        type MessagesListCall = Vec<(ChannelId, Vec<Ts>)>;
+
+        #[derive(Clone, Default)]
+        struct SavedFileBackend {
+            inner: FakeBackend,
+            saved: Arc<Mutex<Vec<SavedItem>>>,
+            bodies: Arc<Mutex<HashMap<ChannelId, Vec<Message>>>>,
+            messages_list_calls: Arc<Mutex<Vec<MessagesListCall>>>,
+        }
+
+        impl WorkspaceBackend for SavedFileBackend {
+            async fn user_boot(&self) -> api::Result<UserBoot> {
+                self.inner.user_boot().await
+            }
+            async fn counts(&self) -> api::Result<ClientCounts> {
+                self.inner.counts().await
+            }
+            async fn users(&self) -> api::Result<Vec<User>> {
+                self.inner.users().await
+            }
+            async fn channel_sections(&self) -> api::Result<Vec<ChannelSection>> {
+                self.inner.channel_sections().await
+            }
+            async fn custom_emoji(&self) -> api::Result<HashMap<String, String>> {
+                self.inner.custom_emoji().await
+            }
+            async fn dm_list(&self) -> api::Result<Vec<Conversation>> {
+                self.inner.dm_list().await
+            }
+            async fn channel_memberships(&self) -> api::Result<Vec<Conversation>> {
+                self.inner.channel_memberships().await
+            }
+            async fn team_info(&self, team: TeamId) -> api::Result<Team> {
+                self.inner.team_info(team).await
+            }
+        }
+
+        impl MessagingBackend for SavedFileBackend {
+            async fn history_page(
+                &self,
+                channel: ChannelId,
+                latest: Option<Ts>,
+                cursor: Option<String>,
+            ) -> api::Result<Page<Message>> {
+                self.inner.history_page(channel, latest, cursor).await
+            }
+            async fn replies_page(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                cursor: Option<String>,
+            ) -> api::Result<Page<Message>> {
+                self.inner.replies_page(channel, thread_ts, cursor).await
+            }
+            async fn messages_list(
+                &self,
+                ids: Vec<(ChannelId, Vec<Ts>)>,
+            ) -> api::Result<HashMap<ChannelId, Vec<Message>>> {
+                self.messages_list_calls.lock().unwrap().push(ids.clone());
+                let bodies = self.bodies.lock().unwrap();
+                Ok(ids
+                    .into_iter()
+                    .map(|(ch, stamps)| {
+                        let msgs = bodies
+                            .get(&ch)
+                            .map(|all| {
+                                all.iter()
+                                    .filter(|m| stamps.contains(&m.ts))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (ch, msgs)
+                    })
+                    .collect())
+            }
+            async fn latest_message(&self, channel: ChannelId) -> api::Result<Option<Message>> {
+                self.inner.latest_message(channel).await
+            }
+            async fn recent_history(
+                &self,
+                channel: ChannelId,
+                limit: u32,
+            ) -> api::Result<Vec<Message>> {
+                self.inner.recent_history(channel, limit).await
+            }
+            async fn post_message(
+                &self,
+                channel: ChannelId,
+                content: MessageContent,
+                thread_ts: Option<Ts>,
+                broadcast: bool,
+                client_msg_id: Option<String>,
+            ) -> api::Result<PostedMessage> {
+                self.inner
+                    .post_message(channel, content, thread_ts, broadcast, client_msg_id)
+                    .await
+            }
+            async fn add_reaction(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                name: String,
+            ) -> api::Result<()> {
+                self.inner.add_reaction(channel, ts, name).await
+            }
+            async fn remove_reaction(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                name: String,
+            ) -> api::Result<()> {
+                self.inner.remove_reaction(channel, ts, name).await
+            }
+            async fn threads_view(&self) -> api::Result<ThreadsView> {
+                self.inner.threads_view().await
+            }
+            async fn activity_feed(
+                &self,
+                cursor: Option<String>,
+                filter: ActivityFeedFilter,
+            ) -> api::Result<ActivityFeed> {
+                self.inner.activity_feed(cursor, filter).await
+            }
+            async fn activity_mark_read(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_mark_read(entries).await
+            }
+            async fn activity_mark_unread(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_mark_unread(entries).await
+            }
+            async fn activity_archive(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_archive(entries).await
+            }
+            async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
+                self.inner.mark_read(channel, ts).await
+            }
+            async fn mark_thread_read(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                ts: Ts,
+            ) -> api::Result<()> {
+                self.inner.mark_thread_read(channel, thread_ts, ts).await
+            }
+            async fn mark_all_read(&self) -> api::Result<()> {
+                self.inner.mark_all_read().await
+            }
+            async fn set_thread_subscribed(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                last_read: Ts,
+                subscribed: bool,
+            ) -> api::Result<()> {
+                self.inner
+                    .set_thread_subscribed(channel, thread_ts, last_read, subscribed)
+                    .await
+            }
+            async fn pins(&self, channel: ChannelId) -> api::Result<Vec<PinnedItem>> {
+                self.inner.pins(channel).await
+            }
+            async fn set_pinned(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                pinned: bool,
+            ) -> api::Result<()> {
+                self.inner.set_pinned(channel, ts, pinned).await
+            }
+            async fn bookmarks(&self, channel: ChannelId) -> api::Result<Vec<ChannelBookmark>> {
+                self.inner.bookmarks(channel).await
+            }
+            async fn add_bookmark(
+                &self,
+                channel: ChannelId,
+                title: String,
+                url: String,
+            ) -> api::Result<()> {
+                self.inner.add_bookmark(channel, title, url).await
+            }
+            async fn schedule_message(
+                &self,
+                channel: ChannelId,
+                post_at: u64,
+                content: MessageContent,
+                thread_ts: Option<Ts>,
+            ) -> api::Result<ScheduledMessageCreated> {
+                self.inner
+                    .schedule_message(channel, post_at, content, thread_ts)
+                    .await
+            }
+            async fn scheduled_messages(&self) -> api::Result<Vec<ScheduledMessage>> {
+                self.inner.scheduled_messages().await
+            }
+            async fn delete_scheduled_message(
+                &self,
+                channel: ChannelId,
+                scheduled_message_id: String,
+            ) -> api::Result<()> {
+                self.inner
+                    .delete_scheduled_message(channel, scheduled_message_id)
+                    .await
+            }
+            async fn saved_list(&self, filter: &'static str) -> api::Result<Vec<SavedItem>> {
+                if filter == "saved" {
+                    Ok(self.saved.lock().unwrap().clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        impl ChannelsBackend for SavedFileBackend {
+            async fn conversation_info(&self, channel: ChannelId) -> api::Result<Conversation> {
+                self.inner.conversation_info(channel).await
+            }
+            async fn conversation_members(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+                self.inner.conversation_members(channel).await
+            }
+            async fn leave_conversation(&self, channel: ChannelId) -> api::Result<()> {
+                self.inner.leave_conversation(channel).await
+            }
+            async fn move_channel(
+                &self,
+                insert: Option<(String, ChannelId)>,
+                remove: Option<(String, ChannelId)>,
+            ) -> api::Result<()> {
+                self.inner.move_channel(insert, remove).await
+            }
+            async fn join_conversation(&self, channel: ChannelId) -> api::Result<Conversation> {
+                self.inner.join_conversation(channel).await
+            }
+            async fn set_topic(
+                &self,
+                channel: ChannelId,
+                topic: String,
+            ) -> api::Result<Conversation> {
+                self.inner.set_topic(channel, topic).await
+            }
+            async fn set_purpose(
+                &self,
+                channel: ChannelId,
+                purpose: String,
+            ) -> api::Result<Conversation> {
+                self.inner.set_purpose(channel, purpose).await
+            }
+            async fn channel_managers(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+                self.inner.channel_managers(channel).await
+            }
+            async fn open_dm(&self, users: Vec<UserId>) -> api::Result<Conversation> {
+                self.inner.open_dm(users).await
+            }
+            async fn create_section(&self, name: String) -> api::Result<SectionCreated> {
+                self.inner.create_section(name).await
+            }
+            async fn rename_section(
+                &self,
+                section: String,
+                name: String,
+                emoji: String,
+            ) -> api::Result<()> {
+                self.inner.rename_section(section, name, emoji).await
+            }
+            async fn delete_section(&self, section: String) -> api::Result<()> {
+                self.inner.delete_section(section).await
+            }
+            async fn set_starred(&self, channel: ChannelId, starred: bool) -> api::Result<()> {
+                self.inner.set_starred(channel, starred).await
+            }
+            async fn create_channel(
+                &self,
+                name: String,
+                is_private: bool,
+            ) -> api::Result<Conversation> {
+                self.inner.create_channel(name, is_private).await
+            }
+        }
+
+        impl UsersBackend for SavedFileBackend {
+            async fn user_info(&self, user: UserId) -> api::Result<User> {
+                self.inner.user_info(user).await
+            }
+            async fn user_presence(&self, user: UserId) -> api::Result<UserPresence> {
+                self.inner.user_presence(user).await
+            }
+            async fn set_notification_pref(
+                &self,
+                channel: ChannelId,
+                name: &'static str,
+                value: &'static str,
+            ) -> api::Result<()> {
+                self.inner.set_notification_pref(channel, name, value).await
+            }
+            async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
+                self.inner.dnd_info(user).await
+            }
+            async fn self_dnd_info(&self) -> api::Result<DndStatus> {
+                self.inner.self_dnd_info().await
+            }
+            async fn set_dnd_snooze(&self, minutes: u32) -> api::Result<DndStatus> {
+                self.inner.set_dnd_snooze(minutes).await
+            }
+            async fn end_dnd_snooze(&self) -> api::Result<DndStatus> {
+                self.inner.end_dnd_snooze().await
+            }
+        }
+
+        impl FilesBackend for SavedFileBackend {
+            async fn files(&self, filter: FilesFilter) -> api::Result<Vec<File>> {
+                self.inner.files(filter).await
+            }
+            async fn upload_files(
+                &self,
+                channel: ChannelId,
+                thread_ts: Option<Ts>,
+                content: Option<MessageContent>,
+                files: Vec<UploadFile>,
+            ) -> api::Result<Vec<File>> {
+                self.inner
+                    .upload_files(channel, thread_ts, content, files)
+                    .await
+            }
+        }
+
+        impl CollabBackend for SavedFileBackend {
+            async fn create_canvas(&self, channel: ChannelId) -> api::Result<String> {
+                self.inner.create_canvas(channel).await
+            }
+        }
+
+        impl HuddleBackend for SavedFileBackend {}
+
+        let ch_msg = ChannelId::from("C01");
+        let ts_msg = Ts::from("1700000001.000100");
+        let ch_file = ChannelId::from("F04");
+        let backend = SavedFileBackend::default();
+        *backend.saved.lock().unwrap() = vec![
+            SavedItem {
+                channel: ch_msg.clone(),
+                ts: ts_msg.clone(),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(10),
+                message: None,
+            },
+            SavedItem {
+                channel: ch_file.clone(),
+                ts: Ts::new(String::new()),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(20),
+                message: None,
+            },
+        ];
+        backend.bodies.lock().unwrap().insert(
+            ch_msg.clone(),
+            vec![Message {
+                ts: ts_msg.clone(),
+                text: "hydrated saved msg".into(),
+                ..Default::default()
+            }],
+        );
+
+        let (_store, events, _rx) = fake_core_parts();
+        let loaded = load_saved_items(&backend, &events).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded[0].message.as_ref().map(|m| m.text.as_str()),
+            Some("hydrated saved msg")
+        );
+        assert!(loaded[1].message.is_none());
+
+        let calls = backend.messages_list_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            vec![(ch_msg, vec![ts_msg])],
+            "file items with empty ts must never be sent to messages.list"
+        );
     }
 }

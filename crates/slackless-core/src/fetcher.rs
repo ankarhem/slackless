@@ -17,9 +17,41 @@ use tokio::runtime::Handle;
 use crate::api::{AssetClient, MAX_FILE_BYTES, SlackApi};
 use crate::types::time::now_epoch_secs;
 
-/// Where Slack serves workspace files and their thumbnails; these need the session cookie and are
-/// kept in memory only (never written to the public asset disk cache).
+/// Default prefix for Slack's primary file host; combined with [`is_private_slack_file_url`]
+/// (which also covers `https://files-origin.slack.com/...` and workspace `/files-pri/` +
+/// `/files-tmb/` URLs), these need the session cookie and are kept in memory only (never written
+/// to the public asset disk cache).
 const SLACK_FILES: &str = "https://files.slack.com/";
+
+/// Whether `raw` is a private Slack-hosted file or thumbnail URL that requires the session cookie
+/// and must never touch the public asset disk cache:
+/// - `https://files.slack.com/...` or `https://files-origin.slack.com/...`
+/// - `https://<workspace>.slack.com/files-pri/...` or `/files-tmb/...` (on any trusted HTTPS
+///   `slack.com` / `*.slack.com` host, matching `SlackApi::is_trusted_file_url`).
+fn is_private_slack_file_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.starts_with('.') || !crate::types::net::is_trusted_slack_host(host) {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("files.slack.com")
+        || host.eq_ignore_ascii_case("files-origin.slack.com")
+    {
+        return true;
+    }
+    let path = parsed.path();
+    path.starts_with("/files-pri/")
+        || path == "/files-pri"
+        || path.starts_with("/files-tmb/")
+        || path == "/files-tmb"
+}
 /// Maximum total bytes kept in the in-memory asset cache (12 MiB).
 const MAX_CACHE_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum number of cached URLs in the in-memory asset cache.
@@ -311,10 +343,15 @@ impl Fetcher {
         self.files.as_ref()?.file_cookie_header(url)
     }
 
-    /// The bytes at `url`. Slack-hosted files (thumbnails under `https://files.slack.com/`)
-    /// download through the signed-in client, which sends the session cookie to Slack file
-    /// hosts only; everything else is a public asset (served from the persistent disk cache on
-    /// cold start before hitting the network).
+    fn is_private_file_url(&self, url: &str) -> bool {
+        url.starts_with(self.private_prefix.as_ref()) || is_private_slack_file_url(url)
+    }
+
+    /// The bytes at `url`. Private Slack-hosted files (`https://files.slack.com/...`,
+    /// `https://files-origin.slack.com/...`, and `https://<workspace>.slack.com/files-pri/...` or
+    /// `/files-tmb/...`) download through the signed-in client, which sends the session cookie to
+    /// trusted Slack hosts only; everything else is a public asset (served from the persistent
+    /// disk cache on cold start before hitting the network).
     pub fn get(
         &self,
         url: String,
@@ -349,7 +386,7 @@ impl Fetcher {
             }) as FetchFuture);
         }
         let assets = self.assets.clone();
-        let is_private_file = url.starts_with(self.private_prefix.as_ref());
+        let is_private_file = self.is_private_file_url(&url);
         let files = self.files.clone().filter(|_| is_private_file);
         let cache = Arc::clone(&self.cache);
         let guard = InFlightGuard {
@@ -465,10 +502,8 @@ impl Fetcher {
         dest: PathBuf,
     ) -> impl Future<Output = Result<u64, String>> + Send + 'static + use<> {
         let assets = self.assets.clone();
-        let files = self
-            .files
-            .clone()
-            .filter(|_| url.starts_with(self.private_prefix.as_ref()));
+        let is_private_file = self.is_private_file_url(&url);
+        let files = self.files.clone().filter(|_| is_private_file);
         let task = self.runtime.spawn(async move {
             match files {
                 Some(api) => api.download_file_to_path(&url, &dest).await,
@@ -1014,5 +1049,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_private_slack_file_urls_and_excludes_public_assets() {
+        for private in [
+            "https://files.slack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com/files-tmb/T1-F1/a_480.png",
+            "https://files-origin.slack.com/files-pri/T1-F1/a.png",
+            "https://files-origin.slack.com/T1-F1/raw.bin",
+            "https://acme.slack.com/files-pri/T1-F1/a.png",
+            "https://acme.slack.com/files-tmb/T1-F1/a_720.jpg?t=123",
+            "https://acme.enterprise.slack.com/files-pri/T1-F1/doc.pdf",
+            "https://slack.com/files-pri/T1-F1/a.png",
+        ] {
+            assert!(
+                is_private_slack_file_url(private),
+                "expected private Slack file URL: {private}"
+            );
+        }
+
+        for public_or_untrusted in [
+            "https://ca.slack-edge.com/T1-U1-abc-72",
+            "https://a.slack-edge.com/80588/img/avatars/ava_0001-72.png",
+            "https://emoji.slack-edge.com/T1/party/123.png",
+            "https://acme.slack.com/img/avatar.png",
+            "https://acme.slack.com/files-pub/T1-F1/a.png",
+            "https://acme.slack.com/files-private/T1-F1/a.png",
+            "http://files.slack.com/files-pri/T1-F1/a.png",
+            "http://files-origin.slack.com/files-pri/T1-F1/a.png",
+            "http://acme.slack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com.evil.example/files-pri/T1-F1/a.png",
+            "https://files-origin.slack.com.evil.example/a.png",
+            "https://evilslack.com/files-pri/T1-F1/a.png",
+            "https://acme.slack.com@evil.example/files-pri/T1-F1/a.png",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_private_slack_file_url(public_or_untrusted),
+                "expected non-private URL: {public_or_untrusted}"
+            );
+        }
     }
 }

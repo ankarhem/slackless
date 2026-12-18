@@ -460,12 +460,13 @@ impl SavedMark {
     }
 }
 
-/// One saved message returned by `saved.list` (and hydrated via `messages.list`).
+/// One saved item returned by `saved.list` (message hydrated via `messages.list`, or saved file
+/// whose file ID is carried in `channel` with an empty `ts`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedItem {
-    /// Channel ID (`item_id` on the wire).
+    /// Channel ID for saved messages, or file ID for saved files (`item_id` on the wire).
     pub channel: ChannelId,
-    /// Message timestamp (`ts`).
+    /// Message timestamp (`ts`); empty for saved files (`item_type = "file"`).
     pub ts: Ts,
     pub state: SavedItemState,
     /// Reminder due time in unix seconds (`None` when unset / `0`).
@@ -514,9 +515,10 @@ pub(in crate::methods) fn parse_saved_list(wire: SavedListWire, filter: &str) ->
     };
     raw.into_iter()
         .filter(|item| {
-            (item.item_type.is_empty() || item.item_type == "message")
+            ((item.item_type.is_empty() || item.item_type == "message")
                 && !item.item_id.is_empty()
-                && !item.ts.is_empty()
+                && !item.ts.is_empty())
+                || (item.item_type == "file" && !item.item_id.is_empty())
         })
         .map(|item| {
             let state = if item.is_archived || item.state == "archived" || filter == "archived" {
@@ -532,7 +534,11 @@ pub(in crate::methods) fn parse_saved_list(wire: SavedListWire, filter: &str) ->
             };
             SavedItem {
                 channel: ChannelId::from(item.item_id.as_str()),
-                ts: Ts::new(item.ts),
+                ts: if item.item_type == "file" {
+                    Ts::new(String::new())
+                } else {
+                    Ts::new(item.ts)
+                },
                 state,
                 date_due: (item.date_due > 0).then_some(item.date_due),
                 date_created: (item.date_created > 0).then_some(item.date_created),
@@ -540,4 +546,78 @@ pub(in crate::methods) fn parse_saved_list(wire: SavedListWire, filter: &str) ->
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_saved_list_preserves_file_items_alongside_messages() {
+        let wire: SavedListWire = serde_json::from_value(serde_json::json!({
+            "saved_items": [
+                {
+                    "item_id": "C01",
+                    "item_type": "message",
+                    "ts": "1700000001.000100",
+                    "date_created": 1700000010,
+                    "date_due": 1700003600
+                },
+                {
+                    "item_id": "F04",
+                    "item_type": "file",
+                    "ts": "",
+                    "date_created": 1700000020,
+                    "date_due": 1700007200
+                },
+                {
+                    "item_id": "",
+                    "item_type": "file",
+                    "ts": ""
+                },
+                {
+                    "item_id": "C02",
+                    "item_type": "message",
+                    "ts": ""
+                },
+                {
+                    "item_id": "X09",
+                    "item_type": "unknown_kind",
+                    "ts": "1700000009.000100"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let parsed = parse_saved_list(wire, "saved");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].channel.as_str(), "C01");
+        assert_eq!(parsed[0].ts.as_str(), "1700000001.000100");
+        assert_eq!(parsed[0].date_due, Some(1700003600));
+        assert_eq!(parsed[1].channel.as_str(), "F04");
+        assert_eq!(parsed[1].ts.as_str(), "");
+        assert_eq!(parsed[1].state, SavedItemState::InProgress);
+        assert_eq!(parsed[1].date_created, Some(1700000020));
+        assert_eq!(parsed[1].date_due, Some(1700007200));
+    }
+
+    #[test]
+    fn parse_saved_list_forces_empty_ts_for_file_items_even_when_wire_includes_ts() {
+        let wire: SavedListWire = serde_json::from_value(serde_json::json!({
+            "saved_items": [
+                {
+                    "item_id": "F09",
+                    "item_type": "file",
+                    "ts": "1700000099.000100",
+                    "date_created": 1700000090
+                }
+            ]
+        }))
+        .unwrap();
+
+        let parsed = parse_saved_list(wire, "saved");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].channel.as_str(), "F09");
+        assert_eq!(parsed[0].ts.as_str(), "");
+    }
 }

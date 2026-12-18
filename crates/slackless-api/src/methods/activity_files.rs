@@ -666,13 +666,20 @@ impl SlackApi {
         mark: Option<SavedMark>,
         date_due: Option<Option<u64>>,
     ) -> Result<()> {
+        let item_type = if ts.as_str().is_empty() {
+            "file"
+        } else {
+            "message"
+        };
         let mut params = vec![
-            ("item_type", "message".to_owned()),
+            ("item_type", item_type.to_owned()),
             ("item_id", channel.to_string()),
-            ("ts", ts.to_string()),
-            ("_x_reason", "saved-api/updateSavedMessage".to_owned()),
-            ("_x_mode", MODE_ONLINE.to_owned()),
         ];
+        if item_type != "file" {
+            params.push(("ts", ts.to_string()));
+        }
+        params.push(("_x_reason", "saved-api/updateSavedMessage".to_owned()));
+        params.push(("_x_mode", MODE_ONLINE.to_owned()));
         if let Some(mark) = mark {
             params.push(("mark", mark.as_str().to_owned()));
         }
@@ -682,15 +689,22 @@ impl SlackApi {
         self.call_ok(method::SAVED_UPDATE, params).await
     }
 
-    /// `saved.delete`: remove a message from Later.
+    /// `saved.delete`: remove a message or file from Later.
     pub async fn saved_delete(&self, channel: &ChannelId, ts: &Ts) -> Result<()> {
-        let params = vec![
-            ("item_type", "message".to_owned()),
+        let item_type = if ts.as_str().is_empty() {
+            "file"
+        } else {
+            "message"
+        };
+        let mut params = vec![
+            ("item_type", item_type.to_owned()),
             ("item_id", channel.to_string()),
-            ("ts", ts.to_string()),
-            ("_x_reason", "saved-api/deleteSavedMessage".to_owned()),
-            ("_x_mode", MODE_ONLINE.to_owned()),
         ];
+        if item_type != "file" {
+            params.push(("ts", ts.to_string()));
+        }
+        params.push(("_x_reason", "saved-api/deleteSavedMessage".to_owned()));
+        params.push(("_x_mode", MODE_ONLINE.to_owned()));
         self.call_ok(method::SAVED_DELETE, params).await
     }
 

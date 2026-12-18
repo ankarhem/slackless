@@ -24,6 +24,11 @@ pub(crate) fn update_conversation_last_read(
             .is_some_and(|latest| &ts >= latest.ts())
         {
             conv.unread_count_display = Some(0);
+        } else if conv.latest.is_some()
+            && (conv.unread_count_display == Some(0)
+                || conv.last_read.as_ref().is_some_and(|cur| ts < *cur))
+        {
+            conv.unread_count_display = None;
         }
         conv.last_read = Some(ts);
         store.upsert_conversation(ws, &conv)?;
@@ -155,6 +160,19 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
             users: p.user_ids().cloned().collect(),
             presence: p.presence,
         }),
+        SlackEvent::PrefChange(pc) => {
+            if pc.name.is_empty() {
+                None
+            } else {
+                let mut prefs = store.prefs(ws)?.unwrap_or_default();
+                if !prefs.is_object() {
+                    prefs = serde_json::Value::Object(serde_json::Map::new());
+                }
+                prefs[pc.name.as_str()] = pc.value;
+                store.replace_prefs(ws, &prefs)?;
+                Some(Event::SidebarChanged)
+            }
+        }
         _ => None,
     })
 }
@@ -221,21 +239,72 @@ fn apply_message(store: &mut Store, ws: &TeamId, ev: MessageEvent) -> store::Res
             }
         }
         MessageEvent::Changed(mut c) => {
-            if !preserve_stored_message_metadata(store, ws, &channel, &mut c.message, false)? {
+            if !preserve_stored_message_metadata(
+                store,
+                ws,
+                &channel,
+                &mut c.message,
+                c.previous_message.as_deref(),
+                false,
+            )? {
                 return Ok(None);
             }
             store.upsert_message(ws, &channel, &c.message)?;
         }
-        MessageEvent::Deleted(d) => store.record_deletion(
-            ws,
-            &channel,
-            &d.deleted_ts,
-            d.event_ts.as_ref().or(d.ts.as_ref()),
-            d.previous_message.as_deref(),
-        )?,
+        MessageEvent::Deleted(d) => {
+            let existing = store.message(ws, &channel, &d.deleted_ts)?;
+            let already_deleted = existing.as_ref().is_some_and(|m| m.deleted);
+            let parent_thread_ts = d
+                .previous_message
+                .as_deref()
+                .and_then(|prev| prev.thread_ts.as_ref())
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|stored| stored.message.thread_ts.as_ref())
+                })
+                .filter(|tts| *tts != &d.deleted_ts)
+                .cloned();
+            store.record_deletion(
+                ws,
+                &channel,
+                &d.deleted_ts,
+                d.event_ts.as_ref().or(d.ts.as_ref()),
+                d.previous_message.as_deref(),
+            )?;
+            if !already_deleted
+                && let Some(thread_ts) = parent_thread_ts
+                && let Some(mut parent) = store
+                    .message(ws, &channel, &thread_ts)?
+                    .filter(|m| !m.deleted)
+                && let Some(count) = parent.message.reply_count
+            {
+                let live_replies: Vec<Ts> = store
+                    .thread_replies(ws, &channel, &thread_ts)?
+                    .into_iter()
+                    .filter(|r| {
+                        !r.deleted && r.message.ts != thread_ts && r.message.ts != d.deleted_ts
+                    })
+                    .map(|r| r.message.ts)
+                    .collect();
+                let new_count = count.saturating_sub(1).max(live_replies.len() as u32);
+                if new_count == 0 {
+                    parent.message.reply_count = None;
+                    parent.message.reply_users_count = None;
+                    parent.message.reply_users.clear();
+                    parent.message.latest_reply = None;
+                } else {
+                    parent.message.reply_count = Some(new_count);
+                    if parent.message.latest_reply.as_ref() == Some(&d.deleted_ts) {
+                        parent.message.latest_reply = live_replies.into_iter().max();
+                    }
+                }
+                store.upsert_message(ws, &channel, &parent.message)?;
+            }
+        }
         MessageEvent::Replied(r) => match r.message {
             Some(mut root) => {
-                if !preserve_stored_message_metadata(store, ws, &channel, &mut root, true)? {
+                if !preserve_stored_message_metadata(store, ws, &channel, &mut root, None, true)? {
                     return Ok(None);
                 }
                 store.upsert_message(ws, &channel, &root)?;
@@ -263,6 +332,7 @@ fn preserve_stored_message_metadata(
     ws: &TeamId,
     channel: &ChannelId,
     incoming: &mut Message,
+    previous: Option<&Message>,
     preserve_content: bool,
 ) -> store::Result<bool> {
     let Some(existing) = store.message(ws, channel, &incoming.ts)? else {
@@ -293,17 +363,24 @@ fn preserve_stored_message_metadata(
     if incoming.bot_profile.is_none() {
         incoming.bot_profile = existing.message.bot_profile;
     }
-    if incoming.reply_count.is_none() {
-        incoming.reply_count = existing.message.reply_count;
-    }
-    if incoming.reply_users_count.is_none() {
-        incoming.reply_users_count = existing.message.reply_users_count;
-    }
-    if incoming.reply_users.is_empty() && !existing.message.reply_users.is_empty() {
-        incoming.reply_users = existing.message.reply_users;
-    }
-    if incoming.latest_reply.is_none() {
-        incoming.latest_reply = existing.message.latest_reply;
+    // When Slack clears thread metadata after the last reply is deleted, `previous_message`
+    // carried `reply_count: Some(_)` while the new `message` explicitly omits it: do not
+    // resurrect stale thread counts from SQLite.
+    let cleared_thread_metadata =
+        previous.is_some_and(|prev| prev.reply_count.is_some() && incoming.reply_count.is_none());
+    if !cleared_thread_metadata {
+        if incoming.reply_count.is_none() {
+            incoming.reply_count = existing.message.reply_count;
+        }
+        if incoming.reply_users_count.is_none() {
+            incoming.reply_users_count = existing.message.reply_users_count;
+        }
+        if incoming.reply_users.is_empty() && !existing.message.reply_users.is_empty() {
+            incoming.reply_users = existing.message.reply_users;
+        }
+        if incoming.latest_reply.is_none() {
+            incoming.latest_reply = existing.message.latest_reply;
+        }
     }
     if incoming.subscribed.is_none() {
         incoming.subscribed = existing.message.subscribed;
@@ -1639,5 +1716,336 @@ mod tests {
         );
         let after_caught_up = store.conversation(&ws(), &ch).unwrap().unwrap();
         assert_eq!(after_caught_up.unread_count_display, Some(0));
+    }
+
+    #[test]
+    fn thread_reply_deletion_decrements_reply_count_and_changed_does_not_resurrect() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = c1();
+        let root_ts = Ts::from("1700000001.000100");
+        let reply2_ts = Ts::from("1700000002.000100");
+        let reply3_ts = Ts::from("1700000003.000100");
+
+        let root = Message {
+            ts: root_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            text: "root".into(),
+            reply_count: Some(2),
+            reply_users_count: Some(2),
+            reply_users: vec![UserId::from("U1"), UserId::from("U2")],
+            latest_reply: Some(reply3_ts.clone()),
+            ..Default::default()
+        };
+        let reply2 = Message {
+            ts: reply2_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(UserId::from("U1")),
+            text: "first reply".into(),
+            ..Default::default()
+        };
+        let reply3 = Message {
+            ts: reply3_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(UserId::from("U2")),
+            text: "second reply".into(),
+            ..Default::default()
+        };
+        store.upsert_message(&ws(), &ch, &root).unwrap();
+        store.upsert_message(&ws(), &ch, &reply2).unwrap();
+        store.upsert_message(&ws(), &ch, &reply3).unwrap();
+
+        // Deleting latest reply T3 decrements reply_count to 1 and recomputes latest_reply to T2.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_deleted","channel":"C1",
+                    "deleted_ts":"1700000003.000100",
+                    "previous_message":{"ts":"1700000003.000100","thread_ts":"1700000001.000100","text":"second reply"}}"#,
+            ),
+        );
+        let after_first_del = store
+            .message(&ws(), &ch, &root_ts)
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(after_first_del.reply_count, Some(1));
+        assert_eq!(after_first_del.latest_reply, Some(reply2_ts.clone()));
+
+        // A `message_changed` where `previous_message` had `reply_count` and `message` omits it
+        // must NOT resurrect `reply_count` or `latest_reply` from SQLite.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "previous_message":{"ts":"1700000001.000100","text":"root","reply_count":1,"latest_reply":"1700000002.000100"},
+                    "message":{"ts":"1700000001.000100","text":"root"}}"#,
+            ),
+        );
+        let after_cleared_changed = store
+            .message(&ws(), &ch, &root_ts)
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(after_cleared_changed.reply_count, None);
+        assert_eq!(after_cleared_changed.latest_reply, None);
+        assert!(after_cleared_changed.reply_users.is_empty());
+
+        // Restore reply_count=1 and verify deleting the final remaining reply T2 clears all thread metadata.
+        let mut restored = after_cleared_changed;
+        restored.reply_count = Some(1);
+        restored.reply_users_count = Some(1);
+        restored.reply_users = vec![UserId::from("U1")];
+        restored.latest_reply = Some(reply2_ts.clone());
+        store.upsert_message(&ws(), &ch, &restored).unwrap();
+
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_deleted","channel":"C1",
+                    "deleted_ts":"1700000002.000100"}"#,
+            ),
+        );
+        let after_second_del = store
+            .message(&ws(), &ch, &root_ts)
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(after_second_del.reply_count, None);
+        assert_eq!(after_second_del.reply_users_count, None);
+        assert!(after_second_del.reply_users.is_empty());
+        assert_eq!(after_second_del.latest_reply, None);
+    }
+
+    #[test]
+    fn update_conversation_last_read_rewinds_and_clears_stale_zero_unread_count() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = c1();
+        let conv = crate::types::Conversation {
+            id: ch.clone(),
+            last_read: Some(Ts::from("1700000100.000100")),
+            latest: Some(crate::types::conversation::Latest::Ts(Ts::from(
+                "1700000100.000100",
+            ))),
+            unread_count_display: Some(0),
+            ..Default::default()
+        };
+        store.upsert_conversation(&ws(), &conv).unwrap();
+
+        update_conversation_last_read(&mut store, &ws(), &ch, Ts::from("1700000049.000100"), None)
+            .unwrap();
+        let rewound = store.conversation(&ws(), &ch).unwrap().unwrap();
+        assert_eq!(rewound.last_read, Some(Ts::from("1700000049.000100")));
+        assert_eq!(
+            rewound.unread_count_display, None,
+            "rewinding last_read behind latest must clear stale unread_count_display = Some(0)"
+        );
+    }
+
+    #[test]
+    fn pref_change_patches_store_prefs_and_emits_sidebar_changed() {
+        let mut store = Store::open_in_memory().expect("store");
+        store
+            .replace_prefs(&ws(), &serde_json::json!({ "display_real_names": true }))
+            .unwrap();
+
+        let emitted = apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"pref_change","name":"muted_channels","value":"C1,C2"}"#),
+        );
+        assert_eq!(emitted, Some(Event::SidebarChanged));
+
+        let prefs = store.prefs(&ws()).unwrap().expect("prefs persisted");
+        assert_eq!(prefs["display_real_names"], serde_json::json!(true));
+        assert_eq!(prefs["muted_channels"], serde_json::json!("C1,C2"));
+    }
+
+    #[test]
+    fn message_deleted_does_not_double_decrement_reply_count_after_parent_changed() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = c1();
+        let root_ts = Ts::from("1700000001.000100");
+        let reply2_ts = Ts::from("1700000002.000100");
+        let reply3_ts = Ts::from("1700000003.000100");
+
+        let root = Message {
+            ts: root_ts.clone(),
+            text: "root".into(),
+            reply_count: Some(2),
+            reply_users_count: Some(1),
+            reply_users: vec![UserId::from("U1")],
+            latest_reply: Some(reply3_ts.clone()),
+            ..Default::default()
+        };
+        let reply2 = Message {
+            ts: reply2_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            text: "first reply".into(),
+            ..Default::default()
+        };
+        let reply3 = Message {
+            ts: reply3_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            text: "second reply".into(),
+            ..Default::default()
+        };
+        store.upsert_message(&ws(), &ch, &root).unwrap();
+        store.upsert_message(&ws(), &ch, &reply2).unwrap();
+        store.upsert_message(&ws(), &ch, &reply3).unwrap();
+
+        // Slack delivers parent `message_changed` (already decremented to reply_count = 1)
+        // BEFORE `message_deleted(T3)` while T2 is still live.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "previous_message":{"ts":"1700000001.000100","text":"root","reply_count":2,"latest_reply":"1700000003.000100"},
+                    "message":{"ts":"1700000001.000100","text":"root","reply_count":1,"reply_users_count":1,"reply_users":["U1"],"latest_reply":"1700000002.000100"}}"#,
+            ),
+        );
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_deleted","channel":"C1",
+                    "deleted_ts":"1700000003.000100",
+                    "previous_message":{"ts":"1700000003.000100","thread_ts":"1700000001.000100","text":"second reply"}}"#,
+            ),
+        );
+
+        let after = store
+            .message(&ws(), &ch, &root_ts)
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(
+            after.reply_count,
+            Some(1),
+            "deleting T3 after parent message_changed(reply_count=1) must keep live reply count 1"
+        );
+        assert_eq!(after.latest_reply, Some(reply2_ts));
+    }
+
+    #[test]
+    fn update_conversation_last_read_preserves_counts_on_forward_or_equal_or_no_latest_and_clears_on_rewind_or_stale_zero()
+     {
+        let mut store = Store::open_in_memory().expect("store");
+        let ws = ws();
+        let ch = c1();
+        let seed = |store: &mut Store,
+                    latest: Option<&str>,
+                    last_read: Option<&str>,
+                    unread: Option<u32>| {
+            let conv = slackless_types::Conversation {
+                id: ch.clone(),
+                latest: latest.map(|s| slackless_types::Latest::Ts(Ts::from(s))),
+                last_read: last_read.map(Ts::from),
+                unread_count_display: unread,
+                ..Default::default()
+            };
+            store.upsert_conversation(&ws, &conv).unwrap();
+        };
+
+        // Forward advance still below latest preserves non-zero unread_count_display.
+        seed(&mut store, Some("100.0"), Some("50.0"), Some(3));
+        update_conversation_last_read(&mut store, &ws, &ch, Ts::from("75.0"), None).unwrap();
+        assert_eq!(
+            store
+                .conversation(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .unread_count_display,
+            Some(3)
+        );
+
+        // Equal ts == last_read still below latest preserves non-zero unread_count_display.
+        seed(&mut store, Some("100.0"), Some("50.0"), Some(3));
+        update_conversation_last_read(&mut store, &ws, &ch, Ts::from("50.0"), None).unwrap();
+        assert_eq!(
+            store
+                .conversation(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .unread_count_display,
+            Some(3)
+        );
+
+        // Rewind (ts < last_read) below latest clears non-zero unread_count_display to None.
+        seed(&mut store, Some("100.0"), Some("80.0"), Some(3));
+        update_conversation_last_read(&mut store, &ws, &ch, Ts::from("40.0"), None).unwrap();
+        assert_eq!(
+            store
+                .conversation(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .unread_count_display,
+            None
+        );
+
+        // Forward advance below latest with stale Some(0) clears unread_count_display to None.
+        seed(&mut store, Some("100.0"), Some("40.0"), Some(0));
+        update_conversation_last_read(&mut store, &ws, &ch, Ts::from("60.0"), None).unwrap();
+        assert_eq!(
+            store
+                .conversation(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .unread_count_display,
+            None
+        );
+
+        // Without a known latest message, rewind must not clear unread_count_display.
+        seed(&mut store, None, Some("80.0"), Some(0));
+        update_conversation_last_read(&mut store, &ws, &ch, Ts::from("40.0"), None).unwrap();
+        assert_eq!(
+            store
+                .conversation(&ws, &ch)
+                .unwrap()
+                .unwrap()
+                .unread_count_display,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn message_changed_with_reply_count_present_still_preserves_stored_thread_metadata() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = c1();
+        let root_ts = Ts::from("1700000010.000100");
+        let latest_ts = Ts::from("1700000020.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            text: "root".into(),
+            reply_count: Some(2),
+            reply_users_count: Some(1),
+            reply_users: vec![UserId::from("U1")],
+            latest_reply: Some(latest_ts.clone()),
+            ..Default::default()
+        };
+        store.upsert_message(&ws(), &ch, &root).unwrap();
+
+        // Incoming edit carries reply_count: Some(2) (not cleared!) while omitting reply_users and
+        // latest_reply; stored thread metadata must still be preserved.
+        apply_event(
+            &mut store,
+            &ws(),
+            event(
+                r#"{"type":"message","subtype":"message_changed","channel":"C1",
+                    "previous_message":{"ts":"1700000010.000100","text":"root","reply_count":2},
+                    "message":{"ts":"1700000010.000100","text":"root edited","reply_count":2}}"#,
+            ),
+        );
+        let after = store
+            .message(&ws(), &ch, &root_ts)
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(after.reply_count, Some(2));
+        assert_eq!(after.reply_users, vec![UserId::from("U1")]);
+        assert_eq!(after.latest_reply, Some(latest_ts));
     }
 }

@@ -648,6 +648,7 @@ mod state_machine {
     use super::*;
     use std::collections::HashSet;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
 
     use crate::audio::AudioSharedState;
     use crate::backend::VideoFrameSink;
@@ -905,8 +906,10 @@ mod state_machine {
             share_audio: bool,
             _on_preview: VideoFrameSink,
             _perf: Arc<HuddlePerfCounters>,
+            _on_ended: crate::content_share::ContentShareEndedCallback,
         ) -> Pin<Box<dyn Future<Output = crate::Result<Self::ScreenShare>> + Send>> {
             if self.fail_screen_share {
+                self.screen_share_active = None;
                 return Box::pin(async { Err(HuddleError::Video("screen capture denied".into())) });
             }
             self.screen_share_active = Some(source_id);
@@ -988,8 +991,15 @@ mod state_machine {
             media,
             parked_inbound_audio: None,
             audio_switch_in_flight: false,
+            audio_op: None,
             camera_gen: 0,
+            camera_latest_gen: Arc::new(AtomicU64::new(0)),
+            camera_op: None,
+            pending_camera: None,
             screen_share_gen: 0,
+            screen_share_latest_gen: Arc::new(AtomicU64::new(0)),
+            screen_share_op: None,
+            pending_screen_share: None,
             shared: AudioSharedState::from_config(&HuddleAudioConfig::default()),
             remote_sources: Vec::new(),
             active_remote_tiles: HashSet::new(),
@@ -2608,6 +2618,254 @@ mod state_machine {
         vdec_tx.send(None).unwrap();
         join.join().expect("decoder thread joins cleanly");
     }
+
+    #[tokio::test]
+    async fn failed_replacement_screen_share_cleans_up_active_share_state() {
+        let creds = test_creds();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut rt, mut bg_rx) = make_runtime(&creds, &tx, FakeMedia::default());
+        let mut config = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot::default();
+        let rtc = FakeRtc::default();
+        let mut sig = FakeSignal::default();
+
+        // Start camera + active screen share with system audio.
+        handle_control(
+            Some(HuddleControl::SetCamera {
+                enabled: true,
+                device_index: Some(0),
+                blur: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        handle_control(
+            Some(HuddleControl::SetScreenShare {
+                source_id: Some("window:1".into()),
+                share_audio: true,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        assert!(snap.video && snap.sharing);
+        assert_eq!(snap.share_source_id.as_deref(), Some("window:1"));
+        assert_eq!(
+            snap.screen_audio_device.as_deref(),
+            Some("System Audio Tap")
+        );
+        assert!(rt.media.camera_compact);
+
+        let _ = drain_updates(&mut rx);
+        sig.sent.clear();
+
+        // Switching to a failing screen share must fully clean up the prior active share.
+        rt.media.fail_screen_share = true;
+        handle_control(
+            Some(HuddleControl::SetScreenShare {
+                source_id: Some("window:2".into()),
+                share_audio: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+
+        assert!(!snap.sharing);
+        assert!(snap.share_source_id.is_none());
+        assert!(snap.screen_audio_device.is_none());
+        assert!(!rt.media.camera_compact);
+        assert!(snap.error.as_deref().unwrap().contains("screen capture"));
+        assert!(
+            drain_updates(&mut rx)
+                .iter()
+                .any(|u| matches!(u, HuddleUpdate::VideoTileClosed(VideoTileKey::LocalScreen))),
+            "LocalScreen tile must close when replacement screen share fails"
+        );
+        let expected_withdraw =
+            crate::peer_message::build_capabilities_message(&creds.attendee_id, false);
+        assert!(
+            sig.sent.iter().any(|f| {
+                f.data_message.as_ref().is_some_and(|dm| {
+                    dm.messages.iter().any(|m| {
+                        m.topic.as_deref() == Some(SLACK_DATA_CHANNEL_TOPIC)
+                            && m.data.as_deref() == Some(expected_withdraw.as_slice())
+                    })
+                })
+            }),
+            "screen-share draw capabilities must be withdrawn when replacement share fails"
+        );
+        assert_eq!(
+            rt.perf.sample(1.0, 0, 0).tx_backend.as_deref(),
+            Some("MockCamera (HW)"),
+            "camera TX perf must stay intact while camera is still active"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_screen_share_ended_clears_share_state_and_preserves_camera_tx_perf() {
+        let creds = test_creds();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut rt, mut bg_rx) = make_runtime(&creds, &tx, FakeMedia::default());
+        let mut config = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot::default();
+        let rtc = FakeRtc::default();
+        let mut sig = FakeSignal::default();
+
+        // Start camera (populates TX perf) and active screen share with audio.
+        handle_control(
+            Some(HuddleControl::SetCamera {
+                enabled: true,
+                device_index: Some(0),
+                blur: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        handle_control(
+            Some(HuddleControl::SetScreenShare {
+                source_id: Some("window:42".into()),
+                share_audio: true,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        assert!(snap.video && snap.sharing);
+        assert!(rt.media.camera_compact);
+        let active_gen = rt.screen_share_gen;
+
+        let _ = drain_updates(&mut rx);
+        sig.sent.clear();
+
+        // Stale generation ScreenShareEnded must be ignored.
+        apply_background_done(
+            BackgroundDone::ScreenShareEnded {
+                generation: active_gen - 1,
+            },
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        assert!(snap.sharing);
+        assert!(sig.sent.is_empty());
+
+        // Unexpected ScreenShareEnded for the active generation while camera is on.
+        apply_background_done(
+            BackgroundDone::ScreenShareEnded {
+                generation: active_gen,
+            },
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+
+        assert!(!snap.sharing);
+        assert!(snap.share_source_id.is_none());
+        assert!(snap.screen_audio_device.is_none());
+        assert!(rt.media.screen_share_active.is_none());
+        assert!(!rt.media.camera_compact);
+        assert!(
+            drain_updates(&mut rx)
+                .iter()
+                .any(|u| matches!(u, HuddleUpdate::VideoTileClosed(VideoTileKey::LocalScreen))),
+            "LocalScreen tile must close on unexpected #content termination"
+        );
+        let expected_withdraw =
+            crate::peer_message::build_capabilities_message(&creds.attendee_id, false);
+        assert!(
+            sig.sent.iter().any(|f| {
+                f.data_message.as_ref().is_some_and(|dm| {
+                    dm.messages.iter().any(|m| {
+                        m.topic.as_deref() == Some(SLACK_DATA_CHANNEL_TOPIC)
+                            && m.data.as_deref() == Some(expected_withdraw.as_slice())
+                    })
+                })
+            }),
+            "screen-share draw capabilities must be withdrawn on unexpected termination"
+        );
+        assert_eq!(
+            rt.perf.sample(1.0, 0, 0).tx_backend.as_deref(),
+            Some("MockCamera (HW)"),
+            "camera TX perf must be preserved when screen share ends while camera is on"
+        );
+
+        // When camera is off, unexpected ScreenShareEnded clears TX perf.
+        handle_control(
+            Some(HuddleControl::SetCamera {
+                enabled: false,
+                device_index: Some(0),
+                blur: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        handle_control(
+            Some(HuddleControl::SetScreenShare {
+                source_id: Some("window:99".into()),
+                share_audio: false,
+            }),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        settle_background(&mut rt, &mut bg_rx, &mut config, &mut snap, &rtc, &mut sig).await;
+        rt.perf.set_tx_backend("ScreenCapture (HW)");
+        rt.perf.record_tx_frame(1920, 1080, 8_192, 500);
+        apply_background_done(
+            BackgroundDone::ScreenShareEnded {
+                generation: rt.screen_share_gen,
+            },
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        assert!(!snap.sharing);
+        assert_eq!(
+            rt.perf.sample(1.0, 0, 0).tx_backend,
+            None,
+            "TX perf must be cleared when screen share ends with camera off"
+        );
+    }
 }
 
 mod handshake_and_connected_loop_tests {
@@ -2655,6 +2913,11 @@ mod handshake_and_connected_loop_tests {
         camera_installs: AtomicU32,
         screen_stop_count: AtomicU32,
         screen_share_installs: AtomicU32,
+        detached_audio_drops: AtomicU32,
+        detached_screen_stops: AtomicU32,
+        active_screen_starts: AtomicU32,
+        max_concurrent_screen_starts: AtomicU32,
+        started_screen_sources: Mutex<Vec<String>>,
         /// Fired when the client answers a server PING.
         pong_sent: tokio::sync::Notify,
         jukebox_calls: Mutex<Vec<(Option<String>, Option<String>)>>,
@@ -2934,9 +3197,9 @@ mod handshake_and_connected_loop_tests {
 
     impl MediaDevices for MockMedia {
         type InboundAudio = ();
-        type Audio = ();
+        type Audio = Arc<MockLog>;
         type Camera = ();
-        type ScreenShare = ();
+        type ScreenShare = Arc<MockLog>;
 
         fn stop_audio(&mut self) -> crate::session::io::BoxFuture<'static, ()> {
             if self.running_audio {
@@ -2951,16 +3214,17 @@ mod handshake_and_connected_loop_tests {
             _new: HuddleAudioConfig,
             _prev: HuddleAudioConfig,
             _parked: Option<()>,
-        ) -> BoxFuture<'static, AudioSwitch<(), ()>> {
+        ) -> BoxFuture<'static, AudioSwitch<Arc<MockLog>, ()>> {
             let stop = self.stop_audio();
             let gate = self.restart_gate.take();
+            let log = Arc::clone(&self.log);
             Box::pin(async move {
                 stop.await;
                 tokio::task::spawn_blocking(move || {
                     if let Some(gate) = gate {
                         gate.block();
                     }
-                    AudioSwitch::Switched(())
+                    AudioSwitch::Switched(log)
                 })
                 .await
                 .unwrap_or_else(|e| AudioSwitch::Failed {
@@ -2971,7 +3235,7 @@ mod handshake_and_connected_loop_tests {
             })
         }
 
-        fn install_audio(&mut self, _audio: ()) {
+        fn install_audio(&mut self, _audio: Arc<MockLog>) {
             self.running_audio = true;
             self.log.audio_restarts.fetch_add(1, Ordering::SeqCst);
         }
@@ -3032,30 +3296,38 @@ mod handshake_and_connected_loop_tests {
         fn start_screen_share(
             &mut self,
             _creds: HuddleCredentials,
-            _source_id: String,
+            source_id: String,
             _share_audio: bool,
             on_preview: VideoFrameSink,
             _perf: Arc<HuddlePerfCounters>,
-        ) -> BoxFuture<'static, Result<()>> {
+            _on_ended: crate::content_share::ContentShareEndedCallback,
+        ) -> BoxFuture<'static, Result<Arc<MockLog>>> {
             let gate = self.restart_gate.take();
             let slot = Arc::clone(&self.screen_preview_slot);
+            let log = Arc::clone(&self.log);
             Box::pin(async move {
                 tokio::task::spawn_blocking(move || {
+                    let concurrent = log.active_screen_starts.fetch_add(1, Ordering::SeqCst) + 1;
+                    log.max_concurrent_screen_starts
+                        .fetch_max(concurrent, Ordering::SeqCst);
+                    log.started_screen_sources.lock().unwrap().push(source_id);
                     if let Some(gate) = gate {
                         gate.block();
                     }
                     *slot.lock().unwrap() = Some(on_preview);
+                    log.active_screen_starts.fetch_sub(1, Ordering::SeqCst);
+                    log
                 })
                 .await
                 .map_err(|e| HuddleError::Video(format!("mock screen share panicked: {e}")))
             })
         }
 
-        fn screen_share_loopback(_: &()) -> Option<String> {
+        fn screen_share_loopback(_: &Arc<MockLog>) -> Option<String> {
             None
         }
 
-        fn install_screen_share(&mut self, _share: ()) {
+        fn install_screen_share(&mut self, _share: Arc<MockLog>) {
             self.log
                 .screen_share_installs
                 .fetch_add(1, Ordering::SeqCst);
@@ -3065,6 +3337,18 @@ mod handshake_and_connected_loop_tests {
             let log = Arc::clone(&self.log);
             Box::pin(async move {
                 log.screen_stop_count.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+
+        fn stop_detached_screen_share(share: Arc<MockLog>) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                share.detached_screen_stops.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+
+        fn drop_detached_audio(audio: Arc<MockLog>) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                audio.detached_audio_drops.fetch_add(1, Ordering::SeqCst);
             })
         }
 
@@ -4262,5 +4546,243 @@ mod handshake_and_connected_loop_tests {
             matches!(exit, LoopExit::LeftCleanly),
             "kick_notification targeting self must exit cleanly"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn teardown_awaits_in_flight_background_media_ops_before_returning() {
+        // (a1) Leave arriving while switch_audio is pending must await cleanup before returning.
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (mut factory, _sig_tx, log) = MockFactory::ok_default();
+            factory.rtc_initial_state = RTCPeerConnectionState::Connected;
+            factory.restart_gate = Some(RestartGate {
+                entered: Some(entered_tx),
+                release: release_rx,
+            });
+            let pc_state_slot = Arc::clone(&factory.pc_state_tx);
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let c = creds();
+            let loop_task = tokio::spawn(async move {
+                let mut config = HuddleAudioConfig::default();
+                let mut snap = HuddleSessionSnapshot::default();
+                let mut pending = VecDeque::new();
+                run_connected_loop_with(
+                    &mut factory,
+                    &c,
+                    &mut config,
+                    &mut snap,
+                    &mut ctrl_rx,
+                    &mut pending,
+                    &upd_tx,
+                    false,
+                )
+                .await
+            });
+            wait_until("handshake", || pc_state_slot.lock().unwrap().is_some()).await;
+
+            ctrl_tx
+                .send(HuddleControl::SetAudioDevices {
+                    input: Some("USB Mic".into()),
+                    output: Some("Headphones".into()),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("audio switch entered")
+                .unwrap();
+
+            ctrl_tx.send(HuddleControl::Leave).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !loop_task.is_finished(),
+                "teardown must wait for in-flight switch_audio cleanup before returning"
+            );
+
+            release_tx.send(()).unwrap();
+            let exit = tokio::time::timeout(Duration::from_secs(5), loop_task)
+                .await
+                .expect("loop exited after release")
+                .unwrap();
+            assert!(matches!(exit, LoopExit::LeftCleanly));
+            assert_eq!(
+                log.detached_audio_drops.load(Ordering::SeqCst),
+                1,
+                "detached audio must finish dropping before run_connected_loop_with returns"
+            );
+        }
+
+        // (a2) Reconnect arriving while start_screen_share is pending must await cleanup before returning.
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (mut factory, sig_tx, log) = MockFactory::ok_default();
+            factory.rtc_initial_state = RTCPeerConnectionState::Connected;
+            factory.restart_gate = Some(RestartGate {
+                entered: Some(entered_tx),
+                release: release_rx,
+            });
+            let pc_state_slot = Arc::clone(&factory.pc_state_tx);
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let c = creds();
+            let loop_task = tokio::spawn(async move {
+                let mut config = HuddleAudioConfig::default();
+                let mut snap = HuddleSessionSnapshot::default();
+                let mut pending = VecDeque::new();
+                run_connected_loop_with(
+                    &mut factory,
+                    &c,
+                    &mut config,
+                    &mut snap,
+                    &mut ctrl_rx,
+                    &mut pending,
+                    &upd_tx,
+                    false,
+                )
+                .await
+            });
+            wait_until("handshake", || pc_state_slot.lock().unwrap().is_some()).await;
+
+            ctrl_tx
+                .send(HuddleControl::SetScreenShare {
+                    source_id: Some("monitor:1".into()),
+                    share_audio: false,
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("screen share start entered")
+                .unwrap();
+
+            // Simulate unexpected signaling drop triggering Reconnect.
+            sig_tx.send(Ok(None)).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !loop_task.is_finished(),
+                "reconnect teardown must wait for in-flight start_screen_share cleanup"
+            );
+
+            release_tx.send(()).unwrap();
+            let exit = tokio::time::timeout(Duration::from_secs(5), loop_task)
+                .await
+                .expect("loop exited after release")
+                .unwrap();
+            assert!(matches!(
+                exit,
+                LoopExit::Reconnect {
+                    was_connected: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                log.detached_screen_stops.load(Ordering::SeqCst),
+                1,
+                "detached screen share must finish stopping before reconnect returns"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_screen_share_toggles_serialize_without_overlapping_starts() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (mut factory, _sig_tx, log) = MockFactory::ok_default();
+        factory.rtc_initial_state = RTCPeerConnectionState::Connected;
+        factory.restart_gate = Some(RestartGate {
+            entered: Some(entered_tx),
+            release: release_rx,
+        });
+        let pc_state_slot = Arc::clone(&factory.pc_state_tx);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+        let c = creds();
+        let loop_task = tokio::spawn(async move {
+            let mut config = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot::default();
+            let mut pending = VecDeque::new();
+            run_connected_loop_with(
+                &mut factory,
+                &c,
+                &mut config,
+                &mut snap,
+                &mut ctrl_rx,
+                &mut pending,
+                &upd_tx,
+                false,
+            )
+            .await
+        });
+        wait_until("handshake", || pc_state_slot.lock().unwrap().is_some()).await;
+
+        ctrl_tx
+            .send(HuddleControl::SetScreenShare {
+                source_id: Some("monitor:a".into()),
+                share_audio: false,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first screen share started")
+            .unwrap();
+
+        // Issue a second screen share while the first is still mid-handshake.
+        ctrl_tx
+            .send(HuddleControl::SetScreenShare {
+                source_id: Some("monitor:b".into()),
+                share_audio: false,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *log.started_screen_sources.lock().unwrap(),
+            vec!["monitor:a"],
+            "second start_screen_share must wait until the first finishes"
+        );
+        assert_eq!(log.max_concurrent_screen_starts.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).unwrap();
+        wait_until("second screen share installed", || {
+            log.screen_share_installs.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        assert_eq!(
+            log.max_concurrent_screen_starts.load(Ordering::SeqCst),
+            1,
+            "two start_screen_share calls must never overlap concurrently"
+        );
+        assert_eq!(
+            *log.started_screen_sources.lock().unwrap(),
+            vec!["monitor:a", "monitor:b"]
+        );
+        assert_eq!(
+            log.detached_screen_stops.load(Ordering::SeqCst),
+            1,
+            "superseded monitor:a share must be stopped cleanly before monitor:b starts"
+        );
+
+        let shared_b = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(u) = upd_rx.recv().await {
+                if matches!(
+                    u,
+                    HuddleUpdate::State(ref s)
+                        if s.sharing && s.share_source_id.as_deref() == Some("monitor:b")
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(matches!(shared_b, Ok(true)));
+
+        ctrl_tx.send(HuddleControl::Leave).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(5), loop_task)
+            .await
+            .expect("loop exited cleanly")
+            .unwrap();
+        assert!(matches!(exit, LoopExit::LeftCleanly));
     }
 }

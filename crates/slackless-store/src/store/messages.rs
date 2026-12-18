@@ -86,6 +86,9 @@ impl Store {
         if let Some((min_ts, max_ts)) = channel_bounds {
             match prev_floor {
                 None => {
+                    // Live observations and single-message previews cannot prove a gap-free
+                    // contiguous span back from the tail; record an unverified floor so live
+                    // appends still stay bounded until a `conversations.history` page verifies it.
                     if prev_newest.as_ref().is_none_or(|pn| min_ts >= pn) {
                         write_history_floor_in_tx(
                             &tx,
@@ -95,7 +98,7 @@ impl Store {
                                 floor: min_ts.clone(),
                                 tail: max_ts.clone(),
                                 prev: None,
-                                tail_verified: true,
+                                tail_verified: false,
                             },
                         )?;
                     }
@@ -185,6 +188,28 @@ impl Store {
         fetched_at: i64,
         contiguous_anchor: Option<&Ts>,
     ) -> Result<usize> {
+        self.upsert_contiguous_history_page_with_verification(
+            workspace,
+            channel,
+            messages,
+            fetched_at,
+            contiguous_anchor,
+            true,
+        )
+    }
+
+    /// Like [`Self::upsert_contiguous_history_page`], with explicit control over whether the page
+    /// may mark the channel's tail verified (`false` for non-top pages or requests that began
+    /// before the current websocket connection epoch).
+    pub fn upsert_contiguous_history_page_with_verification(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        messages: &[Message],
+        fetched_at: i64,
+        contiguous_anchor: Option<&Ts>,
+        may_verify_tail: bool,
+    ) -> Result<usize> {
         self.upsert_page(
             workspace,
             channel,
@@ -193,7 +218,7 @@ impl Store {
             PageOptions {
                 reconcile_deletions: true,
                 contiguous_anchor,
-                may_verify_tail: true,
+                may_verify_tail,
             },
         )
     }
@@ -384,8 +409,10 @@ impl Store {
                             },
                         )?;
                     } else if page_max >= &cur.floor {
-                        // Overlaps `[cur.floor, cur.tail]`: union is contiguous (and verifies the
-                        // tail when fetched as an unanchored recent history page).
+                        // Overlaps `[cur.floor, cur.tail]`: union is contiguous, and verifies the
+                        // tail only when fetched as an unanchored recent history page that reaches
+                        // at least `cur.tail` (an older overlapping page ending before `cur.tail`
+                        // cannot prove the tail is gap-free).
                         let raw_floor = if page_min < &cur.floor {
                             page_min.clone()
                         } else {
@@ -397,8 +424,10 @@ impl Store {
                         } else {
                             cur.tail.clone()
                         };
-                        let next_verified =
-                            cur.tail_verified || (contiguous_anchor.is_none() && may_verify_tail);
+                        let next_verified = cur.tail_verified
+                            || (contiguous_anchor.is_none()
+                                && may_verify_tail
+                                && page_max >= &cur.tail);
                         if next_floor != cur.floor
                             || next_tail != cur.tail
                             || next_prev != cur.prev
@@ -416,6 +445,24 @@ impl Store {
                                 },
                             )?;
                         }
+                    } else if !cur.tail_verified
+                        && cur.floor == cur.tail
+                        && contiguous_anchor.is_none()
+                        && may_verify_tail
+                    {
+                        // A single unverified live/preview message (e.g. a deleted preview) must
+                        // not strand a fresh top-of-channel history page whose newest row is older.
+                        write_history_floor_in_tx(
+                            &tx,
+                            workspace,
+                            channel,
+                            &HistoryFloorRow {
+                                floor: page_min.clone(),
+                                tail: page_max.clone(),
+                                prev: None,
+                                tail_verified: true,
+                            },
+                        )?;
                     }
                     // Otherwise (`page_max < cur.floor` without a contiguous anchor): disjoint
                     // older page; keep `[cur.floor, cur.tail]` unchanged.
@@ -1742,4 +1789,108 @@ pub(super) fn now_ts() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}.{:06}", d.as_secs(), d.subsec_micros())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_history_page_replaces_unverified_single_preview_floor_when_older() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_PREVIEW_DELETED");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // Single unverified live/preview message T50 establishes an unverified 1-message floor.
+        store.upsert_message(&ws, &ch, &mk(50)).unwrap();
+        let before = store.history_floor_state(&ws, &ch).unwrap().unwrap();
+        assert_eq!(before.floor, t(50));
+        assert_eq!(before.tail, t(50));
+        assert!(!before.tail_verified);
+
+        // Top history page [T1..=T49] arrives after T50 was deleted server-side: must replace the
+        // unverified 1-message floor with [T1..=T49, tail_verified=true] rather than stranding.
+        let page: Vec<Message> = (1..=49_i64).rev().map(mk).collect();
+        store
+            .upsert_history_page(&ws, &ch, &page, 1_700_001_000)
+            .unwrap();
+        let after = store.history_floor_state(&ws, &ch).unwrap().unwrap();
+        assert_eq!(after.floor, t(1));
+        assert_eq!(after.tail, t(49));
+        assert!(after.tail_verified);
+    }
+
+    #[test]
+    fn disjoint_older_page_only_replaces_unverified_single_preview_when_top_and_verifiable() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // 1. Multi-message unverified floor [T40..=T50] must NOT be replaced by disjoint [T1..=T20].
+        let ch_multi = ChannelId::from("C_MULTI_UNVER");
+        store
+            .upsert_history_page(&ws, &ch_multi, &[mk(&ch_multi, 50), mk(&ch_multi, 40)], 10)
+            .unwrap();
+        store.mark_history_tails_unverified(&ws).unwrap();
+        store
+            .upsert_history_page(&ws, &ch_multi, &[mk(&ch_multi, 20), mk(&ch_multi, 1)], 20)
+            .unwrap();
+        let st_multi = store.history_floor_state(&ws, &ch_multi).unwrap().unwrap();
+        assert_eq!(st_multi.floor, t(40));
+        assert_eq!(st_multi.tail, t(50));
+        assert!(!st_multi.tail_verified);
+
+        // 2. Single unverified floor [T50, T50] with may_verify_tail == false must NOT be replaced.
+        let ch_nover = ChannelId::from("C_SINGLE_NOVER");
+        store
+            .upsert_message(&ws, &ch_nover, &mk(&ch_nover, 50))
+            .unwrap();
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_nover,
+                &[mk(&ch_nover, 20), mk(&ch_nover, 1)],
+                20,
+                false,
+            )
+            .unwrap();
+        let st_nover = store.history_floor_state(&ws, &ch_nover).unwrap().unwrap();
+        assert_eq!(st_nover.floor, t(50));
+        assert_eq!(st_nover.tail, t(50));
+        assert!(!st_nover.tail_verified);
+
+        // 3. Single unverified floor [T50, T50] with an explicit contiguous_anchor below floor must
+        //    NOT be replaced by the disjoint older page.
+        let ch_anchor = ChannelId::from("C_SINGLE_ANCHOR");
+        store
+            .upsert_message(&ws, &ch_anchor, &mk(&ch_anchor, 50))
+            .unwrap();
+        store
+            .upsert_contiguous_history_page_with_verification(
+                &ws,
+                &ch_anchor,
+                &[mk(&ch_anchor, 20), mk(&ch_anchor, 1)],
+                20,
+                Some(&t(30)),
+                true,
+            )
+            .unwrap();
+        let st_anchor = store.history_floor_state(&ws, &ch_anchor).unwrap().unwrap();
+        assert_eq!(st_anchor.floor, t(50));
+        assert_eq!(st_anchor.tail, t(50));
+        assert!(!st_anchor.tail_verified);
+    }
 }

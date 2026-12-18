@@ -351,6 +351,17 @@ pub trait HistorySink {
         fetched_at: i64,
         epoch: Option<u64>,
     ) -> impl Future<Output = Result<(), CoreError>> + Send;
+    /// Like [`Self::store`], also passing whether the page was fetched from the top of history
+    /// (`latest.is_none() && cursor.is_none()`): non-top pages must never mark the tail verified.
+    fn store_page(
+        &mut self,
+        items: Vec<Message>,
+        fetched_at: i64,
+        epoch: Option<u64>,
+        _from_top: bool,
+    ) -> impl Future<Output = Result<(), CoreError>> + Send {
+        self.store(items, fetched_at, epoch)
+    }
     /// The websocket connection epoch when a page request starts, when this walk shares the
     /// app's websocket. `None` for a headless walk whose pages may always verify the tail.
     fn conn_epoch(&self) -> Option<u64> {
@@ -452,7 +463,8 @@ pub async fn walk_history<S: HistorySink>(
             Vec::new()
         };
         let messages = page.items.len() as u64;
-        sink.store(page.items, fetched_at, epoch).await?;
+        sink.store_page(page.items, fetched_at, epoch, from_top)
+            .await?;
         stats.pages_fetched += 1;
         stats.messages_stored += messages;
 
@@ -664,8 +676,18 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         fetched_at: i64,
         epoch: Option<u64>,
     ) -> Result<(), CoreError> {
+        self.store_page(items, fetched_at, epoch, true).await
+    }
+
+    async fn store_page(
+        &mut self,
+        items: Vec<Message>,
+        fetched_at: i64,
+        epoch: Option<u64>,
+        from_top: bool,
+    ) -> Result<(), CoreError> {
         self.backfill
-            .store_history_page(self.channel, items, fetched_at, epoch)
+            .store_history_page(self.channel, items, fetched_at, epoch, from_top)
             .await?;
         self.announce()
     }
@@ -1765,12 +1787,14 @@ impl<B: Backend> Backfill<B> {
         items: Vec<Message>,
         fetched_at: i64,
         epoch: Option<u64>,
+        from_top: bool,
     ) -> Result<(), CoreError> {
         self.unfurls.resolve(items.iter());
         let (ws, target) = (self.workspace.clone(), channel.clone());
         let conn_epoch = Arc::clone(&self.conn_epoch);
         let tombstoned = with_store(&self.store, move |store| {
-            let may_verify_tail = epoch.is_none_or(|e| conn_epoch.load(Ordering::SeqCst) == e);
+            let may_verify_tail =
+                from_top && epoch.is_none_or(|e| conn_epoch.load(Ordering::SeqCst) == e);
             store.upsert_history_page_with_verification(
                 &ws,
                 &target,
@@ -3847,6 +3871,166 @@ mod tests {
             bf2.control.snapshot().status,
             BackfillStatus::Running,
             "cancelled backfill must not remain in Running status"
+        );
+    }
+
+    #[tokio::test]
+    async fn walk_history_marks_only_top_page_as_from_top_and_non_top_never_verifies_tail() {
+        struct RecordingSink {
+            pages: Vec<Page<Message>>,
+            from_top_flags: Vec<bool>,
+        }
+
+        impl HistorySink for RecordingSink {
+            async fn fetch(
+                &mut self,
+                _latest: Option<Ts>,
+                _cursor: Option<String>,
+            ) -> Result<Page<Message>, ApiError> {
+                Ok(self.pages.remove(0))
+            }
+
+            async fn fetch_replies(
+                &mut self,
+                _thread_ts: Ts,
+                _cursor: Option<String>,
+            ) -> Result<Page<Message>, ApiError> {
+                Ok(Page {
+                    items: Vec::new(),
+                    next_cursor: None,
+                })
+            }
+
+            async fn store(
+                &mut self,
+                _items: Vec<Message>,
+                _fetched_at: i64,
+                _epoch: Option<u64>,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn store_page(
+                &mut self,
+                _items: Vec<Message>,
+                _fetched_at: i64,
+                _epoch: Option<u64>,
+                from_top: bool,
+            ) -> Result<(), CoreError> {
+                self.from_top_flags.push(from_top);
+                Ok(())
+            }
+
+            async fn store_replies(
+                &mut self,
+                _items: Vec<Message>,
+                _fetched_at: i64,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn record_span(&mut self, _span: &Synced) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn on_page(&mut self, _page: &WalkPage<'_>) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn await_resume(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn pace(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mk = |n: i64| Message {
+            ts: Ts::from(format!("{}.000100", 1_700_000_000 + n * 10)),
+            text: format!("m-{n}"),
+            ..Default::default()
+        };
+        let mut sink = RecordingSink {
+            pages: vec![
+                Page {
+                    items: vec![mk(30), mk(29)],
+                    next_cursor: Some("cur-1".into()),
+                },
+                Page {
+                    items: vec![mk(28), mk(27)],
+                    next_cursor: Some("cur-2".into()),
+                },
+                Page {
+                    items: vec![mk(10), mk(9)],
+                    next_cursor: None,
+                },
+            ],
+            from_top_flags: Vec::new(),
+        };
+        let prior = Synced::from(HistorySpan {
+            newest: mk(28).ts.clone(),
+            oldest: mk(20).ts.clone(),
+            complete: false,
+        });
+        let stats = walk_history(
+            Some(prior),
+            HistoryWalk {
+                include_threads: false,
+                max_pages: 0,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.pages_fetched, 3);
+        assert_eq!(
+            sink.from_top_flags,
+            vec![true, false, false],
+            "only the initial unanchored top page may have from_top = true"
+        );
+
+        // Verify Backfill::store_history_page with from_top = false never flips tail_verified = true.
+        let fake = FakeBackend::default();
+        let (bf, _rx) = backfill(&fake);
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_NONTOP");
+        {
+            let mut s = bf.store.lock().unwrap();
+            s.upsert_history_page(&ws, &ch, &[mk(10), mk(20)], 1_700_000_500)
+                .unwrap();
+            s.mark_history_tails_unverified(&ws).unwrap();
+        }
+        let epoch = Some(bf.conn_epoch.load(Ordering::SeqCst));
+        bf.store_history_page(&ch, vec![mk(5), mk(20)], 1_700_000_600, epoch, false)
+            .await
+            .unwrap();
+        let st = bf
+            .store
+            .lock()
+            .unwrap()
+            .history_floor_state(&ws, &ch)
+            .unwrap()
+            .expect("floor state");
+        assert_eq!(st.floor, mk(5).ts);
+        assert_eq!(st.tail, mk(20).ts);
+        assert!(
+            !st.tail_verified,
+            "non-top backfill page must not mark tail verified"
+        );
+
+        bf.store_history_page(&ch, vec![mk(18), mk(20)], 1_700_000_700, epoch, true)
+            .await
+            .unwrap();
+        assert!(
+            bf.store
+                .lock()
+                .unwrap()
+                .history_floor_state(&ws, &ch)
+                .unwrap()
+                .expect("verified state")
+                .tail_verified,
+            "top backfill page in matching epoch should verify tail"
         );
     }
 }

@@ -24,8 +24,8 @@ use crate::proto::sdk_signal_frame;
 use crate::rtc::{ChimeRtcPeer, VideoSenderFeedback};
 use crate::screen::{SCREEN_BITRATE_BPS, SCREEN_MAX_FPS, SCREEN_MAX_H, SCREEN_MAX_W};
 use crate::signaling::{
-    ChimeSignalClient, ClientMetricsSnapshot, PLACEHOLDER_STUN_RTT_MS, build_client_metric_frame,
-    build_content_subscribe_frame, build_join_frame, decode_sdp_answer,
+    ChimeSignalClient, ClientMetricsSnapshot, PLACEHOLDER_STUN_RTT_MS, build_audio_control_frame,
+    build_client_metric_frame, build_content_subscribe_frame, build_join_frame, decode_sdp_answer,
 };
 use crate::{HuddleCredentials, HuddleError, Result};
 
@@ -97,6 +97,9 @@ pub fn system_audio_source_label() -> Option<String> {
         .or_else(detect_system_audio_loopback)
 }
 
+/// Callback invoked when a [`ContentShareSession`] terminates unexpectedly without an explicit stop.
+pub type ContentShareEndedCallback = Box<dyn FnOnce() + Send>;
+
 /// Running `#content` screen-share session handle.
 pub struct ContentShareSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -112,13 +115,15 @@ impl ContentShareSession {
 
     /// Start a native `#content` attendee sharing `source_id`, handing local preview frames to
     /// `on_preview`. When `share_audio` is `true`, captures system audio via the platform
-    /// backend's native system-audio tap or a virtual loopback device.
+    /// backend's native system-audio tap or a virtual loopback device. `on_ended`, if provided, is
+    /// invoked when the `#content` loop terminates without an explicit [`Self::stop`] call.
     pub async fn start(
         base_creds: HuddleCredentials,
         source_id: String,
         share_audio: bool,
         on_preview: VideoFrameSink,
         perf: Arc<HuddlePerfCounters>,
+        on_ended: Option<ContentShareEndedCallback>,
     ) -> Result<Self> {
         let content_creds = content_credentials(base_creds);
 
@@ -167,7 +172,8 @@ impl ContentShareSession {
         );
         let setup_res: Result<ContentShareSetup> = async {
             let offer_sdp = rtc.create_gathered_offer().await?;
-            let sub_frame = build_content_subscribe_frame(&content_creds, &offer_sdp, false)?;
+            let sub_frame =
+                build_content_subscribe_frame(&content_creds, &offer_sdp, false, !share_audio)?;
             sig.send_frame(&sub_frame).await?;
 
             let sub_ack = sig
@@ -196,7 +202,7 @@ impl ContentShareSession {
                 },
                 h264_tx,
                 on_preview,
-                Arc::clone(&perf),
+                perf,
             )?;
             Ok((h264_rx, video_fb_rx, capture))
         }
@@ -248,6 +254,16 @@ impl ContentShareSession {
         } else {
             detect_system_audio_loopback()
         };
+
+        if share_audio {
+            let audio_muted = native_tap.is_none() && loopback_device.is_none();
+            if let Err(err) = sig
+                .send_frame(&build_audio_control_frame(audio_muted))
+                .await
+            {
+                tracing::warn!(%err, audio_muted, "#content failed to send AUDIO_CONTROL");
+            }
+        }
 
         let loopback_rate = Arc::new(AtomicU32::new(
             native_tap
@@ -438,10 +454,14 @@ impl ContentShareSession {
             let mut connected = false;
             let mut sent_first_frame = false;
             let mut last_abr_bps: u32 = SCREEN_BITRATE_BPS;
+            let mut explicit_stop = false;
 
             loop {
                 tokio::select! {
-                    _ = &mut stop_rx => break,
+                    _ = &mut stop_rx => {
+                        explicit_stop = true;
+                        break;
+                    }
                     Some(fb) = video_fb_rx.recv() => {
                         match fb {
                             VideoSenderFeedback::ForceKeyframe => {
@@ -535,10 +555,12 @@ impl ContentShareSession {
                 drop(capture);
             })
             .await;
-            perf.clear_tx();
             sig.send_leave_and_close(Duration::from_millis(300)).await;
             rtc.close().await;
             let _ = done_tx.send(());
+            if !explicit_stop && let Some(on_ended) = on_ended {
+                on_ended();
+            }
         });
 
         Ok(Self {

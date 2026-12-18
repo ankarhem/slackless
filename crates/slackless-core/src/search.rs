@@ -522,6 +522,9 @@ fn append_standalone_file_transcripts(
     seen_files: &mut HashSet<(TeamId, FileId)>,
     hits: &mut Vec<UnifiedSearchHit>,
 ) -> StoreResult<()> {
+    if limit == 0 {
+        return Ok(());
+    }
     // Only synthesize standalone file_transcript hits when there are no channel/user/pin/reaction
     // filters that exclude unattached files (a `has:file` filter is compatible!).
     let f = &query.filters;
@@ -535,73 +538,99 @@ fn append_standalone_file_transcripts(
         return Ok(());
     }
 
-    let transcripts = store.search_file_transcripts(workspace, query, limit)?;
-    for entry in transcripts {
-        if !seen_files.insert((entry.workspace.clone(), entry.transcript.file_id.clone())) {
-            continue;
-        }
-        // Respect date bounds if provided.
-        if let Some(before) = f.before
-            && entry.transcript.updated_at >= before.unix_start()
-        {
-            continue;
-        }
-        if let Some(after) = f.after
-            && entry.transcript.updated_at < after.unix_start() + 86_400
-        {
-            continue;
-        }
-        let meta = meta_map.get(&entry.workspace);
-        let channel_name = entry
-            .channel
-            .as_ref()
-            .and_then(|c| meta.and_then(|m| m.channels.get(c.as_str()).cloned()));
-        if !f.exclude_channels.is_empty()
-            && let Some(ch_id) = entry.channel.as_ref()
-            && f.exclude_channels.iter().any(|ex| {
-                let norm = ex.trim_start_matches('#');
-                norm.eq_ignore_ascii_case(ch_id.as_str())
-                    || channel_name
-                        .as_deref()
-                        .is_some_and(|name| norm.eq_ignore_ascii_case(name.trim_start_matches('#')))
-            })
-        {
-            continue;
-        }
-        let channel = entry
-            .channel
-            .clone()
-            .unwrap_or_else(|| ChannelId::from(format!("file:{}", entry.transcript.file_id)));
-        let ts = entry
-            .message_ts
-            .clone()
-            .unwrap_or_else(|| Ts::from(format!("{}.000000", entry.transcript.updated_at.max(0))));
-        let excerpt = match_excerpt(&entry.transcript.text, &query.terms);
-        let synthetic_msg = Message {
-            ts,
-            channel: Some(channel.clone()),
-            text: entry.transcript.text.clone(),
-            files: vec![File {
-                id: entry.transcript.file_id.clone(),
-                title: Some(format!("Transcript ({})", entry.transcript.file_id)),
+    let has_post_filters = !seen_files.is_empty()
+        || f.before.is_some()
+        || f.after.is_some()
+        || !f.exclude_channels.is_empty();
+    let mut fetch_limit = if has_post_filters {
+        limit
+            .saturating_add(seen_files.len())
+            .saturating_mul(4)
+            .max(64)
+    } else {
+        limit
+    };
+    let mut added = 0usize;
+    let mut processed = 0usize;
+
+    loop {
+        let transcripts = store.search_file_transcripts(workspace, query, fetch_limit)?;
+        let fetched_len = transcripts.len();
+        for entry in transcripts.into_iter().skip(processed) {
+            // Respect date bounds if provided.
+            if let Some(before) = f.before
+                && entry.transcript.updated_at >= before.unix_start()
+            {
+                continue;
+            }
+            if let Some(after) = f.after
+                && entry.transcript.updated_at < after.unix_start() + 86_400
+            {
+                continue;
+            }
+            let meta = meta_map.get(&entry.workspace);
+            let channel_name = entry
+                .channel
+                .as_ref()
+                .and_then(|c| meta.and_then(|m| m.channels.get(c.as_str()).cloned()));
+            if !f.exclude_channels.is_empty()
+                && let Some(ch_id) = entry.channel.as_ref()
+                && f.exclude_channels.iter().any(|ex| {
+                    let norm = ex.trim_start_matches('#');
+                    norm.eq_ignore_ascii_case(ch_id.as_str())
+                        || channel_name.as_deref().is_some_and(|name| {
+                            norm.eq_ignore_ascii_case(name.trim_start_matches('#'))
+                        })
+                })
+            {
+                continue;
+            }
+            if !seen_files.insert((entry.workspace.clone(), entry.transcript.file_id.clone())) {
+                continue;
+            }
+            let channel = entry
+                .channel
+                .clone()
+                .unwrap_or_else(|| ChannelId::from(format!("file:{}", entry.transcript.file_id)));
+            let ts = entry.message_ts.clone().unwrap_or_else(|| {
+                Ts::from(format!("{}.000000", entry.transcript.updated_at.max(0)))
+            });
+            let excerpt = match_excerpt(&entry.transcript.text, &query.terms);
+            let synthetic_msg = Message {
+                ts,
+                channel: Some(channel.clone()),
+                text: entry.transcript.text.clone(),
+                files: vec![File {
+                    id: entry.transcript.file_id.clone(),
+                    title: Some(format!("Transcript ({})", entry.transcript.file_id)),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        };
-        hits.push(UnifiedSearchHit {
-            workspace: entry.workspace,
-            workspace_name: meta.and_then(|m| m.name.clone()),
-            channel,
-            channel_name,
-            user_name: Some(entry.transcript.source),
-            message: synthetic_msg,
-            deleted: false,
-            kind: SearchHitKind::FileTranscript,
-            transcript_file_id: Some(entry.transcript.file_id),
-            transcript_excerpt: excerpt,
-            rank: None,
-            semantic_score: None,
-        });
+            };
+            hits.push(UnifiedSearchHit {
+                workspace: entry.workspace,
+                workspace_name: meta.and_then(|m| m.name.clone()),
+                channel,
+                channel_name,
+                user_name: Some(entry.transcript.source),
+                message: synthetic_msg,
+                deleted: false,
+                kind: SearchHitKind::FileTranscript,
+                transcript_file_id: Some(entry.transcript.file_id),
+                transcript_excerpt: excerpt,
+                rank: None,
+                semantic_score: None,
+            });
+            added += 1;
+            if added >= limit {
+                return Ok(());
+            }
+        }
+        processed = fetched_len;
+        if fetched_len < fetch_limit || fetch_limit == usize::MAX {
+            break;
+        }
+        fetch_limit = fetch_limit.saturating_mul(4);
     }
     Ok(())
 }
@@ -1280,5 +1309,115 @@ mod tests {
         )
         .unwrap();
         assert!(out_after.hits.is_empty());
+    }
+
+    #[test]
+    fn standalone_file_transcripts_are_not_truncated_before_post_filtering() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ws = TeamId::from("T1");
+        let ch_secret = ChannelId::from("C_SECRET");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch_secret.clone(),
+                    name: Some("secret".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 3 matching transcripts where the first 2 (`F001`, `F002`, ordered ahead of `F003`) are
+        // attached to messages in `#secret` and excluded by `-in:#secret`. Searching with
+        // `limit = 2` must still return the 3rd valid transcript `F003`.
+        for (idx, fid) in [(1, "F001"), (2, "F002")] {
+            let mut m = Message {
+                ts: Ts::from(format!("{}.000100", 1_700_000_000 + idx * 10)),
+                user: Some(UserId::from("U1")),
+                text: "audio attachment".into(),
+                ..Default::default()
+            };
+            m.files.push(File {
+                id: FileId::from(fid),
+                ..Default::default()
+            });
+            store.upsert_messages(&ws, &ch_secret, &[m]).unwrap();
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from(fid),
+                    "whisper",
+                    "quarterly lighthouse review",
+                )
+                .unwrap();
+        }
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F003"),
+                "whisper",
+                "quarterly lighthouse summary",
+            )
+            .unwrap();
+
+        let res = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("lighthouse -in:#secret"),
+            SearchSort::Recent,
+            2,
+        )
+        .unwrap();
+        let found: Vec<&str> = res
+            .hits
+            .iter()
+            .filter_map(|h| h.transcript_file_id.as_ref().map(FileId::as_str))
+            .collect();
+        assert_eq!(
+            found,
+            vec!["F003"],
+            "valid 3rd standalone transcript must not be dropped when top 2 are excluded"
+        );
+
+        // Also exercise batch expansion past the initial 64-row batch: 70 excluded rows ahead of
+        // one valid standalone transcript `F999`.
+        for i in 0..70_u32 {
+            let fid = format!("FX_{i:03}");
+            let mut m = Message {
+                ts: Ts::from(format!("{}.000100", 1_700_001_000 + i64::from(i))),
+                user: Some(UserId::from("U1")),
+                text: "clip".into(),
+                ..Default::default()
+            };
+            m.files.push(File {
+                id: FileId::from(fid.as_str()),
+                ..Default::default()
+            });
+            store.upsert_messages(&ws, &ch_secret, &[m]).unwrap();
+            store
+                .upsert_file_transcript(&ws, &FileId::from(fid), "whisper", "cobalt telemetry")
+                .unwrap();
+        }
+        store
+            .upsert_file_transcript(&ws, &FileId::from("FZ_999"), "whisper", "cobalt telemetry")
+            .unwrap();
+
+        let expanded = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("cobalt -in:#secret"),
+            SearchSort::Recent,
+            2,
+        )
+        .unwrap();
+        let expanded_ids: Vec<&str> = expanded
+            .hits
+            .iter()
+            .filter_map(|h| h.transcript_file_id.as_ref().map(FileId::as_str))
+            .collect();
+        assert_eq!(
+            expanded_ids,
+            vec!["FZ_999"],
+            "batch expansion must reach valid transcripts past >64 excluded rows"
+        );
     }
 }

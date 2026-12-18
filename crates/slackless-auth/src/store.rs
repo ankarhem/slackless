@@ -184,8 +184,14 @@ impl SessionStore {
         )?;
         let secrets_changed = match sessions.iter_mut().find(|s| s.team_id == session.team_id) {
             Some(existing) => {
-                *existing = session.clone();
+                let mut updated = session.clone();
+                if !updated.has_secrets() {
+                    updated.xoxc_token = std::mem::take(&mut existing.xoxc_token);
+                    updated.d_cookie = std::mem::take(&mut existing.d_cookie);
+                }
+                *existing = updated;
                 self.use_keychain
+                    && session.has_secrets()
                     && self
                         .keychain
                         .get(session.team_id.as_str())?
@@ -731,5 +737,46 @@ mod tests {
         assert_eq!(loaded.user_id.as_str(), "U1_new");
         assert_eq!(loaded.xoxc_token, "xoxc-legacy");
         assert_eq!(loaded.d_cookie, "xoxd-legacy");
+    }
+
+    #[test]
+    fn upsert_without_secrets_preserves_secrets_in_file_store() {
+        let (_dir, store) = store();
+        store
+            .upsert(Session::new(
+                "https://a.slack.com/",
+                "T1",
+                "xoxc-secret",
+                "xoxd-secret",
+                "U1_old",
+            ))
+            .expect("seed session");
+
+        // Metadata-only upsert (empty xoxc_token and d_cookie) must preserve existing secrets on disk.
+        store
+            .upsert(Session::new(
+                "https://a-renamed.slack.com/",
+                "T1",
+                "",
+                "",
+                "U1_new",
+            ))
+            .expect("metadata-only upsert");
+
+        let loaded = store
+            .get(&TeamId::from("T1"))
+            .expect("get T1")
+            .expect("T1 present");
+        assert_eq!(loaded.workspace_url, "https://a-renamed.slack.com/");
+        assert_eq!(loaded.user_id.as_str(), "U1_new");
+        assert_eq!(loaded.xoxc_token, "xoxc-secret");
+        assert_eq!(loaded.d_cookie, "xoxd-secret");
+
+        let raw = std::fs::read_to_string(store.path()).expect("read sessions.json");
+        assert!(
+            raw.contains("xoxc-secret"),
+            "xoxc_token wiped on disk: {raw}"
+        );
+        assert!(raw.contains("xoxd-secret"), "d_cookie wiped on disk: {raw}");
     }
 }

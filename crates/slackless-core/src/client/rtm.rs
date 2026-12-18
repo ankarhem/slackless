@@ -502,6 +502,18 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let teams_asked = Arc::clone(&self.teams_asked);
         self.spawn("conversations.info", async move {
+            // Snapshot stored read/unread state BEFORE calling `conversations.info` so that
+            // any concurrent RTM `channel_marked` / outbound `mark_read` / `mark_unread` landing
+            // while `conversations.info` + `conversations.members` + `team_connections` are in
+            // flight is never clobbered by the older snapshot.
+            let (ws_pre, ch_pre) = (ctx.workspace.clone(), channel.clone());
+            let pre_fetch_read_state = with_store(&ctx.store, move |s| {
+                Ok(s.conversation(&ws_pre, &ch_pre)?
+                    .map(|c| (c.last_read, c.unread_count, c.unread_count_display))
+                    .unwrap_or_default())
+            })
+            .await
+            .unwrap_or_default();
             let mut fresh = match ctx.backend.conversation_info(channel.clone()).await {
                 Ok(fresh) => fresh,
                 Err(e) => {
@@ -583,6 +595,34 @@ impl<B: Backend> Core<B> {
             let ws2 = ctx.workspace.clone();
             let snapshot_changed = with_store(&ctx.store, move |s| {
                 let before = s.conversation(&ws2, &fresh.id)?;
+                if let Some(ref stored) = before {
+                    let current_read_state = (
+                        stored.last_read.clone(),
+                        stored.unread_count,
+                        stored.unread_count_display,
+                    );
+                    let read_state_changed_in_flight = current_read_state != pre_fetch_read_state;
+                    let stored_last_read_is_newer = stored
+                        .last_read
+                        .as_ref()
+                        .zip(fresh.last_read.as_ref())
+                        .is_some_and(|(stored_lr, fresh_lr)| stored_lr > fresh_lr);
+                    let stored_latest_is_newer = stored
+                        .latest
+                        .as_ref()
+                        .zip(fresh.latest.as_ref())
+                        .is_some_and(|(stored_latest, fresh_latest)| {
+                            stored_latest.ts() > fresh_latest.ts()
+                        });
+                    if read_state_changed_in_flight || stored_last_read_is_newer {
+                        fresh.last_read = None;
+                        fresh.unread_count = None;
+                        fresh.unread_count_display = None;
+                    } else if stored_latest_is_newer {
+                        fresh.unread_count = None;
+                        fresh.unread_count_display = None;
+                    }
+                }
                 s.merge_conversation(&ws2, &fresh)?;
                 let after = s.conversation(&ws2, &fresh.id)?;
                 for team in &resolved_conn_teams {
@@ -952,4 +992,141 @@ pub(super) async fn im_peer(
     Ok(stored
         .filter(|c| c.kind() == ConversationKind::Im)
         .and_then(|c| c.user))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::regression_test_support::{
+        RegressionBackend, new_core, next_event, wait_until,
+    };
+    use crate::types::Conversation;
+    use crate::types::conversation::Latest;
+
+    #[tokio::test]
+    async fn merge_channel_info_never_rewinds_newer_last_read_or_clobbers_unread_count() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+
+        // Stale conversations.info payload carrying older last_read, older latest, and stale unread=3.
+        let members_gate = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.info_response = Some(Conversation {
+                id: ch.clone(),
+                name: Some("general".into()),
+                is_channel: true,
+                last_read: Some(Ts::from("1700000100.000100")),
+                latest: Some(Latest::Ts(Ts::from("1700000110.000100"))),
+                unread_count: Some(3),
+                unread_count_display: Some(3),
+                ..Default::default()
+            });
+            st.members_gate = Some(Arc::clone(&members_gate));
+        }
+
+        let (core, store, mut rx) = new_core(backend.clone()).await;
+        store
+            .lock()
+            .unwrap()
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Latest::Ts(Ts::from("1700000110.000100"))),
+                    unread_count: Some(3),
+                    unread_count_display: Some(3),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1. Start merge_channel_info; pause it after conversations.info inside conversations.members.
+        core.merge_channel_info(ch.clone());
+        wait_until("merge_channel_info reached conversation_members", || {
+            backend.state.lock().unwrap().members_entered == 1
+        })
+        .await;
+
+        // While merge_channel_info is in flight, a newer read marker & newer message land in SQLite.
+        store
+            .lock()
+            .unwrap()
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    last_read: Some(Ts::from("1700000200.000100")),
+                    latest: Some(Latest::Ts(Ts::from("1700000200.000100"))),
+                    unread_count: Some(0),
+                    unread_count_display: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Release conversations.members so merge_channel_info merges into SQLite.
+        members_gate.notify_one();
+        loop {
+            if matches!(
+                next_event(&mut rx).await,
+                Event::ConversationInfo { ref channel, .. } if *channel == ch
+            ) {
+                break;
+            }
+        }
+
+        let after_in_flight = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &ch)
+            .unwrap()
+            .expect("conversation stored");
+        assert_eq!(
+            after_in_flight.last_read,
+            Some(Ts::from("1700000200.000100")),
+            "in-flight merge_channel_info must not rewind newer last_read"
+        );
+        assert_eq!(
+            after_in_flight.unread_count_display,
+            Some(0),
+            "in-flight merge_channel_info must not restore stale unread_count_display"
+        );
+        assert_eq!(
+            after_in_flight.latest.as_ref().map(|l| l.ts()),
+            Some(&Ts::from("1700000200.000100")),
+            "merge_channel_info must not regress latest"
+        );
+
+        // 2. Even when stored last_read was already newer BEFORE merge_channel_info started,
+        //    a stale conversations.info response must not rewind it.
+        backend.state.lock().unwrap().members_gate = None;
+        core.merge_channel_info(ch.clone());
+        loop {
+            if matches!(
+                next_event(&mut rx).await,
+                Event::ConversationInfo { ref channel, .. } if *channel == ch
+            ) {
+                break;
+            }
+        }
+        let after_second = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &ch)
+            .unwrap()
+            .expect("conversation stored");
+        assert_eq!(
+            after_second.last_read,
+            Some(Ts::from("1700000200.000100")),
+            "stale conversations.info must not rewind already-newer stored last_read"
+        );
+        assert_eq!(after_second.unread_count_display, Some(0));
+    }
 }

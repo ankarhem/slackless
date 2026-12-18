@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,10 @@ use super::io::{
     LiveSessionFactory, OpusTrackOut, RtcSession, SessionFactory, SignalSession, SignalSink,
     VideoTrackOut,
 };
-use super::media::{BackgroundDone, LiveMediaDevices, MediaDevices};
+use super::media::{
+    AudioSwitch, BackgroundDone, LiveMediaDevices, MediaDevices, PendingCameraOp,
+    PendingScreenShareOp,
+};
 use super::signaling_handlers::{
     apply_audio_stream_info, apply_index_frame, content_share_source_type, handle_signal_frame,
 };
@@ -48,10 +51,24 @@ pub(super) struct SessionRuntime<'a, M: MediaDevices = LiveMediaDevices> {
     /// An audio device switch owns the audio hardware until its result lands on `bg_done_tx`;
     /// `SetAudioDevices` arriving meanwhile only updates the config and is chained afterwards.
     pub(super) audio_switch_in_flight: bool,
+    /// In-flight background audio switch task (awaited on teardown so hardware drops cleanly).
+    pub(super) audio_op: Option<tokio::task::JoinHandle<()>>,
     /// Generation of the latest camera request; results of older starts are dropped on arrival.
     pub(super) camera_gen: u64,
+    /// Shared latest camera generation so superseded in-flight ops drop hardware before exiting.
+    pub(super) camera_latest_gen: Arc<AtomicU64>,
+    /// In-flight background camera start/stop task (serialized per subsystem, awaited on teardown).
+    pub(super) camera_op: Option<tokio::task::JoinHandle<()>>,
+    /// Latest camera request queued while `camera_op` is still in flight.
+    pub(super) pending_camera: Option<PendingCameraOp>,
     /// Generation of the latest screen-share request; see `camera_gen`.
     pub(super) screen_share_gen: u64,
+    /// Shared latest screen-share generation so superseded ops stop `#content` before exiting.
+    pub(super) screen_share_latest_gen: Arc<AtomicU64>,
+    /// In-flight background `#content` start/stop task (prevents concurrent `#content` handshakes).
+    pub(super) screen_share_op: Option<tokio::task::JoinHandle<()>>,
+    /// Latest screen-share request queued while `screen_share_op` is still in flight.
+    pub(super) pending_screen_share: Option<PendingScreenShareOp>,
     pub(super) shared: AudioSharedState,
     pub(super) remote_sources: Vec<(String, RemoteVideoSource)>,
     pub(super) active_remote_tiles: HashSet<VideoTileKey>,
@@ -106,6 +123,18 @@ pub(super) async fn announce_screen_share_capabilities<S: SignalSink>(
         .await
     {
         tracing::warn!(%err, "failed to announce screen share source details");
+    }
+}
+
+/// Withdraw desktop draw capability on official `"data-channel"` when screen sharing ends.
+pub(super) async fn withdraw_screen_share_capabilities<S: SignalSink>(
+    attendee_id: &str,
+    signal: &mut S,
+) {
+    let cap_bytes = build_capabilities_message(attendee_id, false);
+    let frame = build_data_message_frame(SLACK_DATA_CHANNEL_TOPIC, cap_bytes, 30_000);
+    if let Err(err) = signal.send_frame(&frame).await {
+        tracing::warn!(%err, "failed to withdraw screen share capabilities");
     }
 }
 
@@ -298,8 +327,15 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
         media: hs.media,
         parked_inbound_audio: None,
         audio_switch_in_flight: false,
+        audio_op: None,
         camera_gen: 0,
+        camera_latest_gen: Arc::new(AtomicU64::new(0)),
+        camera_op: None,
+        pending_camera: None,
         screen_share_gen: 0,
+        screen_share_latest_gen: Arc::new(AtomicU64::new(0)),
+        screen_share_op: None,
+        pending_screen_share: None,
         shared: hs.shared,
         remote_sources: Vec::new(),
         active_remote_tiles: HashSet::new(),
@@ -600,6 +636,35 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
 
     // 7. Clean teardown: stop captures, content share, music, send Chime LEAVE, close peer & WS.
     tracing::info!("tearing down huddle session cleanly");
+    state.pending_camera = None;
+    state.pending_screen_share = None;
+    state.camera_latest_gen.fetch_add(1, Ordering::Release);
+    state
+        .screen_share_latest_gen
+        .fetch_add(1, Ordering::Release);
+    bg_done_rx.close();
+    let mut drain_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    while let Ok(done) = bg_done_rx.try_recv() {
+        match done {
+            BackgroundDone::AudioSwitch {
+                outcome: AudioSwitch::Switched(audio) | AudioSwitch::Reverted { audio, .. },
+                ..
+            } => drain_tasks.push(tokio::spawn(
+                <F::Media as MediaDevices>::drop_detached_audio(audio),
+            )),
+            BackgroundDone::CameraStart {
+                result: Ok(camera), ..
+            } => drain_tasks.push(tokio::spawn(
+                <F::Media as MediaDevices>::drop_detached_camera(camera),
+            )),
+            BackgroundDone::ScreenShareStart {
+                result: Ok(share), ..
+            } => drain_tasks.push(tokio::spawn(
+                <F::Media as MediaDevices>::stop_detached_screen_share(share),
+            )),
+            _ => {}
+        }
+    }
     let camera_stop = state.media.stop_camera();
     let share_stop = state.media.stop_screen_share();
     tokio::join!(camera_stop, share_stop);
@@ -632,6 +697,34 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
             .await;
     }
     state.media.stop_audio().await;
+    let audio_op = state.audio_op.take();
+    let camera_op = state.camera_op.take();
+    let screen_share_op = state.screen_share_op.take();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            async {
+                if let Some(handle) = audio_op {
+                    let _ = handle.await;
+                }
+            },
+            async {
+                if let Some(handle) = camera_op {
+                    let _ = handle.await;
+                }
+            },
+            async {
+                if let Some(handle) = screen_share_op {
+                    let _ = handle.await;
+                }
+            },
+            async {
+                for handle in drain_tasks {
+                    let _ = handle.await;
+                }
+            },
+        );
+    })
+    .await;
     opus_tx_task.abort();
     video_tx_task.abort();
     // Workers exit without decoding their backlog and the dispatcher drops its queue instead of

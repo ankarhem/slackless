@@ -6,15 +6,13 @@ mod peer_messages;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use super::connected::SessionRuntime;
+use super::connected::{SessionRuntime, withdraw_screen_share_capabilities};
 use super::io::{RtcController, SignalSink};
 use super::media::MediaDevices;
 use super::signaling_handlers::{SUBSCRIBE_IN_FLIGHT_TIMEOUT, apply_index_frame};
 use super::supervisor::LoopExit;
-use crate::peer_message::{SLACK_DATA_CHANNEL_TOPIC, build_capabilities_message};
 use crate::signaling::{
-    build_audio_control_frame, build_data_message_frame, build_remote_video_update_frame,
-    build_subscribe_frame,
+    build_audio_control_frame, build_remote_video_update_frame, build_subscribe_frame,
 };
 use crate::video::VideoTileKey;
 use crate::{
@@ -183,13 +181,13 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
         self.config.camera_device = device_index;
         self.config.blur_background = blur;
         self.snap.blur_background = blur;
-        self.state.camera_gen += 1;
+        let generation = self.state.bump_camera_gen();
         if enabled {
             let compact = self.snap.sharing;
             self.state
-                .start_camera(self.state.camera_gen, device_index, blur, compact);
+                .start_camera(generation, device_index, blur, compact);
         } else {
-            tokio::spawn(self.state.media.stop_camera());
+            self.state.stop_camera();
             self.close_local_camera_tile();
             if !self.snap.sharing {
                 self.state.perf.clear_tx();
@@ -207,22 +205,21 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
     }
 
     async fn set_screen_share(&mut self, source_id: Option<String>, share_audio: bool) {
-        self.state.screen_share_gen += 1;
+        let generation = self.state.bump_screen_share_gen();
         if let Some(src_id) = source_id {
             // Native `#content` second Chime session — runs simultaneously with camera!
             self.state
-                .start_screen_share(self.state.screen_share_gen, src_id, share_audio);
+                .start_screen_share(generation, src_id, share_audio);
         } else {
-            tokio::spawn(self.state.media.stop_screen_share());
+            self.state.stop_screen_share();
             self.snap.sharing = false;
             self.snap.share_source_id = None;
             self.snap.screen_audio_device = None;
             self.state.media.set_camera_compact(false);
-            let cap_bytes = build_capabilities_message(&self.state.creds.attendee_id, false);
-            let frame = build_data_message_frame(SLACK_DATA_CHANNEL_TOPIC, cap_bytes, 30_000);
-            if let Err(err) = self.signal.send_frame(&frame).await {
-                tracing::warn!(%err, "failed to withdraw screen share capabilities");
+            if !self.snap.video {
+                self.state.perf.clear_tx();
             }
+            withdraw_screen_share_capabilities(&self.state.creds.attendee_id, self.signal).await;
             self.publish(HuddleUpdate::VideoTileClosed(VideoTileKey::LocalScreen));
         }
         self.publish_state();
@@ -254,8 +251,8 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             .store(audio_only, Ordering::Relaxed);
         if audio_only {
             let had_video = self.snap.video;
-            self.state.camera_gen += 1;
-            tokio::spawn(self.state.media.stop_camera());
+            self.state.bump_camera_gen();
+            self.state.stop_camera();
             self.close_local_camera_tile();
             let removed_mids: Vec<String> = self
                 .state
