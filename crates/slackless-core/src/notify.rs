@@ -78,6 +78,71 @@ pub(crate) fn set_notify_level(prefs: &mut Value, channel: &ChannelId, level: No
     prefs[KEY] = Value::String(all.to_string());
 }
 
+/// Preferences controlling what appears in Slack's Activity feed (`What to show in Activity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivitySettings {
+    /// Show DMs and group DMs (`!prefs.activity_dms_opt_out`, default `true`).
+    pub show_dms: bool,
+    /// Show channels set to "All new posts" (`all_notifications_prefs.global.global_channels_in_activity`, default `false`).
+    pub show_all_new_posts_channels: bool,
+    /// Show reminders from to-dos (`all_notifications_prefs.global.global_reminders_in_activity`, default `true`).
+    pub show_reminders: bool,
+}
+
+impl Default for ActivitySettings {
+    fn default() -> Self {
+        Self {
+            show_dms: true,
+            show_all_new_posts_channels: false,
+            show_reminders: true,
+        }
+    }
+}
+
+/// Read Slack's Activity feed visibility settings from stored `userBoot.prefs`.
+pub fn activity_settings(prefs: &Value) -> ActivitySettings {
+    let show_dms = !prefs
+        .get("activity_dms_opt_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let global = parsed(prefs).and_then(|all| all.get("global").cloned());
+    let show_all_new_posts_channels = global
+        .as_ref()
+        .and_then(|g| g.get("global_channels_in_activity"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let show_reminders = global
+        .as_ref()
+        .and_then(|g| g.get("global_reminders_in_activity"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    ActivitySettings {
+        show_dms,
+        show_all_new_posts_channels,
+        show_reminders,
+    }
+}
+
+/// Mirror a global notification preference written via `users.prefs.setNotifications` (`global=true`)
+/// into `prefs["all_notifications_prefs"].global`, so the next snapshot sees it immediately.
+pub(crate) fn set_global_notification_pref(prefs: &mut Value, name: &str, value: &str) {
+    let mut all = parsed(prefs)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    if !all["global"].is_object() {
+        all["global"] = Value::Object(Map::new());
+    }
+    let typed = serde_json::from_str::<Value>(value)
+        .ok()
+        .filter(|parsed| parsed.is_boolean() || parsed.is_number())
+        .unwrap_or_else(|| Value::String(value.to_owned()));
+    all["global"][name] = typed;
+    if !prefs.is_object() {
+        *prefs = Value::Object(Map::new());
+    }
+    prefs[KEY] = Value::String(all.to_string());
+}
+
 fn parsed(prefs: &Value) -> Option<Value> {
     serde_json::from_str(prefs.get(KEY)?.as_str()?).ok()
 }
@@ -117,6 +182,63 @@ mod tests {
 
         set_notify_level(&mut prefs, &ChannelId::from("C1"), NotifyLevel::Everything);
         assert!(!notify_levels(&prefs).contains_key(&ChannelId::from("C1")));
+    }
+
+    #[test]
+    fn activity_settings_defaults_and_global_pref_round_trip() {
+        assert_eq!(activity_settings(&json!({})), ActivitySettings::default());
+
+        let mut prefs = json!({
+            "activity_dms_opt_out": false,
+            KEY: json!({
+                "channels": { "C1": { "muted": true } },
+                "global": {
+                    "global_desktop": "everything",
+                    "global_channels_in_activity": false,
+                }
+            }).to_string()
+        });
+        assert_eq!(
+            activity_settings(&prefs),
+            ActivitySettings {
+                show_dms: true,
+                show_all_new_posts_channels: false,
+                show_reminders: true,
+            }
+        );
+
+        set_global_notification_pref(&mut prefs, "global_channels_in_activity", "true");
+        set_global_notification_pref(&mut prefs, "global_reminders_in_activity", "false");
+        prefs["activity_dms_opt_out"] = json!(true);
+        assert_eq!(
+            activity_settings(&prefs),
+            ActivitySettings {
+                show_dms: false,
+                show_all_new_posts_channels: true,
+                show_reminders: false,
+            }
+        );
+        // Existing channels & other global keys survive intact.
+        assert_eq!(
+            notify_levels(&prefs)[&ChannelId::from("C1")],
+            NotifyLevel::Muted
+        );
+        let all = parsed(&prefs).expect("valid JSON string");
+        assert_eq!(all["global"]["global_desktop"], "everything");
+
+        // Malformed / non-object prefs fall back safely and can be initialized.
+        let mut malformed = json!("not-an-object");
+        assert_eq!(activity_settings(&malformed), ActivitySettings::default());
+        set_global_notification_pref(&mut malformed, "global_channels_in_activity", "true");
+        assert!(activity_settings(&malformed).show_all_new_posts_channels);
+
+        let mut broken_inner = json!({ KEY: "{bad json" });
+        assert_eq!(
+            activity_settings(&broken_inner),
+            ActivitySettings::default()
+        );
+        set_global_notification_pref(&mut broken_inner, "global_reminders_in_activity", "false");
+        assert!(!activity_settings(&broken_inner).show_reminders);
     }
 
     #[test]

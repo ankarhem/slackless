@@ -91,7 +91,7 @@ pub use maintenance::{
     MediaCachePolicy, PruneReport, prune_default_media_caches, prune_media_cache_policy,
     prune_semantic_index_workspaces,
 };
-pub use notify::{NotifyLevel, notify_levels};
+pub use notify::{ActivitySettings, NotifyLevel, activity_settings, notify_levels};
 pub use outbox::{OutboxPayload, decode_outbox_payload, is_transient_send_error};
 pub use privacy::{
     SecretMatch, detect_secrets, strip_tracking_params, strip_tracking_params_in_text,

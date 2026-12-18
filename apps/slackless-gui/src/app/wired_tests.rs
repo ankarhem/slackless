@@ -21239,3 +21239,305 @@ fn activity_toolbar_controls_share_the_same_height(cx: &mut gpui::TestAppContext
 
     drop(root);
 }
+
+#[gpui::test]
+fn wired_activity_settings_menu_toggles_prefs_and_opens_notifications(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::ActivitySettings;
+
+    let people = [user("U0ME", "me")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace("T0AS3", "SettingsCo", &[("C0AS3", "general")], &people, cx)
+    });
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.replace_prefs(
+            &TeamId::from("T0AS3"),
+            &serde_json::json!({
+                "activity_dms_opt_out": false,
+                "all_notifications_prefs": serde_json::json!({
+                    "channels": {},
+                    "global": {
+                        "global_channels_in_activity": false,
+                    }
+                }).to_string()
+            }),
+        )
+        .expect("seed prefs");
+    }
+    let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.preferences.update(cx, |p, cx| {
+                p.show(crate::preferences::Section::Appearance, cx)
+            });
+            a.show_activity(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    let _ = core.drain_commands();
+
+    // 1. Initial settings hydrate from stored prefs (DMs on, All new posts off, Reminders on).
+    vcx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).activity.read(cx).activity_settings_for_test(),
+            ActivitySettings {
+                show_dms: true,
+                show_all_new_posts_channels: false,
+                show_reminders: true,
+            }
+        );
+        assert!(
+            !app.read(cx)
+                .activity
+                .read(cx)
+                .is_settings_menu_open_for_test()
+        );
+    });
+    assert!(vcx.debug_bounds("activity-settings-popover").is_none());
+
+    // 2. Click the title-bar Settings button -> popover opens with all four controls.
+    let btn = vcx
+        .debug_bounds("activity-settings-btn")
+        .expect("activity-settings-btn bounds");
+    vcx.simulate_click(btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx)
+                .activity
+                .read(cx)
+                .is_settings_menu_open_for_test()
+        );
+    });
+    assert!(vcx.debug_bounds("activity-settings-popover").is_some());
+
+    // 3. Toggling "DMs and group DMs" keeps the menu open and sends SetUserPref (without racing
+    //    an immediate FetchActivity before the write commits).
+    let dms_row = vcx
+        .debug_bounds("activity-settings-dms-row")
+        .expect("activity-settings-dms-row bounds");
+    vcx.simulate_click(dms_row.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetUserPref { name, value })
+                if name == "activity_dms_opt_out" && value == "true"
+        )),
+        "toggling DMs off must write activity_dms_opt_out=true; got {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::FetchActivity { .. })
+        )),
+        "FetchActivity must wait for the pref write to land rather than racing it; got {cmds:?}"
+    );
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx);
+        assert!(feed.is_settings_menu_open_for_test());
+        assert!(!feed.activity_settings_for_test().show_dms);
+    });
+
+    // 4. Clicking the Checkbox directly on "Channels set to All new posts" toggles once (no double-toggle)
+    //    and sends SetGlobalNotificationPref(global_channels_in_activity = true).
+    let ch_cb = vcx
+        .debug_bounds("activity-settings-channels")
+        .expect("activity-settings-channels checkbox bounds");
+    vcx.simulate_click(ch_cb.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetGlobalNotificationPref { name, value, sync: false })
+                if name == "global_channels_in_activity" && value == "true"
+        )),
+        "toggling Channels on must write global_channels_in_activity=true; got {cmds:?}"
+    );
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx);
+        assert!(feed.is_settings_menu_open_for_test());
+        assert!(
+            feed.activity_settings_for_test()
+                .show_all_new_posts_channels
+        );
+    });
+
+    // 4b. Simulate an interleaved snapshot where only the first write (DMs) has landed in SQLite:
+    //     the second in-flight optimistic toggle (Channels = true) must NOT flicker back to false,
+    //     and apply_snapshot triggers FetchActivity once activity_settings changed.
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.replace_prefs(
+            &TeamId::from("T0AS3"),
+            &serde_json::json!({
+                "activity_dms_opt_out": true,
+                "all_notifications_prefs": serde_json::json!({
+                    "channels": {},
+                    "global": {
+                        "global_channels_in_activity": false,
+                    }
+                }).to_string()
+            }),
+        )
+        .expect("update prefs after first write");
+    }
+    vcx.update(|window, cx| {
+        let snap = Arc::new(app.read(cx).bridge.snapshot(&HashMap::new()).expect("snap"));
+        app.update(cx, |a, cx| a.apply_snapshot(snap, window, cx));
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx);
+        assert!(!feed.activity_settings_for_test().show_dms);
+        assert!(
+            feed.activity_settings_for_test()
+                .show_all_new_posts_channels,
+            "interleaved snapshot must not clobber in-flight second toggle"
+        );
+    });
+    let snap_cmds = core.drain_commands();
+    assert!(
+        snap_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::FetchActivity { .. })
+        )),
+        "apply_snapshot with changed activity_settings must trigger FetchActivity; got {snap_cmds:?}"
+    );
+
+    // 5. Toggling "Reminders from to-dos" sends SetGlobalNotificationPref(global_reminders_in_activity = false).
+    let rem_row = vcx
+        .debug_bounds("activity-settings-reminders-row")
+        .expect("activity-settings-reminders-row bounds");
+    vcx.simulate_click(rem_row.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Workspace(WorkspaceCommand::SetGlobalNotificationPref { name, value, sync: false })
+                if name == "global_reminders_in_activity" && value == "false"
+        )),
+        "toggling Reminders off must write global_reminders_in_activity=false; got {cmds:?}"
+    );
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx);
+        assert!(feed.is_settings_menu_open_for_test());
+        assert!(!feed.activity_settings_for_test().show_reminders);
+    });
+
+    // 5b. Switching tabs preserves optimistic settings and closes the Settings menu.
+    vcx.update(|window, cx| {
+        app.read(cx).activity.clone().update(cx, |feed, cx| {
+            feed.select_tab(
+                crate::activity::ActivityTab::Fixed(crate::activity::FixedTab::Mentions),
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        let feed = app.read(cx).activity.read(cx);
+        assert!(!feed.is_settings_menu_open_for_test());
+        assert_eq!(
+            feed.activity_settings_for_test(),
+            ActivitySettings {
+                show_dms: false,
+                show_all_new_posts_channels: true,
+                show_reminders: false,
+            },
+            "switching tabs must preserve toggled Activity settings"
+        );
+    });
+
+    // 6. Opening Settings while an Activity split is open: Escape closes Settings first, keeping
+    //    the split open; second Escape closes the split.
+    vcx.update(|_, cx| {
+        app.read(cx).activity.clone().update(cx, |_, cx| {
+            cx.emit(ActivityEvent::Open {
+                channel: ChannelId::from("C0AS3"),
+                thread_ts: None,
+                ts: Ts::from(""),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(app.read(cx).activity_split.is_channel());
+    });
+    let btn = vcx
+        .debug_bounds("activity-settings-btn")
+        .expect("activity-settings-btn bounds in split");
+    vcx.simulate_click(btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            app.read(cx)
+                .activity
+                .read(cx)
+                .is_settings_menu_open_for_test()
+        );
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            !app.read(cx)
+                .activity
+                .read(cx)
+                .is_settings_menu_open_for_test()
+        );
+        assert!(
+            app.read(cx).activity_split.is_channel(),
+            "first Escape must dismiss Settings menu without closing the Activity split"
+        );
+    });
+    assert!(vcx.debug_bounds("activity-settings-popover").is_none());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(!app.read(cx).activity_split.is_open());
+    });
+
+    // 7. Reopen and click "See all notification settings" -> closes menu and opens Preferences -> Notifications.
+    let btn = vcx
+        .debug_bounds("activity-settings-btn")
+        .expect("activity-settings-btn bounds");
+    vcx.simulate_click(btn.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let notif_item = vcx
+        .debug_bounds("activity-settings-notifications")
+        .expect("activity-settings-notifications bounds");
+    vcx.simulate_click(notif_item.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let a = app.read(cx);
+        assert!(!a.activity.read(cx).is_settings_menu_open_for_test());
+        assert!(
+            !matches!(a.prefs_window, WindowSlot::Closed),
+            "clicking 'See all notification settings' must open Preferences"
+        );
+        assert_eq!(
+            a.preferences.read(cx).active_section(),
+            crate::preferences::Section::Notifications,
+            "Preferences must open directly to the Notifications section"
+        );
+    });
+
+    drop(root);
+}

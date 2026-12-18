@@ -1250,8 +1250,16 @@ impl App {
             this.open_create_channel(window, cx)
         }))
         .on_action(cx.listener(|this, _: &PopOutConversation, window, cx| {
-            let ch = this.channel.clone();
-            this.pop_out_conversation(ch, window, cx);
+            if this.page == MainPage::Activity && !this.activity_split.is_open() {
+                this.pop_out_activity(window, cx);
+            } else if this.activity_split_thread_open()
+                && let Some((ch, thread_ts)) = this.thread.read(cx).open_thread()
+            {
+                this.pop_out_thread(ch, thread_ts, window, cx);
+            } else {
+                let ch = this.channel.clone();
+                this.pop_out_conversation(ch, window, cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &UnsendLastMessage, window, cx| {
             this.unsend_last_message(window, cx);

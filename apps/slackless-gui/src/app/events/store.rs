@@ -303,10 +303,17 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let activity_settings_changed =
+            self.fixtures.activity_settings != fixtures.activity_settings;
         // Refresh the views in place, as Slack does: a status change or a new channel keeps
         // every scroll position, collapsed section and open panel.
         self.sync_all_views_fixtures(fixtures.clone(), cx);
         self.fixtures = fixtures;
+        if activity_settings_changed
+            && (self.page == MainPage::Activity || self.activity.read(cx).has_open_popout())
+        {
+            self.fetch_activity(cx);
+        }
         // Take Slack's copy of the custom status from the live self profile; focus mode's own
         // status comes back unchanged, one set on another device replaces it.
         if let Some(me) = self.fixtures.user(&self.fixtures.self_user) {

@@ -98,6 +98,8 @@ pub struct WorkspaceData {
     pub bots: BotProfileMap,
     /// Conversations whose notification level is not "All new posts" (the header bell).
     pub notify_levels: HashMap<ChannelId, NotifyLevel>,
+    /// Slack's "What to show in Activity" settings from `userBoot.prefs`.
+    pub activity_settings: slackless_core::ActivitySettings,
     /// The message hover bar's one-click reactions (none when the user turned them off).
     pub quick_reactions: Vec<String>,
     /// The emoji picker's Frequently Used, most used first, from the user's `emoji_use` pref

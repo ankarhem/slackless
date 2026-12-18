@@ -808,6 +808,7 @@ pub fn load() -> Fixtures {
             presence: Arc::new(RwLock::new(presence)),
             bots: BotProfileMap::default(),
             notify_levels: HashMap::from([(ChannelId::from("C0DESIGN"), NotifyLevel::Muted)]),
+            activity_settings: slackless_core::ActivitySettings::default(),
             quick_reactions: crate::actions::DEFAULT_QUICK_REACTIONS
                 .map(String::from)
                 .to_vec(),

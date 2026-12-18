@@ -377,9 +377,9 @@ fn wire_window_and_input_subscriptions(
                 }
             });
         }),
-        // While Activity has an open search field, popover ("Filter by", "+", or "Select options"),
-        // or active bulk-select mode, Escape closes/exits it without swallowing Escape for
-        // unrelated search inputs or dialogs outside Activity. When none of those are open and
+        // While Activity has an open search field, popover ("Filter by", "+", "Select options", or
+        // Settings), or active bulk-select mode, Escape closes/exits it without swallowing Escape
+        // for unrelated search inputs or dialogs outside Activity. When none of those are open and
         // the Activity split conversation or thread pane is showing, Escape closes the split pane.
         cx.intercept_keystrokes(move |event, window, cx| {
             if event.input_preference == InputPreference::CharacterInput
@@ -1063,7 +1063,45 @@ fn wire_feature_view_subscriptions(
                 ActivityEvent::LoadMore { cursor } => {
                     this.fetch_activity_more(cursor.clone(), cx);
                 }
-                ActivityEvent::PopOut => this.pop_out_activity(window, cx),
+                ActivityEvent::ToggleSetting(toggle) => {
+                    if !this.fixtures.sample {
+                        use crate::activity::ActivitySettingToggle;
+                        // Feed refetch runs in `apply_snapshot` once the pref write commits to
+                        // SQLite and emits `Event::SidebarChanged`, avoiding a race against Slack's
+                        // `activity.feed` read.
+                        match *toggle {
+                            ActivitySettingToggle::Dms(show) => {
+                                this.bridge.send(WorkspaceCommand::SetUserPref {
+                                    name: "activity_dms_opt_out".to_owned(),
+                                    value: (!show).to_string(),
+                                });
+                            }
+                            ActivitySettingToggle::AllNewPostsChannels(show) => {
+                                this.bridge
+                                    .send(WorkspaceCommand::SetGlobalNotificationPref {
+                                        name: "global_channels_in_activity".to_owned(),
+                                        value: show.to_string(),
+                                        sync: false,
+                                    });
+                            }
+                            ActivitySettingToggle::Reminders(show) => {
+                                this.bridge
+                                    .send(WorkspaceCommand::SetGlobalNotificationPref {
+                                        name: "global_reminders_in_activity".to_owned(),
+                                        value: show.to_string(),
+                                        sync: false,
+                                    });
+                            }
+                        }
+                    }
+                }
+                ActivityEvent::OpenNotificationSettings => {
+                    this.open_preferences(
+                        Some(crate::preferences::Section::Notifications),
+                        window,
+                        cx,
+                    );
+                }
                 ActivityEvent::ViewsChanged => {
                     let views = this.activity.read(cx).added_views().to_vec();
                     if let Some(write) = this.bridge.remember(&ACTIVITY_VIEWS, &views) {

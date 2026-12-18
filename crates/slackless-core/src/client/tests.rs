@@ -6958,6 +6958,44 @@ async fn a_written_user_pref_is_kept_locally_and_reloads_the_snapshot() {
     }
 }
 
+#[tokio::test]
+async fn set_global_notification_pref_mirrors_into_store_and_notifies_sidebar() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T0TEST");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+    core.handle(Command::Workspace(
+        WorkspaceCommand::SetGlobalNotificationPref {
+            name: "global_channels_in_activity".into(),
+            value: "true".into(),
+            sync: false,
+        },
+    ))
+    .await;
+    while next(&mut rx).await != Event::SidebarChanged {}
+    let prefs = store.lock().unwrap().prefs(&ws).unwrap().unwrap();
+    assert!(crate::activity_settings(&prefs).show_all_new_posts_channels);
+
+    core.handle(Command::Workspace(
+        WorkspaceCommand::SetGlobalNotificationPref {
+            name: "global_reminders_in_activity".into(),
+            value: "false".into(),
+            sync: false,
+        },
+    ))
+    .await;
+    while next(&mut rx).await != Event::SidebarChanged {}
+    let prefs = store.lock().unwrap().prefs(&ws).unwrap().unwrap();
+    assert!(!crate::activity_settings(&prefs).show_reminders);
+}
+
 /// A draft write Slack refuses stays quiet (Slack doesn't alert on background draft syncs) and
 /// forgets the draft's possibly stale token, so the next write looks the current one up; an
 /// expired session is reported instead, so the person is asked to sign in again.

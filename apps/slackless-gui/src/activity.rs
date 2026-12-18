@@ -22,7 +22,8 @@
 //! `ActivityEvent::Mark { entries, read }` (the read toggles),
 //! `ActivityEvent::Archive { entries }` (bulk "Clear Selected"), `ActivityEvent::Retry`,
 //! `ActivityEvent::LoadMore { cursor }` (scroll-driven older-page fetch),
-//! `ActivityEvent::PopOut`, and `ActivityEvent::ViewsChanged` (persisted per workspace).
+//! `ActivityEvent::ToggleSetting`, `ActivityEvent::OpenNotificationSettings`, and
+//! `ActivityEvent::ViewsChanged` (persisted per workspace).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -39,11 +40,11 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Edges, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, anchored,
-    deferred, div, list, px, relative,
+    Anchor, AnyElement, App, AppContext as _, Context, Div, Edges, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollEvent,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    anchored, deferred, div, list, px, relative,
 };
 use slackless_core::api::{
     ActivityEntry, ActivityFeed as SlackFeed, ActivityFeedFilter, ActivityItem, ActivityKind,
@@ -1077,6 +1078,48 @@ impl Item {
     }
 }
 
+/// Per-field pending optimistic overrides for `"What to show in Activity"` toggles while
+/// `users.prefs.set` / `users.prefs.setNotifications` writes are in flight, so interleaved
+/// `SidebarChanged` snapshots cannot flicker an adjacent checkbox back to its pre-toggle value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingActivitySettings {
+    show_dms: Option<bool>,
+    show_all_new_posts_channels: Option<bool>,
+    show_reminders: Option<bool>,
+}
+
+impl PendingActivitySettings {
+    fn reconcile(
+        &mut self,
+        incoming: slackless_core::ActivitySettings,
+    ) -> slackless_core::ActivitySettings {
+        let resolve = |pending: &mut Option<bool>, inc: bool| match *pending {
+            Some(want) if want == inc => {
+                *pending = None;
+                inc
+            }
+            Some(want) => want,
+            None => inc,
+        };
+        slackless_core::ActivitySettings {
+            show_dms: resolve(&mut self.show_dms, incoming.show_dms),
+            show_all_new_posts_channels: resolve(
+                &mut self.show_all_new_posts_channels,
+                incoming.show_all_new_posts_channels,
+            ),
+            show_reminders: resolve(&mut self.show_reminders, incoming.show_reminders),
+        }
+    }
+}
+
+/// Which `"What to show in Activity"` checkbox was toggled from the title-bar `⋮` Settings menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivitySettingToggle {
+    Dms(bool),
+    AllNewPostsChannels(bool),
+    Reminders(bool),
+}
+
 pub enum ActivityEvent {
     /// A row was clicked: open its conversation (or thread for thread rows) at `ts`.
     Open {
@@ -1097,8 +1140,10 @@ pub enum ActivityEvent {
     Refresh,
     /// Scrolled near the end of the feed: fetch the next older page using `cursor`.
     LoadMore { cursor: String },
-    /// Open the Activity feed in a standalone pop-out window (`F-SHELL-149`).
-    PopOut,
+    /// User toggled one of the "What to show in Activity" checkboxes in the title-bar Settings menu.
+    ToggleSetting(ActivitySettingToggle),
+    /// User clicked "See all notification settings" in the title-bar Settings menu.
+    OpenNotificationSettings,
     /// User added or removed a view tab; root persists `added_views()` per workspace.
     ViewsChanged,
 }
@@ -1175,6 +1220,12 @@ pub struct ActivityFeed {
     self_mention_label: SharedString,
     add_menu_open: bool,
     select_menu_open: bool,
+    /// Whether the title-bar `⋮` Settings ("What to show in Activity") popover is open.
+    settings_menu_open: bool,
+    /// Current "What to show in Activity" preferences (hydrated from `userBoot.prefs` in live mode).
+    settings: slackless_core::ActivitySettings,
+    /// In-flight optimistic overrides for `settings` until the matching snapshot lands.
+    pending_settings: PendingActivitySettings,
     /// Whether bulk-select mode is active (row checkboxes, bulk toolbar actions, selection banner).
     bulk_mode: bool,
     /// When set via the banner's "Select everything in <Tab>" link, newly landed rows from
@@ -1253,6 +1304,7 @@ impl ActivityFeed {
                 Vec::new()
             };
             let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
+            let activity_settings = fixtures.activity_settings;
             let mut feed = ActivityFeed {
                 focus,
                 active_popouts: Arc::new(AtomicUsize::new(0)),
@@ -1302,6 +1354,9 @@ impl ActivityFeed {
                 self_mention_label: self_mention,
                 add_menu_open: false,
                 select_menu_open: false,
+                settings_menu_open: false,
+                settings: activity_settings,
+                pending_settings: PendingActivitySettings::default(),
                 bulk_mode: false,
                 select_all_in_view: false,
                 bulk_selected: HashSet::new(),
@@ -1444,9 +1499,10 @@ impl ActivityFeed {
         cx.notify();
     }
 
-    /// Close the innermost open toolbar/tab popover (first the nested "Notifications from"
-    /// dropdown, then "Filter by", "In" picker, "+" add-view menu, or "Select options"). Returns
-    /// `true` when a popover was open and dismissed (used by Escape handling).
+    /// Close the innermost open toolbar/tab/title-bar popover (first the nested "Notifications
+    /// from" dropdown, then "Filter by", "In" picker, "+" add-view menu, "Select options", or the
+    /// `⋮` Settings menu). Returns `true` when a popover was open and dismissed (used by Escape
+    /// handling).
     pub fn dismiss_popover(&mut self, cx: &mut Context<Self>) -> bool {
         if self.notifications_from_menu_open {
             self.notifications_from_menu_open = false;
@@ -1457,6 +1513,7 @@ impl ActivityFeed {
             && !self.in_picker_open
             && !self.add_menu_open
             && !self.select_menu_open
+            && !self.settings_menu_open
         {
             return false;
         }
@@ -1466,6 +1523,7 @@ impl ActivityFeed {
         self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
+        self.settings_menu_open = false;
         cx.notify();
         true
     }
@@ -1478,6 +1536,7 @@ impl ActivityFeed {
             && !self.in_picker_open
             && !self.add_menu_open
             && !self.select_menu_open
+            && !self.settings_menu_open
         {
             return;
         }
@@ -1488,6 +1547,7 @@ impl ActivityFeed {
         self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
+        self.settings_menu_open = false;
         cx.notify();
     }
 
@@ -1501,7 +1561,7 @@ impl ActivityFeed {
     /// 1. When the "Save this view" dialog is open, close it first (before popovers).
     /// 2. When the "In" ("Specific channel or section") picker popover is open, close it.
     /// 3. When the inline search field is open and focused, close it and clear the query.
-    /// 4. Otherwise dismiss any open toolbar/tab popover ("Filter by", "+", or "Select options").
+    /// 4. Otherwise dismiss any open popover ("Filter by", "+", "Select options", or Settings).
     /// 5. Otherwise close the inline search field if open.
     /// 6. Otherwise exit bulk-select mode and clear the bulk selection.
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1570,6 +1630,7 @@ impl ActivityFeed {
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
         self.add_menu_open = false;
+        self.settings_menu_open = false;
         self.bulk_mode = true;
         self.select_all_in_view = false;
         self.bulk_selected.clear();
@@ -1736,6 +1797,7 @@ impl ActivityFeed {
         self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
+        self.settings_menu_open = false;
         self.search_open = true;
         let input = self.ensure_search_input(window, cx);
         input.read(cx).focus_handle(cx).focus(window, cx);
@@ -1824,6 +1886,7 @@ impl ActivityFeed {
         self.notifications_from_menu_open = false;
         self.add_menu_open = false;
         self.select_menu_open = false;
+        self.settings_menu_open = false;
         self.in_picker_open = true;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
@@ -1993,6 +2056,7 @@ impl ActivityFeed {
         self.in_picker_needle.clear();
         self.add_menu_open = false;
         self.select_menu_open = false;
+        self.settings_menu_open = false;
         self.custom_view_dialog_open = true;
         self.custom_view_name = CUSTOM_VIEW_NAME_DEFAULT.to_owned();
         let input = self.ensure_custom_view_name_input(window, cx);
@@ -2111,6 +2175,7 @@ impl ActivityFeed {
         let server_changed = self.apply_tab_filter_transition(&tab);
         self.active_tab = tab;
         self.add_menu_open = false;
+        self.settings_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
@@ -2163,6 +2228,7 @@ impl ActivityFeed {
         let server_changed = self.apply_tab_filter_transition(&next_tab);
         self.active_tab = next_tab;
         self.add_menu_open = false;
+        self.settings_menu_open = false;
         self.clear_bulk_selection();
         self.last_load_scroll_top = None;
         self.auto_fill_pages = 0;
@@ -2430,6 +2496,9 @@ impl ActivityFeed {
             self.items = fixture_items(&self.fixtures);
             self.recompute_unread_count();
         } else {
+            self.settings = self
+                .pending_settings
+                .reconcile(self.fixtures.activity_settings);
             for item in &mut self.items {
                 item.refresh_snapshot_derived(&self.fixtures);
             }
@@ -2463,6 +2532,9 @@ impl ActivityFeed {
         self.in_picker_needle.clear();
         self.self_mention_label = self_mention_label(&self.fixtures);
         self.add_menu_open = false;
+        self.settings_menu_open = false;
+        self.pending_settings = PendingActivitySettings::default();
+        self.settings = self.fixtures.activity_settings;
         self.clear_bulk_selection();
         self.search_open = false;
         self.search_input = None;
@@ -2799,6 +2871,17 @@ impl ActivityFeed {
             || self.in_picker_open
             || self.add_menu_open
             || self.select_menu_open
+            || self.settings_menu_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settings_menu_open_for_test(&self) -> bool {
+        self.settings_menu_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activity_settings_for_test(&self) -> slackless_core::ActivitySettings {
+        self.settings
     }
 
     #[cfg(test)]
@@ -3482,6 +3565,208 @@ impl ActivityFeed {
             )
     }
 
+    /// Toggle one of the "What to show in Activity" checkboxes from the title-bar Settings menu,
+    /// keeping the menu open (matching Slack's `closeOnSelect: false`).
+    fn toggle_activity_setting(
+        &mut self,
+        toggle: fn(bool) -> ActivitySettingToggle,
+        explicit: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let (slot, pending) = match toggle(false) {
+            ActivitySettingToggle::Dms(_) => (
+                &mut self.settings.show_dms,
+                &mut self.pending_settings.show_dms,
+            ),
+            ActivitySettingToggle::AllNewPostsChannels(_) => (
+                &mut self.settings.show_all_new_posts_channels,
+                &mut self.pending_settings.show_all_new_posts_channels,
+            ),
+            ActivitySettingToggle::Reminders(_) => (
+                &mut self.settings.show_reminders,
+                &mut self.pending_settings.show_reminders,
+            ),
+        };
+        let next = explicit.unwrap_or(!*slot);
+        if *slot == next {
+            return;
+        }
+        *slot = next;
+        if !self.fixtures.sample {
+            *pending = Some(next);
+        }
+        cx.emit(ActivityEvent::ToggleSetting(toggle(next)));
+        cx.notify();
+    }
+
+    /// Title-bar `⋮` Settings button and its "What to show in Activity" popover (Slack's
+    /// `ActivitySettingsMenu`, sitting right of the Detailed / Dense layout toggle).
+    fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.settings_menu_open;
+        let popover = open.then(|| self.settings_menu_popover(cx));
+        div()
+            .relative()
+            .child(
+                Button::new("activity-settings-btn")
+                    .debug_selector(|| "activity-settings-btn".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::EllipsisVertical)
+                    .selected(open)
+                    .toggled(open)
+                    .accessibility_label("Settings")
+                    .tooltip("Settings")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.filter_popover_open = false;
+                        this.notifications_from_menu_open = false;
+                        this.in_picker_open = false;
+                        this.in_picker_query.clear();
+                        this.in_picker_needle.clear();
+                        this.add_menu_open = false;
+                        this.select_menu_open = false;
+                        this.settings_menu_open = !this.settings_menu_open;
+                        if this.settings_menu_open {
+                            this.focus.focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .children(popover.map(|panel| {
+                div().absolute().top(relative(1.)).right_0().mt_1().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .snap_to_window_with_margin(Edges::all(px(8.)))
+                            .child(panel),
+                    )
+                    .with_priority(1),
+                )
+            }))
+    }
+
+    /// Popover under the title-bar `⋮` Settings button: "What to show in Activity" checkboxes
+    /// (DMs and group DMs, Channels set to "All new posts", Reminders from to-dos), a separator,
+    /// and "See all notification settings".
+    fn settings_menu_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (fg, dim, border, popover_bg, hover) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.popover,
+            theme.accent,
+        );
+        let weak = cx.entity().downgrade();
+        let settings = self.settings;
+        let check_row = |id: &'static str,
+                         label: &'static str,
+                         checked: bool,
+                         ctor: fn(bool) -> ActivitySettingToggle| {
+            let this_cb = weak.clone();
+            let this_row = weak.clone();
+            let row_id = SharedString::from(format!("{id}-row"));
+            let row_selector = row_id.clone();
+            h_flex()
+                .id(row_id)
+                .debug_selector(move || row_selector.to_string())
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |row| row.bg(hover))
+                .child(
+                    Checkbox::new(id)
+                        .debug_selector(move || id.to_owned())
+                        .accessibility_label(label)
+                        .checked(checked)
+                        .on_click(move |next, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this_cb.update(cx, |this, cx| {
+                                this.toggle_activity_setting(ctor, Some(*next), cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(fg)
+                        .child(label),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = this_row.update(cx, |this, cx| {
+                        this.toggle_activity_setting(ctor, None, cx);
+                    });
+                })
+        };
+
+        v_flex()
+            .id("activity-settings-popover")
+            .debug_selector(|| "activity-settings-popover".to_owned())
+            .w(px(280.))
+            .py_1p5()
+            .px_1p5()
+            .gap_0p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(popover_bg)
+            .shadow_md()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(dim)
+                    .child("What to show in Activity"),
+            )
+            .child(check_row(
+                "activity-settings-dms",
+                "DMs and group DMs",
+                settings.show_dms,
+                ActivitySettingToggle::Dms,
+            ))
+            .child(check_row(
+                "activity-settings-channels",
+                "Channels set to \u{201C}All new posts\u{201D}",
+                settings.show_all_new_posts_channels,
+                ActivitySettingToggle::AllNewPostsChannels,
+            ))
+            .child(check_row(
+                "activity-settings-reminders",
+                "Reminders from to-dos",
+                settings.show_reminders,
+                ActivitySettingToggle::Reminders,
+            ))
+            .child(div().h(px(1.)).my_1().bg(border))
+            .child(
+                h_flex()
+                    .id("activity-settings-notifications")
+                    .debug_selector(|| "activity-settings-notifications".to_owned())
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover))
+                    .child("See all notification settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_menu_open = false;
+                        cx.emit(ActivityEvent::OpenNotificationSettings);
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (fg, dim, accent, border) = (
@@ -3517,6 +3802,7 @@ impl ActivityFeed {
                         this.in_picker_query.clear();
                         this.in_picker_needle.clear();
                         this.select_menu_open = false;
+                        this.settings_menu_open = false;
                         this.add_menu_open = !this.add_menu_open;
                         if this.add_menu_open {
                             this.focus.focus(window, cx);
@@ -3829,6 +4115,7 @@ impl ActivityFeed {
                                     this.in_picker_query.clear();
                                     this.in_picker_needle.clear();
                                     this.add_menu_open = false;
+                                    this.settings_menu_open = false;
                                     this.select_menu_open = !this.select_menu_open;
                                     if this.select_menu_open {
                                         this.focus.focus(window, cx);
@@ -3932,6 +4219,7 @@ impl ActivityFeed {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_menu_open = false;
                                     this.select_menu_open = false;
+                                    this.settings_menu_open = false;
                                     this.notifications_from_menu_open = false;
                                     this.in_picker_open = false;
                                     this.in_picker_query.clear();
@@ -5432,17 +5720,7 @@ impl Render for ActivityFeed {
                             .items_center()
                             .gap_1()
                             .child(self.density_toggle(cx))
-                            .child(
-                                Button::new("activity-popout")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(IconName::ExternalLink)
-                                    .accessibility_label("Open Activity in new window")
-                                    .tooltip("Open Activity in new window")
-                                    .on_click(
-                                        cx.listener(|_, _, _, cx| cx.emit(ActivityEvent::PopOut)),
-                                    ),
-                            ),
+                            .child(self.settings_button(cx)),
                     ),
             )
             .child(self.tabs(cx))
@@ -5453,7 +5731,8 @@ impl Render for ActivityFeed {
                 self.filter_popover_open
                     || self.in_picker_open
                     || self.add_menu_open
-                    || self.select_menu_open,
+                    || self.select_menu_open
+                    || self.settings_menu_open,
                 |root| {
                     root.child(
                         div()

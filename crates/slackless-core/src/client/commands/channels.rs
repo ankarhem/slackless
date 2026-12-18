@@ -605,8 +605,16 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         self.spawn("users.prefs.setNotifications(global)", async move {
             ctx.backend
-                .set_global_notification_pref(name, value, sync)
+                .set_global_notification_pref(name.clone(), value.clone(), sync)
                 .await?;
+            let ws = ctx.workspace.clone();
+            with_store(&ctx.store, move |s| {
+                let mut prefs = s.prefs(&ws)?.unwrap_or_default();
+                crate::notify::set_global_notification_pref(&mut prefs, &name, &value);
+                s.replace_prefs(&ws, &prefs)
+            })
+            .await?;
+            ctx.events.emit(Event::SidebarChanged);
             Ok(())
         });
     }

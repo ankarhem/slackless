@@ -306,6 +306,7 @@ pub fn live(
             presence: PresenceMap::default(),
             bots: Arc::new(RwLock::new(cached_bots)),
             notify_levels: slackless_core::notify_levels(&prefs),
+            activity_settings: slackless_core::activity_settings(&prefs),
             quick_reactions: quick_reactions(&prefs),
             frequent_emoji,
             skin_tone: crate::emoji::skin_tone_from_prefs(&prefs),
@@ -349,6 +350,7 @@ pub fn placeholder(
         WorkspaceData {
             self_user: session.user_id.clone(),
             notify_levels: slackless_core::notify_levels(&prefs),
+            activity_settings: slackless_core::activity_settings(&prefs),
             quick_reactions: quick_reactions(&prefs),
             skin_tone: crate::emoji::skin_tone_from_prefs(&prefs),
             palette: crate::theme::palette_from_prefs(&prefs),

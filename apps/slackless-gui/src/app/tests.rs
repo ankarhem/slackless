@@ -4792,7 +4792,8 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                     ActivityEvent::Retry => "retry",
                     ActivityEvent::Refresh => "refresh",
                     ActivityEvent::LoadMore { .. } => "load_more",
-                    ActivityEvent::PopOut => "popout",
+                    ActivityEvent::ToggleSetting(_) => "toggle_setting",
+                    ActivityEvent::OpenNotificationSettings => "open_notification_settings",
                     ActivityEvent::ViewsChanged => "views",
                 };
                 a_sub.borrow_mut().push(tag);
