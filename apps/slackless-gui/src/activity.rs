@@ -3453,20 +3453,6 @@ impl ActivityFeed {
             .border_1()
             .border_color(border)
             .child(
-                Button::new("activity-density-dense")
-                    .debug_selector(|| "activity-density-dense".to_owned())
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .icon(IconName::Menu)
-                    .selected(is_dense)
-                    .toggled(is_dense)
-                    .accessibility_label("Dense")
-                    .tooltip("View as dense")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_density(ActivityDensity::Dense, cx);
-                    })),
-            )
-            .child(
                 Button::new("activity-density-detailed")
                     .debug_selector(|| "activity-density-detailed".to_owned())
                     .ghost()
@@ -3478,6 +3464,20 @@ impl ActivityFeed {
                     .tooltip("View as detailed")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_density(ActivityDensity::Detailed, cx);
+                    })),
+            )
+            .child(
+                Button::new("activity-density-dense")
+                    .debug_selector(|| "activity-density-dense".to_owned())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(IconName::Menu)
+                    .selected(is_dense)
+                    .toggled(is_dense)
+                    .accessibility_label("Dense")
+                    .tooltip("View as dense")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_density(ActivityDensity::Dense, cx);
                     })),
             )
     }
