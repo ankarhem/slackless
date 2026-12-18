@@ -3559,8 +3559,13 @@ impl ActivityFeed {
                     .text_sm()
                     .cursor_pointer()
                     .text_color(if active { fg } else { dim })
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .border_b_2()
-                    .border_color(if active { accent } else { border })
+                    .border_color(if active { fg } else { border.opacity(0.0) })
                     .hover(|el| el.text_color(fg))
                     .children(fixed.icon().map(|icon| Icon::new(icon).size(px(14.))))
                     .child(fixed.label())
@@ -3594,8 +3599,13 @@ impl ActivityFeed {
                     .text_sm()
                     .cursor_pointer()
                     .text_color(if active { fg } else { dim })
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .border_b_2()
-                    .border_color(if active { accent } else { border })
+                    .border_color(if active { fg } else { border.opacity(0.0) })
                     .hover(|el| el.text_color(fg))
                     .child(leading)
                     .child(label)
@@ -3778,56 +3788,66 @@ impl ActivityFeed {
         let filter_popover =
             (!bulk_mode && self.filter_popover_open).then(|| self.filter_popover(cx));
 
-        let select_controls = h_flex()
-            .items_center()
-            .gap_0p5()
+        let select_controls = div()
+            .relative()
             .child(
-                Checkbox::new("activity-select-all")
-                    .debug_selector(|| "activity-select-all".to_owned())
-                    .accessibility_label("Select all")
-                    .tooltip("Select all")
-                    .checked(all_selected)
-                    .indeterminate(partial_selected)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_select_all(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .relative()
+                h_flex()
+                    .id("activity-select")
+                    .debug_selector(|| "activity-select".to_owned())
+                    .h(px(32.))
+                    .items_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
                     .child(
-                        Button::new("activity-select-options")
-                            .debug_selector(|| "activity-select-options".to_owned())
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(IconName::ChevronDown)
-                            .accessibility_label("Select options")
-                            .tooltip("Select options")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.filter_popover_open = false;
-                                this.notifications_from_menu_open = false;
-                                this.in_picker_open = false;
-                                this.in_picker_query.clear();
-                                this.in_picker_needle.clear();
-                                this.add_menu_open = false;
-                                this.select_menu_open = !this.select_menu_open;
-                                if this.select_menu_open {
-                                    this.focus.focus(window, cx);
-                                }
-                                cx.notify();
-                            })),
+                        h_flex().h_full().items_center().px_2().child(
+                            Checkbox::new("activity-select-all")
+                                .debug_selector(|| "activity-select-all".to_owned())
+                                .accessibility_label("Select all")
+                                .tooltip("Select all")
+                                .checked(all_selected)
+                                .indeterminate(partial_selected)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_select_all(cx);
+                                })),
+                        ),
                     )
-                    .children(select_popover.map(|panel| {
-                        div().absolute().top(relative(1.)).left_0().mt_1().child(
-                            deferred(
-                                anchored()
-                                    .snap_to_window_with_margin(Edges::all(px(8.)))
-                                    .child(panel),
-                            )
-                            .with_priority(1),
-                        )
-                    })),
-            );
+                    .child(div().w(px(1.)).h_full().bg(border))
+                    .child(
+                        h_flex().h_full().items_center().px_1().child(
+                            Button::new("activity-select-options")
+                                .debug_selector(|| "activity-select-options".to_owned())
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(IconName::ChevronDown)
+                                .accessibility_label("Select options")
+                                .tooltip("Select options")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.filter_popover_open = false;
+                                    this.notifications_from_menu_open = false;
+                                    this.in_picker_open = false;
+                                    this.in_picker_query.clear();
+                                    this.in_picker_needle.clear();
+                                    this.add_menu_open = false;
+                                    this.select_menu_open = !this.select_menu_open;
+                                    if this.select_menu_open {
+                                        this.focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .children(select_popover.map(|panel| {
+                div().absolute().top(relative(1.)).left_0().mt_1().child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(Edges::all(px(8.)))
+                            .child(panel),
+                    )
+                    .with_priority(1),
+                )
+            }));
 
         let middle_controls: AnyElement = if bulk_mode {
             h_flex()
@@ -3863,9 +3883,9 @@ impl ActivityFeed {
                         .id("activity-unreads")
                         .debug_selector(|| "activity-unreads".to_owned())
                         .items_center()
+                        .h(px(32.))
                         .gap_1p5()
                         .px_2p5()
-                        .py_1()
                         .rounded_md()
                         .text_sm()
                         .cursor_pointer()
@@ -3887,9 +3907,9 @@ impl ActivityFeed {
                                 .id("activity-filter-btn")
                                 .debug_selector(|| "activity-filter-btn".to_owned())
                                 .items_center()
+                                .h(px(32.))
                                 .gap_1()
                                 .px_2p5()
-                                .py_1()
                                 .rounded_md()
                                 .text_sm()
                                 .cursor_pointer()
@@ -3960,39 +3980,40 @@ impl ActivityFeed {
         let search_control: AnyElement = if self.search_open {
             self.search_field(cx)
         } else {
-            Button::new("activity-search-btn")
-                .debug_selector(|| "activity-search-btn".to_owned())
-                .ghost()
-                .with_size(Size::Small)
-                .icon(IconName::Search)
-                .accessibility_label("Search")
-                .tooltip("Search")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_search(window, cx);
-                }))
+            h_flex()
+                .id("activity-search-box")
+                .debug_selector(|| "activity-search-box".to_owned())
+                .size(px(32.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .child(
+                    Button::new("activity-search-btn")
+                        .debug_selector(|| "activity-search-btn".to_owned())
+                        .ghost()
+                        .with_size(Size::Small)
+                        .icon(IconName::Search)
+                        .accessibility_label("Search")
+                        .tooltip("Search")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_search(window, cx);
+                        })),
+                )
                 .into_any_element()
         };
 
-        h_flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .child(select_controls)
-                    .child(middle_controls),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_end()
-                    .child(search_control),
-            )
+        h_flex().items_center().gap_2().px_4().py_2().child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(select_controls)
+                .child(middle_controls)
+                .child(search_control),
+        )
     }
 
     /// Leading icon/emoji and display label for a chosen [`SpecificTarget`].
@@ -4377,8 +4398,7 @@ impl ActivityFeed {
         crate::ui::forms::search_input_box(input, cx)
             .id("activity-search-field")
             .debug_selector(|| "activity-search-field".to_owned())
-            .w_full()
-            .max_w(px(220.))
+            .w(px(220.))
             .min_w_0()
             .flex_shrink(1.)
             .child(

@@ -21011,3 +21011,50 @@ fn wired_activity_density_toggle_dense_split_panel_and_restore(cx: &mut gpui::Te
 
     drop(root);
 }
+
+#[gpui::test]
+fn activity_toolbar_controls_share_the_same_height(cx: &mut gpui::TestAppContext) {
+    let people = [user("U0ME", "me")];
+    let (bridge, _core) = cx.update(|cx| {
+        make_wired_workspace("T0TB1", "ToolbarCo", &[("C0TB1", "general")], &people, cx)
+    });
+    let fixtures = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fixtures, vec![bridge], cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |a, cx| {
+            a.show_activity(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let mut heights = Vec::new();
+    for id in [
+        "activity-select",
+        "activity-unreads",
+        "activity-filter-btn",
+        "activity-search-box",
+    ] {
+        let bounds = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} bounds missing"));
+        heights.push((id, bounds.size.height));
+    }
+    for (id, height) in &heights {
+        assert_eq!(
+            *height, heights[0].1,
+            "Activity toolbar control {id} must match the shared control height"
+        );
+        assert_eq!(
+            *height,
+            px(32.),
+            "Activity toolbar control {id} must stay 32pt tall"
+        );
+    }
+
+    drop(root);
+}
