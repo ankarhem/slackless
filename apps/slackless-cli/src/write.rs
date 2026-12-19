@@ -121,14 +121,15 @@ pub async fn run_send(
         Ok(posted) => posted,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
+    let canonical = canonical_posted_channel(&channel, &posted.channel);
     let echo = normalized_echo_message(posted.message, &posted.ts);
-    record_echo(&session.workspace, &channel, echo.as_ref());
+    record_echo(&session.workspace, canonical, echo.as_ref());
     output::emit(
         ctx.json,
-        &serde_json::json!({"ok": true, "channel": channel.as_str(), "ts": posted.ts.as_str()}),
+        &serde_json::json!({"ok": true, "channel": canonical.as_str(), "ts": posted.ts.as_str()}),
         &format!(
             "posted to {} as {}\n",
-            display_channel(&channel, label.as_deref()),
+            display_channel(canonical, label.as_deref()),
             posted.ts
         ),
     );
@@ -162,20 +163,21 @@ pub async fn run_reply(
         Ok(posted) => posted,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
+    let canonical = canonical_posted_channel(&channel, &posted.channel);
     let echo = normalized_echo_message(posted.message, &posted.ts);
-    record_echo(&session.workspace, &channel, echo.as_ref());
+    record_echo(&session.workspace, canonical, echo.as_ref());
     output::emit(
         ctx.json,
         &serde_json::json!({
             "ok": true,
-            "channel": channel.as_str(),
+            "channel": canonical.as_str(),
             "thread_ts": thread_ts.as_str(),
             "ts": posted.ts.as_str(),
         }),
         &format!(
             "replied to {} in {} as {}\n",
             thread_ts,
-            display_channel(&channel, label.as_deref()),
+            display_channel(canonical, label.as_deref()),
             posted.ts
         ),
     );
@@ -884,6 +886,20 @@ pub async fn run_unschedule(
     }
 }
 
+/// Canonical Slack channel ID for echoing and reporting a posted message: prefers the ID
+/// returned by Slack (`posted_channel`) over the caller-supplied fallback (which may be an
+/// unresolved channel name like `general` when not yet cached in SQLite).
+pub(crate) fn canonical_posted_channel<'a>(
+    fallback: &'a ChannelId,
+    posted_channel: &'a ChannelId,
+) -> &'a ChannelId {
+    if posted_channel.as_str().is_empty() {
+        fallback
+    } else {
+        posted_channel
+    }
+}
+
 /// Backfills `message.ts` from `fallback_ts` when a Slack write response (such as `chat.update`)
 /// carries `ts` at the top level and omits it inside the nested `message` object.
 fn normalized_echo_message(message: Option<Message>, fallback_ts: &Ts) -> Option<Message> {
@@ -1253,5 +1269,78 @@ mod tests {
             .expect("lookup edited row")
             .expect("edited row exists");
         assert_eq!(updated_row.message.text, "edited body");
+    }
+
+    #[tokio::test]
+    async fn canonical_posted_channel_prefers_slack_id_for_unresolved_channel_echo() {
+        use wiremock::matchers::{body_string_contains, method as http_method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let fallback = ChannelId::from("general");
+        let slack_id = ChannelId::from("C0123ABC");
+        assert_eq!(canonical_posted_channel(&fallback, &slack_id), &slack_id);
+        assert_eq!(
+            canonical_posted_channel(&fallback, &ChannelId::from("")),
+            &fallback
+        );
+
+        let ws = TeamId::from("T0CANONICAL");
+        let mut archive = Archive::from_store(
+            slackless_core::store::Store::open_in_memory().expect("in-memory store"),
+        );
+
+        // `#general` is not cached in SQLite, so resolution falls back to the raw name `general`.
+        let (channel, label) = resolve_channel_with(Some(&archive), &ws, "#general");
+        assert_eq!(channel, ChannelId::from("general"));
+        assert!(label.is_none());
+
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("channel=general"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channel": "C0123ABC",
+                "ts": "1700000300.000100",
+                "message": {
+                    "ts": "1700000300.000100",
+                    "user": "U1",
+                    "text": "hello general"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = slackless_core::api::SlackApi::new(
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let posted = api
+            .chat_post_message(&channel, &mrkdwn_content("hello general"), None, false)
+            .await
+            .expect("chat_post_message");
+        let canonical = canonical_posted_channel(&channel, &posted.channel);
+        assert_eq!(canonical, &ChannelId::from("C0123ABC"));
+
+        let echo = normalized_echo_message(posted.message, &posted.ts).expect("echo");
+        store_echo_in(&mut archive, &ws, canonical, &echo).expect("store echo");
+
+        let stored = archive
+            .store()
+            .message(&ws, &ChannelId::from("C0123ABC"), &posted.ts)
+            .expect("lookup canonical row")
+            .expect("canonical row exists");
+        assert_eq!(stored.message.text, "hello general");
+        assert!(
+            archive
+                .store()
+                .message(&ws, &ChannelId::from("general"), &posted.ts)
+                .expect("lookup orphan row")
+                .is_none(),
+            "unresolved channel name must never create an orphaned SQLite row"
+        );
     }
 }

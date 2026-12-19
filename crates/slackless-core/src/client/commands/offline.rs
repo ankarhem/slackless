@@ -956,15 +956,17 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    /// Permanently remove a V13 outbox item owned by this workspace and emit
-    /// [`Event::OutboxUpdated`].
+    /// Permanently remove a non-sending V13 outbox item owned by this workspace and emit
+    /// [`Event::OutboxUpdated`]. In-flight (`Sending`) items are refused so an item currently
+    /// being delivered (or awaiting post-delivery row cleanup) cannot be silently dropped or lose
+    /// its `outbox_delivered_ids` deduplication entry.
     pub(super) async fn discard_outbox_item(&mut self, id: i64) {
         let ws = self.workspace.clone();
         match with_store(&self.store, move |s| {
-            let owned = s
-                .get_outbox_item(id)?
-                .is_some_and(|item| item.workspace_id == ws);
-            if !owned {
+            let discardable = s.get_outbox_item(id)?.is_some_and(|item| {
+                item.workspace_id == ws && item.status != crate::store::OutboxStatus::Sending
+            });
+            if !discardable {
                 return Ok(None);
             }
             s.delete_outbox_item(id)?;
@@ -1708,6 +1710,92 @@ mod tests {
             assert_eq!(conv.last_read, Some(t200));
             assert!(s.list_offline(&ws).expect("list offline").is_empty());
         }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn discard_outbox_item_refuses_sending_and_discards_pending_and_failed() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let (mut core, store, _rx) = new_core(backend).await;
+
+        let (sending_id, pending_id, failed_id) = {
+            let mut s = store.lock().expect("store lock");
+            let enqueue = |s: &mut Store, text: &str| {
+                let payload = OutboxPayload::Message {
+                    content: MessageContent::plain(text),
+                    client_msg_id: None,
+                };
+                s.enqueue_outbox(
+                    &ws,
+                    &NewOutboxItem {
+                        channel_id: &c1,
+                        thread_ts: None,
+                        kind: payload.kind(),
+                        payload_json: &payload.encode(),
+                        last_error: None,
+                    },
+                )
+                .expect("enqueue outbox")
+                .id
+            };
+            let sending_id = enqueue(&mut s, "in flight");
+            let pending_id = enqueue(&mut s, "queued");
+            let failed_id = enqueue(&mut s, "failed");
+            assert!(s.mark_outbox_sending(sending_id).expect("mark sending"));
+            s.mark_outbox_failed(failed_id, "channel_not_found")
+                .expect("mark failed");
+            (sending_id, pending_id, failed_id)
+        };
+
+        core.outbox_delivered_ids
+            .lock()
+            .expect("delivered_ids lock")
+            .insert(sending_id);
+
+        // Discarding an in-flight `Sending` item must be a no-op: keep row AND delivered_ids guard.
+        core.discard_outbox_item(sending_id).await;
+        {
+            let s = store.lock().expect("store lock");
+            let row = s
+                .get_outbox_item(sending_id)
+                .expect("get sending item")
+                .expect("sending item must not be deleted");
+            assert_eq!(row.status, crate::store::OutboxStatus::Sending);
+        }
+        assert!(
+            core.outbox_delivered_ids
+                .lock()
+                .expect("delivered_ids lock")
+                .contains(&sending_id),
+            "discarding a Sending item must not remove its delivered_ids guard"
+        );
+
+        // Pending and Failed items still discard cleanly.
+        core.discard_outbox_item(pending_id).await;
+        core.discard_outbox_item(failed_id).await;
+        {
+            let s = store.lock().expect("store lock");
+            assert!(
+                s.get_outbox_item(pending_id)
+                    .expect("get pending")
+                    .is_none(),
+                "pending item must be discarded"
+            );
+            assert!(
+                s.get_outbox_item(failed_id).expect("get failed").is_none(),
+                "failed item must be discarded"
+            );
+            let remaining: Vec<i64> = s
+                .list_outbox(&ws)
+                .expect("list outbox")
+                .into_iter()
+                .map(|item| item.id)
+                .collect();
+            assert_eq!(remaining, vec![sending_id]);
+        }
+
         core.shutdown().await;
     }
 }

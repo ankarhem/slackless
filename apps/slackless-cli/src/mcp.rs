@@ -59,7 +59,7 @@ use crate::live::session::{classify_api_error, resolve_channel_with};
 use crate::session::{
     is_valid_workspace_id, resolve_session_from, resolve_workspace_from, validate_workspace_id,
 };
-use crate::write::{detect_secret_hits, normalize_emoji_shortcode};
+use crate::write::{canonical_posted_channel, detect_secret_hits, normalize_emoji_shortcode};
 use crate::{CLI_VERSION, Ctx};
 
 /// Protocol versions this server speaks. A client asking for anything else is answered with
@@ -794,6 +794,48 @@ impl NonEmpty {
     }
 }
 
+// A required identifier, timestamp, or cursor argument whose surrounding whitespace is stripped.
+// Plain `//` docs keep the type's purpose out of the generated schema; the field docs describe
+// each parameter.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(inline)]
+struct TrimmedNonEmpty(String);
+
+impl fmt::Display for TrimmedNonEmpty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::ops::Deref for TrimmedNonEmpty {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for TrimmedNonEmpty {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(serde::de::Error::custom("must be a non-empty string"));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+}
+
+impl TrimmedNonEmpty {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 // A workspace team ID: ASCII letters, digits, `_`, or `-` only, so it is safe in archive paths.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(transparent)]
@@ -936,7 +978,7 @@ struct SearchMessagesArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ReadChannelArgs {
     /// Channel ID (C…/D…/G…), #name, bare name, or @handle for a DM.
-    channel: NonEmpty,
+    channel: TrimmedNonEmpty,
     /// Optional workspace team ID.
     #[serde(default, deserialize_with = "workspace_arg")]
     workspace: Option<Workspace>,
@@ -956,9 +998,9 @@ struct ReadChannelArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ReadThreadArgs {
     /// Channel ID, #name, or @handle.
-    channel: NonEmpty,
+    channel: TrimmedNonEmpty,
     /// Timestamp (`ts`) of the thread root message.
-    thread_ts: NonEmpty,
+    thread_ts: TrimmedNonEmpty,
     /// Optional workspace team ID.
     #[serde(default, deserialize_with = "workspace_arg")]
     workspace: Option<Workspace>,
@@ -972,7 +1014,7 @@ struct ReadThreadArgs {
 #[derive(Deserialize, JsonSchema)]
 struct GetTranscriptArgs {
     /// Slack file ID (e.g. F0123ABC).
-    file_id: NonEmpty,
+    file_id: TrimmedNonEmpty,
     /// Optional workspace team ID. When omitted, checks the default workspace then all archived workspaces.
     #[serde(default, deserialize_with = "workspace_arg")]
     workspace: Option<Workspace>,
@@ -989,7 +1031,7 @@ struct ListTranscriptsArgs {
     #[serde(default, deserialize_with = "ci_enum")]
     kind: Option<TranscriptKind>,
     /// Optional channel ID, #name, or @handle to filter transcripts.
-    channel: Option<NonEmpty>,
+    channel: Option<TrimmedNonEmpty>,
     /// Maximum transcripts to return (default: 50).
     #[schemars(range(min = 1, max = 200))]
     limit: Option<usize>,
@@ -1001,13 +1043,13 @@ struct ExportConversationArgs {
     #[serde(default, deserialize_with = "workspace_arg")]
     workspace: Option<Workspace>,
     /// Channel ID, #name, or @handle (for channel or thread export).
-    channel: Option<NonEmpty>,
+    channel: Option<TrimmedNonEmpty>,
     /// Optional thread root `ts` (requires `channel`) to export a single thread.
-    thread_ts: Option<NonEmpty>,
+    thread_ts: Option<TrimmedNonEmpty>,
     /// Slack file ID to export a stored audio/video transcript (mutually exclusive with `channel` and `huddle_id`).
-    file_id: Option<NonEmpty>,
+    file_id: Option<TrimmedNonEmpty>,
     /// Huddle call ID to export a stored huddle transcript (mutually exclusive with `channel` and `file_id`).
-    huddle_id: Option<NonEmpty>,
+    huddle_id: Option<TrimmedNonEmpty>,
     /// Output format: "md" (Markdown, default) or "json".
     #[serde(default, deserialize_with = "ci_enum")]
     format: Option<ExportKind>,
@@ -1036,13 +1078,13 @@ struct CatchupSummaryArgs {
     #[schemars(range(min = 1, max = 100))]
     limit: Option<usize>,
     /// Optional Slack user ID (e.g. U0123ABC) to detect direct `<@USER>` mentions for. Defaults to the signed-in session's user ID per workspace.
-    user_id: Option<NonEmpty>,
+    user_id: Option<TrimmedNonEmpty>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct SendMessageArgs {
     /// Channel ID, #name, or @handle.
-    channel: NonEmpty,
+    channel: TrimmedNonEmpty,
     /// Message body text.
     text: NonEmpty,
     /// Optional workspace team ID.
@@ -1055,9 +1097,9 @@ struct SendMessageArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ReplyThreadArgs {
     /// Channel ID, #name, or @handle.
-    channel: NonEmpty,
+    channel: TrimmedNonEmpty,
     /// Timestamp (`ts`) of the thread root message.
-    thread_ts: NonEmpty,
+    thread_ts: TrimmedNonEmpty,
     /// Reply body text.
     text: NonEmpty,
     /// Also broadcast the reply to the main channel timeline (default: false).
@@ -1072,9 +1114,9 @@ struct ReplyThreadArgs {
 #[derive(Deserialize, JsonSchema)]
 struct AddReactionArgs {
     /// Channel ID, #name, or @handle.
-    channel: NonEmpty,
+    channel: TrimmedNonEmpty,
     /// Timestamp (`ts`) of the message to react to.
-    ts: NonEmpty,
+    ts: TrimmedNonEmpty,
     /// Emoji shortcode with or without colons (e.g. "tada" or ":tada:").
     emoji: NonEmpty,
     /// Optional workspace team ID.
@@ -1245,7 +1287,11 @@ impl McpServer {
             None => None,
         };
         let window = ChannelWindow {
-            before: before.filter(|s| !s.trim().is_empty()).map(Ts::from),
+            before: before
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Ts::from),
             since_secs: cutoff_secs,
             limit,
             include_deleted: include_deleted.unwrap_or(false),
@@ -1622,12 +1668,13 @@ impl McpServer {
                 return Err(tool_err(code, msg));
             }
         };
-        self.record_echo(&workspace, &channel_id, posted.message.as_ref());
+        let canonical = canonical_posted_channel(&channel_id, &posted.channel);
+        self.record_echo(&workspace, canonical, posted.message.as_ref());
 
         Ok(tool_ok(&json!({
             "ok": true,
             "workspace": workspace.as_str(),
-            "channel": channel_id.as_str(),
+            "channel": canonical.as_str(),
             "ts": posted.ts.as_str(),
         })))
     }
@@ -1680,12 +1727,13 @@ impl McpServer {
                 return Err(tool_err(code, msg));
             }
         };
-        self.record_echo(&workspace, &channel_id, posted.message.as_ref());
+        let canonical = canonical_posted_channel(&channel_id, &posted.channel);
+        self.record_echo(&workspace, canonical, posted.message.as_ref());
 
         Ok(tool_ok(&json!({
             "ok": true,
             "workspace": workspace.as_str(),
-            "channel": channel_id.as_str(),
+            "channel": canonical.as_str(),
             "thread_ts": thread_ts.as_str(),
             "ts": posted.ts.as_str(),
         })))
@@ -2672,10 +2720,16 @@ fn check_secrets_mcp(text: &str, allow_secrets: bool) -> Option<ToolError> {
 
 fn prompt_req_str(args: &Map<String, Value>, key: &str) -> Result<String, ErrorData> {
     match args.get(key) {
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
-        Some(Value::String(_)) => Err(invalid_params(format!(
-            "`{key}` must be a non-empty string"
-        ))),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(invalid_params(format!(
+                    "`{key}` must be a non-empty string"
+                )))
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        }
         Some(_) => Err(invalid_params(format!("`{key}` must be a string"))),
         None => Err(invalid_params(format!("missing required argument `{key}`"))),
     }
@@ -4313,7 +4367,7 @@ mod tests {
             .and(path("/api/reactions.add"))
             .and(body_string_contains("C_ENG"))
             .and(body_string_contains("1700000200.000200"))
-            .and(body_string_contains("tada"))
+            .and(body_string_contains("name=tada"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
             .expect(1)
             .mount(&server)
@@ -4388,11 +4442,12 @@ mod tests {
             "record_echo must persist posted reply in local SQLite"
         );
 
-        // 2. add_reaction normalizes colons (`:tada:` -> `tada`) and rejects empty emoji.
+        // 2. add_reaction normalizes whitespace+colons (` :tada: ` -> `tada`) and rejects empty
+        //    emoji locally with `invalid_args` (never hitting Slack / returning HTTP 404).
         let react_args: Args<AddReactionArgs> = serde_json::from_value(json!({
             "channel": "#eng",
             "ts": "1700000200.000200",
-            "emoji": ":tada:"
+            "emoji": " :tada: "
         }))
         .expect("react args");
         let react_res = match mcp.add_reaction(Parameters(react_args)).await {
@@ -4403,13 +4458,47 @@ mod tests {
             serde_json::from_str(react_res.content[0].as_text().expect("text").text.as_str())
                 .expect("json");
         assert_eq!(react_json["name"], "tada");
-        let bad_react: Args<AddReactionArgs> = serde_json::from_value(json!({
-            "channel": "#eng",
-            "ts": "1700000200.000200",
-            "emoji": "  ::  "
-        }))
-        .expect("bad react args");
-        assert!(mcp.add_reaction(Parameters(bad_react)).await.is_err());
+        for bad_emoji in ["  ::  ", ": : :"] {
+            let bad_react: Args<AddReactionArgs> = serde_json::from_value(json!({
+                "channel": "#eng",
+                "ts": "1700000200.000200",
+                "emoji": bad_emoji
+            }))
+            .expect("bad react args");
+            let err = match mcp.add_reaction(Parameters(bad_react)).await {
+                Ok(res) => panic!("add_reaction({bad_emoji:?}) must fail, got {res:?}"),
+                Err(err) => err,
+            };
+            let err_json: Value = serde_json::from_str(
+                err.0.content[0]
+                    .as_text()
+                    .expect("error text")
+                    .text
+                    .as_str(),
+            )
+            .expect("error json");
+            assert_eq!(
+                err_json["error"], "invalid_args",
+                "add_reaction({bad_emoji:?}) must return invalid_args, not HTTP 404: {err_json}"
+            );
+        }
+        let reaction_requests: Vec<_> = server
+            .received_requests()
+            .await
+            .expect("received requests")
+            .into_iter()
+            .filter(|req| req.url.path() == "/api/reactions.add")
+            .collect();
+        assert_eq!(
+            reaction_requests.len(),
+            1,
+            "invalid emojis must be rejected locally without hitting Slack"
+        );
+        let react_body = String::from_utf8_lossy(&reaction_requests[0].body);
+        assert!(
+            react_body.contains("name=tada") && !react_body.contains("%3A"),
+            "Slack must receive normalized `tada` without colons or spaces: {react_body}"
+        );
 
         // 3. prompt_find_decisions channel-only branch reads channel messages directly.
         let mut prompt_args = Map::new();
@@ -4466,7 +4555,7 @@ mod tests {
         map.insert("ok_num_s".into(), json!("12"));
         map.insert("bool_v".into(), json!(true));
 
-        assert_eq!(prompt_req_str(&map, "ok_s").unwrap(), "  hello ");
+        assert_eq!(prompt_req_str(&map, "ok_s").expect("ok_s"), "hello");
         for bad_key in ["empty_s", "non_s", "missing"] {
             assert!(
                 prompt_req_str(&map, bad_key).is_err(),
@@ -4777,5 +4866,345 @@ mod tests {
                 assert_eq!(ids, want, "kind={kind:?} cutoff={cutoff} exact={exact_ts}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn send_message_and_reply_thread_echo_and_return_canonical_channel_for_unresolved_name() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("channel=general"))
+            .and(body_string_contains("hello+general"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "channel": "C0123ABC",
+                "ts": "1700000300.000100",
+                "message": {
+                    "ts": "1700000300.000100",
+                    "user": "U1",
+                    "text": "  hello general  "
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("channel=general"))
+            .and(body_string_contains("thread_ts=1700000300.000100"))
+            .and(body_string_contains("reply+body"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "channel": "C0123ABC",
+                "ts": "1700000301.000200",
+                "message": {
+                    "ts": "1700000301.000200",
+                    "thread_ts": "1700000300.000100",
+                    "user": "U1",
+                    "text": "  reply body  "
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("mcp-canonical-channel");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        // Intentionally do NOT cache `#general` in SQLite so `resolve_channel_with` falls back to
+        // `ChannelId::from("general")`.
+        let live_session = Session {
+            team_id: ws.clone(),
+            user_id: UserId::from("U1"),
+            workspace_url: server.uri(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            vec![live_session],
+            Some("T1".into()),
+            false,
+        );
+
+        let send_args: Args<SendMessageArgs> = serde_json::from_value(json!({
+            "channel": "#general",
+            "text": "  hello general  "
+        }))
+        .expect("send args");
+        let send_res = match mcp.send_message(Parameters(send_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("send_message failed: {:?}", err.0),
+        };
+        let send_json: Value =
+            serde_json::from_str(send_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(send_json["ok"], true);
+        assert_eq!(send_json["channel"], "C0123ABC");
+        assert_eq!(send_json["ts"], "1700000300.000100");
+
+        let reply_args: Args<ReplyThreadArgs> = serde_json::from_value(json!({
+            "channel": " #general ",
+            "thread_ts": " 1700000300.000100 ",
+            "text": "  reply body  "
+        }))
+        .expect("reply args");
+        let reply_res = match mcp.reply_thread(Parameters(reply_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("reply_thread failed: {:?}", err.0),
+        };
+        let reply_json: Value =
+            serde_json::from_str(reply_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(reply_json["ok"], true);
+        assert_eq!(reply_json["channel"], "C0123ABC");
+        assert_eq!(reply_json["thread_ts"], "1700000300.000100");
+        assert_eq!(reply_json["ts"], "1700000301.000200");
+
+        // Echoed rows must live under canonical `C0123ABC`, never under orphaned `general`.
+        let store = Store::open(&db).expect("open store");
+        let canonical = ChannelId::from("C0123ABC");
+        let orphan = ChannelId::from("general");
+        assert!(
+            store
+                .message(&ws, &canonical, &Ts::from("1700000300.000100"))
+                .expect("lookup root")
+                .is_some(),
+            "send_message echo must be stored under canonical channel ID"
+        );
+        assert!(
+            store
+                .message(&ws, &canonical, &Ts::from("1700000301.000200"))
+                .expect("lookup reply")
+                .is_some(),
+            "reply_thread echo must be stored under canonical channel ID"
+        );
+        assert!(
+            store
+                .message(&ws, &orphan, &Ts::from("1700000300.000100"))
+                .expect("lookup orphan root")
+                .is_none(),
+            "send_message must not insert orphaned row under unresolved channel name"
+        );
+        assert!(
+            store
+                .message(&ws, &orphan, &Ts::from("1700000301.000200"))
+                .expect("lookup orphan reply")
+                .is_none(),
+            "reply_thread must not insert orphaned row under unresolved channel name"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_trims_id_timestamp_and_cursor_args_while_preserving_message_text_spacing() {
+        let dir = TempDir::new("mcp-trim-args");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        let now = now_epoch_secs();
+        let root_ts = format!("{}.000100", now - 120);
+        let reply_ts = format!("{}.000200", now - 90);
+        let later_ts = format!("{}.000300", now - 30);
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_conversation(&ws, &conv("C_ENG", "eng"))
+                .expect("upsert conv");
+            store
+                .upsert_messages(
+                    &ws,
+                    &ChannelId::from("C_ENG"),
+                    &[
+                        Message {
+                            latest_reply: Some(Ts::from(reply_ts.clone())),
+                            reply_count: Some(1),
+                            ..msg(root_ts.clone(), Some("U2"), "Ping <@U1> on release")
+                        },
+                        Message {
+                            thread_ts: Some(Ts::from(root_ts.clone())),
+                            ..msg(reply_ts.clone(), Some("U2"), "Thread follow-up")
+                        },
+                        msg(later_ts.clone(), Some("U2"), "Later message"),
+                    ],
+                )
+                .expect("upsert messages");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_TRIM"),
+                    "whisper",
+                    "Trimmed file transcript body",
+                )
+                .expect("upsert transcript");
+        }
+
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T1".into()),
+            false,
+        );
+
+        // 1. `read_channel` trims `channel` and `before` cursor.
+        let ch_args: Args<ReadChannelArgs> = serde_json::from_value(json!({
+            "channel": "  #eng  ",
+            "before": format!("  {later_ts}  ")
+        }))
+        .expect("read_channel args");
+        let ch_res = match mcp.read_channel(Parameters(ch_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("read_channel failed: {:?}", err.0),
+        };
+        let ch_json: Value =
+            serde_json::from_str(ch_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        let returned_ts: Vec<&str> = ch_json["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .filter_map(|m| m["ts"].as_str())
+            .collect();
+        assert!(
+            returned_ts.contains(&root_ts.as_str()) && !returned_ts.contains(&later_ts.as_str()),
+            "trimmed `before` cursor must exclude later_ts: {returned_ts:?}"
+        );
+
+        // 2. `read_thread` trims `channel` and `thread_ts`.
+        let th_args: Args<ReadThreadArgs> = serde_json::from_value(json!({
+            "channel": "  #eng  ",
+            "thread_ts": format!("  {root_ts}  ")
+        }))
+        .expect("read_thread args");
+        let th_res = match mcp.read_thread(Parameters(th_args)).await {
+            Ok(res) => res,
+            Err(err) => panic!("read_thread failed: {:?}", err.0),
+        };
+        let th_json: Value =
+            serde_json::from_str(th_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(th_json["thread_ts"], root_ts);
+        assert_eq!(
+            th_json["messages"].as_array().expect("thread msgs").len(),
+            2
+        );
+
+        // 3. `get_transcript` trims `file_id`.
+        let tr_args: Args<GetTranscriptArgs> = serde_json::from_value(json!({
+            "file_id": "  F_TRIM  "
+        }))
+        .expect("get_transcript args");
+        let tr_res = match mcp.get_transcript(Parameters(tr_args)) {
+            Ok(res) => res,
+            Err(err) => panic!("get_transcript failed: {:?}", err.0),
+        };
+        let tr_json: Value =
+            serde_json::from_str(tr_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(tr_json["file_id"], "F_TRIM");
+
+        // 4. `export_conversation` trims `file_id`, `channel`, and `thread_ts`.
+        let exp_file_args: Args<ExportConversationArgs> = serde_json::from_value(json!({
+            "file_id": "  F_TRIM  "
+        }))
+        .expect("export file args");
+        let exp_file_res = match mcp.export_conversation(Parameters(exp_file_args)) {
+            Ok(res) => res,
+            Err(err) => panic!("export file failed: {:?}", err.0),
+        };
+        let exp_file_json: Value = serde_json::from_str(
+            exp_file_res.content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .as_str(),
+        )
+        .expect("json");
+        assert_eq!(exp_file_json["file_id"], "F_TRIM");
+
+        let exp_th_args: Args<ExportConversationArgs> = serde_json::from_value(json!({
+            "channel": "  #eng  ",
+            "thread_ts": format!("  {root_ts}  ")
+        }))
+        .expect("export thread args");
+        let exp_th_res = match mcp.export_conversation(Parameters(exp_th_args)) {
+            Ok(res) => res,
+            Err(err) => panic!("export thread failed: {:?}", err.0),
+        };
+        let exp_th_json: Value =
+            serde_json::from_str(exp_th_res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        assert_eq!(exp_th_json["thread_ts"], root_ts);
+
+        // 5. `get_catchup_summary` trims `user_id` so `<@U1>` mentions match.
+        let catchup_args: Args<CatchupSummaryArgs> = serde_json::from_value(json!({
+            "since_hours": 24,
+            "user_id": "  U1  "
+        }))
+        .expect("catchup args");
+        let catchup_res = match mcp.get_catchup_summary(Parameters(catchup_args)) {
+            Ok(res) => res,
+            Err(err) => panic!("catchup failed: {:?}", err.0),
+        };
+        let catchup_json: Value = serde_json::from_str(
+            catchup_res.content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .as_str(),
+        )
+        .expect("json");
+        assert_eq!(
+            catchup_json["mentions"]
+                .as_array()
+                .expect("mentions array")
+                .len(),
+            1,
+            "trimmed user_id must detect direct <@U1> mention"
+        );
+
+        // 6. Write tool args trim identifiers/timestamps while preserving intentional text spacing.
+        let send_args: SendMessageArgs = serde_json::from_value(json!({
+            "channel": "  #eng  ",
+            "text": "  indented line\n  "
+        }))
+        .expect("send args");
+        assert_eq!(send_args.channel.as_str(), "#eng");
+        assert_eq!(send_args.text.as_str(), "  indented line\n  ");
+
+        let reply_args: ReplyThreadArgs = serde_json::from_value(json!({
+            "channel": "  C_ENG  ",
+            "thread_ts": "  1700000100.000100  ",
+            "text": "\tkeep spaces  "
+        }))
+        .expect("reply args");
+        assert_eq!(reply_args.channel.as_str(), "C_ENG");
+        assert_eq!(reply_args.thread_ts.as_str(), "1700000100.000100");
+        assert_eq!(reply_args.text.as_str(), "\tkeep spaces  ");
+
+        let react_args: AddReactionArgs = serde_json::from_value(json!({
+            "channel": "  C_ENG  ",
+            "ts": "  1700000100.000100  ",
+            "emoji": " :tada: "
+        }))
+        .expect("react args");
+        assert_eq!(react_args.channel.as_str(), "C_ENG");
+        assert_eq!(react_args.ts.as_str(), "1700000100.000100");
+
+        // 7. `prompt_req_str` trims required prompt arguments (e.g. `channel`, `thread_ts`).
+        let mut pmap = Map::new();
+        pmap.insert("channel".into(), json!("  #eng  "));
+        pmap.insert("thread_ts".into(), json!(format!("  {root_ts}  ")));
+        assert_eq!(prompt_req_str(&pmap, "channel").expect("channel"), "#eng");
+        assert_eq!(
+            prompt_req_str(&pmap, "thread_ts").expect("thread_ts"),
+            root_ts
+        );
+        let prompt = mcp
+            .prompt_summarize_thread(&pmap)
+            .expect("prompt_summarize_thread with padded args");
+        let rendered = format!("{:?}", prompt.messages);
+        assert!(rendered.contains("Thread follow-up"));
     }
 }
