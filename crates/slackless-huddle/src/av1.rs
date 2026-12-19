@@ -113,7 +113,15 @@ impl Av1Frames {
     /// Push one RTP packet payload; returns `Some(temporal_unit)` when `marker` closes a valid unit.
     pub fn push(&mut self, seq: u16, marker: bool, payload: &[u8]) -> Option<Vec<u8>> {
         let Some(&header) = payload.first() else {
-            self.seq_tracker.set_last_seq(seq);
+            match self.seq_tracker.advance(seq) {
+                RtpSeqStep::Gap(_) => self.drop_in_progress(marker),
+                RtpSeqStep::LateOrDuplicate => {}
+                RtpSeqStep::First | RtpSeqStep::Contiguous => {
+                    if marker && self.broken {
+                        self.reset();
+                    }
+                }
+            }
             return None;
         };
         let z_continues_prev = header & 0b1000_0000 != 0;
@@ -172,6 +180,16 @@ impl Av1Frames {
         self.unit.clear();
         self.partial.clear();
         self.broken = false;
+    }
+
+    fn drop_in_progress(&mut self, marker: bool) {
+        let had_in_progress = self.broken || !self.unit.is_empty() || !self.partial.is_empty();
+        self.unit.clear();
+        self.partial.clear();
+        self.broken = had_in_progress && !marker;
+        if had_in_progress {
+            self.needs_keyframe = true;
+        }
     }
 
     fn parse_packet(&mut self, payload: &[u8]) -> Option<()> {
@@ -1200,5 +1218,146 @@ mod tests {
             assert!(f_cap.push(seq, false, &pkt).is_none());
         }
         assert!(f_cap.partial.len() + f_cap.unit.len() <= 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn av1_empty_padding_packets_do_not_corrupt_seq_tracker_on_reorder_or_gap() {
+        // 1. Out-of-order / late empty padding packet arrives mid-frame: must NOT rewind
+        //    `last_seq` or report a false gap, and the in-progress frame must complete cleanly.
+        let mut f_ooo = Av1Frames::default();
+        let mut obu = make_obu(6, b"hello_av1");
+        let tail = obu.split_off(4);
+        assert!(
+            f_ooo
+                .push(10, false, &make_rtp_packet(false, true, &[&obu]))
+                .is_none()
+        );
+        // Late empty padding packet (seq 9 < 10) must be ignored without rewinding last_seq.
+        assert!(f_ooo.push(9, false, &[]).is_none());
+        assert_eq!(f_ooo.seq_gaps(), 0);
+        assert!(!f_ooo.take_needs_keyframe());
+        assert_eq!(f_ooo.seq_tracker.last_seq(), Some(10));
+
+        let unit = f_ooo
+            .push(11, true, &make_rtp_packet(true, false, &[&tail]))
+            .expect("frame must complete cleanly after late empty padding packet");
+        assert_eq!(f_ooo.seq_gaps(), 0);
+        assert!(!f_ooo.take_needs_keyframe());
+        assert_eq!(
+            unit,
+            vec![
+                (6 << 3) | 0b10,
+                9,
+                b'h',
+                b'e',
+                b'l',
+                b'l',
+                b'o',
+                b'_',
+                b'a',
+                b'v',
+                b'1',
+            ]
+        );
+
+        // 2. Gap-spanning empty padding packet (seq 10 -> [seq 11 lost] -> seq 12 empty) must
+        //    record `seq_gaps == 1`, drop the in-progress frame, and request a PLI keyframe.
+        let mut f_gap = Av1Frames::default();
+        let mut obu2 = make_obu(6, b"broken_frame");
+        let tail2 = obu2.split_off(4);
+        assert!(
+            f_gap
+                .push(10, false, &make_rtp_packet(false, true, &[&obu2]))
+                .is_none()
+        );
+        assert!(f_gap.push(12, false, &[]).is_none());
+        assert_eq!(f_gap.seq_gaps(), 1);
+        assert!(f_gap.take_needs_keyframe());
+        // Orphaned continuation packet ending the broken frame is dropped cleanly.
+        assert!(
+            f_gap
+                .push(13, true, &make_rtp_packet(true, false, &[&tail2]))
+                .is_none()
+        );
+        // Next clean frame recovers immediately.
+        let clean = make_obu(6, b"ok");
+        assert!(
+            f_gap
+                .push(14, true, &make_rtp_packet(false, false, &[&clean]))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn av1_empty_padding_packet_broken_and_keyframe_edge_cases() {
+        // (a) Late `marker=true` empty packet must NOT clear `self.broken`.
+        let mut f_late_marker = Av1Frames::default();
+        let mut obu = make_obu(6, b"broken_late");
+        let tail = obu.split_off(4);
+        assert!(
+            f_late_marker
+                .push(10, false, &make_rtp_packet(false, true, &[&obu]))
+                .is_none()
+        );
+        assert!(f_late_marker.push(12, false, &[]).is_none());
+        assert!(f_late_marker.broken);
+        assert!(f_late_marker.take_needs_keyframe());
+        // Reordered/late empty packet with `marker=true` (seq 11 < 12) must not clear `broken`.
+        assert!(f_late_marker.push(11, true, &[]).is_none());
+        assert!(
+            f_late_marker.broken,
+            "late marker=true empty packet must not clear broken state"
+        );
+        // Subsequent packet in the same broken frame (seq 13, marker=true) is still dropped, then resets.
+        assert!(
+            f_late_marker
+                .push(13, true, &make_rtp_packet(true, false, &[&tail]))
+                .is_none()
+        );
+        assert!(!f_late_marker.broken);
+
+        // (b) A second gap-spanning empty packet with `marker=false` keeps `self.broken == true`.
+        let mut f_double_gap = Av1Frames::default();
+        let mut obu2 = make_obu(6, b"double_gap");
+        let _tail2 = obu2.split_off(4);
+        assert!(
+            f_double_gap
+                .push(20, false, &make_rtp_packet(false, true, &[&obu2]))
+                .is_none()
+        );
+        assert!(f_double_gap.push(22, false, &[]).is_none());
+        assert!(f_double_gap.broken);
+        assert!(f_double_gap.take_needs_keyframe());
+        // Second gap-spanning empty packet while `broken` is true (with empty unit/partial) must
+        // preserve `broken == true` when `marker == false`.
+        assert!(f_double_gap.push(24, false, &[]).is_none());
+        assert!(
+            f_double_gap.broken,
+            "second gap-spanning empty packet with marker=false must keep broken=true"
+        );
+        assert!(f_double_gap.take_needs_keyframe());
+
+        // (c) A gap-spanning empty packet with no frame in progress does NOT trigger PLI.
+        let mut f_clean_gap = Av1Frames::default();
+        let complete = make_obu(6, b"done");
+        assert!(
+            f_clean_gap
+                .push(30, true, &make_rtp_packet(false, false, &[&complete]))
+                .is_some()
+        );
+        assert!(!f_clean_gap.broken);
+        assert!(f_clean_gap.push(32, false, &[]).is_none());
+        assert_eq!(f_clean_gap.seq_gaps(), 1);
+        assert!(!f_clean_gap.broken);
+        assert!(
+            !f_clean_gap.take_needs_keyframe(),
+            "clean inter-frame empty gap must not request a PLI keyframe"
+        );
+        let next = make_obu(6, b"next");
+        assert!(
+            f_clean_gap
+                .push(33, true, &make_rtp_packet(false, false, &[&next]))
+                .is_some()
+        );
     }
 }

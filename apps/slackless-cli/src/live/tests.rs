@@ -805,6 +805,7 @@ fn saved_mark_thread_and_files_formatters_cover_edge_cases() {
                 text: "follow up".into(),
                 ..Message::default()
             }),
+            file: None,
         },
         SavedItem {
             channel: ChannelId::from("C2"),
@@ -813,6 +814,7 @@ fn saved_mark_thread_and_files_formatters_cover_edge_cases() {
             date_due: None,
             date_created: None,
             message: None,
+            file: None,
         },
     ];
     let (json, human) = format_saved_list("saved", &saved_items);

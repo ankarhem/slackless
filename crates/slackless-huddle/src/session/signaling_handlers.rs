@@ -133,12 +133,24 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
                 tracing::error!(%err, "renegotiation decode_sdp_answer failed");
             }
         }
-        if state.pending_resubscribe {
+        if state.pending_resubscribe || state.pending_camera_resubscribe {
             state.pending_resubscribe = false;
+            let camera_resubscribe = std::mem::take(&mut state.pending_camera_resubscribe);
             if let Some(index) = state.last_index.clone() {
                 apply_index_frame(&index, config, snap, peer, signal, state).await;
+            } else if snap.audio_only && !state.remote_sources.is_empty() {
+                let removed_mids: Vec<String> =
+                    state.remote_sources.drain(..).map(|(m, _)| m).collect();
+                if let Ok(mut rt) = state.vdec_routing.lock() {
+                    rt.remote_sources.clear();
+                }
+                crate::flight_recorder::record_remote_video_update(&removed_mids);
+                let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
+                if let Err(err) = signal.send_frame(&upd).await {
+                    tracing::warn!(%err, "failed to send deferred audio-only REMOTE_VIDEO_UPDATE");
+                }
             }
-            if state.subscribe_in_flight.is_none() {
+            if camera_resubscribe && state.subscribe_in_flight.is_none() {
                 send_camera_subscription(config, peer, signal, state, snap.video).await;
             }
         }
@@ -340,6 +352,18 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
             sources = ?next_raw,
             "Chime INDEX updated remote video sources"
         );
+        // Serialize SDP renegotiations (and defer clearing `remote_sources` / sending
+        // `REMOTE_VIDEO_UPDATE` while a SUBSCRIBE is in flight) so an incoming `SUBSCRIBE_ACK`
+        // always has `state.remote_sources` intact when building `mid_to_ssrc` for SDP
+        // normalization.
+        if state
+            .subscribe_in_flight
+            .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
+        {
+            state.pending_resubscribe = true;
+            state.active_remote_tiles = next_tiles;
+            return;
+        }
         if next_raw.is_empty() {
             let removed_mids: Vec<String> = state
                 .remote_sources
@@ -358,16 +382,6 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                 rt.remote_sources.clear();
             }
         } else {
-            // Serialize SDP renegotiations: never overlap two SUBSCRIBE offers while waiting for
-            // SUBSCRIBE_ACK, which corrupts WebRTC's offer/answer state machine.
-            if state
-                .subscribe_in_flight
-                .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
-            {
-                state.pending_resubscribe = true;
-                state.active_remote_tiles = next_tiles;
-                return;
-            }
             let prev_mids: Vec<String> = state
                 .remote_sources
                 .iter()
@@ -521,5 +535,463 @@ pub(super) fn content_share_source_type(source_id: &str) -> &'static str {
         "desktop:screen"
     } else {
         "desktop:window"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+
+    use slackless_types::ChannelId;
+    use tokio::sync::mpsc;
+
+    use super::super::controls::handle_control;
+    use super::super::io::BoxFuture;
+    use super::super::media::{AudioSwitch, BackgroundDone};
+    use super::super::video_rx::VideoRoutingTable;
+    use super::*;
+    use crate::audio::AudioSharedState;
+    use crate::backend::VideoFrameSink;
+    use crate::content_share::ContentShareEndedCallback;
+    use crate::metrics::HuddlePerfCounters;
+    use crate::proto::{
+        SdkPingPongFrame, SdkStreamDescriptor, SdkSubscribeAckFrame, SdkTrackMapping,
+    };
+    use crate::{HuddleControl, HuddleCredentials};
+
+    #[derive(Default)]
+    struct RecordingSignal {
+        sent: Vec<SdkSignalFrame>,
+    }
+
+    impl SignalSink for RecordingSignal {
+        fn send_frame<'a>(
+            &'a mut self,
+            frame: &'a SdkSignalFrame,
+        ) -> BoxFuture<'a, crate::Result<()>> {
+            self.sent.push(frame.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reply_ping_if_needed<'a>(
+            &'a mut self,
+            _pp: &'a SdkPingPongFrame,
+        ) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingRtc {
+        remote_answers: Mutex<Vec<String>>,
+    }
+
+    impl RtcController for RecordingRtc {
+        fn set_remote_answer<'a>(&'a self, answer: String) -> BoxFuture<'a, crate::Result<()>> {
+            self.remote_answers
+                .lock()
+                .expect("answers lock")
+                .push(answer);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_gathered_offer<'a>(&'a self) -> BoxFuture<'a, crate::Result<String>> {
+            Box::pin(async { Ok("v=0\r\n".into()) })
+        }
+
+        fn prepare_video_receive_offer<'a>(
+            &'a self,
+            count: usize,
+        ) -> BoxFuture<'a, crate::Result<(String, Vec<String>)>> {
+            let mids = (0..count).map(|i| (i + 2).to_string()).collect();
+            Box::pin(async move { Ok(("v=0\r\n".into(), mids)) })
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopMedia;
+
+    impl MediaDevices for NoopMedia {
+        type InboundAudio = ();
+        type Audio = ();
+        type Camera = ();
+        type ScreenShare = ();
+
+        fn stop_audio(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn switch_audio(
+            &mut self,
+            _new: HuddleAudioConfig,
+            _prev: HuddleAudioConfig,
+            _parked: Option<Self::InboundAudio>,
+        ) -> BoxFuture<'static, AudioSwitch<Self::Audio, Self::InboundAudio>> {
+            Box::pin(async { AudioSwitch::Switched(()) })
+        }
+
+        fn install_audio(&mut self, _audio: Self::Audio) {}
+
+        fn start_camera(
+            &mut self,
+            _device_index: Option<usize>,
+            _blur: bool,
+            _compact: bool,
+            _outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+        ) -> BoxFuture<'static, crate::Result<Self::Camera>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn install_camera(&mut self, _camera: Self::Camera) {}
+        fn stop_camera(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn set_camera_blur(&mut self, _blur: bool) {}
+        fn set_camera_compact(&mut self, _compact: bool) {}
+        fn force_camera_keyframe(&mut self) {}
+        fn set_camera_target_bitrate(&mut self, _bps: u32) {}
+
+        fn start_screen_share(
+            &mut self,
+            _creds: HuddleCredentials,
+            _source_id: String,
+            _share_audio: bool,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+            _on_ended: ContentShareEndedCallback,
+        ) -> BoxFuture<'static, crate::Result<Self::ScreenShare>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn screen_share_loopback(_share: &Self::ScreenShare) -> Option<String> {
+            None
+        }
+
+        fn install_screen_share(&mut self, _share: Self::ScreenShare) {}
+        fn stop_screen_share(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn set_jukebox(&mut self, _output_device: Option<String>, _song_key: Option<&str>) {}
+    }
+
+    fn test_creds() -> HuddleCredentials {
+        HuddleCredentials {
+            channel: ChannelId::from("C01"),
+            call_id: "R01".into(),
+            meeting_id: "M01".into(),
+            attendee_id: "att-self".into(),
+            external_user_id: "T01:U0SELF".into(),
+            join_token: "tok".into(),
+            signaling_url: "wss://example.invalid".into(),
+            audio_host_url: "127.0.0.1:3478".into(),
+            turn_control_url: "https://example.invalid".into(),
+            thread_root_ts: None,
+            canvas_file_id: None,
+            huddle_link: None,
+        }
+    }
+
+    fn make_runtime<'a>(
+        creds: &'a HuddleCredentials,
+        updates: &'a mpsc::UnboundedSender<HuddleUpdate>,
+    ) -> (
+        SessionRuntime<'a, NoopMedia>,
+        mpsc::UnboundedReceiver<BackgroundDone<NoopMedia>>,
+    ) {
+        let (outbound_h264_tx, _h264_rx) = mpsc::unbounded_channel();
+        let (bg_done_tx, bg_done_rx) = mpsc::unbounded_channel();
+        let rt = SessionRuntime {
+            creds,
+            updates,
+            wants_compressed: false,
+            self_user: UserId::from("U0SELF"),
+            self_content_attendee: "att-self#content".into(),
+            media: NoopMedia,
+            parked_inbound_audio: None,
+            audio_switch_in_flight: false,
+            audio_op: None,
+            camera_gen: 0,
+            camera_latest_gen: Arc::new(AtomicU64::new(0)),
+            camera_op: None,
+            pending_camera: None,
+            screen_share_gen: 0,
+            screen_share_latest_gen: Arc::new(AtomicU64::new(0)),
+            screen_share_op: None,
+            pending_screen_share: None,
+            shared: AudioSharedState::from_config(&HuddleAudioConfig::default()),
+            remote_sources: Vec::new(),
+            active_remote_tiles: HashSet::new(),
+            stream_users: HashMap::new(),
+            attendee_to_user: HashMap::new(),
+            muted_peers: HashSet::new(),
+            remote_speakers: Vec::new(),
+            ssrc_to_stream_id: HashMap::new(),
+            last_sdp_answer: None,
+            subscribe_in_flight: None,
+            pending_resubscribe: false,
+            pending_camera_resubscribe: false,
+            last_index: None,
+            vdec_routing: Arc::new(Mutex::new(VideoRoutingTable::default())),
+            vdec_audio_only: Arc::new(AtomicBool::new(false)),
+            vdec_clear: Arc::new(AtomicBool::new(false)),
+            vdec_shutdown: Arc::new(AtomicBool::new(false)),
+            perf: Arc::new(HuddlePerfCounters::default()),
+            outbound_h264_tx,
+            bg_done_tx,
+        };
+        (rt, bg_done_rx)
+    }
+
+    fn non_empty_index() -> SdkIndexFrame {
+        SdkIndexFrame {
+            sources: vec![SdkStreamDescriptor {
+                stream_id: Some(7),
+                group_id: Some(7),
+                attendee_id: Some("att-peer".into()),
+                external_user_id: Some("U0PEER".into()),
+                max_bitrate_kbps: Some(600),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn suback_for_stream_7() -> SdkSignalFrame {
+        SdkSignalFrame {
+            r#type: Some(sdk_signal_frame::Type::SubscribeAck as i32),
+            suback: Some(SdkSubscribeAckFrame {
+                sdp_answer: Some(
+                    concat!(
+                        "v=0\r\n",
+                        "o=- 1 2 IN IP4 127.0.0.1\r\n",
+                        "s=-\r\n",
+                        "t=0 0\r\n",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+                        "a=mid:0\r\n",
+                        "a=sendrecv\r\n",
+                        "m=video 9 UDP/TLS/RTP/SAVPF 45 108\r\n",
+                        "a=mid:2\r\n",
+                        "a=sendonly\r\n",
+                    )
+                    .to_owned(),
+                ),
+                tracks: vec![SdkTrackMapping {
+                    stream_id: Some(7),
+                    ssrc: Some(9999),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_index_and_audio_only_defer_clearing_remote_sources_until_after_subscribe_ack() {
+        let creds = test_creds();
+
+        // Scenario 1: non-empty INDEX -> empty INDEX arrives before SUBSCRIBE_ACK.
+        {
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx);
+            let mut sig = RecordingSignal::default();
+            let rtc = RecordingRtc::default();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot::default();
+
+            apply_index_frame(&non_empty_index(), &cfg, &snap, &rtc, &mut sig, &mut rt).await;
+            assert_eq!(sig.sent.len(), 1);
+            assert!(sig.sent[0].sub.is_some());
+            assert!(rt.subscribe_in_flight.is_some());
+            assert_eq!(rt.remote_sources.len(), 1);
+            assert_eq!(rt.remote_sources[0].0, "2");
+
+            // Empty INDEX while SUBSCRIBE is still in flight must NOT clear `remote_sources`
+            // or send `REMOTE_VIDEO_UPDATE` yet.
+            apply_index_frame(
+                &SdkIndexFrame::default(),
+                &cfg,
+                &snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert_eq!(
+                sig.sent.len(),
+                1,
+                "REMOTE_VIDEO_UPDATE must be deferred while SUBSCRIBE is in flight"
+            );
+            assert_eq!(
+                rt.remote_sources.len(),
+                1,
+                "remote_sources must stay intact for in-flight SUBSCRIBE_ACK mid_to_ssrc"
+            );
+            assert!(rt.pending_resubscribe);
+
+            // SUBSCRIBE_ACK normalizes SDP with intact `mid_to_ssrc` ("2" -> 9999), then flushes
+            // `REMOTE_VIDEO_UPDATE` for mid "2".
+            let exit = handle_signal_frame(
+                suback_for_stream_7(),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(exit.is_none());
+
+            let answers = rtc.remote_answers.lock().expect("answers lock");
+            assert_eq!(answers.len(), 1);
+            assert!(
+                answers[0].contains("a=ssrc:9999 cname:chime-2"),
+                "SUBSCRIBE_ACK SDP normalization must preserve mid_to_ssrc mapping:\n{}",
+                answers[0]
+            );
+
+            let upd = sig
+                .sent
+                .iter()
+                .find_map(|f| f.remote_video_update.as_ref())
+                .expect("deferred REMOTE_VIDEO_UPDATE must fire right after SUBSCRIBE_ACK");
+            assert_eq!(upd.removed_video_subscription_mids, vec!["2".to_owned()]);
+            assert!(rt.remote_sources.is_empty());
+            assert_eq!(
+                sig.sent.iter().filter(|f| f.sub.is_some()).count(),
+                1,
+                "deferred empty INDEX without camera change must NOT send an extra SUBSCRIBE"
+            );
+            assert!(rt.subscribe_in_flight.is_none());
+        }
+
+        // Scenario 2: non-empty INDEX -> SetAudioOnly(true) (had_video == false) arrives before SUBSCRIBE_ACK.
+        {
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx);
+            let mut sig = RecordingSignal::default();
+            let rtc = RecordingRtc::default();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot::default();
+
+            apply_index_frame(&non_empty_index(), &cfg, &snap, &rtc, &mut sig, &mut rt).await;
+            assert_eq!(sig.sent.len(), 1);
+            assert!(rt.subscribe_in_flight.is_some());
+            assert_eq!(rt.remote_sources.len(), 1);
+
+            handle_control(
+                Some(HuddleControl::SetAudioOnly(true)),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(snap.audio_only);
+            assert_eq!(
+                sig.sent.len(),
+                1,
+                "SetAudioOnly(true) must defer REMOTE_VIDEO_UPDATE while SUBSCRIBE is in flight"
+            );
+            assert_eq!(
+                rt.remote_sources.len(),
+                1,
+                "SetAudioOnly(true) must keep remote_sources intact for in-flight SUBSCRIBE_ACK"
+            );
+            assert!(rt.pending_resubscribe);
+            assert!(!rt.pending_camera_resubscribe);
+
+            let exit = handle_signal_frame(
+                suback_for_stream_7(),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(exit.is_none());
+
+            let answers = rtc.remote_answers.lock().expect("answers lock");
+            assert_eq!(answers.len(), 1);
+            assert!(
+                answers[0].contains("a=ssrc:9999 cname:chime-2"),
+                "SUBSCRIBE_ACK SDP normalization must preserve mid_to_ssrc mapping under SetAudioOnly:\n{}",
+                answers[0]
+            );
+
+            let upd = sig
+                .sent
+                .iter()
+                .find_map(|f| f.remote_video_update.as_ref())
+                .expect("deferred audio-only REMOTE_VIDEO_UPDATE must fire after SUBSCRIBE_ACK");
+            assert_eq!(upd.removed_video_subscription_mids, vec!["2".to_owned()]);
+            assert!(rt.remote_sources.is_empty());
+            assert_eq!(
+                sig.sent.iter().filter(|f| f.sub.is_some()).count(),
+                1,
+                "SetAudioOnly(true) with had_video == false must NOT send an extra SUBSCRIBE after SUBSCRIBE_ACK"
+            );
+            assert!(rt.subscribe_in_flight.is_none());
+        }
+
+        // Scenario 3: non-empty INDEX -> SetAudioOnly(true) with active camera (had_video == true)
+        // arrives before SUBSCRIBE_ACK -> MUST send camera-off SUBSCRIBE after SUBSCRIBE_ACK.
+        {
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx);
+            let mut sig = RecordingSignal::default();
+            let rtc = RecordingRtc::default();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot {
+                video: true,
+                ..Default::default()
+            };
+
+            apply_index_frame(&non_empty_index(), &cfg, &snap, &rtc, &mut sig, &mut rt).await;
+            assert_eq!(sig.sent.len(), 1);
+            assert!(rt.subscribe_in_flight.is_some());
+
+            handle_control(
+                Some(HuddleControl::SetAudioOnly(true)),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(snap.audio_only);
+            assert!(!snap.video);
+            assert!(rt.pending_resubscribe);
+            assert!(rt.pending_camera_resubscribe);
+
+            let exit = handle_signal_frame(
+                suback_for_stream_7(),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(exit.is_none());
+
+            assert!(
+                sig.sent.iter().any(|f| f.remote_video_update.is_some()),
+                "deferred REMOTE_VIDEO_UPDATE must fire after SUBSCRIBE_ACK"
+            );
+            assert_eq!(
+                sig.sent.iter().filter(|f| f.sub.is_some()).count(),
+                2,
+                "SetAudioOnly(true) with had_video == true must send camera-off SUBSCRIBE after SUBSCRIBE_ACK"
+            );
+            assert!(!rt.pending_camera_resubscribe);
+            assert!(rt.subscribe_in_flight.is_some());
+        }
     }
 }

@@ -454,11 +454,15 @@ pub enum Event {
         call: Result<Box<api::CallInfo>, String>,
     },
     /// Starred files, custom collections, and recently deleted items for the Files browser.
+    /// Individual fields are `None` when their endpoint failed so partial results still update
+    /// the sections that succeeded without clobbering sections that failed.
     FilesExtrasLoaded {
-        favorites: Vec<String>,
-        collections: Vec<api::FileCollection>,
-        deleted: Vec<api::DeletedFile>,
+        favorites: Option<Vec<String>>,
+        collections: Option<Vec<api::FileCollection>>,
+        deleted: Option<Vec<api::DeletedFile>>,
     },
+    /// Writing a user or global notification preference failed so optimistic UI toggles can revert.
+    ActivitySettingFailed { pref: String, error: String },
     /// A recently deleted canvas/list was restored (`files.undelete`, `F-CORE-133`).
     FileRestored { file_id: String },
     /// A user-owned file was deleted via `files.delete` (`F-CORE-130`).

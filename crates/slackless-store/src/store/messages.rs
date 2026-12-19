@@ -234,6 +234,12 @@ impl Store {
         span_newest: &Ts,
     ) -> Result<()> {
         self.ensure_writable()?;
+        if parse_ts_key(span_oldest).is_none()
+            || parse_ts_key(span_newest).is_none()
+            || span_oldest > span_newest
+        {
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -380,6 +386,11 @@ impl Store {
                         } else {
                             cur.tail.clone()
                         };
+                        let tail_verified = if next_tail > cur.tail {
+                            cur.tail_verified && may_verify_tail
+                        } else {
+                            cur.tail_verified
+                        };
                         write_history_floor_in_tx(
                             &tx,
                             workspace,
@@ -388,7 +399,7 @@ impl Store {
                                 floor: next_floor,
                                 tail: next_tail,
                                 prev: next_prev,
-                                tail_verified: cur.tail_verified,
+                                tail_verified,
                             },
                         )?;
                     } else if page_min > &cur.tail {
@@ -424,10 +435,14 @@ impl Store {
                         } else {
                             cur.tail.clone()
                         };
-                        let next_verified = cur.tail_verified
-                            || (contiguous_anchor.is_none()
-                                && may_verify_tail
-                                && page_max >= &cur.tail);
+                        let next_verified = if next_tail > cur.tail {
+                            may_verify_tail && (cur.tail_verified || contiguous_anchor.is_none())
+                        } else {
+                            cur.tail_verified
+                                || (contiguous_anchor.is_none()
+                                    && may_verify_tail
+                                    && page_max >= &cur.tail)
+                        };
                         if next_floor != cur.floor
                             || next_tail != cur.tail
                             || next_prev != cur.prev
@@ -1673,7 +1688,7 @@ fn channel_level_ts_bounds(messages: &[Message]) -> Option<(&Ts, &Ts)> {
     let mut min_ts: Option<&Ts> = None;
     let mut max_ts: Option<&Ts> = None;
     for m in messages {
-        if !is_channel_level(m) {
+        if !is_channel_level(m) || is_ephemeral_message(m) || parse_ts_key(&m.ts).is_none() {
             continue;
         }
         min_ts = Some(match min_ts {
@@ -1892,5 +1907,303 @@ mod tests {
         assert_eq!(st_anchor.floor, t(50));
         assert_eq!(st_anchor.tail, t(50));
         assert!(!st_anchor.tail_verified);
+    }
+
+    #[test]
+    fn malformed_and_ephemeral_messages_do_not_corrupt_history_floor() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, ts: Ts, is_ephemeral: bool| Message {
+            ts,
+            channel: Some(ch.clone()),
+            text: "msg".to_owned(),
+            is_ephemeral,
+            ..Default::default()
+        };
+
+        // 1. Page mixing valid message with malformed ts and ephemeral message ignores both.
+        let ch_mix = ChannelId::from("C_MIX");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_mix,
+                &[
+                    mk(&ch_mix, t(10), false),
+                    mk(&ch_mix, Ts::from("not-a-ts"), false),
+                    mk(&ch_mix, Ts::from(""), false),
+                    mk(&ch_mix, t(5), true),
+                ],
+                1_700_001_000,
+            )
+            .expect("upsert mixed page");
+        let st = store
+            .history_floor_state(&ws, &ch_mix)
+            .expect("read floor")
+            .expect("floor set");
+        assert_eq!(st.floor, t(10));
+        assert_eq!(st.tail, t(10));
+        assert!(st.tail_verified);
+
+        // 2. Page containing only malformed/ephemeral messages establishes no floor at all.
+        let ch_only_bad = ChannelId::from("C_ONLY_BAD");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_only_bad,
+                &[
+                    mk(&ch_only_bad, Ts::from("bad"), false),
+                    mk(&ch_only_bad, t(2), true),
+                ],
+                1_700_001_000,
+            )
+            .expect("upsert bad/ephemeral page");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_only_bad)
+                .expect("read floor"),
+            None
+        );
+
+        // 3. extend_history_floor_with_span rejects malformed or inverted spans.
+        store
+            .extend_history_floor_with_span(&ws, &ch_mix, &Ts::from("bad"), &t(10))
+            .expect("reject malformed oldest");
+        store
+            .extend_history_floor_with_span(&ws, &ch_mix, &t(1), &Ts::from(""))
+            .expect("reject malformed newest");
+        store
+            .extend_history_floor_with_span(&ws, &ch_mix, &t(20), &t(5))
+            .expect("reject inverted span");
+        let st_after = store
+            .history_floor_state(&ws, &ch_mix)
+            .expect("read floor")
+            .expect("floor preserved");
+        assert_eq!(st_after.floor, t(10));
+        assert_eq!(st_after.tail, t(10));
+
+        store
+            .extend_history_floor_with_span(&ws, &ch_only_bad, &Ts::from("bad"), &t(10))
+            .expect("reject malformed on empty channel");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_only_bad)
+                .expect("read floor"),
+            None
+        );
+    }
+
+    #[test]
+    fn contiguous_anchor_does_not_verify_newer_tail_when_may_verify_tail_is_false() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // 1. Advancing tail past cur.tail with may_verify_tail == false must clear tail_verified.
+        let ch_advance = ChannelId::from("C_ANCHOR_ADV");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_advance,
+                &[mk(&ch_advance, 30), mk(&ch_advance, 20)],
+                10,
+            )
+            .expect("seed verified floor");
+        let seeded = store
+            .history_floor_state(&ws, &ch_advance)
+            .expect("read floor")
+            .expect("floor");
+        assert!(seeded.tail_verified);
+
+        store
+            .upsert_contiguous_history_page_with_verification(
+                &ws,
+                &ch_advance,
+                &[mk(&ch_advance, 40), mk(&ch_advance, 25)],
+                20,
+                Some(&t(40)),
+                false,
+            )
+            .expect("contiguous page advancing tail");
+        let after = store
+            .history_floor_state(&ws, &ch_advance)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(after.floor, t(20));
+        assert_eq!(after.tail, t(40));
+        assert!(
+            !after.tail_verified,
+            "newer unverified page_max must not inherit tail_verified = true"
+        );
+
+        // 2. Lowering floor without advancing tail preserves cur.tail_verified == true.
+        let ch_older = ChannelId::from("C_ANCHOR_OLD");
+        store
+            .upsert_history_page(&ws, &ch_older, &[mk(&ch_older, 30), mk(&ch_older, 20)], 10)
+            .expect("seed verified floor");
+        store
+            .upsert_contiguous_history_page_with_verification(
+                &ws,
+                &ch_older,
+                &[mk(&ch_older, 19), mk(&ch_older, 10)],
+                20,
+                Some(&t(20)),
+                false,
+            )
+            .expect("contiguous older page");
+        let older_after = store
+            .history_floor_state(&ws, &ch_older)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(older_after.floor, t(10));
+        assert_eq!(older_after.tail, t(30));
+        assert!(older_after.tail_verified);
+    }
+
+    #[test]
+    fn overlapping_page_advancing_tail_clears_tail_verified_when_may_verify_tail_is_false() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // 1. Overlapping page that advances tail past a verified tail with `may_verify_tail == false`
+        //    must NOT inherit `tail_verified == true`.
+        let ch_adv = ChannelId::from("C_OVERLAP_ADV");
+        store
+            .upsert_history_page(&ws, &ch_adv, &[mk(&ch_adv, 30), mk(&ch_adv, 20)], 10)
+            .expect("seed verified floor");
+        let seeded = store
+            .history_floor_state(&ws, &ch_adv)
+            .expect("read floor")
+            .expect("floor");
+        assert!(seeded.tail_verified);
+
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_adv,
+                &[mk(&ch_adv, 40), mk(&ch_adv, 25)],
+                20,
+                false,
+            )
+            .expect("overlapping page advancing tail");
+        let after = store
+            .history_floor_state(&ws, &ch_adv)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(after.floor, t(20));
+        assert_eq!(after.tail, t(40));
+        assert!(
+            !after.tail_verified,
+            "overlapping page advancing tail with may_verify_tail=false must not inherit tail_verified=true"
+        );
+
+        // 2. Overlapping page that does NOT advance tail preserves existing `tail_verified == true`.
+        let ch_keep = ChannelId::from("C_OVERLAP_KEEP");
+        store
+            .upsert_history_page(&ws, &ch_keep, &[mk(&ch_keep, 30), mk(&ch_keep, 20)], 10)
+            .expect("seed verified floor");
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_keep,
+                &[mk(&ch_keep, 25), mk(&ch_keep, 15)],
+                20,
+                false,
+            )
+            .expect("overlapping older page");
+        let keep_after = store
+            .history_floor_state(&ws, &ch_keep)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(keep_after.floor, t(15));
+        assert_eq!(keep_after.tail, t(30));
+        assert!(keep_after.tail_verified);
+
+        // 3. `extend_history_floor_with_span` rejects invalid span_newest alone (even when
+        //    non-empty/ordered after span_oldest), rejects inverted spans, accepts equal
+        //    single-message spans, and extends upward for valid spans (`span_oldest < span_newest`).
+        let ch_span = ChannelId::from("C_SPAN_EDGE");
+        store
+            .extend_history_floor_with_span(&ws, &ch_span, &t(10), &Ts::from("zzz"))
+            .expect("invalid span_newest no-op");
+        assert!(
+            store
+                .history_floor_state(&ws, &ch_span)
+                .expect("read floor")
+                .is_none(),
+            "invalid span_newest must not write a floor row"
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_span, &t(20), &t(20))
+            .expect("equal single-ts span");
+        let single = store
+            .history_floor_state(&ws, &ch_span)
+            .expect("read floor")
+            .expect("equal single-ts span must seed floor");
+        assert_eq!(single.floor, t(20));
+        assert_eq!(single.tail, t(20));
+        store
+            .extend_history_floor_with_span(&ws, &ch_span, &t(15), &t(25))
+            .expect("valid expanding span");
+        let expanded = store
+            .history_floor_state(&ws, &ch_span)
+            .expect("read floor")
+            .expect("expanded floor");
+        assert_eq!(expanded.floor, t(15));
+        assert_eq!(expanded.tail, t(25));
+
+        // 4. Overlapping unverified floor upgrades to verified ONLY when an unanchored
+        //    `may_verify_tail == true` page reaches `cur.tail` (never when `page_max < cur.tail`).
+        let ch_upg = ChannelId::from("C_OVERLAP_UPG");
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_upg,
+                &[mk(&ch_upg, 30), mk(&ch_upg, 20)],
+                10,
+                false,
+            )
+            .expect("seed unverified floor");
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_upg,
+                &[mk(&ch_upg, 25), mk(&ch_upg, 15)],
+                20,
+                true,
+            )
+            .expect("older page below tail");
+        let below = store
+            .history_floor_state(&ws, &ch_upg)
+            .expect("read floor")
+            .expect("floor");
+        assert!(!below.tail_verified);
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_upg,
+                &[mk(&ch_upg, 30), mk(&ch_upg, 25)],
+                30,
+                true,
+            )
+            .expect("top page reaching cur.tail");
+        let verified = store
+            .history_floor_state(&ws, &ch_upg)
+            .expect("read floor")
+            .expect("floor");
+        assert!(verified.tail_verified);
     }
 }

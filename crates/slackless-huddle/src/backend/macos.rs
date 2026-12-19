@@ -232,12 +232,15 @@ fn av1_unit_has_sequence_header(unit: &[u8]) -> bool {
 
 /// Generic HW->SW fallback state machine for AV1 decoding: falls back immediately when HW
 /// rejects a self-contained keyframe (`OBU_SEQUENCE_HEADER`) that `Sw` decodes (e.g. Profile 1
-/// 4:4:4 screen shares), or after [`HW_AV1_FAILURE_FALLBACK_THRESHOLD`] consecutive HW failures,
-/// resetting the failure counter on any successful HW frame.
+/// 4:4:4 screen shares), ignores pre-keyframe delta frames before the first sequence header so
+/// mid-GOP joins never downgrade M3/M4+ hardware decode, and falls back after
+/// [`HW_AV1_FAILURE_FALLBACK_THRESHOLD`] consecutive HW failures once a sequence header has been
+/// seen, resetting the failure counter on any successful HW frame.
 struct Av1FallbackState<Hw, Sw> {
     hw: Option<Hw>,
     sw: Option<Sw>,
     hw_consecutive_failures: u32,
+    seen_sequence_header: bool,
 }
 
 impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
@@ -246,6 +249,7 @@ impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
             hw,
             sw,
             hw_consecutive_failures: 0,
+            seen_sequence_header: false,
         }
     }
 
@@ -266,14 +270,19 @@ impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
         H: FnMut(&mut Sw, &[u8]) -> Option<VideoFrame>,
     {
         if let Some(hw) = self.hw.as_mut() {
+            let has_seq_hdr = av1_unit_has_sequence_header(unit);
+            if has_seq_hdr {
+                self.seen_sequence_header = true;
+            }
             if let Some(frame) = decode_hw(hw, unit) {
+                self.seen_sequence_header = true;
                 self.hw_consecutive_failures = 0;
                 return Some(frame);
             }
             // If HW rejects a self-contained keyframe (contains `OBU_SEQUENCE_HEADER`, e.g.
             // Profile 1 4:4:4 screen-content AV1), immediately try `rav1d` on this exact unit
             // so we never discard the keyframe and stall a static screen share.
-            if av1_unit_has_sequence_header(unit) {
+            if has_seq_hdr {
                 if self.sw.is_none() {
                     self.sw = make_sw();
                 }
@@ -298,6 +307,12 @@ impl<Hw, Sw> Av1FallbackState<Hw, Sw> {
                     self.hw = None;
                     return Some(frame);
                 }
+            }
+            // Joining an AV1 stream mid-GOP delivers delta frames before the first
+            // `OBU_SEQUENCE_HEADER` keyframe; VideoToolbox returns `None` until it sees a
+            // sequence header, so never count pre-keyframe delta frames as HW failures.
+            if !self.seen_sequence_header {
+                return None;
             }
             // Wait for initial sequence header / keyframe; only fall back to `rav1d` if HW
             // fails repeatedly on decodable units (e.g. unsupported profile/12-bit).
@@ -1069,5 +1084,53 @@ mod tests {
             "H.264 (VideoToolbox HW)",
             "pre-keyframe delta frames must not permanently disable VideoToolbox HW decode"
         );
+    }
+
+    #[test]
+    fn av1_hw_fallback_ignores_mid_gop_pre_sequence_header_deltas_and_keeps_hw_active() {
+        let mut state: Av1FallbackState<&str, &str> = Av1FallbackState::new(Some("hw"), None);
+        let mut sw_created = 0u32;
+
+        // 12 delta units with no `OBU_SEQUENCE_HEADER` (exceeding HW_AV1_FAILURE_FALLBACK_THRESHOLD=8).
+        let delta_unit = [0x32u8, 0x01, 0x00];
+        assert!(!av1_unit_has_sequence_header(&delta_unit));
+        for _ in 0..12 {
+            let out = state.decode_with(
+                &delta_unit,
+                |_, _| None,
+                || {
+                    sw_created += 1;
+                    Some("sw")
+                },
+                |_, _| Some(dummy_frame(99)),
+            );
+            assert!(out.is_none());
+            assert!(
+                state.is_hw_active(),
+                "mid-GOP delta units before sequence header must not downgrade HW AV1"
+            );
+            assert_eq!(state.hw_consecutive_failures, 0);
+            assert_eq!(sw_created, 0);
+        }
+
+        // First keyframe carrying `OBU_SEQUENCE_HEADER` succeeds on HW without ever initializing SW.
+        let keyframe_unit = [0x12u8, 0x00, 0x0a, 0x02, 0x20, 0x00, 0x32, 0x01, 0x00];
+        assert!(av1_unit_has_sequence_header(&keyframe_unit));
+        let frame = state
+            .decode_with(
+                &keyframe_unit,
+                |_, _| Some(dummy_frame(77)),
+                || {
+                    sw_created += 1;
+                    Some("sw")
+                },
+                |_, _| unreachable!("SW decoder must never be called when HW decodes keyframe"),
+            )
+            .expect("HW decoder must decode arriving keyframe");
+        assert!(state.is_hw_active());
+        assert!(state.seen_sequence_header);
+        assert_eq!(sw_created, 0);
+        assert!(state.sw.is_none());
+        assert_eq!(frame.into_bgra().expect("bgra frame").2[0], 77);
     }
 }

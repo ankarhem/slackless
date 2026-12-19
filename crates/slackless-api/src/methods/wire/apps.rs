@@ -165,7 +165,7 @@ pub(in crate::methods) fn parse_dialog_submit_response(
         });
     }
     let code = raw["error"].as_str().unwrap_or("dialog_submit_failed");
-    Err(crate::ApiError::Slack(code.to_owned()))
+    Err(crate::ApiError::from_slack_error(code))
 }
 
 /// Extract `(label, value)` pairs from `blocks.suggestions`, `chat.attachmentSuggestion`, or
@@ -663,5 +663,27 @@ pub(in crate::methods) fn parse_workflow_trigger_info(
         collaborators,
         is_published,
         date_updated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dialog_submit_response_classifies_auth_expired_errors() {
+        let err = parse_dialog_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "invalid_auth"
+        }))
+        .expect_err("invalid_auth must return Err");
+        assert!(err.is_auth_expired(), "expected auth expired, got {err:?}");
+
+        let other = parse_dialog_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "trigger_expired"
+        }))
+        .expect_err("trigger_expired must return Err");
+        assert!(!other.is_auth_expired());
     }
 }

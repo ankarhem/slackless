@@ -435,6 +435,7 @@ pub(crate) struct FilesArgs {
 #[derive(Args)]
 pub(crate) struct BackfillArgs {
     /// Channel id, #name, or @handle (omit, or pass --all, to backfill every archived channel and DM).
+    #[arg(conflicts_with = "all")]
     pub(crate) channel: Option<String>,
     /// Backfill every member channel and DM in the workspace sequentially.
     #[arg(long)]
@@ -846,7 +847,7 @@ pub(crate) enum CanvasCommand {
         file_id: String,
         /// Markdown body (pass `-` to read from stdin).
         markdown: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "append")]
         section: Option<String>,
         #[arg(long)]
         append: bool,
@@ -1158,5 +1159,50 @@ mod tests {
         ] {
             assert_eq!(TranscriptionProvider::from(arg), provider);
         }
+    }
+
+    #[test]
+    fn backfill_rejects_channel_combined_with_all() {
+        assert!(
+            Cli::try_parse_from(["slackless", "backfill", "#general", "--all"]).is_err(),
+            "backfill <CHANNEL> --all must be rejected by clap"
+        );
+        assert!(Cli::try_parse_from(["slackless", "backfill", "#general"]).is_ok());
+        assert!(Cli::try_parse_from(["slackless", "backfill", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["slackless", "backfill"]).is_ok());
+    }
+
+    #[test]
+    fn canvas_edit_rejects_section_combined_with_append() {
+        assert!(
+            Cli::try_parse_from([
+                "slackless",
+                "canvas",
+                "edit",
+                "F0123",
+                "hello",
+                "--section",
+                "S1",
+                "--append",
+            ])
+            .is_err(),
+            "canvas edit --section <id> --append must be rejected by clap"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "slackless",
+                "canvas",
+                "edit",
+                "F0123",
+                "hello",
+                "--section",
+                "S1",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["slackless", "canvas", "edit", "F0123", "hello", "--append"])
+                .is_ok()
+        );
     }
 }

@@ -701,6 +701,7 @@ impl SlackApi {
         const MAX_PAGES: usize = 10;
         let per_page = count.clamp(1, 100).to_string();
         let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         let mut all = Vec::new();
         for _ in 0..MAX_PAGES {
             let mut params = vec![("count", per_page.clone())];
@@ -717,7 +718,7 @@ impl SlackApi {
                 .map(str::to_owned);
             all.extend(wire::parse_connect_invites(&resp.data));
             match next {
-                Some(c) if cursor.as_deref() != Some(c.as_str()) => cursor = Some(c),
+                Some(c) if seen.insert(c.clone()) => cursor = Some(c),
                 _ => break,
             }
         }
@@ -745,5 +746,69 @@ impl SlackApi {
             .call(method::SUBSCRIPTIONS_THREAD_GET_VIEW, params)
             .await?
             .data)
+    }
+}
+
+#[cfg(test)]
+mod connect_invites_cycle_tests {
+    use wiremock::matchers::{body_string_contains, method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn conversations_list_connect_invites_stops_on_multi_step_cursor_cycle() {
+        let server = MockServer::start().await;
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+
+        // Cycle: None -> "a" -> "b" -> "a"; must stop after 3 calls instead of hitting MAX_PAGES=10.
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.listConnectInvites"))
+            .and(body_string_contains("cursor=b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "invites": [{ "id": "I3", "direction": "incoming", "status": "pending" }],
+                "response_metadata": { "next_cursor": "a" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.listConnectInvites"))
+            .and(body_string_contains("cursor=a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "invites": [{ "id": "I2", "direction": "incoming", "status": "pending" }],
+                "response_metadata": { "next_cursor": "b" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.listConnectInvites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "invites": [{ "id": "I1", "direction": "incoming", "status": "pending" }],
+                "response_metadata": { "next_cursor": "a" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let invites = api
+            .conversations_list_connect_invites(50)
+            .await
+            .expect("list connect invites");
+        let ids: Vec<&str> = invites.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["I1", "I2", "I3"]);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("received requests")
+                .len(),
+            3
+        );
     }
 }

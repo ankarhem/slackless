@@ -3968,7 +3968,7 @@ mod tests {
                 },
                 Message {
                     thread_ts: Some(Ts::from(thread_root.clone())),
-                    ..msg(thread_reply, Some("U1"), "Looking now!")
+                    ..msg(thread_reply, Some("U2"), "Following up with details")
                 },
             ],
         )
@@ -4017,7 +4017,7 @@ mod tests {
                     vec![
                         ("workspaces[*].team_id", json!(["T1"])),
                         ("window.kind", json!("custom")),
-                        // Bob's <@U1> mention; Ana's own reply and the 100h-old message are out.
+                        // Bob's <@U1> mention; the follow-up without a mention and the 100h-old message are out.
                         ("mentions[*].ts", json!([thread_root])),
                         ("mentions[0].kind", json!("direct_mention")),
                         ("mentions[0].author_name", json!("Bob")),

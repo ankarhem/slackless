@@ -1012,6 +1012,7 @@ mod state_machine {
             last_index: None,
             subscribe_in_flight: None,
             pending_resubscribe: false,
+            pending_camera_resubscribe: false,
             vdec_routing: Arc::new(Mutex::new(VideoRoutingTable::default())),
             vdec_audio_only: Arc::new(AtomicBool::new(false)),
             vdec_clear: Arc::new(AtomicBool::new(false)),
@@ -1965,6 +1966,10 @@ mod state_machine {
             &mut rt,
         )
         .await;
+        // Complete the in-flight SUBSCRIBE before exercising steady-state bitrate jitter & empty
+        // INDEX (while a SUBSCRIBE is in flight, empty INDEX intentionally defers clearing
+        // `remote_sources` until `SUBSCRIBE_ACK` arrives so SDP normalization retains `mid_to_ssrc`).
+        rt.subscribe_in_flight = None;
         let sent_after_first = sig.sent.len();
         let bitrate_jitter_idx = SdkSignalFrame {
             index: Some(SdkIndexFrame {

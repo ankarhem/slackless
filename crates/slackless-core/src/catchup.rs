@@ -515,9 +515,12 @@ fn collect_workspace_into(
             }
         }
 
-        // 3. Active threads with new replies inside the window (excluding non-direct-mention
-        //    replies in muted channels).
-        if is_reply && let Some(root_ts) = msg.thread_ts.clone() {
+        // 3. Active threads with new replies inside the window (excluding own replies and
+        //    non-direct-mention replies in muted channels).
+        if !from_self
+            && is_reply
+            && let Some(root_ts) = msg.thread_ts.clone()
+        {
             let direct_mention = detect_mention_kind(&msg.text, self_user, is_dm)
                 == Some(MentionKind::DirectMention);
             if !is_muted || direct_mention {
@@ -605,9 +608,26 @@ fn collect_workspace_into(
         }
     }
 
+    let is_excluded_transcript_channel = |ch: &ChannelId| -> bool {
+        let conv = conversations.get(ch);
+        let is_dm =
+            conv.is_some_and(|c| matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim));
+        conv.is_some_and(|c| c.is_archived || (!is_dm && !c.is_member))
+            || levels.get(ch) == Some(&NotifyLevel::Muted)
+    };
+    let transcript_scan_limit = limit.max(MESSAGE_SCAN_LIMIT);
+
     // 4a. Newly transcribed audio/video clips (`file_transcript`).
-    let clips = store.recent_file_transcripts_since(workspace, cutoff_secs, limit)?;
+    let clips =
+        store.recent_file_transcripts_since(workspace, cutoff_secs, transcript_scan_limit)?;
     for clip in clips {
+        if clip
+            .channel
+            .as_ref()
+            .is_some_and(is_excluded_transcript_channel)
+        {
+            continue;
+        }
         let channel_label = clip
             .channel
             .as_ref()
@@ -632,8 +652,12 @@ fn collect_workspace_into(
     }
 
     // 4b. Newly transcribed huddle sessions (`huddle_transcript`).
-    let huddles = store.recent_huddle_sessions_since(workspace, cutoff_secs, limit)?;
+    let huddles =
+        store.recent_huddle_sessions_since(workspace, cutoff_secs, transcript_scan_limit)?;
     for session in huddles {
+        if is_excluded_transcript_channel(&session.channel) {
+            continue;
+        }
         let channel_label = format_channel_label(
             &session.channel,
             conversations.get(&session.channel),
@@ -1411,5 +1435,437 @@ mod tests {
         assert_eq!(briefing.unread_channels[0].channel, c_empty_name);
         assert_eq!(briefing.unread_channels[0].channel_label, "C_EMPTY");
         assert!(!briefing.unread_channels[0].excerpts[0].text.is_empty());
+    }
+
+    #[test]
+    fn catchup_excludes_self_only_threads_and_excluded_channel_transcripts() {
+        let now = crate::types::time::now_epoch_secs();
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let me = UserId::from("U_ME");
+        let alice = UserId::from("U_ALICE");
+
+        let c_eng = ChannelId::from("C_ENG");
+        let c_muted = ChannelId::from("C_MUTED");
+        let c_arch = ChannelId::from("C_ARCH");
+        let c_unjoined = ChannelId::from("C_UNJOINED");
+        let d_alice = ChannelId::from("D_ALICE");
+
+        for conv in [
+            Conversation {
+                id: c_eng.clone(),
+                name: Some("eng".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_muted.clone(),
+                name: Some("muted".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_arch.clone(),
+                name: Some("archived".into()),
+                is_channel: true,
+                is_member: true,
+                is_archived: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: c_unjoined.clone(),
+                name: Some("preview".into()),
+                is_channel: true,
+                is_member: false,
+                ..Default::default()
+            },
+            Conversation {
+                id: d_alice.clone(),
+                is_im: true,
+                user: Some(alice.clone()),
+                ..Default::default()
+            },
+        ] {
+            store
+                .upsert_conversation(&ws, &conv)
+                .expect("upsert conversation");
+        }
+        let prefs = serde_json::json!({
+            "all_notifications_prefs": serde_json::json!({
+                "channels": { "C_MUTED": { "muted": true } }
+            }).to_string()
+        });
+        store.replace_prefs(&ws, &prefs).expect("replace prefs");
+
+        // Bug 20: thread where ONLY self replied (in active & muted with self-mention) must NOT appear.
+        let self_only_root = Ts::from(format!("{}.000100", now - 600));
+        let muted_self_root = Ts::from(format!("{}.000100", now - 550));
+        let mixed_root = Ts::from(format!("{}.000100", now - 500));
+        store
+            .upsert_messages(
+                &ws,
+                &c_eng,
+                &[
+                    Message {
+                        ts: self_only_root.clone(),
+                        user: Some(alice.clone()),
+                        text: "Root where only self replied".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000200", now - 200)),
+                        thread_ts: Some(self_only_root.clone()),
+                        user: Some(me.clone()),
+                        text: "My own follow-up".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: mixed_root.clone(),
+                        user: Some(me.clone()),
+                        text: "Mixed thread root".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000200", now - 180)),
+                        thread_ts: Some(mixed_root.clone()),
+                        user: Some(alice.clone()),
+                        text: "Alice replied".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000300", now - 150)),
+                        thread_ts: Some(mixed_root.clone()),
+                        user: Some(me.clone()),
+                        text: "Self replied after Alice".into(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .expect("upsert eng threads");
+        store
+            .upsert_messages(
+                &ws,
+                &c_muted,
+                &[Message {
+                    ts: Ts::from(format!("{}.000200", now - 120)),
+                    thread_ts: Some(muted_self_root),
+                    user: Some(me.clone()),
+                    text: "<@U_ME> note to self in muted thread".into(),
+                    ..Default::default()
+                }],
+            )
+            .expect("upsert muted self reply");
+
+        // Bug 21: clips & huddles in archived, unjoined, and muted channels must be excluded;
+        // clips & huddles in joined active channels and DMs must remain.
+        for (ch, fid, call_id) in [
+            (&c_eng, "F_ENG", "CALL_ENG"),
+            (&d_alice, "F_DM", "CALL_DM"),
+            (&c_muted, "F_MUTED", "CALL_MUTED"),
+            (&c_arch, "F_ARCH", "CALL_ARCH"),
+            (&c_unjoined, "F_UNJOINED", "CALL_UNJOINED"),
+        ] {
+            let mut carrier = Message {
+                ts: Ts::from(format!("{}.000100", now - 90)),
+                user: Some(me.clone()),
+                text: "clip".into(),
+                ..Default::default()
+            };
+            carrier.files.push(File {
+                id: FileId::from(fid),
+                name: Some(format!("{fid}.mp4")),
+                ..Default::default()
+            });
+            store
+                .upsert_message(&ws, ch, &carrier)
+                .expect("upsert clip carrier");
+            store
+                .upsert_file_transcript(&ws, &FileId::from(fid), "parakeet", "Clip text")
+                .expect("upsert file transcript");
+            store
+                .insert_huddle_transcript_segment(
+                    &ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: ch,
+                        call_id,
+                        thread_root_ts: None,
+                        speaker_id: Some(&alice),
+                        lang: Some("en"),
+                        source: "chime",
+                        text: "Huddle notes",
+                        at_ms: (now - 60) * 1_000,
+                    },
+                )
+                .expect("insert huddle segment");
+        }
+
+        let briefing = build_workspace_catchup(
+            &store,
+            &ws,
+            Some("Acme"),
+            Some(&me),
+            CatchUpWindow::Last24h,
+            now,
+            DEFAULT_CATCHUP_LIMIT,
+        )
+        .expect("build catchup");
+
+        assert_eq!(briefing.active_threads.len(), 1);
+        assert_eq!(briefing.active_threads[0].thread_ts, mixed_root);
+        assert_eq!(briefing.active_threads[0].new_reply_count, 1);
+        assert_eq!(
+            briefing.active_threads[0].latest_reply_excerpt,
+            "Alice replied"
+        );
+
+        let file_ids: HashSet<&str> = briefing
+            .transcripts
+            .iter()
+            .filter_map(|t| t.file_id.as_ref().map(FileId::as_str))
+            .collect();
+        assert_eq!(file_ids, HashSet::from(["F_ENG", "F_DM"]));
+
+        let call_ids: HashSet<&str> = briefing
+            .transcripts
+            .iter()
+            .filter_map(|t| t.call_id.as_deref())
+            .collect();
+        assert_eq!(call_ids, HashSet::from(["CALL_ENG", "CALL_DM"]));
+    }
+
+    #[test]
+    fn catchup_handles_thread_broadcast_hidden_ephemeral_limit_zero_and_truncation() {
+        let now = crate::types::time::now_epoch_secs();
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let me = UserId::from("U_ME");
+        let alice = UserId::from("U_ALICE");
+
+        for i in 0..4 {
+            store
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ChannelId::from(format!("C_{i}")),
+                        name: Some(format!("chan-{i}")),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+        }
+
+        // ThreadBroadcast reply must count as BOTH an unread channel message and an active thread.
+        let root_ts = Ts::from(format!("{}.000100", now - 7200));
+        store
+            .upsert_messages(
+                &ws,
+                &ChannelId::from("C_0"),
+                &[
+                    Message {
+                        ts: root_ts.clone(),
+                        user: Some(me.clone()),
+                        text: "Broadcast root".into(),
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000200", now - 300)),
+                        thread_ts: Some(root_ts.clone()),
+                        subtype: Some(MessageSubtype::ThreadBroadcast),
+                        user: Some(alice.clone()),
+                        text: "Important <@U_ME> broadcast reply".into(),
+                        ..Default::default()
+                    },
+                    // Hidden & ephemeral messages must be ignored everywhere.
+                    Message {
+                        ts: Ts::from(format!("{}.000300", now - 200)),
+                        user: Some(alice.clone()),
+                        text: "<@U_ME> hidden ping".into(),
+                        hidden: true,
+                        ..Default::default()
+                    },
+                    Message {
+                        ts: Ts::from(format!("{}.000400", now - 100)),
+                        user: Some(alice.clone()),
+                        text: "<@U_ME> ephemeral ping".into(),
+                        is_ephemeral: true,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .expect("upsert C_0 messages");
+
+        // Add additional mentions, unread channels, active threads, and transcripts to test truncation.
+        for i in 1..4usize {
+            let ch = ChannelId::from(format!("C_{i}"));
+            let r_ts = Ts::from(format!("{}.000100", now - 5000 - i as i64 * 10));
+            store
+                .upsert_messages(
+                    &ws,
+                    &ch,
+                    &[
+                        Message {
+                            ts: r_ts.clone(),
+                            user: Some(alice.clone()),
+                            text: format!("<@U_ME> ping {i}"),
+                            ..Default::default()
+                        },
+                        Message {
+                            ts: Ts::from(format!("{}.000200", now - 250 + i as i64 * 10)),
+                            thread_ts: Some(r_ts),
+                            user: Some(alice.clone()),
+                            text: format!("Reply {i}"),
+                            ..Default::default()
+                        },
+                    ],
+                )
+                .expect("upsert C_i messages");
+            store
+                .insert_huddle_transcript_segment(
+                    &ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ch,
+                        call_id: &format!("CALL_{i}"),
+                        thread_root_ts: None,
+                        speaker_id: Some(&alice),
+                        lang: Some("en"),
+                        source: "chime",
+                        text: &format!("Huddle {i}"),
+                        at_ms: (now - 100 + i as i64 * 5) * 1_000,
+                    },
+                )
+                .expect("insert huddle");
+        }
+
+        // `limit == 0` returns an empty briefing without querying.
+        let empty =
+            build_workspace_catchup(&store, &ws, None, Some(&me), CatchUpWindow::Last24h, now, 0)
+                .expect("limit 0");
+        assert!(empty.is_empty());
+        assert!(empty.workspaces.is_empty());
+
+        let full = build_workspace_catchup(
+            &store,
+            &ws,
+            None,
+            Some(&me),
+            CatchUpWindow::Last24h,
+            now,
+            DEFAULT_CATCHUP_LIMIT,
+        )
+        .expect("full briefing");
+        // Only 1 mention in C_0 (the ThreadBroadcast; hidden & ephemeral excluded) + 3 in C_1..C_3.
+        assert_eq!(full.mentions.len(), 4);
+        assert!(
+            full.mentions
+                .iter()
+                .all(|m| !m.excerpt.contains("hidden") && !m.excerpt.contains("ephemeral"))
+        );
+        // C_0's ThreadBroadcast appears in both unread_channels and active_threads.
+        assert!(
+            full.unread_channels
+                .iter()
+                .any(|c| c.channel == ChannelId::from("C_0") && c.message_count == 1)
+        );
+        assert!(
+            full.active_threads
+                .iter()
+                .any(|t| t.channel == ChannelId::from("C_0") && t.thread_ts == root_ts)
+        );
+        assert_eq!(full.unread_channels.len(), 4);
+        assert_eq!(full.active_threads.len(), 4);
+        assert_eq!(full.transcripts.len(), 3);
+
+        // `sort_and_cap_briefing` truncates all 4 sections to `limit = 2`.
+        let capped =
+            build_workspace_catchup(&store, &ws, None, Some(&me), CatchUpWindow::Last24h, now, 2)
+                .expect("capped briefing");
+        assert_eq!(capped.mentions.len(), 2);
+        assert_eq!(capped.unread_channels.len(), 2);
+        assert_eq!(capped.active_threads.len(), 2);
+        assert_eq!(capped.transcripts.len(), 2);
+    }
+
+    #[test]
+    fn build_catchup_disk_archives_skips_missing_dedupes_workspaces_and_handles_empty_db() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "slackless-catchup-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        let now = crate::types::time::now_epoch_secs();
+        let db1 = dir.0.join("T1.sqlite");
+        let db2 = dir.0.join("T2.sqlite");
+        let db_empty = dir.0.join("T_EMPTY.sqlite");
+        let db_missing = dir.0.join("T_MISSING.sqlite");
+
+        {
+            let mut s1 = Store::open(&db1).expect("open db1");
+            seed_test_workspace(&mut s1, "T1", "Acme", now);
+        }
+        {
+            let mut s2 = Store::open(&db2).expect("open db2");
+            seed_test_workspace(&mut s2, "T2", "Beta", now);
+        }
+        {
+            let _empty = Store::open(&db_empty).expect("open empty db");
+        }
+
+        let self_users = HashMap::from([
+            (TeamId::from("T1"), UserId::from("U_ME")),
+            (TeamId::from("T2"), UserId::from("U_ME")),
+        ]);
+
+        // limit == 0 short-circuits cleanly.
+        let zero = build_catchup_disk_archives(
+            &[(TeamId::from("T1"), db1.clone())],
+            &self_users,
+            CatchUpWindow::Last24h,
+            now,
+            0,
+        )
+        .expect("disk archives limit 0");
+        assert!(zero.is_empty());
+
+        // Missing file skipped, duplicate T1 archive deduped via seen_ws, empty DB falls back to ws id.
+        let briefing = build_catchup_disk_archives(
+            &[
+                (TeamId::from("T_MISSING"), db_missing),
+                (TeamId::from("T1"), db1.clone()),
+                (TeamId::from("T1"), db1),
+                (TeamId::from("T2"), db2),
+                (TeamId::from("T_EMPTY"), db_empty),
+            ],
+            &self_users,
+            CatchUpWindow::Last24h,
+            now,
+            DEFAULT_CATCHUP_LIMIT,
+        )
+        .expect("build disk archives");
+
+        let ws_ids: Vec<&str> = briefing
+            .workspaces
+            .iter()
+            .map(|w| w.team_id.as_str())
+            .collect();
+        assert_eq!(ws_ids, vec!["T1", "T2", "T_EMPTY"]);
+        // T1 (2 mentions) + T2 (2 mentions), NOT 6 (duplicate T1 was deduped).
+        assert_eq!(briefing.mentions.len(), 4);
+        assert_eq!(briefing.active_threads.len(), 2);
     }
 }

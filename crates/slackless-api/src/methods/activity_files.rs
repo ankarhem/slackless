@@ -366,11 +366,11 @@ impl SlackApi {
         if files.is_empty() {
             return Ok(Vec::new());
         }
+        if files.iter().any(|f| f.bytes.is_empty()) {
+            return Err(crate::ApiError::Slack("empty_file".to_owned()));
+        }
         let mut completed = Vec::with_capacity(files.len());
         for file in files {
-            if file.bytes.is_empty() {
-                return Err(crate::ApiError::Slack("empty_file".to_owned()));
-            }
             let slot = self
                 .files_get_upload_url_external(&file.filename, file.bytes.len())
                 .await?;
@@ -924,5 +924,44 @@ impl SlackApi {
         ];
         self.call_ok(method::USERS_PREFS_SET_NOTIFICATIONS, params)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use wiremock::MockServer;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn upload_files_rejects_empty_file_before_sending_any_http_requests() {
+        let server = MockServer::start().await;
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let files = vec![
+            UploadFile {
+                filename: "first.txt".to_owned(),
+                bytes: Bytes::from_static(b"hello"),
+            },
+            UploadFile {
+                filename: "empty.txt".to_owned(),
+                bytes: Bytes::new(),
+            },
+        ];
+
+        let err = api
+            .upload_files(&ChannelId::from("C1"), None, None, &files)
+            .await
+            .expect_err("batch containing an empty file must fail");
+        assert!(matches!(err, crate::ApiError::Slack(ref code) if code == "empty_file"));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("received requests")
+                .is_empty(),
+            "upload_files must not issue HTTP requests when any file is empty"
+        );
     }
 }

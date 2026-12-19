@@ -147,6 +147,12 @@ struct FakeState {
     /// `users.info` answers' `profile.team` overrides (for testing `effective_team_id`).
     user_profile_teams: HashMap<UserId, TeamId>,
     fail_files_favorites: bool,
+    fail_files_collections: bool,
+    fail_files_deleted: bool,
+    files_info_map: HashMap<String, File>,
+    files_info_calls: Vec<String>,
+    fail_global_notification_pref: Option<String>,
+    fail_user_pref: Option<String>,
     fail_gifs: bool,
     fail_presence: bool,
     leave_calls: Vec<ChannelId>,
@@ -1872,6 +1878,37 @@ impl crate::backend::UsersBackend for FakeBackend {
         Ok(())
     }
 
+    async fn set_global_notification_pref(
+        &self,
+        _name: String,
+        _value: String,
+        _sync: bool,
+    ) -> api::Result<()> {
+        if let Some(err) = self
+            .state
+            .lock()
+            .expect("lock fake state")
+            .fail_global_notification_pref
+            .clone()
+        {
+            return Err(ApiError::Slack(err));
+        }
+        Ok(())
+    }
+
+    async fn set_user_pref(&self, _name: String, _value: String) -> api::Result<()> {
+        if let Some(err) = self
+            .state
+            .lock()
+            .expect("lock fake state")
+            .fail_user_pref
+            .clone()
+        {
+            return Err(ApiError::Slack(err));
+        }
+        Ok(())
+    }
+
     async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
         let mut state = self.state.lock().unwrap();
         state.dnd_calls.push(user.clone());
@@ -2042,11 +2079,38 @@ impl crate::backend::FilesBackend for FakeBackend {
     }
 
     async fn files_collections_list(&self) -> api::Result<Vec<api::FileCollection>> {
-        Ok(self.state.lock().unwrap().files_collections.clone())
+        let state = self.state.lock().expect("lock fake state");
+        if state.auth_expired_collab {
+            return Err(ApiError::AuthExpired("token_revoked".into()));
+        }
+        if state.fail_files_collections {
+            return Err(ApiError::Slack("collections_failed".into()));
+        }
+        Ok(state.files_collections.clone())
     }
 
     async fn files_recently_deleted(&self) -> api::Result<Vec<api::DeletedFile>> {
-        Ok(self.state.lock().unwrap().files_deleted.clone())
+        let state = self.state.lock().expect("lock fake state");
+        if state.auth_expired_collab {
+            return Err(ApiError::AuthExpired("token_revoked".into()));
+        }
+        if state.fail_files_deleted {
+            return Err(ApiError::Slack("deleted_failed".into()));
+        }
+        Ok(state.files_deleted.clone())
+    }
+
+    async fn files_info(&self, file_id: String) -> api::Result<File> {
+        let mut state = self.state.lock().expect("lock fake state");
+        state.files_info_calls.push(file_id.clone());
+        if state.auth_expired_collab {
+            return Err(ApiError::AuthExpired("token_revoked".into()));
+        }
+        state
+            .files_info_map
+            .get(&file_id)
+            .cloned()
+            .ok_or_else(|| ApiError::Slack("file_not_found".into()))
     }
 }
 
@@ -8651,6 +8715,7 @@ async fn saved_later_workflows_merge_dedup_hydrate_and_mutate() {
                 date_due: None,
                 date_created: Some(10),
                 message: None,
+                file: None,
             }],
         );
         // Completed has a duplicate of (C1, 1.0) plus a unique item (C1, 2.0).
@@ -8664,6 +8729,7 @@ async fn saved_later_workflows_merge_dedup_hydrate_and_mutate() {
                     date_due: None,
                     date_created: Some(10),
                     message: None,
+                    file: None,
                 },
                 SavedItem {
                     channel: c1(),
@@ -8672,6 +8738,7 @@ async fn saved_later_workflows_merge_dedup_hydrate_and_mutate() {
                     date_due: None,
                     date_created: Some(20),
                     message: None,
+                    file: None,
                 },
             ],
         );
@@ -9507,8 +9574,11 @@ async fn command_groups_profile_gifs_quick_switch_canvas_lists_files_extras_and_
         .await;
     assert!(matches!(
         next(&mut rx).await,
-        Event::FilesExtrasLoaded { favorites, collections, deleted }
-            if favorites == vec!["F1".to_owned()] && collections.len() == 1 && deleted.len() == 1
+        Event::FilesExtrasLoaded {
+            favorites: Some(favorites),
+            collections: Some(collections),
+            deleted: Some(deleted),
+        } if favorites == vec!["F1".to_owned()] && collections.len() == 1 && deleted.len() == 1
     ));
 
     // Dropping the command sender shuts down `run` loop cleanly.
@@ -13332,13 +13402,26 @@ async fn collab_error_resilience_and_profile_team_resolution() {
         }
     }
 
-    // 3. `LoadFilesExtras` partial failure emits Error instead of empty `FilesExtrasLoaded`.
+    // 3. `LoadFilesExtras` partial failure preserves successful sections (`Some`) with `None` for
+    //    the failed endpoint AND still surfaces `Event::Error`.
     core.handle(Command::Collab(CollabCommand::LoadFilesExtras))
         .await;
-    let ev = next(&mut rx).await;
+    let ev1 = next(&mut rx).await;
+    let ev2 = next(&mut rx).await;
     assert!(
-        matches!(ev, Event::Error(_)),
-        "partial files extras failure must report Error instead of wiping UI with empty vecs, got {ev:?}"
+        matches!(
+            ev1,
+            Event::FilesExtrasLoaded {
+                favorites: None,
+                collections: Some(_),
+                deleted: Some(_),
+            }
+        ),
+        "partial files extras failure must deliver successful sections with None for failed favorites, got {ev1:?}"
+    );
+    assert!(
+        matches!(ev2, Event::Error(_)),
+        "partial files extras failure must also report Error, got {ev2:?}"
     );
 
     // 4. `resolve_users` resolves external team from `profile.team` via `effective_team_id()`.
@@ -15234,6 +15317,228 @@ async fn peer_dnd_and_presence_skip_slackbot_bots_and_quiet_user_not_found() {
             .count(),
         1,
         "non-transient presence error must not remove peer from watched set"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_saved_items_hydrates_saved_file_via_files_info() {
+    use crate::api::{SavedItem, SavedItemState};
+    use crate::types::FileId;
+
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().expect("lock fake state");
+        state.saved_by_filter.insert(
+            "saved",
+            vec![
+                SavedItem {
+                    channel: ChannelId::from("F123"),
+                    ts: Ts::new(String::new()),
+                    state: SavedItemState::InProgress,
+                    date_due: Some(1_700_005_000),
+                    date_created: Some(1_700_000_000),
+                    message: None,
+                    file: None,
+                },
+                SavedItem {
+                    channel: ChannelId::from("F_MISSING"),
+                    ts: Ts::new(String::new()),
+                    state: SavedItemState::InProgress,
+                    date_due: None,
+                    date_created: Some(1_700_000_001),
+                    message: None,
+                    file: None,
+                },
+            ],
+        );
+        state.files_info_map.insert(
+            "F123".into(),
+            File {
+                id: FileId::from("F123"),
+                name: Some("architecture.pdf".into()),
+                title: Some("Architecture Spec".into()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.handle(Command::Messaging(MessagingCommand::LoadSaved))
+        .await;
+    let Event::SavedLoaded(Ok(items)) = next(&mut rx).await else {
+        panic!("expected SavedLoaded(Ok)");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].channel.as_str(), "F123");
+    assert_eq!(
+        items[0].file.as_ref().and_then(|f| f.title.as_deref()),
+        Some("Architecture Spec")
+    );
+    assert_eq!(
+        items[0].file.as_ref().and_then(|f| f.name.as_deref()),
+        Some("architecture.pdf")
+    );
+    // Missing/failed files.info is tolerated gracefully without failing the whole saved load.
+    assert_eq!(items[1].channel.as_str(), "F_MISSING");
+    assert!(items[1].file.is_none());
+    assert_eq!(
+        fake.state.lock().expect("lock fake state").files_info_calls,
+        vec!["F123".to_owned(), "F_MISSING".to_owned()]
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_files_extras_preserves_partial_successes_and_suppresses_all_failed() {
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().expect("lock fake state");
+        state.files_favorites = vec!["F_STAR".into()];
+        state.files_deleted = vec![api::DeletedFile {
+            id: "F_DEL".into(),
+            title: "Old Spec".into(),
+            date_delete: 456,
+            file_type: "quip".into(),
+        }];
+        state.fail_files_collections = true;
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. collections fails while favorites and deleted succeed -> FilesExtrasLoaded carries Some/None/Some + Error.
+    core.handle(Command::Collab(CollabCommand::LoadFilesExtras))
+        .await;
+    let loaded = next(&mut rx).await;
+    let err = next(&mut rx).await;
+    assert!(
+        matches!(
+            loaded,
+            Event::FilesExtrasLoaded {
+                favorites: Some(ref favs),
+                collections: None,
+                deleted: Some(ref del),
+            } if favs == &vec!["F_STAR".to_owned()] && del.len() == 1 && del[0].id == "F_DEL"
+        ),
+        "expected partial FilesExtrasLoaded with favorites=Some, collections=None, deleted=Some; got {loaded:?}"
+    );
+    assert!(
+        matches!(err, Event::Error(ref msg) if msg.contains("collections_failed")),
+        "expected Error for failed collections endpoint; got {err:?}"
+    );
+
+    // 2. All 3 endpoints fail -> only Event::Error is emitted (no FilesExtrasLoaded).
+    {
+        let mut state = fake.state.lock().expect("lock fake state");
+        state.fail_files_favorites = true;
+        state.fail_files_collections = true;
+        state.fail_files_deleted = true;
+    }
+    core.handle(Command::Collab(CollabCommand::LoadFilesExtras))
+        .await;
+    let only_err = next(&mut rx).await;
+    assert!(
+        matches!(only_err, Event::Error(_)),
+        "expected only Event::Error when all 3 files extras fail, got {only_err:?}"
+    );
+    wait_until("all-failed load_files_extras task finished", || {
+        core.tasks
+            .inner
+            .lock()
+            .expect("lock tasks")
+            .handles
+            .is_empty()
+    })
+    .await;
+    assert!(
+        rx.try_recv().is_err(),
+        "must not emit FilesExtrasLoaded when all 3 endpoints fail"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn pref_write_failure_emits_activity_setting_failed() {
+    let fake = FakeBackend::default();
+    {
+        let mut state = fake.state.lock().expect("lock fake state");
+        state.fail_global_notification_pref = Some("not_allowed".into());
+        state.fail_user_pref = Some("invalid_pref".into());
+    }
+
+    let (store, events, mut rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Global notification pref failure emits ActivitySettingFailed + Error.
+    core.handle(Command::Workspace(
+        WorkspaceCommand::SetGlobalNotificationPref {
+            name: "thread_replies".into(),
+            value: "true".into(),
+            sync: true,
+        },
+    ))
+    .await;
+    let ev1 = next(&mut rx).await;
+    let ev2 = next(&mut rx).await;
+    assert!(
+        matches!(
+            ev1,
+            Event::ActivitySettingFailed { ref pref, ref error }
+                if pref == "thread_replies" && error.contains("not_allowed")
+        ),
+        "expected ActivitySettingFailed for global notification pref; got {ev1:?}"
+    );
+    assert!(
+        matches!(ev2, Event::Error(ref msg) if msg.contains("not_allowed")),
+        "expected Error alongside ActivitySettingFailed; got {ev2:?}"
+    );
+
+    // 2. User pref failure emits ActivitySettingFailed + Error.
+    core.handle(Command::Workspace(WorkspaceCommand::SetUserPref {
+        name: "loud_channels".into(),
+        value: "C1".into(),
+    }))
+    .await;
+    let ev3 = next(&mut rx).await;
+    let ev4 = next(&mut rx).await;
+    assert!(
+        matches!(
+            ev3,
+            Event::ActivitySettingFailed { ref pref, ref error }
+                if pref == "loud_channels" && error.contains("invalid_pref")
+        ),
+        "expected ActivitySettingFailed for user pref; got {ev3:?}"
+    );
+    assert!(
+        matches!(ev4, Event::Error(ref msg) if msg.contains("invalid_pref")),
+        "expected Error alongside ActivitySettingFailed; got {ev4:?}"
     );
 
     core.shutdown().await;

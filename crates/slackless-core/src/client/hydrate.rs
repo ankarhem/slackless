@@ -864,8 +864,11 @@ pub(super) async fn hydrate_activity<B: Backend>(
     events: &Emitter,
     feed: &mut crate::api::ActivityFeed,
 ) {
-    let needs_body =
-        |item: &crate::api::ActivityItem| item.message.as_ref().is_none_or(|msg| msg.ts != item.ts);
+    let needs_body = |item: &crate::api::ActivityItem| {
+        !item.channel.as_str().is_empty()
+            && !item.ts.as_str().is_empty()
+            && item.message.as_ref().is_none_or(|msg| msg.ts != item.ts)
+    };
     let mut missing = Vec::new();
     for item in &feed.items {
         if needs_body(item) {
@@ -920,6 +923,11 @@ pub(super) async fn hydrate_activity<B: Backend>(
     }
 }
 
+/// Cap on per-load `files.info` lookups when hydrating saved file items (`F...` with empty `ts`).
+const MAX_SAVED_FILE_HYDRATIONS: usize = 24;
+/// Bounded concurrency for saved-file `files.info` lookups.
+const SAVED_FILE_HYDRATION_CONCURRENCY: usize = 4;
+
 /// Fetch saved items across Slack's Later tabs (`saved`, `completed`, `archived`), deduplicate
 /// by `(channel, ts)`, and hydrate their message bodies through `messages.list`.
 pub(super) async fn load_saved_items<B: Backend>(
@@ -956,6 +964,43 @@ pub(super) async fn load_saved_items<B: Backend>(
                 item.message = lookup
                     .get(&(item.channel.clone(), item.ts.clone()))
                     .cloned();
+            }
+        }
+    }
+    let mut file_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            (item.file.is_none()
+                && item.ts.as_str().is_empty()
+                && item.channel.as_str().starts_with('F'))
+            .then_some(idx)
+        })
+        .collect();
+    // Prioritize active (`InProgress`) saved files ahead of completed/archived entries.
+    file_indices
+        .sort_by_key(|&idx| u8::from(items[idx].state != crate::api::SavedItemState::InProgress));
+    file_indices.truncate(MAX_SAVED_FILE_HYDRATIONS);
+    if !file_indices.is_empty() {
+        let requests: Vec<(usize, String)> = file_indices
+            .into_iter()
+            .map(|idx| (idx, items[idx].channel.as_str().to_owned()))
+            .collect();
+        let mut stream =
+            futures::stream::iter(requests.into_iter().map(|(idx, file_id)| async move {
+                let res = backend.files_info(file_id.clone()).await;
+                (idx, file_id, res)
+            }))
+            .buffer_unordered(SAVED_FILE_HYDRATION_CONCURRENCY);
+        while let Some((idx, file_id, res)) = stream.next().await {
+            match res {
+                Ok(file) => items[idx].file = Some(file),
+                Err(e) if e.is_auth_expired() => return Err(e),
+                Err(e) => tracing::debug!(
+                    file_id = file_id.as_str(),
+                    %e,
+                    "files.info failed while hydrating saved file item"
+                ),
             }
         }
     }
@@ -1276,7 +1321,7 @@ mod tests {
             UsersBackend, WorkspaceBackend,
         };
         use crate::types::{
-            ChannelSection, Conversation, DndStatus, File, Team, User, UserPresence,
+            ChannelSection, Conversation, DndStatus, File, FileId, Team, User, UserPresence,
         };
 
         type MessagesListCall = Vec<(ChannelId, Vec<Ts>)>;
@@ -1287,6 +1332,8 @@ mod tests {
             saved: Arc<Mutex<Vec<SavedItem>>>,
             bodies: Arc<Mutex<HashMap<ChannelId, Vec<Message>>>>,
             messages_list_calls: Arc<Mutex<Vec<MessagesListCall>>>,
+            files_info_calls: Arc<Mutex<Vec<String>>>,
+            auth_expired_file: Arc<Mutex<Option<String>>>,
         }
 
         impl WorkspaceBackend for SavedFileBackend {
@@ -1601,6 +1648,26 @@ mod tests {
                     .upload_files(channel, thread_ts, content, files)
                     .await
             }
+            async fn files_info(&self, file_id: String) -> api::Result<File> {
+                self.files_info_calls
+                    .lock()
+                    .expect("files_info_calls lock")
+                    .push(file_id.clone());
+                if self
+                    .auth_expired_file
+                    .lock()
+                    .expect("auth_expired_file lock")
+                    .as_deref()
+                    == Some(file_id.as_str())
+                {
+                    return Err(ApiError::AuthExpired("token_revoked".into()));
+                }
+                Ok(File {
+                    id: FileId::from(file_id.clone()),
+                    name: Some(format!("{file_id}.pdf")),
+                    ..Default::default()
+                })
+            }
         }
 
         impl CollabBackend for SavedFileBackend {
@@ -1623,6 +1690,7 @@ mod tests {
                 date_due: None,
                 date_created: Some(10),
                 message: None,
+                file: None,
             },
             SavedItem {
                 channel: ch_file.clone(),
@@ -1631,6 +1699,7 @@ mod tests {
                 date_due: None,
                 date_created: Some(20),
                 message: None,
+                file: None,
             },
         ];
         backend.bodies.lock().unwrap().insert(
@@ -1658,5 +1727,124 @@ mod tests {
             vec![(ch_msg, vec![ts_msg])],
             "file items with empty ts must never be sent to messages.list"
         );
+        assert_eq!(
+            loaded[1].file.as_ref().map(|f| f.id.as_str()),
+            Some("F04"),
+            "F-prefixed saved file item must be hydrated via files.info"
+        );
+
+        // Non-`F` empty-ts items must be skipped, and `InProgress` `F...` items must be
+        // prioritized ahead of completed/archived ones under `MAX_SAVED_FILE_HYDRATIONS`.
+        let cap_backend = SavedFileBackend::default();
+        let mut cap_items = Vec::new();
+        // Non-`F` empty-ts entries (channel/DM/canvas-like ids) that must never hit `files.info`.
+        for non_file_id in ["C_EMPTY_TS", "D_EMPTY_TS", "G_EMPTY_TS"] {
+            cap_items.push(SavedItem {
+                channel: ChannelId::from(non_file_id),
+                ts: Ts::new(String::new()),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(1),
+                message: None,
+                file: None,
+            });
+        }
+        // 20 archived/completed `F...` items listed BEFORE 10 `InProgress` `F...` items.
+        for i in 0..20usize {
+            cap_items.push(SavedItem {
+                channel: ChannelId::from(format!("F_DONE_{i:02}")),
+                ts: Ts::new(String::new()),
+                state: if i % 2 == 0 {
+                    SavedItemState::Completed
+                } else {
+                    SavedItemState::Archived
+                },
+                date_due: None,
+                date_created: Some(100 + i as u64),
+                message: None,
+                file: None,
+            });
+        }
+        for i in 0..10usize {
+            cap_items.push(SavedItem {
+                channel: ChannelId::from(format!("F_ACT_{i:02}")),
+                ts: Ts::new(String::new()),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(200 + i as u64),
+                message: None,
+                file: None,
+            });
+        }
+        *cap_backend.saved.lock().expect("saved lock") = cap_items;
+
+        let cap_loaded = load_saved_items(&cap_backend, &events)
+            .await
+            .expect("load capped saved items");
+        let file_calls = cap_backend
+            .files_info_calls
+            .lock()
+            .expect("files_info_calls lock")
+            .clone();
+        assert_eq!(
+            file_calls.len(),
+            MAX_SAVED_FILE_HYDRATIONS,
+            "files.info lookups must be capped at MAX_SAVED_FILE_HYDRATIONS"
+        );
+        assert!(
+            file_calls.iter().all(|id| id.starts_with('F')),
+            "non-F empty-ts items must never trigger files.info: {file_calls:?}"
+        );
+        for item in &cap_loaded {
+            if !item.channel.as_str().starts_with('F') {
+                assert!(item.file.is_none());
+            } else if item.state == SavedItemState::InProgress {
+                assert_eq!(
+                    item.file.as_ref().map(|f| f.id.as_str()),
+                    Some(item.channel.as_str()),
+                    "every InProgress saved file item must be hydrated first under cap"
+                );
+            }
+        }
+        let hydrated_done = cap_loaded
+            .iter()
+            .filter(|it| it.channel.as_str().starts_with("F_DONE_") && it.file.is_some())
+            .count();
+        assert_eq!(
+            hydrated_done,
+            MAX_SAVED_FILE_HYDRATIONS - 10,
+            "remaining cap slots after InProgress items should hydrate earlier non-InProgress files"
+        );
+
+        // Auth expiry from any concurrent `files.info` call must propagate cleanly.
+        let auth_backend = SavedFileBackend::default();
+        *auth_backend.saved.lock().expect("saved lock") = vec![
+            SavedItem {
+                channel: ChannelId::from("F_OK"),
+                ts: Ts::new(String::new()),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(1),
+                message: None,
+                file: None,
+            },
+            SavedItem {
+                channel: ChannelId::from("F_EXPIRED"),
+                ts: Ts::new(String::new()),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(2),
+                message: None,
+                file: None,
+            },
+        ];
+        *auth_backend
+            .auth_expired_file
+            .lock()
+            .expect("auth_expired_file lock") = Some("F_EXPIRED".to_owned());
+        let auth_err = load_saved_items(&auth_backend, &events)
+            .await
+            .expect_err("auth expiry from files.info must propagate");
+        assert!(auth_err.is_auth_expired());
     }
 }

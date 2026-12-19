@@ -1053,14 +1053,19 @@ async fn reload_files_extras<B: Backend>(backend: &B, events: &Emitter) -> Resul
             first_err = Some(ApiError::Slack(res.to_string()));
         }
     }
+    let favorites = favorites.ok();
+    let collections = collections.ok();
+    let deleted = deleted.ok();
+    if favorites.is_some() || collections.is_some() || deleted.is_some() {
+        events.emit(Event::FilesExtrasLoaded {
+            favorites,
+            collections,
+            deleted,
+        });
+    }
     if let Some(err) = first_err {
         return Err(err.into());
     }
-    events.emit(Event::FilesExtrasLoaded {
-        favorites: favorites.unwrap_or_default(),
-        collections: collections.unwrap_or_default(),
-        deleted: deleted.unwrap_or_default(),
-    });
     Ok(())
 }
 

@@ -62,8 +62,9 @@ pub use screen::{ScreenSource, capture_screen_thumbnails, list_screen_sources};
 pub use session::spawn_huddle_session;
 pub use signaling::install_default_crypto_provider;
 pub use transcribe::{
-    TranscriptionProvider, delete_provider_model, detect_provider_setup, download_provider_model,
-    resolve_local_file_provider, transcribe_media_file, transcribe_media_file_timed,
+    ProviderSetupStatus, TranscriptionProvider, delete_provider_model, detect_provider_setup,
+    download_provider_model, resolve_local_file_provider, transcribe_media_file,
+    transcribe_media_file_timed,
 };
 pub use video::{
     CameraDeviceInfo, CameraPreviewProbe, VideoFrame, VideoFrameData, VideoTileKey, list_cameras,

@@ -102,6 +102,21 @@ fn remember(presence_sub: &mut Option<Vec<UserId>>, frame: &Outgoing) {
     }
 }
 
+/// Returns the write timeout for outgoing frames: during a post-wake liveness probe, cap to
+/// `period.min(WAKE_PROBE_TIMEOUT)` so a dead half-open socket never stalls for the full 15s write
+/// timeout before reconnecting.
+fn effective_write_timeout(
+    write_timeout: Duration,
+    period: Duration,
+    wake_probing: bool,
+) -> Duration {
+    if wake_probing {
+        write_timeout.min(period.min(WAKE_PROBE_TIMEOUT))
+    } else {
+        write_timeout
+    }
+}
+
 /// Returns `true` for a fresh wake notification and records its timestamp; returns `false` for a
 /// duplicate OS wake arriving within [`WAKE_DEBOUNCE`].
 fn accept_wake(last_wake: &mut Option<Instant>) -> bool {
@@ -356,6 +371,7 @@ impl Driver {
         let mut hello_at: Option<Instant> = None;
         let mut last_rx: Option<Instant> = None;
         let mut wake_probing = false;
+        let mut wake_probe_id: Option<u64> = None;
 
         let is_healthy = |hello_at: Option<Instant>, last_rx: Option<Instant>, unanswered: u32| {
             hello_at.is_some_and(|h| {
@@ -369,6 +385,13 @@ impl Driver {
             })
         };
 
+        let lost_is_healthy = |wake_probing: bool,
+                               hello_at: Option<Instant>,
+                               last_rx: Option<Instant>,
+                               unanswered: u32| {
+            wake_probing || is_healthy(hello_at, last_rx, unanswered)
+        };
+
         loop {
             let outgoing = tokio::select! {
                 // A frame is read only once the last one's events reached the receiver, so a
@@ -377,15 +400,28 @@ impl Driver {
                 // `max_missed_pongs` pings gets the socket reconnected.
                 frame = stream.next(), if self.pending.is_empty() => {
                     let text = match frame {
-                        None => return (End::Lost("socket closed".into()), is_healthy(hello_at, last_rx, unanswered)),
-                        Some(Err(e)) => return (End::Lost(e.to_string()), is_healthy(hello_at, last_rx, unanswered)),
+                        None => {
+                            return (
+                                End::Lost("socket closed".into()),
+                                lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            return (
+                                End::Lost(e.to_string()),
+                                lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
+                            );
+                        }
                         Some(Ok(Message::Text(text))) => text,
                         Some(Ok(Message::Close(close))) => {
                             let msg = match close {
                                 Some(c) => format!("closed by server: {} {}", c.code, c.reason),
                                 None => "closed by server".into(),
                             };
-                            return (End::Lost(msg), is_healthy(hello_at, last_rx, unanswered));
+                            return (
+                                End::Lost(msg),
+                                lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
+                            );
                         }
                         // Websocket-level pings are answered by tungstenite itself while reading.
                         Some(Ok(_)) => continue,
@@ -413,13 +449,23 @@ impl Driver {
                             self.pending.push_back(RtmEvent::State(state));
                             resubscribe = self.presence_sub.clone().map(Outgoing::PresenceSub);
                         }
-                        SlackEvent::Pong(_) => {
-                            unanswered = 0;
-                            last_rx = Some(Instant::now());
-                            if wake_probing {
-                                wake_probing = false;
-                                ping = tokio::time::interval_at(Instant::now() + period, period);
-                                ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                        SlackEvent::Pong(pong) => {
+                            if wake_probe_id.is_some_and(|expected| pong.reply_to != Some(expected))
+                            {
+                                tracing::debug!(
+                                    reply_to = ?pong.reply_to,
+                                    expected = ?wake_probe_id,
+                                    "ignoring stale pong during post-wake liveness probe"
+                                );
+                            } else {
+                                unanswered = 0;
+                                last_rx = Some(Instant::now());
+                                if wake_probing {
+                                    wake_probing = false;
+                                    wake_probe_id = None;
+                                    ping = tokio::time::interval_at(Instant::now() + period, period);
+                                    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                                }
                             }
                         }
                         SlackEvent::ReconnectUrl(r) => {
@@ -454,7 +500,9 @@ impl Driver {
                     }
                     self.pending.push_back(RtmEvent::Event(event));
                     if let Some(end) = end {
-                        return (end, is_healthy(hello_at, last_rx, unanswered));
+                        let healthy = matches!(end, End::Lost(_))
+                            && (lost_is_healthy(wake_probing, hello_at, last_rx, unanswered));
+                        return (end, healthy);
                     }
                     match resubscribe {
                         Some(frame) => frame,
@@ -482,7 +530,7 @@ impl Driver {
                         };
                         return (
                             End::Lost(reason),
-                            wake_probing || is_healthy(hello_at, last_rx, unanswered),
+                            lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
                         );
                     }
                     unanswered += 1;
@@ -520,13 +568,14 @@ impl Driver {
                             );
                             continue;
                         }
+                        self.reconnect_url = None;
                         if hello_at.is_none() {
                             tracing::info!("rtm woke before hello; reconnecting immediately");
-                            self.reconnect_url = None;
                             return (End::RetryNow, true);
                         }
                         tracing::info!("rtm woke while connected; sending liveness probe");
                         wake_probing = true;
+                        wake_probe_id = Some(self.next_id);
                         unanswered = max_missed_pongs;
                         let probe_timeout = period.min(WAKE_PROBE_TIMEOUT);
                         ping = tokio::time::interval_at(Instant::now() + probe_timeout, probe_timeout);
@@ -537,9 +586,11 @@ impl Driver {
             };
             let id = self.next_id;
             self.next_id += 1;
+            let write_timeout =
+                effective_write_timeout(self.config.write_timeout, period, wake_probing);
             let send_res = tokio::select! {
                 res = tokio::time::timeout(
-                    self.config.write_timeout,
+                    write_timeout,
                     sink.send(Message::text(outgoing.encode(id))),
                 ) => res,
                 () = wait_for_close(&mut self.close) => {
@@ -554,13 +605,13 @@ impl Driver {
                 Ok(Err(e)) => {
                     return (
                         End::Lost(e.to_string()),
-                        is_healthy(hello_at, last_rx, unanswered),
+                        lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
                     );
                 }
                 Err(_) => {
                     return (
                         End::Lost("websocket write timed out".into()),
-                        is_healthy(hello_at, last_rx, unanswered),
+                        lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
                     );
                 }
             }
@@ -757,4 +808,428 @@ async fn connect_ws_happy_eyeballs(
         .await
         .map_err(tungstenite::Error::Io)?;
     tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(tls)).await
+}
+
+#[cfg(test)]
+mod wake_probe_tests {
+    use tokio::net::TcpListener;
+
+    use crate::backoff::Backoff;
+    use crate::client::RtmClient;
+    use crate::url::ConnectParams;
+
+    use super::*;
+
+    async fn next_ev(rx: &mut mpsc::Receiver<RtmEvent>) -> RtmEvent {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for RTM event")
+            .expect("RTM event stream ended unexpectedly")
+    }
+
+    #[tokio::test]
+    async fn wake_probe_ignores_stale_pong_and_clears_only_on_matching_reply_to() {
+        // Part 1: stale pong (wrong reply_to and missing reply_to) must NOT clear wake probe.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.expect("accept s1");
+                let mut ws1 = tokio_tungstenite::accept_async(s1)
+                    .await
+                    .expect("ws accept s1");
+                ws1.send(Message::text(r#"{"type":"hello"}"#))
+                    .await
+                    .expect("send hello");
+
+                // Receive wake probe ping, reply with stale reply_to and missing reply_to only.
+                let text = ws1
+                    .next()
+                    .await
+                    .expect("ping frame")
+                    .expect("ping ok")
+                    .into_text()
+                    .expect("ping text");
+                let ping: serde_json::Value = serde_json::from_str(&text).expect("parse ping");
+                assert_eq!(ping["type"], "ping");
+                let wake_id = ping["id"].as_u64().expect("ping id");
+                let stale_id = wake_id.saturating_sub(1);
+                ws1.send(Message::text(format!(
+                    r#"{{"type":"pong","reply_to":{stale_id}}}"#
+                )))
+                .await
+                .expect("send stale pong");
+                ws1.send(Message::text(r#"{"type":"pong"}"#))
+                    .await
+                    .expect("send untagged pong");
+
+                // Because neither pong matched wake_id, driver must drop s1 and dial s2.
+                let (s2, _) = listener.accept().await.expect("accept s2");
+                let mut ws2 = tokio_tungstenite::accept_async(s2)
+                    .await
+                    .expect("ws accept s2");
+                ws2.send(Message::text(r#"{"type":"hello"}"#))
+                    .await
+                    .expect("send hello s2");
+                let _ = ws2.next().await;
+            });
+
+            let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-stale"));
+            cfg.base_url = format!("ws://{addr}/link/");
+            cfg.ping_interval = Duration::from_millis(120);
+            cfg.max_missed_pongs = 2;
+            cfg.backoff = Backoff {
+                initial: Duration::from_millis(10),
+                max: Duration::from_millis(20),
+            };
+            let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+            let drv = tokio::spawn(driver);
+
+            loop {
+                if matches!(
+                    next_ev(&mut rx).await,
+                    RtmEvent::State(ConnectionState::Connected { .. })
+                ) {
+                    break;
+                }
+            }
+            client.on_system_wake().expect("send wake");
+
+            let mut saw_wake_timeout = false;
+            let mut reconnected = false;
+            for _ in 0..12 {
+                match next_ev(&mut rx).await {
+                    RtmEvent::State(ConnectionState::Reconnecting { reason, .. }) => {
+                        assert!(reason.contains("wake"), "unexpected reason: {reason}");
+                        saw_wake_timeout = true;
+                    }
+                    RtmEvent::State(ConnectionState::Connected { .. }) => {
+                        reconnected = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_wake_timeout, "stale pong must not satisfy wake probe");
+            assert!(reconnected);
+
+            client.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+            server.await.expect("server join");
+        }
+
+        // Part 2: stale pong followed by matching reply_to clears the wake probe and stays live.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.expect("accept s1");
+                let mut ws1 = tokio_tungstenite::accept_async(s1)
+                    .await
+                    .expect("ws accept s1");
+                ws1.send(Message::text(r#"{"type":"hello"}"#))
+                    .await
+                    .expect("send hello");
+
+                let text = ws1
+                    .next()
+                    .await
+                    .expect("wake ping")
+                    .expect("wake ping ok")
+                    .into_text()
+                    .expect("wake ping text");
+                let ping: serde_json::Value = serde_json::from_str(&text).expect("parse ping");
+                let wake_id = ping["id"].as_u64().expect("ping id");
+                // Send a stale pong, then the matching pong.
+                ws1.send(Message::text(format!(
+                    r#"{{"type":"pong","reply_to":{}}}"#,
+                    wake_id + 99
+                )))
+                .await
+                .expect("send stale pong");
+                ws1.send(Message::text(format!(
+                    r#"{{"type":"pong","reply_to":{wake_id}}}"#
+                )))
+                .await
+                .expect("send matching pong");
+
+                // Answer subsequent normal pings until client closes.
+                while let Some(Ok(msg)) = ws1.next().await {
+                    if let Ok(t) = msg.into_text()
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
+                        && v["type"] == "ping"
+                        && let Some(id) = v["id"].as_u64()
+                    {
+                        let _ = ws1
+                            .send(Message::text(format!(
+                                r#"{{"type":"pong","reply_to":{id}}}"#
+                            )))
+                            .await;
+                    }
+                }
+            });
+
+            let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-match"));
+            cfg.base_url = format!("ws://{addr}/link/");
+            cfg.ping_interval = Duration::from_millis(80);
+            cfg.max_missed_pongs = 2;
+            let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+            let drv = tokio::spawn(driver);
+
+            loop {
+                if matches!(
+                    next_ev(&mut rx).await,
+                    RtmEvent::State(ConnectionState::Connected { .. })
+                ) {
+                    break;
+                }
+            }
+            client.on_system_wake().expect("send wake");
+
+            // Drain events for > 2x ping_interval; connection must stay alive without reconnecting.
+            let deadline = Instant::now() + Duration::from_millis(220);
+            let mut matching_pongs = 0usize;
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Some(RtmEvent::Event(SlackEvent::Pong(_)))) => matching_pongs += 1,
+                    Ok(Some(RtmEvent::State(ConnectionState::Reconnecting { reason, .. }))) => {
+                        panic!("matching wake pong should have kept session alive: {reason}");
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("event stream closed unexpectedly"),
+                    Err(_) => break,
+                }
+            }
+            assert!(matching_pongs >= 2, "expected stale + matching pong events");
+
+            client.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+            server.await.expect("server join");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_hello_wake_clears_stale_reconnect_url_and_caps_wake_write_timeout() {
+        // 1. Unit check: write timeout is capped to period.min(WAKE_PROBE_TIMEOUT) during wake probe.
+        assert_eq!(
+            effective_write_timeout(Duration::from_secs(15), Duration::from_secs(30), true),
+            WAKE_PROBE_TIMEOUT
+        );
+        assert_eq!(
+            effective_write_timeout(Duration::from_secs(15), Duration::from_millis(200), true),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            effective_write_timeout(Duration::from_secs(15), Duration::from_secs(30), false),
+            Duration::from_secs(15)
+        );
+
+        // 2. End-to-end: after receiving a reconnect_url post-hello, Command::Wake clears it so
+        //    the subsequent reconnect dials base_url (`/link/`) rather than `/stale-reconnect`,
+        //    and resets backoff attempt to 1 even when `healthy_after` has not elapsed.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let stale_reconnect = format!("ws://{addr}/stale-reconnect");
+
+        let server = tokio::spawn(async move {
+            // Session 1: drop immediately before hello so backoff attempt increments to 1.
+            let (s0, _) = listener.accept().await.expect("accept s0");
+            let mut ws0 = tokio_tungstenite::accept_async(s0)
+                .await
+                .expect("ws accept s0");
+            let _ = ws0.close(None).await;
+
+            // Session 2: send hello + reconnect_url, then ignore the wake probe ping.
+            let (s1, _) = listener.accept().await.expect("accept s1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1)
+                .await
+                .expect("ws accept s1");
+            ws1.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello");
+            ws1.send(Message::text(format!(
+                r#"{{"type":"reconnect_url","url":"{stale_reconnect}"}}"#
+            )))
+            .await
+            .expect("send reconnect_url");
+            // Read the wake probe ping and do not answer it.
+            let _ = ws1.next().await;
+
+            // Session 3: verify request path is `/link/` (not `/stale-reconnect`).
+            let (s2, _) = listener.accept().await.expect("accept s2");
+            let mut seen_path = String::new();
+            #[allow(clippy::result_large_err)]
+            let mut ws2 = tokio_tungstenite::accept_hdr_async(
+                s2,
+                |req: &tungstenite::handshake::server::Request,
+                 resp: tungstenite::handshake::server::Response| {
+                    seen_path = req.uri().path().to_owned();
+                    Ok(resp)
+                },
+            )
+            .await
+            .expect("ws accept s2");
+            assert_eq!(
+                seen_path, "/link/",
+                "post-hello wake must clear stale reconnect_url before reconnecting"
+            );
+            ws2.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello s2");
+            let _ = ws2.next().await;
+        });
+
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-reconnect-url"));
+        cfg.base_url = format!("ws://{addr}/link/");
+        cfg.ping_interval = Duration::from_millis(100);
+        cfg.healthy_after = Duration::from_secs(60);
+        cfg.backoff = Backoff {
+            initial: Duration::from_millis(10),
+            max: Duration::from_millis(20),
+        };
+        let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+        let drv = tokio::spawn(driver);
+
+        // Wait until session 2 delivers `ReconnectUrl` so Driver::reconnect_url is definitely set.
+        loop {
+            if matches!(
+                next_ev(&mut rx).await,
+                RtmEvent::Event(SlackEvent::ReconnectUrl(_))
+            ) {
+                break;
+            }
+        }
+        client.on_system_wake().expect("send wake");
+
+        let mut saw_wake_reset = false;
+        let mut reconnected = false;
+        for _ in 0..12 {
+            match next_ev(&mut rx).await {
+                RtmEvent::State(ConnectionState::Reconnecting {
+                    attempt, reason, ..
+                }) if reason.contains("wake") => {
+                    assert_eq!(attempt, 1, "wake failure must reset backoff attempt");
+                    saw_wake_reset = true;
+                }
+                RtmEvent::State(ConnectionState::Connected { .. }) => {
+                    reconnected = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_wake_reset);
+        assert!(reconnected);
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn wake_probe_immediate_eof_or_close_returns_healthy_true() {
+        for mode in ["eof", "close", "goodbye"] {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("ws accept");
+                ws.send(Message::text(r#"{"type":"hello"}"#))
+                    .await
+                    .expect("send hello");
+                // Wait for the wake probe ping, then immediately terminate the socket.
+                let ping = ws
+                    .next()
+                    .await
+                    .expect("wake ping")
+                    .expect("wake ping ok")
+                    .into_text()
+                    .expect("wake ping text");
+                assert!(
+                    ping.contains(r#""type":"ping""#),
+                    "unexpected frame: {ping}"
+                );
+                match mode {
+                    "eof" => drop(ws),
+                    "close" => {
+                        let _ = ws.close(None).await;
+                    }
+                    "goodbye" => {
+                        ws.send(Message::text(r#"{"type":"goodbye"}"#))
+                            .await
+                            .expect("send goodbye");
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+            let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-wake-eof"));
+            cfg.base_url = format!("ws://{addr}/link/");
+            cfg.ping_interval = Duration::from_secs(30);
+            cfg.healthy_after = Duration::from_secs(60);
+
+            let (cmd_tx, commands) = mpsc::channel(8);
+            let (_close_tx, close) = watch::channel(false);
+            let (events, mut rx) = mpsc::channel(16);
+            let mut driver = Driver {
+                config: cfg,
+                tls: crate::tls::tls_connector().expect("tls connector"),
+                commands,
+                close,
+                events,
+                pending: VecDeque::new(),
+                next_id: 1,
+                reconnect_url: None,
+                presence_sub: None,
+            };
+
+            let mut last_wake = None;
+            let Ok((socket, used_reconnect_url)) = driver.dial(&mut last_wake).await else {
+                panic!("mode={mode}: dial test server failed");
+            };
+
+            let wake_cmd_tx = cmd_tx.clone();
+            let wake_trigger = tokio::spawn(async move {
+                loop {
+                    if matches!(
+                        next_ev(&mut rx).await,
+                        RtmEvent::State(ConnectionState::Connected { .. })
+                    ) {
+                        wake_cmd_tx.send(Command::Wake).await.expect("send wake");
+                        break;
+                    }
+                }
+                rx
+            });
+
+            let (end, healthy) = driver
+                .session(socket, used_reconnect_url, &mut last_wake)
+                .await;
+            assert!(
+                matches!(end, End::Lost(_)),
+                "mode={mode}: expected End::Lost"
+            );
+            assert!(
+                healthy,
+                "mode={mode}: immediate disconnect while wake_probing must return healthy == true"
+            );
+
+            drop(cmd_tx);
+            let _rx = wake_trigger.await.expect("wake trigger join");
+            server.await.expect("server join");
+        }
+    }
 }

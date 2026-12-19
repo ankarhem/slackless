@@ -800,7 +800,8 @@ pub(crate) async fn live_channel_read(
     let mut collected = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = std::collections::HashSet::new();
-    for _ in 0..100 {
+    let mut prev_oldest: Option<Ts> = window.before.clone();
+    for page_idx in 0..100 {
         let remaining = target.saturating_sub(collected.len());
         if remaining == 0 {
             break;
@@ -816,16 +817,38 @@ pub(crate) async fn live_channel_read(
             .conversations_history(&channel, &opts, cursor.clone())
             .await?;
         let items = &page.items;
+        let may_verify_tail = page_idx == 0 && window.before.is_none();
         mirror_live(
             archive,
             |archive| {
                 archive
                     .store_mut()
-                    .upsert_history_page(workspace, &channel, items, fetched_at)
+                    .upsert_contiguous_history_page_with_verification(
+                        workspace,
+                        &channel,
+                        items,
+                        fetched_at,
+                        prev_oldest.as_ref(),
+                        may_verify_tail,
+                    )
                     .map(|_| ())
             },
             "messages",
         );
+        if let Some(page_oldest) = items
+            .iter()
+            .filter(|m| {
+                !m.is_ephemeral
+                    && m.ts.secs().is_some_and(|s| s >= 0)
+                    && (m.thread_ts.as_ref().is_none_or(|t| t == &m.ts)
+                        || m.subtype
+                            == Some(slackless_core::types::MessageSubtype::ThreadBroadcast))
+            })
+            .map(|m| &m.ts)
+            .min()
+        {
+            prev_oldest = Some(page_oldest.clone());
+        }
         collected.extend(page.items);
         if collected.len() >= target {
             collected.truncate(target);
@@ -1456,5 +1479,132 @@ mod tests {
         .await
         .expect("live_channel_read repeat cursor");
         assert!(!ch3.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_channel_read_maintains_history_floor_across_pages_and_respects_before() {
+        let server = MockServer::start().await;
+
+        // 1. Unanchored 2-page read: floor lowers to page 2's oldest with tail_verified == true.
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_TOP"))
+            .and(body_string_contains("cursor=p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000200.000100", "text": "m2"},
+                    {"type": "message", "ts": "1700000100.000100", "text": "m1"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_TOP"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000400.000100", "text": "m4"},
+                    {"type": "message", "ts": "1700000300.000100", "text": "m3"}
+                ],
+                "response_metadata": {"next_cursor": "p2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. Anchored `--before` 2-page read: extends floor across both pages with tail_verified == false.
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_BEFORE"))
+            .and(body_string_contains("cursor=b2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000200.000100", "text": "b2"},
+                    {"type": "message", "ts": "1700000100.000100", "text": "b1"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_BEFORE"))
+            .and(body_string_contains("latest=1700000500.000100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000400.000100", "text": "b4"},
+                    {"type": "message", "ts": "1700000300.000100", "text": "b3"}
+                ],
+                "response_metadata": {"next_cursor": "b2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ws = TeamId::from("T1");
+        let mut archive = Ok(Archive::from_store(
+            Store::open_in_memory().expect("in-memory store"),
+        ));
+
+        let top = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_TOP",
+            &ChannelWindow {
+                limit: 10,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("top 2-page read");
+        assert_eq!(top.messages.len(), 4);
+        let top_floor = archive
+            .as_ref()
+            .expect("archive")
+            .store()
+            .history_floor_state(&ws, &ChannelId::from("C_TOP"))
+            .expect("read top floor")
+            .expect("top floor present");
+        assert_eq!(top_floor.floor, Ts::from("1700000100.000100"));
+        assert_eq!(top_floor.tail, Ts::from("1700000400.000100"));
+        assert!(top_floor.tail_verified);
+
+        let before = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_BEFORE",
+            &ChannelWindow {
+                limit: 10,
+                before: Some(Ts::from("1700000500.000100")),
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("before 2-page read");
+        assert_eq!(before.messages.len(), 4);
+        let before_floor = archive
+            .as_ref()
+            .expect("archive")
+            .store()
+            .history_floor_state(&ws, &ChannelId::from("C_BEFORE"))
+            .expect("read before floor")
+            .expect("before floor present");
+        assert_eq!(before_floor.floor, Ts::from("1700000100.000100"));
+        assert_eq!(before_floor.tail, Ts::from("1700000400.000100"));
+        assert!(
+            !before_floor.tail_verified,
+            "--before read must never mark tail_verified = true"
+        );
     }
 }

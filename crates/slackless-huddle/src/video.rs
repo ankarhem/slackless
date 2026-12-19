@@ -351,10 +351,6 @@ impl RtpSeqTracker {
         }
     }
 
-    pub(crate) fn set_last_seq(&mut self, seq: u16) {
-        self.last_seq = Some(seq);
-    }
-
     pub(crate) fn seq_gaps(&self) -> u64 {
         self.seq_gaps
     }

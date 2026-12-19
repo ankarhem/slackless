@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::de::{lenient_bool, lenient_u32, lenient_u64, lenient_vec, null_default, or_default};
-use crate::types::{ChannelId, Message, Ts, UserId};
+use crate::types::{ChannelId, File, Message, Ts, UserId};
 
 /// Server-side filters for `activity.feed`: archived ("Cleared") items and scoping to specific
 /// channels or sidebar channel sections.
@@ -43,6 +43,11 @@ pub enum ActivityKind {
     App,
     /// Activity in a channel the user is not joined to (`channel`).
     Channel,
+    /// An internal or Slack Connect channel/DM invitation (`internal_channel_invite`,
+    /// `external_channel_invite`, `external_dm_invite`).
+    Invitation,
+    /// A Later / saved-item reminder that fired (`saved_reminder`).
+    Reminder,
 }
 
 impl ActivityKind {
@@ -57,6 +62,8 @@ impl ActivityKind {
             ActivityKind::Dm => "dm",
             ActivityKind::App => "bot_dm_bundle",
             ActivityKind::Channel => "channel",
+            ActivityKind::Invitation => "internal_channel_invite",
+            ActivityKind::Reminder => "saved_reminder",
         }
     }
 }
@@ -196,9 +203,73 @@ pub(in crate::methods) enum ActivityPayloadWire {
         #[serde(default)]
         bundle_info: ActivityMessageBundleWire,
     },
+    /// A Later / saved-item reminder (`saved_reminder`).
+    #[serde(rename = "saved_reminder")]
+    Reminder {
+        #[serde(default)]
+        message: ActivityRefWire,
+        #[serde(default, deserialize_with = "or_default")]
+        saved_item: Option<ActivitySavedRefWire>,
+        #[serde(default, alias = "channel_id")]
+        channel: ChannelId,
+        #[serde(default)]
+        ts: Ts,
+    },
+    /// An internal or Slack Connect channel/DM invitation.
+    #[serde(
+        rename = "internal_channel_invite",
+        alias = "external_channel_invite",
+        alias = "external_dm_invite"
+    )]
+    Invitation {
+        #[serde(default, alias = "channel_id")]
+        channel: ChannelId,
+        #[serde(
+            default,
+            alias = "inviter_user_id",
+            alias = "sender_id",
+            alias = "actor_user_id",
+            alias = "user"
+        )]
+        inviter: Option<UserId>,
+        #[serde(default)]
+        ts: Ts,
+        #[serde(default)]
+        message: ActivityRefWire,
+        #[serde(default, deserialize_with = "or_default", alias = "channel_invite")]
+        invite: Option<ActivityInviteRefWire>,
+    },
     /// The envelope's `item` was missing; never produced for a tag Slack sent.
     #[default]
     Unknown,
+}
+
+/// Optional `saved_item` sub-object on a `saved_reminder` activity entry.
+#[derive(Deserialize, Default)]
+pub(in crate::methods) struct ActivitySavedRefWire {
+    #[serde(default)]
+    pub(in crate::methods) item_id: ChannelId,
+    #[serde(default, alias = "channel_id")]
+    pub(in crate::methods) channel: ChannelId,
+    #[serde(default)]
+    pub(in crate::methods) ts: Ts,
+}
+
+/// Optional `invite` / `channel_invite` sub-object on an invitation activity entry.
+#[derive(Deserialize, Default)]
+pub(in crate::methods) struct ActivityInviteRefWire {
+    #[serde(default, alias = "channel_id")]
+    pub(in crate::methods) channel: ChannelId,
+    #[serde(
+        default,
+        alias = "inviter_user_id",
+        alias = "sender_id",
+        alias = "actor_user_id",
+        alias = "user"
+    )]
+    pub(in crate::methods) inviter: Option<UserId>,
+    #[serde(default)]
+    pub(in crate::methods) ts: Ts,
 }
 
 /// The message pointer a mention or reaction carries: ids, no body (those rows are hydrated
@@ -291,7 +362,8 @@ pub(in crate::methods) struct ActivityFeedWire {
 /// (probed live; Slack's fuller bootstrap list adds only types the view skips anyway).
 pub(in crate::methods) const ACTIVITY_TYPES: &str = concat!(
     "at_user,at_user_group,at_channel,at_everyone,keyword,",
-    "thread_v2,message_reaction,dm,bot_dm_bundle,channel"
+    "thread_v2,message_reaction,dm,bot_dm_bundle,channel,",
+    "saved_reminder,internal_channel_invite,external_channel_invite,external_dm_invite"
 );
 
 /// Normalizes one wire entry into the row the view renders; `None` for the shapes slackless
@@ -383,9 +455,104 @@ pub(in crate::methods) fn row(wire: ActivityItemWire) -> Option<ActivityItem> {
             let count = bundle_info.unread_count;
             message_row(ActivityKind::Channel, unread, feed_ts, key, latest, count)?
         }
+        ActivityPayloadWire::Reminder {
+            message,
+            saved_item,
+            channel,
+            ts,
+        } => {
+            let channel = [
+                message.channel,
+                saved_item
+                    .as_ref()
+                    .map(|s| s.channel.clone())
+                    .unwrap_or_default(),
+                saved_item
+                    .as_ref()
+                    .map(|s| s.item_id.clone())
+                    .unwrap_or_default(),
+                channel,
+            ]
+            .into_iter()
+            .find(|c| !c.as_str().is_empty())
+            .unwrap_or_default();
+            let ts = [
+                message.ts,
+                saved_item.map(|s| s.ts).unwrap_or_default(),
+                ts,
+                feed_ts.clone(),
+            ]
+            .into_iter()
+            .find(|t| !t.as_str().is_empty())
+            .unwrap_or_default();
+            ActivityItem {
+                kind: ActivityKind::Reminder,
+                unread,
+                feed_ts,
+                key,
+                channel,
+                thread_ts: message.thread_ts,
+                ts,
+                actor: message.author,
+                reaction: None,
+                count: 0,
+                message: None,
+                reply_users: Vec::new(),
+            }
+        }
+        ActivityPayloadWire::Invitation {
+            channel,
+            inviter,
+            ts,
+            message,
+            invite,
+        } => {
+            let channel = [
+                channel,
+                message.channel,
+                invite
+                    .as_ref()
+                    .map(|i| i.channel.clone())
+                    .unwrap_or_default(),
+            ]
+            .into_iter()
+            .find(|c| !c.as_str().is_empty())
+            .unwrap_or_default();
+            let actor = inviter
+                .or(message.author)
+                .or_else(|| invite.as_ref().and_then(|i| i.inviter.clone()));
+            let ts = [
+                ts,
+                message.ts,
+                invite.map(|i| i.ts).unwrap_or_default(),
+                feed_ts.clone(),
+            ]
+            .into_iter()
+            .find(|t| !t.as_str().is_empty())
+            .unwrap_or_default();
+            ActivityItem {
+                kind: ActivityKind::Invitation,
+                unread,
+                feed_ts,
+                key,
+                channel,
+                thread_ts: message.thread_ts,
+                ts,
+                actor,
+                reaction: None,
+                count: 0,
+                message: None,
+                reply_users: Vec::new(),
+            }
+        }
         ActivityPayloadWire::Unknown => return None,
     };
-    (item.channel.as_str() != "" && item.ts.as_str() != "").then_some(item)
+    let valid = if item.kind == ActivityKind::Invitation {
+        !item.ts.as_str().is_empty() && (!item.channel.as_str().is_empty() || !item.key.is_empty())
+    } else {
+        !item.channel.as_str().is_empty() && !item.ts.as_str().is_empty()
+    };
+    valid.then_some(item)
 }
 
 /// A `dm` / `bot_dm_bundle` / `channel` row: its entry points at the newest message, which
@@ -475,6 +642,8 @@ pub struct SavedItem {
     pub date_created: Option<u64>,
     /// Message body once hydrated via `messages.list`.
     pub message: Option<Message>,
+    /// File metadata once hydrated via `files.info` (for saved files with empty `ts`).
+    pub file: Option<File>,
 }
 
 #[derive(Deserialize)]
@@ -543,6 +712,7 @@ pub(in crate::methods) fn parse_saved_list(wire: SavedListWire, filter: &str) ->
                 date_due: (item.date_due > 0).then_some(item.date_due),
                 date_created: (item.date_created > 0).then_some(item.date_created),
                 message: None,
+                file: None,
             }
         })
         .collect()
@@ -619,5 +789,138 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].channel.as_str(), "F09");
         assert_eq!(parsed[0].ts.as_str(), "");
+        assert!(parsed[0].file.is_none());
+    }
+
+    #[test]
+    fn activity_wire_parses_saved_reminder_and_invitation_variants() {
+        let feed: ActivityFeedWire = serde_json::from_value(serde_json::json!({
+            "items": [
+                {
+                    "is_unread": true,
+                    "feed_ts": "1700000100.000100",
+                    "key": "saved_reminder-C01-1700000001.000100",
+                    "item": {
+                        "type": "saved_reminder",
+                        "message": {
+                            "channel": "C01",
+                            "ts": "1700000001.000100",
+                            "author_user_id": "U0ALICE"
+                        }
+                    }
+                },
+                {
+                    "is_unread": false,
+                    "feed_ts": "1700000150.000100",
+                    "key": "saved_reminder-C02-1700000002.000100",
+                    "item": {
+                        "type": "saved_reminder",
+                        "saved_item": {
+                            "item_id": "C02",
+                            "ts": "1700000002.000100"
+                        }
+                    }
+                },
+                {
+                    "is_unread": true,
+                    "feed_ts": "1700000200.000100",
+                    "key": "internal_channel_invite-C03-1700000200.000100",
+                    "item": {
+                        "type": "internal_channel_invite",
+                        "channel_id": "C03",
+                        "inviter_user_id": "U0BOB"
+                    }
+                },
+                {
+                    "is_unread": true,
+                    "feed_ts": "1700000300.000100",
+                    "key": "external_channel_invite-I04-1700000300.000100",
+                    "item": {
+                        "type": "external_channel_invite",
+                        "invite": {
+                            "channel_id": "C0EXT",
+                            "sender_id": "U0PARTNER"
+                        }
+                    }
+                },
+                {
+                    "is_unread": true,
+                    "feed_ts": "1700000400.000100",
+                    "key": "external_dm_invite-I05-1700000400.000100",
+                    "item": {
+                        "type": "external_dm_invite",
+                        "actor_user_id": "U0EXTDM"
+                    }
+                }
+            ]
+        }))
+        .expect("parse activity feed wire");
+
+        let rows: Vec<ActivityItem> = feed.items.into_iter().filter_map(row).collect();
+        assert_eq!(rows.len(), 5);
+
+        assert_eq!(rows[0].kind, ActivityKind::Reminder);
+        assert_eq!(rows[0].channel, ChannelId::from("C01"));
+        assert_eq!(rows[0].ts, Ts::from("1700000001.000100"));
+        assert_eq!(rows[0].actor, Some(UserId::from("U0ALICE")));
+
+        assert_eq!(rows[1].kind, ActivityKind::Reminder);
+        assert_eq!(rows[1].channel, ChannelId::from("C02"));
+        assert_eq!(rows[1].ts, Ts::from("1700000002.000100"));
+
+        assert_eq!(rows[2].kind, ActivityKind::Invitation);
+        assert_eq!(rows[2].channel, ChannelId::from("C03"));
+        assert_eq!(rows[2].ts, Ts::from("1700000200.000100"));
+        assert_eq!(rows[2].actor, Some(UserId::from("U0BOB")));
+
+        assert_eq!(rows[3].kind, ActivityKind::Invitation);
+        assert_eq!(rows[3].channel, ChannelId::from("C0EXT"));
+        assert_eq!(rows[3].ts, Ts::from("1700000300.000100"));
+        assert_eq!(rows[3].actor, Some(UserId::from("U0PARTNER")));
+
+        assert_eq!(rows[4].kind, ActivityKind::Invitation);
+        assert_eq!(rows[4].channel.as_str(), "");
+        assert_eq!(rows[4].ts, Ts::from("1700000400.000100"));
+        assert_eq!(rows[4].actor, Some(UserId::from("U0EXTDM")));
+        assert_eq!(rows[4].entry().kind, "external_dm_invite");
+
+        assert_eq!(ActivityKind::Reminder.type_name(), "saved_reminder");
+        assert_eq!(
+            ActivityKind::Invitation.type_name(),
+            "internal_channel_invite"
+        );
+        assert!(ACTIVITY_TYPES.contains("saved_reminder"));
+        assert!(ACTIVITY_TYPES.contains("internal_channel_invite"));
+        assert!(ACTIVITY_TYPES.contains("external_channel_invite"));
+        assert!(ACTIVITY_TYPES.contains("external_dm_invite"));
+
+        // Invitation rows with empty ts OR missing both channel and key must be dropped.
+        let invalid_feed: ActivityFeedWire = serde_json::from_value(serde_json::json!({
+            "items": [
+                {
+                    "id": "inv-no-ts",
+                    "feed_ts": "",
+                    "item": {
+                        "type": "external_dm_invite",
+                        "actor_user_id": "U0EXTDM"
+                    }
+                },
+                {
+                    "id": "",
+                    "feed_ts": "1700000500.000100",
+                    "item": {
+                        "type": "external_dm_invite",
+                        "actor_user_id": "U0EXTDM"
+                    }
+                }
+            ]
+        }))
+        .expect("parse invalid invitation feed");
+        let invalid_rows: Vec<ActivityItem> =
+            invalid_feed.items.into_iter().filter_map(row).collect();
+        assert!(
+            invalid_rows.is_empty(),
+            "invitations lacking ts or both channel+key must be dropped, got {invalid_rows:?}"
+        );
     }
 }

@@ -28,9 +28,12 @@ pub enum DeepLink {
         extra: BTreeMap<String, String>,
         raw: String,
     },
-    /// `slack://app?team=<team>&id=<app>[&tab=home|messages|about]` (`F-COLLAB-628`, `F-COLLAB-629`).
+    /// `slack://app?team=<team>&id=<app>[&tab=home|messages|about]` or
+    /// `https://<workspace>.slack.com/app_redirect?app=<app>[&tab=...]` (`F-COLLAB-628`, `F-COLLAB-629`).
     AppHome {
         team_id: Option<String>,
+        /// Workspace subdomain from `https://<ws>.slack.com/app_redirect?app=…` (lowercase).
+        workspace_domain: Option<String>,
         app_id: String,
         tab: Option<String>,
         /// Query parameters beyond the modeled ones (never dropped).
@@ -269,6 +272,7 @@ fn parse_slack(url: &Url, raw: &str) -> Result<DeepLink> {
             let extra = collect_extra(pairs, &["id", "team", "tab"]);
             return Ok(DeepLink::AppHome {
                 team_id,
+                workspace_domain: None,
                 app_id,
                 tab,
                 extra,
@@ -396,6 +400,7 @@ fn parse_web_client(url: &Url, raw: &str) -> Result<DeepLink> {
                 .collect();
             return Ok(DeepLink::AppHome {
                 team_id,
+                workspace_domain,
                 app_id,
                 tab,
                 extra: collect_extra(pairs, &["app", "team", "tab"]),
@@ -979,6 +984,7 @@ mod tests {
             app_home,
             DeepLink::AppHome {
                 team_id: Some("T02HD8VA1".into()),
+                workspace_domain: None,
                 app_id: "A01234567".into(),
                 tab: Some("home".into()),
                 extra: BTreeMap::from([("ref".into(), "banner".into())]),
@@ -1078,11 +1084,56 @@ mod tests {
         assert!(matches!(
             redir_app,
             DeepLink::AppHome {
+                team_id: None,
+                workspace_domain: Some(ref ws),
                 ref app_id,
                 tab: Some(ref tab),
                 ..
-            } if app_id == "A01" && tab == "home"
+            } if ws == "acme" && app_id == "A01" && tab == "home"
         ));
+
+        let root_redir_app = parse_deep_link("https://slack.com/app_redirect?app=A01&team=T01")
+            .expect("root app_redirect app");
+        assert!(matches!(
+            root_redir_app,
+            DeepLink::AppHome {
+                team_id: Some(ref t),
+                workspace_domain: None,
+                ref app_id,
+                tab: None,
+                ..
+            } if t == "T01" && app_id == "A01"
+        ));
+
+        let grid_redir_app =
+            parse_deep_link("https://acme.enterprise.slack.com/app_redirect?app=A99&tab=messages")
+                .expect("grid app_redirect app");
+        assert!(matches!(
+            grid_redir_app,
+            DeepLink::AppHome {
+                team_id: None,
+                workspace_domain: Some(ref ws),
+                ref app_id,
+                tab: Some(ref tab),
+                ..
+            } if ws == "acme.enterprise" && app_id == "A99" && tab == "messages"
+        ));
+
+        // Channel-only archive links preserve domain, optional team, ignore empty cid & fragments.
+        let ch_only_frag =
+            parse_deep_link("https://acme.slack.com/archives/C0456DEF?cid=&team=T09#top")
+                .expect("channel-only archive with empty cid and fragment");
+        assert_eq!(
+            ch_only_frag,
+            DeepLink::WebClient(WebClientLink {
+                team_id: Some("T09".into()),
+                workspace_domain: Some("acme".into()),
+                channel_id: Some("C0456DEF".into()),
+                message_ts: None,
+                thread_ts: None,
+                raw: "https://acme.slack.com/archives/C0456DEF?cid=&team=T09#top".into(),
+            })
+        );
 
         let redir_user = parse_deep_link("https://acme.slack.com/app_redirect?user=U09")
             .expect("app_redirect user");

@@ -557,14 +557,20 @@ fn append_standalone_file_transcripts(
         let transcripts = store.search_file_transcripts(workspace, query, fetch_limit)?;
         let fetched_len = transcripts.len();
         for entry in transcripts.into_iter().skip(processed) {
-            // Respect date bounds if provided.
+            // Respect date bounds using the carrying message's timestamp when available
+            // (falling back to transcription time only for truly unattached transcripts).
+            let effective_ts = entry
+                .message_ts
+                .as_ref()
+                .and_then(Ts::secs)
+                .unwrap_or(entry.transcript.updated_at);
             if let Some(before) = f.before
-                && entry.transcript.updated_at >= before.unix_start()
+                && effective_ts >= before.unix_start()
             {
                 continue;
             }
             if let Some(after) = f.after
-                && entry.transcript.updated_at < after.unix_start() + 86_400
+                && effective_ts < after.unix_start() + 86_400
             {
                 continue;
             }
@@ -1418,6 +1424,133 @@ mod tests {
             expanded_ids,
             vec!["FZ_999"],
             "batch expansion must reach valid transcripts past >64 excluded rows"
+        );
+    }
+
+    #[test]
+    fn fts_excludes_deleted_carrier_file_transcript_and_respects_carrier_date_filters() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch_secret = ChannelId::from("C_SECRET");
+        let ch_gen = ChannelId::from("C_GEN");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch_secret.clone(),
+                    name: Some("secret".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert secret");
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch_gen.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert general");
+
+        // 1. Deleted carrier message in `#secret` must never leak via standalone transcript search.
+        let secret_ts = Ts::from("1718452800.000100"); // 2024-06-15
+        let secret_msg = Message {
+            ts: secret_ts.clone(),
+            user: Some(UserId::from("U1")),
+            text: "private recording".into(),
+            files: vec![File {
+                id: FileId::from("F_SECRET_CLIP"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch_secret, &[secret_msg])
+            .expect("upsert secret msg");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_SECRET_CLIP"),
+                "whisper",
+                "obsidian vault passcode",
+            )
+            .expect("upsert secret transcript");
+        store
+            .record_deletion(&ws, &ch_secret, &secret_ts, None, None)
+            .expect("delete secret carrier");
+
+        for q in ["obsidian", "obsidian -in:#secret"] {
+            let res = search_single_store_all_workspaces(
+                &store,
+                &SearchQuery::parse(q),
+                SearchSort::Recent,
+                10,
+            )
+            .expect("fts search");
+            assert!(
+                res.hits.is_empty(),
+                "deleted carrier transcript must not leak for FTS query {q:?}"
+            );
+        }
+
+        // 2. 2024 clip message transcribed now (2026+) must filter by carrier message ts (2024),
+        //    NOT by `file_transcript.updated_at` (2026+).
+        let clip_2024 = Message {
+            ts: Ts::from("1718452800.000200"), // 2024-06-15
+            user: Some(UserId::from("U1")),
+            text: "recorded walkthrough".into(),
+            files: vec![File {
+                id: FileId::from("F_CLIP_2024"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch_gen, &[clip_2024])
+            .expect("upsert 2024 clip");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_CLIP_2024"),
+                "whisper",
+                "helios deployment checklist",
+            )
+            .expect("upsert 2024 transcript");
+
+        let before = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("helios before:2025-01-01"),
+            SearchSort::Recent,
+            10,
+        )
+        .expect("before search");
+        assert_eq!(
+            before.hits.len(),
+            1,
+            "2024 clip must match before:2025-01-01"
+        );
+        assert_eq!(
+            before.hits[0]
+                .transcript_file_id
+                .as_ref()
+                .map(FileId::as_str),
+            Some("F_CLIP_2024")
+        );
+
+        let after = search_single_store_all_workspaces(
+            &store,
+            &SearchQuery::parse("helios after:2025-01-01"),
+            SearchSort::Recent,
+            10,
+        )
+        .expect("after search");
+        assert!(
+            after.hits.is_empty(),
+            "2024 clip transcribed later must NOT leak into after:2025-01-01"
         );
     }
 }

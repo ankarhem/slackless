@@ -661,6 +661,9 @@ impl FilesBackend for SlackApi {
     async fn files_undelete(&self, file_id: String) -> api::Result<()> {
         SlackApi::files_undelete(self, &file_id).await
     }
+    async fn files_info(&self, file_id: String) -> api::Result<File> {
+        SlackApi::files_info(self, &file_id).await
+    }
 }
 
 #[deny(clippy::missing_trait_methods)]

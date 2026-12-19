@@ -733,3 +733,101 @@ fn channel_name_sort_key(row: &ConversationSummary) -> (u8, String, String) {
         row.id.as_str().to_owned(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{File, FileId};
+
+    #[test]
+    fn file_transcript_queries_exclude_deleted_only_carriers_but_keep_live_and_standalone() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_SECRET");
+        let ch_live = ChannelId::from("C_GENERAL");
+
+        let deleted_msg = Message {
+            ts: Ts::from("1700000100.000100"),
+            user: Some(UserId::from("U1")),
+            text: "secret clip".into(),
+            files: vec![File {
+                id: FileId::from("F_DEL_ONLY"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let shared_deleted = Message {
+            ts: Ts::from("1700000200.000100"),
+            user: Some(UserId::from("U1")),
+            text: "shared deleted".into(),
+            files: vec![File {
+                id: FileId::from("F_SHARED"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let shared_live = Message {
+            ts: Ts::from("1700000300.000100"),
+            user: Some(UserId::from("U1")),
+            text: "shared live".into(),
+            files: vec![File {
+                id: FileId::from("F_SHARED"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch, &[deleted_msg.clone(), shared_deleted.clone()])
+            .expect("upsert secret msgs");
+        store
+            .upsert_messages(&ws, &ch_live, std::slice::from_ref(&shared_live))
+            .expect("upsert live msg");
+
+        for fid in ["F_DEL_ONLY", "F_SHARED", "F_STANDALONE"] {
+            store
+                .upsert_file_transcript(&ws, &FileId::from(fid), "whisper", "cobalt nebula beacon")
+                .expect("upsert transcript");
+        }
+
+        store
+            .record_deletion(&ws, &ch, &deleted_msg.ts, None, None)
+            .expect("delete F_DEL_ONLY carrier");
+        store
+            .record_deletion(&ws, &ch, &shared_deleted.ts, None, None)
+            .expect("delete one F_SHARED carrier");
+
+        let indexed = store
+            .list_file_transcripts_for_indexing(&ws)
+            .expect("list for indexing");
+        let indexed_ids: Vec<&str> = indexed
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert!(
+            !indexed_ids.contains(&"F_DEL_ONLY"),
+            "deleted-only carrier transcript must not be indexed: {indexed_ids:?}"
+        );
+        assert!(indexed_ids.contains(&"F_SHARED"));
+        assert!(indexed_ids.contains(&"F_STANDALONE"));
+        let shared_entry = indexed
+            .iter()
+            .find(|e| e.transcript.file_id.as_str() == "F_SHARED")
+            .expect("F_SHARED present");
+        assert_eq!(shared_entry.channel.as_ref(), Some(&ch_live));
+        assert_eq!(shared_entry.message_ts.as_ref(), Some(&shared_live.ts));
+
+        let searched = store
+            .search_file_transcripts(Some(&ws), &SearchQuery::parse("cobalt"), 10)
+            .expect("search_file_transcripts");
+        let searched_ids: Vec<&str> = searched
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert!(
+            !searched_ids.contains(&"F_DEL_ONLY"),
+            "deleted-only carrier transcript must not leak into search_file_transcripts: {searched_ids:?}"
+        );
+        assert!(searched_ids.contains(&"F_SHARED"));
+        assert!(searched_ids.contains(&"F_STANDALONE"));
+    }
+}

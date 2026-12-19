@@ -620,9 +620,19 @@ impl<B: Backend> Core<B> {
             &self.sections_order,
             "users.prefs.setNotifications(global)",
             async move {
-                ctx.backend
+                if let Err(err) = ctx
+                    .backend
                     .set_global_notification_pref(name.clone(), value.clone(), sync)
-                    .await?;
+                    .await
+                {
+                    if !err.is_auth_expired() {
+                        ctx.events.emit(Event::ActivitySettingFailed {
+                            pref: name,
+                            error: err.to_string(),
+                        });
+                    }
+                    return Err(err.into());
+                }
                 let ws = ctx.workspace.clone();
                 with_store(&ctx.store, move |s| {
                     let mut prefs = s.prefs(&ws)?.unwrap_or_default();
@@ -1160,9 +1170,15 @@ impl<B: Backend> Core<B> {
     pub(super) fn set_user_pref(&self, name: String, value: String) {
         let ctx = self.ctx();
         self.spawn_ordered(&self.sections_order, "users.prefs.set", async move {
-            ctx.backend
-                .set_user_pref(name.clone(), value.clone())
-                .await?;
+            if let Err(err) = ctx.backend.set_user_pref(name.clone(), value.clone()).await {
+                if !err.is_auth_expired() {
+                    ctx.events.emit(Event::ActivitySettingFailed {
+                        pref: name,
+                        error: err.to_string(),
+                    });
+                }
+                return Err(err.into());
+            }
             // Slack sends no echo for a pref this client wrote: keep it, so what the pref
             // decides (names, ...) follows at once, as in Slack.
             let ws = ctx.workspace.clone();

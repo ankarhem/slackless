@@ -105,8 +105,10 @@ impl<M: MediaDevices + Send + 'static> Drop for AudioStartGuard<M> {
     fn drop(&mut self) {
         // Fallback when the handshake future is dropped/cancelled mid-flight without calling
         // `finish()` or `cancel_and_stop()`.
-        if let Some(handle) = self.handle.take() {
-            tokio::spawn(async move {
+        if let Some(handle) = self.handle.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
                 if let Ok(Ok(mut media)) = handle.await {
                     media.stop_audio().await;
                 }
@@ -115,12 +117,129 @@ impl<M: MediaDevices + Send + 'static> Drop for AudioStartGuard<M> {
     }
 }
 
+/// Scope guard ensuring an established Chime signaling session always sends `LEAVE` and closes if
+/// the handshake fails or is cancelled mid-flight before ownership transfers to
+/// [`HandshakeResult`].
+struct SignalGuard<S: SignalSession + Send + 'static> {
+    signal: Option<S>,
+    cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
+}
+
+impl<S: SignalSession + Send + 'static> SignalGuard<S> {
+    fn new(
+        signal: S,
+        cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
+    ) -> Self {
+        Self {
+            signal: Some(signal),
+            cleanup_tx,
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut S {
+        self.signal.as_mut().expect("signal guard already consumed")
+    }
+
+    fn into_inner(mut self) -> S {
+        self.cleanup_tx = None;
+        self.signal.take().expect("signal guard already consumed")
+    }
+
+    async fn leave_and_close(mut self) {
+        self.cleanup_tx = None;
+        if let Some(signal) = self.signal.take() {
+            signal
+                .send_leave_and_close(Duration::from_millis(400))
+                .await;
+        }
+    }
+}
+
+impl<S: SignalSession + Send + 'static> Drop for SignalGuard<S> {
+    fn drop(&mut self) {
+        if let Some(signal) = self.signal.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let handle = rt.spawn(async move {
+                signal
+                    .send_leave_and_close(Duration::from_millis(400))
+                    .await;
+            });
+            if let Some(tx) = self.cleanup_tx.take() {
+                let _ = tx.send(handle);
+            }
+        }
+    }
+}
+
+/// Scope guard ensuring a created WebRTC peer connection is always closed if the handshake fails
+/// or is cancelled mid-flight before ownership transfers to [`HandshakeResult`].
+struct PeerGuard<R: RtcSession + Send + Sync + 'static> {
+    peer: Option<R>,
+    cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
+}
+
+impl<R: RtcSession + Send + Sync + 'static> PeerGuard<R> {
+    fn new(
+        peer: R,
+        cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
+    ) -> Self {
+        Self {
+            peer: Some(peer),
+            cleanup_tx,
+        }
+    }
+
+    fn get(&self) -> &R {
+        self.peer.as_ref().expect("peer guard already consumed")
+    }
+
+    fn into_inner(mut self) -> R {
+        self.cleanup_tx = None;
+        self.peer.take().expect("peer guard already consumed")
+    }
+
+    async fn close(mut self) {
+        self.cleanup_tx = None;
+        if let Some(peer) = self.peer.take() {
+            peer.close().await;
+        }
+    }
+}
+
+impl<R: RtcSession + Send + Sync + 'static> Drop for PeerGuard<R> {
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let handle = rt.spawn(async move {
+                peer.close().await;
+            });
+            if let Some(tx) = self.cleanup_tx.take() {
+                let _ = tx.send(handle);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn perform_handshake_with<F: SessionFactory>(
     factory: &mut F,
     creds: &HuddleCredentials,
     config: &HuddleAudioConfig,
     snap: &HuddleSessionSnapshot,
     is_reconnect: bool,
+) -> std::result::Result<HandshakeResult<F::Signal, F::Rtc, F::Media>, LoopExit> {
+    perform_handshake_with_cleanup(factory, creds, config, snap, is_reconnect, None).await
+}
+
+pub(super) async fn perform_handshake_with_cleanup<F: SessionFactory>(
+    factory: &mut F,
+    creds: &HuddleCredentials,
+    config: &HuddleAudioConfig,
+    snap: &HuddleSessionSnapshot,
+    is_reconnect: bool,
+    cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
 ) -> std::result::Result<HandshakeResult<F::Signal, F::Rtc, F::Media>, LoopExit> {
     // 1. Connect Chime signaling WebSocket and send JOIN.
     tracing::info!(
@@ -131,15 +250,20 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
         "connecting to Chime huddle signaling"
     );
     let mut signal = match factory.connect_signal(creds).await {
-        Ok(s) => s,
+        Ok(s) => SignalGuard::new(s, cleanup_tx.clone()),
         Err(e) => {
             tracing::error!(%e, "Chime signaling connect failed");
             return Err(classify_handshake_err(e, is_reconnect));
         }
     };
     let audio_session_id: u64 = rand::rng().random();
-    if let Err(e) = signal.send_frame(&build_join_frame(audio_session_id)).await {
+    if let Err(e) = signal
+        .get_mut()
+        .send_frame(&build_join_frame(audio_session_id))
+        .await
+    {
         tracing::error!(%e, "failed to send Chime JOIN");
+        drop(signal.into_inner());
         return Err(classify_handshake_err(e, is_reconnect));
     }
 
@@ -159,21 +283,21 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
             }
         };
         match signal
+            .get_mut()
             .wait_for_join_ack(HANDSHAKE_ACK_TIMEOUT, &mut on_other)
             .await
         {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::error!(%e, "JOIN_ACK failed");
+                signal.leave_and_close().await;
                 return Err(classify_handshake_err(e, is_reconnect));
             }
         }
     };
 
     let Some(turn) = join_ack.turn_credentials else {
-        signal
-            .send_leave_and_close(Duration::from_millis(400))
-            .await;
+        signal.leave_and_close().await;
         return Err(classify_handshake_err(
             HuddleError::Signaling("JOIN_ACK did not include TURN credentials".to_owned()),
             is_reconnect,
@@ -228,12 +352,10 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
         .create_rtc(&turn, inbound_opus_tx, inbound_video_tx, pc_state_tx)
         .await
     {
-        Ok(peer) => peer,
+        Ok(peer) => PeerGuard::new(peer, cleanup_tx),
         Err(e) => {
             audio_guard.cancel_and_stop().await;
-            signal
-                .send_leave_and_close(Duration::from_millis(400))
-                .await;
+            signal.leave_and_close().await;
             return Err(classify_handshake_err(e, is_reconnect));
         }
     };
@@ -241,8 +363,8 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
     // Single fallible block so every post-peer failure closes `peer`, stops `audio_guard`, and
     // sends Chime `LEAVE` before returning.
     let sub_res: Result<(HashMap<u32, u32>, Option<String>)> = async {
-        peer.attach_video_feedback(cam_fb_tx.clone()).await;
-        let sdp_offer = peer.create_gathered_offer().await?;
+        peer.get().attach_video_feedback(cam_fb_tx.clone()).await;
+        let sdp_offer = peer.get().create_gathered_offer().await?;
 
         // 4. Send SUBSCRIBE and await SUBSCRIBE_ACK with SDP answer.
         let sub = build_subscribe_frame(
@@ -254,7 +376,7 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
             &[],
         )?;
         crate::flight_recorder::record_subscribe(false, snap.video, &sub, &sdp_offer);
-        signal.send_frame(&sub).await?;
+        signal.get_mut().send_frame(&sub).await?;
 
         let sub_ack = {
             let mut on_other = |frame: &mut crate::proto::SdkSignalFrame| {
@@ -266,6 +388,7 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
                 }
             };
             signal
+                .get_mut()
                 .wait_for_subscribe_ack(HANDSHAKE_ACK_TIMEOUT, &mut on_other)
                 .await
                 .inspect_err(|e| tracing::error!(%e, "initial SUBSCRIBE_ACK failed"))?
@@ -285,7 +408,7 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
         )?;
         let normalized = crate::rtc::normalize_chime_sdp_answer(&sdp_answer, &HashMap::new());
         let last_sdp_answer = Some(sdp_answer.clone());
-        let apply_res = peer.set_remote_answer(normalized.clone()).await;
+        let apply_res = peer.get().set_remote_answer(normalized.clone()).await;
         crate::flight_recorder::record_global(crate::flight_recorder::FlightEvent::SubscribeAck {
             renegotiation: false,
             tracks: sub_ack
@@ -312,9 +435,7 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
         Ok(ok) => ok,
         Err(e) => {
             audio_guard.cancel_and_stop().await;
-            signal
-                .send_leave_and_close(Duration::from_millis(400))
-                .await;
+            signal.leave_and_close().await;
             peer.close().await;
             return Err(classify_handshake_err(e, is_reconnect));
         }
@@ -326,17 +447,15 @@ pub(super) async fn perform_handshake_with<F: SessionFactory>(
     let media = match audio_guard.finish().await {
         Ok(media) => media,
         Err(exit) => {
-            signal
-                .send_leave_and_close(Duration::from_millis(400))
-                .await;
+            signal.leave_and_close().await;
             peer.close().await;
             return Err(exit);
         }
     };
 
     Ok(HandshakeResult {
-        signal,
-        peer,
+        signal: signal.into_inner(),
+        peer: peer.into_inner(),
         media,
         shared,
         ssrc_to_stream_id,

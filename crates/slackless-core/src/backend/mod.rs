@@ -835,6 +835,10 @@ pub trait FilesBackend: Clone + Send + Sync + 'static {
     fn files_undelete(&self, _file_id: String) -> impl Future<Output = api::Result<()>> + Send {
         async { Ok(()) }
     }
+    /// Metadata for a single file (`files.info`).
+    fn files_info(&self, _file_id: String) -> impl Future<Output = api::Result<File>> + Send {
+        async { Err(api::ApiError::Slack("unsupported".to_owned())) }
+    }
 }
 
 /// Search, GIFs, Canvases, Lists, App Home, Workflows, Modals, and Block Suggestions calls.

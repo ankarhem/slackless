@@ -32,6 +32,7 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
         .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
     {
         state.pending_resubscribe = true;
+        state.pending_camera_resubscribe = true;
         return;
     }
     let offer = match peer.create_gathered_offer().await {
@@ -254,27 +255,52 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             self.state.bump_camera_gen();
             self.state.stop_camera();
             self.close_local_camera_tile();
-            let removed_mids: Vec<String> = self
+            if self
                 .state
-                .remote_sources
-                .drain(..)
-                .map(|(m, _)| m)
-                .collect();
-            if let Ok(mut rt) = self.state.vdec_routing.lock() {
-                rt.remote_sources.clear();
-            }
-            if had_video {
-                if !self.snap.sharing {
+                .subscribe_in_flight
+                .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
+            {
+                // Keep `remote_sources` intact while a `SUBSCRIBE_ACK` is in flight so its SDP
+                // normalization (`mid_to_ssrc`) still maps the subscribed mids; flush the
+                // unsubscribe right after `SUBSCRIBE_ACK` finishes.
+                if had_video && !self.snap.sharing {
                     self.state.perf.clear_tx();
                 }
-                send_camera_subscription(self.config, self.peer, self.signal, self.state, false)
+                if !self.state.remote_sources.is_empty() || had_video {
+                    self.state.pending_resubscribe = true;
+                }
+                if had_video {
+                    self.state.pending_camera_resubscribe = true;
+                }
+            } else {
+                let removed_mids: Vec<String> = self
+                    .state
+                    .remote_sources
+                    .drain(..)
+                    .map(|(m, _)| m)
+                    .collect();
+                if let Ok(mut rt) = self.state.vdec_routing.lock() {
+                    rt.remote_sources.clear();
+                }
+                if had_video {
+                    if !self.snap.sharing {
+                        self.state.perf.clear_tx();
+                    }
+                    send_camera_subscription(
+                        self.config,
+                        self.peer,
+                        self.signal,
+                        self.state,
+                        false,
+                    )
                     .await;
-            }
-            if !removed_mids.is_empty() {
-                crate::flight_recorder::record_remote_video_update(&removed_mids);
-                let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
-                if let Err(err) = self.signal.send_frame(&upd).await {
-                    tracing::warn!(%err, "failed to send audio-only REMOTE_VIDEO_UPDATE");
+                }
+                if !removed_mids.is_empty() {
+                    crate::flight_recorder::record_remote_video_update(&removed_mids);
+                    let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
+                    if let Err(err) = self.signal.send_frame(&upd).await {
+                        tracing::warn!(%err, "failed to send audio-only REMOTE_VIDEO_UPDATE");
+                    }
                 }
             }
             self.state.vdec_clear.store(true, Ordering::Relaxed);

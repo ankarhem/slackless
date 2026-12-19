@@ -9,7 +9,7 @@ use webrtc::peer_connection::RTCPeerConnectionState;
 
 use super::background::apply_background_done;
 use super::controls::handle_control;
-use super::handshake::perform_handshake_with;
+use super::handshake::perform_handshake_with_cleanup;
 use super::io::{
     LiveSessionFactory, OpusTrackOut, RtcSession, SessionFactory, SignalSession, SignalSink,
     VideoTrackOut,
@@ -80,8 +80,11 @@ pub(super) struct SessionRuntime<'a, M: MediaDevices = LiveMediaDevices> {
     pub(super) last_sdp_answer: Option<String>,
     /// Timestamp when an unacknowledged renegotiation `SUBSCRIBE` was sent (prevents SDP glare).
     pub(super) subscribe_in_flight: Option<Instant>,
-    /// Set when an `INDEX` or camera change arrives while another `SUBSCRIBE` awaits its ACK.
+    /// Set when an `INDEX` or remote video change arrives while another `SUBSCRIBE` awaits its ACK.
     pub(super) pending_resubscribe: bool,
+    /// Set when a local camera change (toggle or `SetAudioOnly(true)` with active camera) arrives
+    /// while another `SUBSCRIBE` awaits its ACK.
+    pub(super) pending_camera_resubscribe: bool,
     /// Most recent `SdkIndexFrame` received from Chime (retained across `audio_only` toggles).
     pub(super) last_index: Option<crate::proto::SdkIndexFrame>,
     pub(super) vdec_routing: Arc<Mutex<VideoRoutingTable>>,
@@ -199,25 +202,45 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
     // Allow `HuddleControl::Leave` to cancel an in-flight handshake immediately instead of
     // waiting up to 10-20s for signaling/TURN timeouts; non-Leave controls are queued for once
     // connected.
+    let (cleanup_tx, mut cleanup_rx) = mpsc::unbounded_channel::<tokio::task::JoinHandle<()>>();
     let hs = {
-        let handshake = perform_handshake_with(factory, creds, config, snap, is_reconnect);
+        let handshake = perform_handshake_with_cleanup(
+            factory,
+            creds,
+            config,
+            snap,
+            is_reconnect,
+            Some(cleanup_tx),
+        );
         tokio::pin!(handshake);
         loop {
             tokio::select! {
                 res = &mut handshake => {
                     match res {
-                        Ok(hs) => break hs,
+                        Ok(hs) => break Some(hs),
                         Err(exit) => return exit,
                     }
                 }
                 ctrl = ctrl_rx.recv() => {
                     match ctrl {
-                        Some(HuddleControl::Leave) | None => return LoopExit::LeftCleanly,
+                        Some(HuddleControl::Leave) | None => break None,
                         Some(other) => pending_controls.push_back(other),
                     }
                 }
             }
         }
+    };
+    let Some(hs) = hs else {
+        // `handshake` was just dropped above; wait briefly for any drop-guard teardown tasks
+        // (`signal.send_leave_and_close` + `peer.close`) so cancelling mid-handshake never leaves
+        // a ghost attendee or leaked WebRTC peer.
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            while let Some(handle) = cleanup_rx.recv().await {
+                let _ = handle.await;
+            }
+        })
+        .await;
+        return LoopExit::LeftCleanly;
     };
 
     let mut signal = hs.signal;
@@ -347,6 +370,7 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
         last_sdp_answer: hs.last_sdp_answer,
         subscribe_in_flight: None,
         pending_resubscribe: false,
+        pending_camera_resubscribe: false,
         last_index: None,
         vdec_routing,
         vdec_audio_only,
@@ -749,4 +773,387 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
     tracing::info!("huddle session teardown complete");
 
     exit_reason.unwrap_or(LoopExit::LeftCleanly)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use slackless_types::ChannelId;
+
+    use super::super::io::{BoxFuture, RtcController};
+    use super::*;
+    use crate::backend::VideoFrameSink;
+    use crate::content_share::ContentShareEndedCallback;
+    use crate::proto::{
+        SdkJoinAckFrame, SdkPingPongFrame, SdkSignalFrame, SdkSubscribeAckFrame, SdkTurnCredentials,
+    };
+    use crate::rtc::InboundAudioPacket;
+    use crate::signaling::ClientMetricsSnapshot;
+
+    #[derive(Default)]
+    struct TeardownCounters {
+        leave_and_close: AtomicUsize,
+        peer_close: AtomicUsize,
+        audio_stop: AtomicUsize,
+        sub_ack_reached: tokio::sync::Notify,
+    }
+
+    struct StubVideoOut;
+    impl VideoTrackOut for StubVideoOut {
+        fn write_h264_frame<'a>(
+            &'a self,
+            _annex_b: Vec<u8>,
+            _duration: Duration,
+        ) -> BoxFuture<'a, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StubOpusOut;
+    impl OpusTrackOut for StubOpusOut {
+        fn write_opus_frame<'a>(
+            &'a self,
+            _opus_bytes: bytes::Bytes,
+        ) -> BoxFuture<'a, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct StubSignal {
+        counters: Arc<TeardownCounters>,
+    }
+
+    impl SignalSink for StubSignal {
+        fn send_frame<'a>(
+            &'a mut self,
+            _frame: &'a SdkSignalFrame,
+        ) -> BoxFuture<'a, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reply_ping_if_needed<'a>(
+            &'a mut self,
+            _pp: &'a SdkPingPongFrame,
+        ) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    impl SignalSession for StubSignal {
+        fn next_frame<'a>(&'a mut self) -> BoxFuture<'a, crate::Result<Option<SdkSignalFrame>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn wait_for_join_ack<'a>(
+            &'a mut self,
+            _timeout: Duration,
+            _on_other: &'a mut (dyn FnMut(&mut SdkSignalFrame) + Send),
+        ) -> BoxFuture<'a, crate::Result<SdkJoinAckFrame>> {
+            Box::pin(async {
+                Ok(SdkJoinAckFrame {
+                    turn_credentials: Some(SdkTurnCredentials {
+                        username: Some("u".into()),
+                        password: Some("p".into()),
+                        ttl: Some(3600),
+                        uris: vec!["turn:127.0.0.1:3478?transport=udp".into()],
+                    }),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn wait_for_subscribe_ack<'a>(
+            &'a mut self,
+            _timeout: Duration,
+            _on_other: &'a mut (dyn FnMut(&mut SdkSignalFrame) + Send),
+        ) -> BoxFuture<'a, crate::Result<SdkSubscribeAckFrame>> {
+            let counters = Arc::clone(&self.counters);
+            Box::pin(async move {
+                counters.sub_ack_reached.notify_one();
+                Ok(SdkSubscribeAckFrame {
+                    sdp_answer: Some("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into()),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn send_leave_and_close<'a>(self, _drain_timeout: Duration) -> BoxFuture<'a, ()>
+        where
+            Self: 'a,
+        {
+            Box::pin(async move {
+                self.counters.leave_and_close.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct StubRtc {
+        counters: Arc<TeardownCounters>,
+    }
+
+    impl RtcController for StubRtc {
+        fn set_remote_answer<'a>(&'a self, _answer: String) -> BoxFuture<'a, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_gathered_offer<'a>(&'a self) -> BoxFuture<'a, crate::Result<String>> {
+            Box::pin(async { Ok("v=0\r\n".into()) })
+        }
+
+        fn prepare_video_receive_offer<'a>(
+            &'a self,
+            _count: usize,
+        ) -> BoxFuture<'a, crate::Result<(String, Vec<String>)>> {
+            Box::pin(async { Ok(("v=0\r\n".into(), Vec::new())) })
+        }
+    }
+
+    impl RtcSession for StubRtc {
+        type VideoSender = StubVideoOut;
+        type OpusSender = StubOpusOut;
+
+        fn attach_video_feedback<'a>(
+            &'a self,
+            _tx: mpsc::UnboundedSender<VideoSenderFeedback>,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn video_sender(&self) -> Self::VideoSender {
+            StubVideoOut
+        }
+
+        fn opus_sender(&self) -> Self::OpusSender {
+            StubOpusOut
+        }
+
+        fn request_keyframe<'a>(&'a self, _ssrc: u32) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn connection_state(&self) -> RTCPeerConnectionState {
+            RTCPeerConnectionState::Connected
+        }
+
+        fn total_packets_sent(&self) -> u64 {
+            0
+        }
+
+        fn total_packets_received(&self) -> u64 {
+            0
+        }
+
+        fn total_bytes_sent(&self) -> u64 {
+            0
+        }
+
+        fn total_bytes_received(&self) -> u64 {
+            0
+        }
+
+        fn take_metrics_snapshot(&self, _local_rms: f32) -> ClientMetricsSnapshot {
+            ClientMetricsSnapshot::default()
+        }
+
+        fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.counters.peer_close.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct StubMedia {
+        counters: Arc<TeardownCounters>,
+    }
+
+    impl MediaDevices for StubMedia {
+        type InboundAudio = ();
+        type Audio = ();
+        type Camera = ();
+        type ScreenShare = ();
+
+        fn stop_audio(&mut self) -> BoxFuture<'static, ()> {
+            let counters = Arc::clone(&self.counters);
+            Box::pin(async move {
+                counters.audio_stop.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+
+        fn switch_audio(
+            &mut self,
+            _new: HuddleAudioConfig,
+            _prev: HuddleAudioConfig,
+            _parked: Option<Self::InboundAudio>,
+        ) -> BoxFuture<'static, AudioSwitch<Self::Audio, Self::InboundAudio>> {
+            Box::pin(async { AudioSwitch::Switched(()) })
+        }
+
+        fn install_audio(&mut self, _audio: Self::Audio) {}
+
+        fn start_camera(
+            &mut self,
+            _device_index: Option<usize>,
+            _blur: bool,
+            _compact: bool,
+            _outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+        ) -> BoxFuture<'static, crate::Result<Self::Camera>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn install_camera(&mut self, _camera: Self::Camera) {}
+
+        fn stop_camera(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn set_camera_blur(&mut self, _blur: bool) {}
+        fn set_camera_compact(&mut self, _compact: bool) {}
+        fn force_camera_keyframe(&mut self) {}
+        fn set_camera_target_bitrate(&mut self, _bps: u32) {}
+
+        fn start_screen_share(
+            &mut self,
+            _creds: HuddleCredentials,
+            _source_id: String,
+            _share_audio: bool,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+            _on_ended: ContentShareEndedCallback,
+        ) -> BoxFuture<'static, crate::Result<Self::ScreenShare>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn screen_share_loopback(_share: &Self::ScreenShare) -> Option<String> {
+            None
+        }
+
+        fn install_screen_share(&mut self, _share: Self::ScreenShare) {}
+
+        fn stop_screen_share(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn set_jukebox(&mut self, _output_device: Option<String>, _song_key: Option<&str>) {}
+    }
+
+    struct BlockingAudioFactory {
+        counters: Arc<TeardownCounters>,
+        audio_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl SessionFactory for BlockingAudioFactory {
+        type Signal = StubSignal;
+        type Rtc = StubRtc;
+        type Media = StubMedia;
+
+        fn connect_signal<'a>(
+            &'a mut self,
+            _creds: &'a HuddleCredentials,
+        ) -> BoxFuture<'a, crate::Result<Self::Signal>> {
+            let counters = Arc::clone(&self.counters);
+            Box::pin(async move { Ok(StubSignal { counters }) })
+        }
+
+        fn spawn_audio_start(
+            &mut self,
+            _config: HuddleAudioConfig,
+            _shared: AudioSharedState,
+            _outbound_opus_tx: mpsc::UnboundedSender<bytes::Bytes>,
+            _inbound_opus_rx: mpsc::UnboundedReceiver<InboundAudioPacket>,
+        ) -> tokio::task::JoinHandle<crate::Result<Self::Media>> {
+            let counters = Arc::clone(&self.counters);
+            let release = Arc::clone(&self.audio_release);
+            tokio::spawn(async move {
+                release.notified().await;
+                Ok(StubMedia { counters })
+            })
+        }
+
+        fn create_rtc<'a>(
+            &'a mut self,
+            _turn: &'a SdkTurnCredentials,
+            _inbound_opus_tx: mpsc::UnboundedSender<InboundAudioPacket>,
+            _inbound_video_tx: mpsc::UnboundedSender<InboundVideoPacket>,
+            _pc_state_tx: mpsc::UnboundedSender<RTCPeerConnectionState>,
+        ) -> BoxFuture<'a, crate::Result<Self::Rtc>> {
+            let counters = Arc::clone(&self.counters);
+            Box::pin(async move { Ok(StubRtc { counters }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn leave_during_handshake_sends_chime_leave_and_closes_rtc_peer() {
+        let counters = Arc::new(TeardownCounters::default());
+        let audio_release = Arc::new(tokio::sync::Notify::new());
+        let mut factory = BlockingAudioFactory {
+            counters: Arc::clone(&counters),
+            audio_release: Arc::clone(&audio_release),
+        };
+        let creds = HuddleCredentials {
+            channel: ChannelId::from("C01"),
+            call_id: "R01".into(),
+            meeting_id: "M01".into(),
+            attendee_id: "A01".into(),
+            external_user_id: "T01:U01".into(),
+            join_token: "tok".into(),
+            signaling_url: "wss://example.invalid".into(),
+            audio_host_url: "127.0.0.1:3478".into(),
+            turn_control_url: "https://example.invalid".into(),
+            thread_root_ts: None,
+            canvas_file_id: None,
+            huddle_link: None,
+        };
+        let mut config = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot::default();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+
+        // Wait until the handshake has completed SUBSCRIBE_ACK + set_remote_answer and is parked
+        // in `audio_guard.finish().await`, then send `HuddleControl::Leave`.
+        let counters_for_leave = Arc::clone(&counters);
+        let leave_task = tokio::spawn(async move {
+            counters_for_leave.sub_ack_reached.notified().await;
+            tokio::task::yield_now().await;
+            let _ = ctrl_tx.send(HuddleControl::Leave);
+        });
+
+        let exit = run_connected_loop_with(
+            &mut factory,
+            &creds,
+            &mut config,
+            &mut snap,
+            &mut ctrl_rx,
+            &mut pending,
+            &upd_tx,
+            false,
+        )
+        .await;
+        let _ = leave_task.await;
+
+        assert!(matches!(exit, LoopExit::LeftCleanly));
+        assert_eq!(
+            counters.leave_and_close.load(Ordering::SeqCst),
+            1,
+            "cancelling handshake via Leave must send Chime LEAVE and close signaling"
+        );
+        assert_eq!(
+            counters.peer_close.load(Ordering::SeqCst),
+            1,
+            "cancelling handshake via Leave must close ChimeRtcPeer"
+        );
+
+        // Once the blocked audio startup eventually finishes, AudioStartGuard::drop stops it too.
+        audio_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counters.audio_stop.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AudioStartGuard::drop must stop delayed audio startup");
+    }
 }

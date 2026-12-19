@@ -1090,7 +1090,14 @@ fn hydrate_one_hit(
             let channel = ChannelId::from(ch_str);
             let ts = Ts::from(ts_str);
             let stored = store.message(&sem.workspace, &channel, &ts).ok()??;
-            if !message_matches_filters(&stored.message, &channel, stored.deleted, meta, query) {
+            if !message_matches_filters(
+                Some((store, &sem.workspace)),
+                &stored.message,
+                &channel,
+                stored.deleted,
+                meta,
+                query,
+            ) {
                 return None;
             }
             let channel_name = meta.channels.get(channel.as_str()).cloned();
@@ -1140,6 +1147,58 @@ fn hydrate_one_hit(
         }
         SemanticDocKind::FileTranscript => {
             let f = &query.filters;
+            let fid = FileId::from(sem.doc_id.as_str());
+            let tr = store.file_transcript(&sem.workspace, &fid).ok()??;
+            if text_matches_excluded_terms(&tr.text, &query.excluded_terms) {
+                return None;
+            }
+            let excerpt = match_excerpt(&tr.text, &query.terms)
+                .or_else(|| Some(truncate_chars(&tr.text, 140)));
+
+            // When this transcript belongs to a real carrier message, hydrate the carrier
+            // `StoredMessage` directly so author, text, deletion status, date bounds, and all
+            // search filters match a normal Message hit instead of clobbering it with a synthetic
+            // placeholder during hit deduplication.
+            if !sem.channel_id.is_empty() && !sem.ts.is_empty() {
+                let channel = ChannelId::from(sem.channel_id.as_str());
+                let ts = Ts::from(sem.ts.as_str());
+                if let Some(stored) = store.message(&sem.workspace, &channel, &ts).ok()? {
+                    if !message_matches_filters(
+                        Some((store, &sem.workspace)),
+                        &stored.message,
+                        &channel,
+                        stored.deleted,
+                        meta,
+                        query,
+                    ) {
+                        return None;
+                    }
+                    let channel_name = meta.channels.get(channel.as_str()).cloned();
+                    let user_name = stored
+                        .message
+                        .user
+                        .as_ref()
+                        .and_then(|u| meta.users.get(u))
+                        .map(UserSummary::label)
+                        .or_else(|| stored.message.bot_profile.as_ref().map(|b| b.name.clone()));
+                    return Some(UnifiedSearchHit {
+                        workspace: sem.workspace.clone(),
+                        workspace_name: meta.workspace_name.clone(),
+                        channel,
+                        channel_name,
+                        user_name,
+                        message: stored.message,
+                        deleted: stored.deleted,
+                        kind: SearchHitKind::FileTranscript,
+                        transcript_file_id: Some(tr.file_id),
+                        transcript_excerpt: excerpt,
+                        rank: Some(-f64::from(sem.score)),
+                        semantic_score: Some(sem.score),
+                    });
+                }
+            }
+
+            // Fallback for truly unattached standalone file transcripts.
             let has_incompatible_filter = !f.in_channels.is_empty()
                 || !f.from_users.is_empty()
                 || !f.exclude_users.is_empty()
@@ -1149,19 +1208,15 @@ fn hydrate_one_hit(
             if has_incompatible_filter {
                 return None;
             }
-            let fid = FileId::from(sem.doc_id.as_str());
-            let tr = store.file_transcript(&sem.workspace, &fid).ok()??;
+            let effective_ts = Ts::from(sem.ts.as_str()).secs().unwrap_or(tr.updated_at);
             if let Some(before) = f.before
-                && tr.updated_at >= before.unix_start()
+                && effective_ts >= before.unix_start()
             {
                 return None;
             }
             if let Some(after) = f.after
-                && tr.updated_at < after.unix_start() + 86_400
+                && effective_ts < after.unix_start() + 86_400
             {
-                return None;
-            }
-            if text_matches_excluded_terms(&tr.text, &query.excluded_terms) {
                 return None;
             }
             let channel = if !sem.channel_id.is_empty() {
@@ -1172,10 +1227,11 @@ fn hydrate_one_hit(
             let channel_name = meta.channels.get(channel.as_str()).cloned();
             if !f.exclude_channels.is_empty()
                 && f.exclude_channels.iter().any(|c| {
-                    channel.as_str().eq_ignore_ascii_case(c)
+                    let norm = c.trim_start_matches('#');
+                    channel.as_str().eq_ignore_ascii_case(norm)
                         || channel_name
                             .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(c))
+                            .is_some_and(|n| n.trim_start_matches('#').eq_ignore_ascii_case(norm))
                 })
             {
                 return None;
@@ -1185,8 +1241,6 @@ fn hydrate_one_hit(
             } else {
                 Ts::from(format!("{}.000000", tr.updated_at.max(0)))
             };
-            let excerpt = match_excerpt(&tr.text, &query.terms)
-                .or_else(|| Some(truncate_chars(&tr.text, 140)));
             let synthetic_msg = Message {
                 ts,
                 channel: Some(channel.clone()),
@@ -1218,6 +1272,7 @@ fn hydrate_one_hit(
 }
 
 fn message_matches_filters(
+    store_ws: Option<(&Store, &TeamId)>,
     message: &Message,
     channel: &ChannelId,
     deleted: bool,
@@ -1230,8 +1285,9 @@ fn message_matches_filters(
     }
     let ch_name = meta.channels.get(channel.as_str()).map(String::as_str);
     let matches_channel = |cand: &str| {
-        channel.as_str().eq_ignore_ascii_case(cand)
-            || ch_name.is_some_and(|n| n.eq_ignore_ascii_case(cand))
+        let norm = cand.trim_start_matches('#');
+        channel.as_str().eq_ignore_ascii_case(norm)
+            || ch_name.is_some_and(|n| n.trim_start_matches('#').eq_ignore_ascii_case(norm))
     };
     if !f.in_channels.is_empty() && !f.in_channels.iter().any(|c| matches_channel(c)) {
         return false;
@@ -1305,10 +1361,81 @@ fn message_matches_filters(
     if f.threads_only && message.thread_ts.is_none() {
         return false;
     }
-    if text_matches_excluded_terms(&message.text, &query.excluded_terms) {
+    if message_matches_excluded_terms(store_ws, message, &query.excluded_terms) {
         return false;
     }
     true
+}
+
+/// Checks `-term` exclusions across the message body AND every indexed attachment/file field
+/// (file names/titles, inline snippet/canvas body, inline and persisted file transcripts, and
+/// attachment text/fields) so semantic filtering matches FTS5 `NOT` semantics.
+fn message_matches_excluded_terms(
+    store_ws: Option<(&Store, &TeamId)>,
+    message: &Message,
+    excluded_terms: &[String],
+) -> bool {
+    if excluded_terms.is_empty() {
+        return false;
+    }
+    if text_matches_excluded_terms(&message.text, excluded_terms) {
+        return true;
+    }
+    for att in &message.attachments {
+        for field in [
+            att.pretext.as_deref(),
+            att.title.as_deref(),
+            att.text.as_deref(),
+            att.fallback.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if text_matches_excluded_terms(field, excluded_terms) {
+                return true;
+            }
+        }
+        for af in &att.fields {
+            if af
+                .title
+                .as_deref()
+                .is_some_and(|t| text_matches_excluded_terms(t, excluded_terms))
+                || af
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| text_matches_excluded_terms(v, excluded_terms))
+            {
+                return true;
+            }
+        }
+    }
+    for file in &message.files {
+        if file
+            .name
+            .as_deref()
+            .is_some_and(|n| text_matches_excluded_terms(n, excluded_terms))
+            || file
+                .title
+                .as_deref()
+                .is_some_and(|t| text_matches_excluded_terms(t, excluded_terms))
+            || extract_inline_file_body(file)
+                .as_deref()
+                .is_some_and(|b| text_matches_excluded_terms(b, excluded_terms))
+            || extract_inline_file_transcript(file)
+                .as_deref()
+                .is_some_and(|tr| text_matches_excluded_terms(tr, excluded_terms))
+        {
+            return true;
+        }
+        if !file.id.as_str().is_empty()
+            && let Some((store, ws)) = store_ws
+            && let Ok(Some(tr)) = store.file_transcript(ws, &file.id)
+            && text_matches_excluded_terms(&tr.text, excluded_terms)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Match `-term` exclusions consistently with FTS token-level `NOT`: plain alphanumeric terms match
@@ -1987,7 +2114,7 @@ mod tests {
         for &(raw_q, msg, deleted, expected) in cases {
             let q = SearchQuery::parse(raw_q);
             assert_eq!(
-                message_matches_filters(msg, &ch, deleted, &meta, &q),
+                message_matches_filters(None, msg, &ch, deleted, &meta, &q),
                 expected,
                 "query={raw_q:?} deleted={deleted}"
             );
@@ -2002,7 +2129,7 @@ mod tests {
             let mut q = SearchQuery::parse("deploy");
             q.filters.includes_user = Some(uid.into());
             assert_eq!(
-                message_matches_filters(msg, &ch, false, &meta, &q),
+                message_matches_filters(None, msg, &ch, false, &meta, &q),
                 expected,
                 "includes_user={uid}"
             );
@@ -2010,9 +2137,10 @@ mod tests {
         let mut threads_q = SearchQuery::parse("deploy");
         threads_q.filters.threads_only = true;
         assert!(message_matches_filters(
-            &rich, &ch, false, &meta, &threads_q
+            None, &rich, &ch, false, &meta, &threads_q
         ));
         assert!(!message_matches_filters(
+            None,
             &plain_attach_link,
             &ch,
             false,
@@ -2022,7 +2150,9 @@ mod tests {
 
         let mut inc_del = SearchQuery::parse("deploy");
         inc_del.filters.include_deleted = true;
-        assert!(message_matches_filters(&rich, &ch, true, &meta, &inc_del));
+        assert!(message_matches_filters(
+            None, &rich, &ch, true, &meta, &inc_del
+        ));
     }
 
     #[test]
@@ -2394,5 +2524,473 @@ mod tests {
         .expect("semantic sv transcript search");
         assert_eq!(store_sem_sv.len(), 1);
         assert_eq!(store_sem_sv[0].segment.call_id, "R2");
+    }
+
+    #[test]
+    fn deleted_carrier_file_transcript_does_not_leak_in_fts_semantic_or_hybrid() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch_secret = ChannelId::from("C_SECRET");
+        seed_ws(
+            &mut store, "T1", "Acme", "C_SECRET", "secret", "U1", "Alice",
+        );
+
+        let ts = Ts::from("1718452800.000100");
+        let carrier = Message {
+            ts: ts.clone(),
+            user: Some(UserId::from("U1")),
+            text: "sensitive clip upload".into(),
+            files: vec![File {
+                id: FileId::from("F_DEL_CLIP"),
+                name: Some("clip.mp4".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch_secret, &[carrier])
+            .expect("upsert carrier");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_DEL_CLIP"),
+                "whisper",
+                "quantum lighthouse secret audit",
+            )
+            .expect("upsert transcript");
+
+        let mut index = SemanticIndex::open_in_memory().expect("in-memory semantic index");
+        let emb = HashProjectionEmbedder::new(64);
+        index_store_documents(&store, &mut index, &emb, None, |_| {}).expect("initial index");
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws.clone(),
+            workspace_name: Some("Acme".into()),
+            store: Arc::clone(&shared_store),
+        }];
+
+        // Sanity check: visible across all three modes before deletion.
+        for mode in [
+            SearchMode::Keyword,
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+        ] {
+            let before = hybrid_search_stores(
+                &targets,
+                &index,
+                &emb,
+                &SearchQuery::parse("quantum lighthouse"),
+                mode,
+                SearchSort::Relevant,
+                10,
+            )
+            .expect("pre-delete search");
+            assert_eq!(
+                before.hits.len(),
+                1,
+                "carrier must be visible before deletion in mode={mode:?}"
+            );
+        }
+
+        // Delete the carrier message.
+        shared_store
+            .lock()
+            .expect("store lock")
+            .record_deletion(&ws, &ch_secret, &ts, None, None)
+            .expect("record deletion");
+
+        // 1. BEFORE re-indexing: stale semantic FileTranscript + Message docs must NOT leak.
+        for raw_q in ["quantum lighthouse", "quantum lighthouse -in:#secret"] {
+            let q = SearchQuery::parse(raw_q);
+            for mode in [
+                SearchMode::Keyword,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
+                let res = hybrid_search_stores(
+                    &targets,
+                    &index,
+                    &emb,
+                    &q,
+                    mode,
+                    SearchSort::Relevant,
+                    10,
+                )
+                .expect("post-delete pre-reindex search");
+                assert!(
+                    res.hits.is_empty(),
+                    "deleted carrier transcript leaked BEFORE re-index for {raw_q:?} in {mode:?}: {:?}",
+                    res.hits
+                );
+            }
+        }
+
+        // 2. AFTER re-indexing: deleted-only FileTranscript is pruned and stays invisible.
+        {
+            let guard = shared_store.lock().expect("store lock");
+            index_store_documents(&guard, &mut index, &emb, None, |_| {}).expect("reindex");
+        }
+        for raw_q in ["quantum lighthouse", "quantum lighthouse -in:#secret"] {
+            let q = SearchQuery::parse(raw_q);
+            for mode in [
+                SearchMode::Keyword,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
+                let res = hybrid_search_stores(
+                    &targets,
+                    &index,
+                    &emb,
+                    &q,
+                    mode,
+                    SearchSort::Relevant,
+                    10,
+                )
+                .expect("post-reindex search");
+                assert!(
+                    res.hits.is_empty(),
+                    "deleted carrier transcript leaked AFTER re-index for {raw_q:?} in {mode:?}: {:?}",
+                    res.hits
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_file_transcript_hit_preserves_carrier_author_text_and_file_id() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_GEN");
+        seed_ws(&mut store, "T1", "Acme", "C_GEN", "general", "U1", "Alice");
+
+        let ts = Ts::from("1718452800.000100");
+        let carrier = Message {
+            ts: ts.clone(),
+            user: Some(UserId::from("U1")),
+            text: "Here is my architecture walkthrough clip".into(),
+            files: vec![File {
+                id: FileId::from("F_WALKTHROUGH"),
+                name: Some("walkthrough.mp4".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch, &[carrier])
+            .expect("upsert carrier");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_WALKTHROUGH"),
+                "whisper",
+                "aurora monolith shard rebalancing protocol",
+            )
+            .expect("upsert transcript");
+
+        let mut index = SemanticIndex::open_in_memory().expect("in-memory semantic index");
+        let emb = HashProjectionEmbedder::new(64);
+        index_store_documents(&store, &mut index, &emb, None, |_| {}).expect("index");
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            store: shared_store,
+        }];
+
+        // Query matches the spoken transcript verbatim so `FileTranscript` scores higher than
+        // `Message` (whose indexed text also includes message body + filename).
+        let res = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("aurora monolith shard rebalancing protocol"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("semantic transcript search");
+        assert_eq!(res.hits.len(), 1, "carrier and transcript must deduplicate");
+        let hit = &res.hits[0];
+        assert_eq!(
+            hit.user_name.as_deref(),
+            Some("Alice"),
+            "carrier author must be preserved instead of synthetic transcript source"
+        );
+        assert_eq!(hit.message.text, "Here is my architecture walkthrough clip");
+        assert_eq!(
+            hit.transcript_file_id.as_ref().map(FileId::as_str),
+            Some("F_WALKTHROUGH")
+        );
+        assert!(hit.transcript_excerpt.is_some());
+
+        // Channel and user filters must also work on carrier-backed FileTranscript hits.
+        let scoped = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse(
+                "aurora monolith shard rebalancing protocol in:#general from:Alice",
+            ),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("scoped semantic transcript search");
+        assert_eq!(scoped.hits.len(), 1);
+        assert_eq!(scoped.hits[0].user_name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn semantic_date_filters_on_file_transcript_check_carrier_message_ts_not_transcription_time() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_GEN");
+        seed_ws(&mut store, "T1", "Acme", "C_GEN", "general", "U1", "Alice");
+
+        // 2024-06-15 clip transcribed now (2026+).
+        let ts_2024 = Ts::from("1718452800.000100");
+        let clip_2024 = Message {
+            ts: ts_2024.clone(),
+            user: Some(UserId::from("U1")),
+            text: "recorded deployment walkthrough".into(),
+            files: vec![File {
+                id: FileId::from("F_2024_CLIP"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch, &[clip_2024])
+            .expect("upsert 2024 clip");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_2024_CLIP"),
+                "whisper",
+                "zephyr migration runbook verification",
+            )
+            .expect("upsert 2024 transcript");
+
+        // Also seed an unattached transcript to test the fallback branch of `hydrate_one_hit`.
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_UNATTACHED_2024"),
+                "whisper",
+                "zephyr standalone runbook",
+            )
+            .expect("upsert unattached transcript");
+
+        let mut index = SemanticIndex::open_in_memory().expect("in-memory semantic index");
+        let emb = HashProjectionEmbedder::new(64);
+        index_store_documents(&store, &mut index, &emb, None, |_| {}).expect("index");
+
+        // Direct check of the unattached fallback with a 2024 `sem.ts` and 2026+ `tr.updated_at`.
+        let meta = load_hydrate_meta(&store, &ws, Some("Acme"));
+        let unattached_sem = SemanticHit {
+            workspace: ws.clone(),
+            kind: SemanticDocKind::FileTranscript,
+            doc_id: "F_UNATTACHED_2024".into(),
+            channel_id: String::new(),
+            ts: ts_2024.as_str().to_owned(),
+            score: 0.95,
+        };
+        assert!(
+            hydrate_one_hit(
+                &store,
+                &unattached_sem,
+                &meta,
+                &SearchQuery::parse("zephyr before:2025-01-01")
+            )
+            .is_some(),
+            "unattached transcript with 2024 sem.ts must match before:2025-01-01"
+        );
+        assert!(
+            hydrate_one_hit(
+                &store,
+                &unattached_sem,
+                &meta,
+                &SearchQuery::parse("zephyr after:2025-01-01")
+            )
+            .is_none(),
+            "unattached transcript with 2024 sem.ts must NOT match after:2025-01-01"
+        );
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            store: shared_store,
+        }];
+
+        for mode in [
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+            SearchMode::Keyword,
+        ] {
+            let before = hybrid_search_stores(
+                &targets,
+                &index,
+                &emb,
+                &SearchQuery::parse("zephyr migration runbook verification before:2025-01-01"),
+                mode,
+                SearchSort::Relevant,
+                10,
+            )
+            .expect("before:2025-01-01 search");
+            assert!(
+                before
+                    .hits
+                    .iter()
+                    .any(|h| h.transcript_file_id.as_ref().map(FileId::as_str)
+                        == Some("F_2024_CLIP")),
+                "2024 clip must match before:2025-01-01 in mode={mode:?}"
+            );
+
+            let after = hybrid_search_stores(
+                &targets,
+                &index,
+                &emb,
+                &SearchQuery::parse("zephyr migration runbook verification after:2025-01-01"),
+                mode,
+                SearchSort::Relevant,
+                10,
+            )
+            .expect("after:2025-01-01 search");
+            assert!(
+                !after
+                    .hits
+                    .iter()
+                    .any(|h| h.transcript_file_id.as_ref().map(FileId::as_str)
+                        == Some("F_2024_CLIP")),
+                "2024 clip transcribed in 2026+ must NOT match after:2025-01-01 in mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_excluded_terms_filter_snippet_canvas_file_name_attachment_and_transcript() {
+        use slackless_types::Attachment;
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_GEN");
+        seed_ws(&mut store, "T1", "Acme", "C_GEN", "general", "U1", "Alice");
+
+        let clean_ts = Ts::from("1718452800.000100");
+        let snippet_ts = Ts::from("1718452800.000200");
+        let canvas_ts = Ts::from("1718452800.000300");
+        let fname_ts = Ts::from("1718452800.000400");
+        let transcript_ts = Ts::from("1718452800.000500");
+        let attachment_ts = Ts::from("1718452800.000600");
+
+        let mut canvas_extra = serde_json::Map::new();
+        canvas_extra.insert(
+            "canvas_markdown".into(),
+            serde_json::Value::String("Q4 confidential roadmap details".into()),
+        );
+
+        let msgs = vec![
+            Message {
+                ts: clean_ts.clone(),
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review summary".into(),
+                ..Default::default()
+            },
+            Message {
+                ts: snippet_ts,
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review".into(),
+                files: vec![File {
+                    id: FileId::from("F_SNIP"),
+                    mode: Some(FileMode::Snippet),
+                    preview: Some("internal confidential projections".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Message {
+                ts: canvas_ts,
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review".into(),
+                files: vec![File {
+                    id: FileId::from("F_CANVAS"),
+                    filetype: Some("quip".into()),
+                    extra: canvas_extra,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Message {
+                ts: fname_ts,
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review".into(),
+                files: vec![File {
+                    id: FileId::from("F_NAME"),
+                    name: Some("q4-confidential-budget.pdf".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Message {
+                ts: transcript_ts,
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review".into(),
+                files: vec![File {
+                    id: FileId::from("F_TR_CONF"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Message {
+                ts: attachment_ts,
+                user: Some(UserId::from("U1")),
+                text: "Q4 quarterly planning review".into(),
+                attachments: vec![Attachment {
+                    text: Some("marked confidential by legal".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        store.upsert_messages(&ws, &ch, &msgs).expect("upsert msgs");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_TR_CONF"),
+                "whisper",
+                "Q4 spoken confidential numbers",
+            )
+            .expect("upsert transcript");
+
+        let mut index = SemanticIndex::open_in_memory().expect("in-memory semantic index");
+        let emb = HashProjectionEmbedder::new(64);
+        index_store_documents(&store, &mut index, &emb, None, |_| {}).expect("index");
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            store: shared_store,
+        }];
+
+        let res = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("Q4 quarterly planning review -confidential"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("semantic exclusion search");
+        let returned_ts: Vec<&str> = res.hits.iter().map(|h| h.message.ts.as_str()).collect();
+        assert_eq!(
+            returned_ts,
+            vec![clean_ts.as_str()],
+            "-confidential must exclude hits where confidential appears only in snippet, canvas, file name, attachment, or transcript"
+        );
     }
 }

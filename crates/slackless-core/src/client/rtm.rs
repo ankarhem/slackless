@@ -83,8 +83,10 @@ impl<B: Backend> Core<B> {
                             self.events.emit(Event::OfflineQueueChanged(0));
                         }
                         // Recover any persisted `offline_queue` rows left behind by an earlier
-                        // failed/AuthExpired flush and merge them ahead of newly drained rows so
-                        // older SQLite rows are never stranded behind new offline mutations.
+                        // failed/AuthExpired flush, drop any drained rows that were discarded
+                        // while waiting on `offline_flush_lock`, and sort persisted rows by
+                        // ascending SQLite id so FIFO order is preserved even across reconnect
+                        // flaps.
                         let ctx = self.ctx();
                         let stealth_mode = Arc::clone(&self.stealth_mode);
                         let offline_flush_lock = Arc::clone(&self.offline_flush_lock);
@@ -92,9 +94,14 @@ impl<B: Backend> Core<B> {
                         self.tasks.spawn(async move {
                             let _guard = offline_flush_lock.lock().await;
                             let ws = ctx.workspace.clone();
-                            let mut combined: Vec<(i64, QueuedMutation)> =
-                                match with_store(&ctx.store, move |s| s.list_offline(&ws)).await {
-                                    Ok(rows) => rows
+                            let (mut combined, live_ids): (
+                                Vec<(i64, QueuedMutation)>,
+                                Option<HashSet<i64>>,
+                            ) = match with_store(&ctx.store, move |s| s.list_offline(&ws)).await {
+                                Ok(rows) => {
+                                    let live_ids: HashSet<i64> =
+                                        rows.iter().map(|(id, _)| *id).collect();
+                                    let persisted = rows
                                         .into_iter()
                                         .filter(|(id, _)| !drained_ids.contains(id))
                                         .filter_map(|(id, payload)| {
@@ -102,10 +109,16 @@ impl<B: Backend> Core<B> {
                                                 .ok()
                                                 .map(|m| (id, m))
                                         })
-                                        .collect(),
-                                    Err(_) => Vec::new(),
-                                };
-                            combined.extend(in_mem);
+                                        .collect();
+                                    (persisted, Some(live_ids))
+                                }
+                                Err(_) => (Vec::new(), None),
+                            };
+                            let still_pending = in_mem.into_iter().filter(|(id, _)| {
+                                *id <= 0 || live_ids.as_ref().is_none_or(|ids| ids.contains(id))
+                            });
+                            combined.extend(still_pending);
+                            combined.sort_by_key(|(id, _)| (*id <= 0, *id));
                             if !combined.is_empty() {
                                 if !emitted_zero {
                                     ctx.events.emit(Event::OfflineQueueChanged(0));
@@ -1128,5 +1141,188 @@ mod tests {
             "stale conversations.info must not rewind already-newer stored last_read"
         );
         assert_eq!(after_second.unread_count_display, Some(0));
+    }
+
+    #[tokio::test]
+    async fn reconnect_offline_flush_skips_discarded_mutations() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let ch1 = ChannelId::from("C1");
+        let ch2 = ChannelId::from("C2");
+        let ts1 = Ts::from("1700000100.000100");
+        let ts2 = Ts::from("1700000200.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "offline".into(),
+        }))
+        .await;
+
+        // `MarkRead` persists into SQLite `offline_queue` (sends/reactions use the V13 outbox).
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: ch1,
+            ts: ts1,
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: ch2.clone(),
+            ts: ts2.clone(),
+        }))
+        .await;
+
+        let queued_ids: Vec<i64> = store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(queued_ids.len(), 2);
+        let discarded_id = queued_ids[0];
+
+        // Hold `offline_flush_lock` so the reconnect task parks after draining `in_mem`.
+        let flush_guard = Arc::clone(&core.offline_flush_lock).lock_owned().await;
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+
+        // Discard the first mutation before the reconnect flush acquires `offline_flush_lock`.
+        core.handle(Command::Messaging(
+            MessagingCommand::DiscardOfflineMutation(discarded_id),
+        ))
+        .await;
+        drop(flush_guard);
+
+        wait_until("remaining offline mutation flushed", || {
+            store
+                .lock()
+                .expect("store lock")
+                .list_offline(&ws)
+                .expect("list offline")
+                .is_empty()
+                && backend.state.lock().expect("backend lock").mark_calls.len() == 1
+        })
+        .await;
+
+        let marks = backend
+            .state
+            .lock()
+            .expect("backend lock")
+            .mark_calls
+            .clone();
+        assert_eq!(
+            marks,
+            vec![(ch2, ts2)],
+            "discarded offline mutation must never be replayed on reconnect"
+        );
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_offline_flush_preserves_fifo_when_newer_mutation_queued_while_waiting() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+        let ch_sentinel = ChannelId::from("C2");
+        let ts1 = Ts::from("1700000100.000100");
+        let ts2 = Ts::from("1700000200.000100");
+        let ts3 = Ts::from("1700000300.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "offline".into(),
+        }))
+        .await;
+
+        // Queue older mutation (#1) in SQLite `offline_queue`.
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: ch.clone(),
+            ts: ts1.clone(),
+        }))
+        .await;
+
+        // Park reconnect #1's flush task behind `offline_flush_lock` after it drains #1.
+        let flush_guard = Arc::clone(&core.offline_flush_lock).lock_owned().await;
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+
+        // While reconnect #1 waits on the lock, flap offline and queue a newer mutation (#2)
+        // in SQLite so `list_offline` returns #2 (not in reconnect #1's `drained_ids`) alongside
+        // #1 (in reconnect #1's `in_mem`).
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "flap".into(),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: ch.clone(),
+            ts: ts2.clone(),
+        }))
+        .await;
+        assert_eq!(
+            store
+                .lock()
+                .expect("store lock")
+                .list_offline(&ws)
+                .expect("list offline")
+                .len(),
+            2
+        );
+
+        drop(flush_guard);
+
+        wait_until("both offline mutations flushed in FIFO order", || {
+            store
+                .lock()
+                .expect("store lock")
+                .list_offline(&ws)
+                .expect("list offline")
+                .is_empty()
+                && backend.state.lock().expect("backend lock").mark_calls.len() == 2
+        })
+        .await;
+
+        // Queue a third sentinel mutation while still offline, then reconnect again:
+        // `core.offline_queue` still holds #2 alongside #3, so reconnect #2 must skip the
+        // already-deleted #2 and execute only #3 without replaying #2.
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: ch_sentinel.clone(),
+            ts: ts3.clone(),
+        }))
+        .await;
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+
+        wait_until(
+            "sentinel offline mutation flushed on second reconnect",
+            || {
+                store
+                    .lock()
+                    .expect("store lock")
+                    .list_offline(&ws)
+                    .expect("list offline")
+                    .is_empty()
+                    && backend.state.lock().expect("backend lock").mark_calls.len() == 3
+            },
+        )
+        .await;
+
+        let marks = backend
+            .state
+            .lock()
+            .expect("backend lock")
+            .mark_calls
+            .clone();
+        assert_eq!(
+            marks,
+            vec![(ch.clone(), ts1), (ch, ts2), (ch_sentinel, ts3)],
+            "reconnect flush must preserve strict ascending SQLite FIFO order without duplicates"
+        );
+        core.shutdown().await;
     }
 }

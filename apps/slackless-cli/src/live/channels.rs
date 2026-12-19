@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use slackless_core::api::{
@@ -252,6 +253,7 @@ struct CliSink<'a> {
     channel: &'a ChannelId,
     spans: &'a mut HashMap<ChannelId, Synced>,
     history_opts: HistoryOpts,
+    page_delay: Duration,
 }
 
 impl HistorySink for CliSink<'_> {
@@ -288,14 +290,27 @@ impl HistorySink for CliSink<'_> {
         &mut self,
         items: Vec<Message>,
         fetched_at: i64,
-        _epoch: Option<u64>,
+        epoch: Option<u64>,
     ) -> Result<(), CoreError> {
-        self.archive.store_mut().upsert_history_page(
-            self.workspace,
-            self.channel,
-            &items,
-            fetched_at,
-        )?;
+        self.store_page(items, fetched_at, epoch, true).await
+    }
+
+    async fn store_page(
+        &mut self,
+        items: Vec<Message>,
+        fetched_at: i64,
+        _epoch: Option<u64>,
+        from_top: bool,
+    ) -> Result<(), CoreError> {
+        self.archive
+            .store_mut()
+            .upsert_history_page_with_verification(
+                self.workspace,
+                self.channel,
+                &items,
+                fetched_at,
+                from_top,
+            )?;
         Ok(())
     }
 
@@ -317,6 +332,20 @@ impl HistorySink for CliSink<'_> {
         self.spans.insert(self.channel.clone(), span.clone());
         // The merged map carries what the app recorded meanwhile too.
         *self.spans = write_synced_spans(self.archive.store_mut(), self.workspace, self.spans)?;
+        if let Some((oldest, newest)) = self
+            .spans
+            .get(self.channel)
+            .and_then(|synced| synced.history.spans().first())
+            .filter(|s| s.oldest.as_str() != "0" && s.newest.as_str() != "0")
+            .map(|s| (s.oldest.clone(), s.newest.clone()))
+        {
+            self.archive.store_mut().extend_history_floor_with_span(
+                self.workspace,
+                self.channel,
+                &oldest,
+                &newest,
+            )?;
+        }
         Ok(())
     }
 
@@ -329,7 +358,9 @@ impl HistorySink for CliSink<'_> {
     }
 
     async fn pace(&mut self) -> Result<(), CoreError> {
-        tokio::time::sleep(PAGE_DELAY).await;
+        if !self.page_delay.is_zero() {
+            tokio::time::sleep(self.page_delay).await;
+        }
         Ok(())
     }
 }
@@ -370,6 +401,7 @@ impl ReplySweepSink for CliSweep<'_> {
             channel,
             spans: &mut *self.spans,
             history_opts: self.history_opts.clone(),
+            page_delay: PAGE_DELAY,
         };
         walk_thread(thread_ts, &mut sink).await
     }
@@ -387,6 +419,7 @@ impl ReplySweepSink for CliSweep<'_> {
             channel,
             spans: &mut *self.spans,
             history_opts: self.history_opts.clone(),
+            page_delay: PAGE_DELAY,
         };
         Ok(sink.fetch(None, cursor).await?)
     }
@@ -523,6 +556,7 @@ pub async fn run_backfill(
             channel: &channel,
             spans: &mut spans,
             history_opts: history_opts.clone(),
+            page_delay: PAGE_DELAY,
         };
         let stats = match walk_history(prior, walk, &mut sink).await {
             Ok(stats) => stats,
@@ -606,4 +640,115 @@ pub async fn run_backfill(
     });
     output::emit(ctx.json, &json, &human);
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{body_string_contains, method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cli_sink_backfill_extends_history_floor_across_pages_and_respects_from_top() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_BF"))
+            .and(body_string_contains("cursor=p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000200.000100", "text": "m2"},
+                    {"type": "message", "ts": "1700000100.000100", "text": "m1"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_BF"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000400.000100", "text": "m4"},
+                    {"type": "message", "ts": "1700000300.000100", "text": "m3"}
+                ],
+                "response_metadata": {"next_cursor": "p2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_BF");
+        let mut archive = Archive::from_store(Store::open_in_memory().expect("in-memory store"));
+        let mut spans = HashMap::new();
+
+        let mut sink = CliSink {
+            api: &api,
+            archive: &mut archive,
+            workspace: &ws,
+            channel: &ch,
+            spans: &mut spans,
+            history_opts: HistoryOpts::default(),
+            page_delay: Duration::ZERO,
+        };
+        let stats = walk_history(
+            None,
+            HistoryWalk {
+                include_threads: false,
+                max_pages: 0,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("walk history");
+        assert_eq!(stats.pages_fetched, 2);
+        assert!(stats.reached_end);
+
+        let floor = archive
+            .store()
+            .history_floor_state(&ws, &ch)
+            .expect("read floor")
+            .expect("floor present");
+        assert_eq!(floor.floor, Ts::from("1700000100.000100"));
+        assert_eq!(floor.tail, Ts::from("1700000400.000100"));
+        assert!(floor.tail_verified);
+
+        // A non-top store_page call on a fresh channel must NOT mark tail_verified = true.
+        let ch_nontop = ChannelId::from("C_NONTOP");
+        let mut sink_nontop = CliSink {
+            api: &api,
+            archive: &mut archive,
+            workspace: &ws,
+            channel: &ch_nontop,
+            spans: &mut spans,
+            history_opts: HistoryOpts::default(),
+            page_delay: Duration::ZERO,
+        };
+        sink_nontop
+            .store_page(
+                vec![Message {
+                    ts: Ts::from("1700000150.000100"),
+                    text: "older".to_owned(),
+                    ..Message::default()
+                }],
+                1_700_000_500,
+                None,
+                false,
+            )
+            .await
+            .expect("store non-top page");
+        let nontop_floor = archive
+            .store()
+            .history_floor_state(&ws, &ch_nontop)
+            .expect("read nontop floor")
+            .expect("nontop floor present");
+        assert!(!nontop_floor.tail_verified);
+    }
 }

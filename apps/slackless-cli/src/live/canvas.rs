@@ -202,6 +202,13 @@ pub async fn run_canvas_edit(
     section: Option<String>,
     append: bool,
 ) -> Result<ExitCode> {
+    if append && section.is_some() {
+        return Ok(fail(
+            ctx,
+            "invalid_args",
+            "--section cannot be used with --append",
+        ));
+    }
     let markdown = resolve_text_arg(markdown)?;
     let session = match api_for(ctx, flag) {
         Ok(s) => s,
@@ -938,5 +945,26 @@ pub async fn run_canvas_resolve(
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => Ok(canvas_api_fail(ctx, &err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_canvas_edit_rejects_section_combined_with_append() {
+        let ctx = Ctx::with_sessions(true, None, Vec::new());
+        let code = run_canvas_edit(
+            &ctx,
+            None,
+            "F0123",
+            "hello".to_owned(),
+            Some("S1".to_owned()),
+            true,
+        )
+        .await
+        .expect("run_canvas_edit");
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }

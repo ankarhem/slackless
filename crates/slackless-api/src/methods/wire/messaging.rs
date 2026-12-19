@@ -168,7 +168,7 @@ pub struct ThreadSubscription {
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct MessagesWire {
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) messages: Vec<Message>,
 }
 
@@ -181,7 +181,7 @@ pub(in crate::methods) struct MessagesListWire {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct MessagesChannelWire {
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) messages: Vec<Message>,
 }
 
@@ -576,4 +576,28 @@ pub(in crate::methods) fn find_draft_last_updated_ts(
         .iter()
         .find(|d| d["id"].as_str() == Some(draft_id))
         .and_then(draft_last_updated_ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_wire_and_channel_wire_skip_malformed_elements() {
+        let payload = serde_json::json!({
+            "messages": [{"ts": "1.0", "text": "ok"}, null, 42]
+        });
+
+        let wire: MessagesWire =
+            serde_json::from_value(payload.clone()).expect("MessagesWire must tolerate bad items");
+        assert_eq!(wire.messages.len(), 1);
+        assert_eq!(wire.messages[0].ts, Ts::from("1.0"));
+        assert_eq!(wire.messages[0].text, "ok");
+
+        let channel_wire: MessagesChannelWire =
+            serde_json::from_value(payload).expect("MessagesChannelWire must tolerate bad items");
+        assert_eq!(channel_wire.messages.len(), 1);
+        assert_eq!(channel_wire.messages[0].ts, Ts::from("1.0"));
+        assert_eq!(channel_wire.messages[0].text, "ok");
+    }
 }
