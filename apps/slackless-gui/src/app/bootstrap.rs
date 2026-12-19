@@ -171,19 +171,29 @@ fn restore_initial_preferences(
     ThemeKey,
     Option<AppearanceMode>,
     Option<crate::preferences::Settings>,
+    Option<Palette>,
 ) {
     let preferences = Preferences::new(window, cx);
     preferences.update(cx, |prefs, cx| prefs.set_fixtures(fixtures.clone(), cx));
+    // Read per-workspace color theme from `WORKSPACE_PALETTE` (falling back to legacy
+    // `SETTINGS.palette` on pre-split stores), and migrate legacy stores immediately so
+    // subsequent cross-workspace `SETTINGS` writes never lose workspace 0's palette.
+    let explicit_palette = crate::bridge::read_workspace_palette(local);
+    if let Some(palette) = explicit_palette
+        && crate::bridge::WORKSPACE_PALETTE.read(local).is_none()
+        && let Some(write) = bridge.remember(&crate::bridge::WORKSPACE_PALETTE, &palette)
+    {
+        cx.background_executor().spawn(write).detach();
+    }
     // Restore persisted Preferences settings first, then overlay the zoom/font/color_mode
     // values `main` installed before the first frame.
     let mut restored_settings = SETTINGS.read(local);
-    let had_saved_settings = restored_settings.is_some();
     let has_local_quick_pref = SETTINGS
         .raw(local)
         .is_some_and(|raw| raw.contains("\"show_quick_reactions\""));
     if !has_local_quick_pref {
         let mut base = restored_settings.unwrap_or_default();
-        if !had_saved_settings && let Some(palette) = fixtures.palette {
+        if let Some(palette) = explicit_palette.or(fixtures.palette) {
             base.palette = palette;
         }
         base.show_quick_reactions = !fixtures.quick_reactions.is_empty();
@@ -195,6 +205,10 @@ fn restore_initial_preferences(
             base.quick_reaction_emojis = emojis;
         }
         restored_settings = Some(base);
+    } else if let Some(base) = restored_settings.as_mut() {
+        base.palette = explicit_palette
+            .or(fixtures.palette)
+            .unwrap_or(Palette::Default);
     }
     // The Names choice is Slack's: show what its settings resolve to for this workspace.
     if !fixtures.sample
@@ -236,9 +250,7 @@ fn restore_initial_preferences(
         .map(|_| COLOR_MODE.read(local).unwrap_or(AppearanceMode::System));
     let applied_theme = match color_mode {
         Some(mode) => {
-            let palette = restored_settings
-                .as_ref()
-                .map(|s| s.palette)
+            let palette = explicit_palette
                 .or(fixtures.palette)
                 .unwrap_or(Palette::Default);
             let font = theme::font(cx);
@@ -270,7 +282,13 @@ fn restore_initial_preferences(
     } else {
         None
     };
-    (preferences, applied_theme, color_mode, saved_settings)
+    (
+        preferences,
+        applied_theme,
+        color_mode,
+        saved_settings,
+        explicit_palette,
+    )
 }
 
 fn wire_window_and_input_subscriptions(
@@ -609,13 +627,10 @@ fn wire_feature_view_subscriptions(
                     });
                     if let Some(ref mut saved) = this.saved_settings {
                         saved.skin_tone = skin_tone;
-                        if let Some(write) = this.bridge.remember(&SETTINGS, saved) {
-                            cx.background_executor().spawn(write).detach();
-                        }
+                        let snapshot = saved.clone();
+                        this.remember_settings_all_workspaces(&snapshot, cx);
                     }
-                    if let Some(write) = this.bridge.remember(&EMOJI_TONE, tone) {
-                        cx.background_executor().spawn(write).detach();
-                    }
+                    this.remember_all_workspaces(&EMOJI_TONE, tone, cx);
                     if !this.fixtures.sample {
                         this.bridge.send(WorkspaceCommand::SetUserPref {
                             name: "preferred_skin_tone".to_owned(),
@@ -2277,7 +2292,7 @@ impl App {
                 .into_iter()
                 .filter(|channel| fixtures.conversation(channel).is_some())
                 .collect();
-            let (preferences, applied_theme, color_mode, saved_settings) =
+            let (preferences, applied_theme, color_mode, saved_settings, explicit_palette) =
                 restore_initial_preferences(&fixtures, &bridge, &local, window, cx);
             let status_picker = StatusPicker::new(fixtures.clone(), window, cx);
             let user_menu = UserMenu::new(fixtures.clone(), cx);
@@ -2486,6 +2501,7 @@ impl App {
                     member_counts: cached_member_counts,
                     app_counts: cached_app_counts,
                     outbox: initial_outbox,
+                    explicit_palette,
                     ..Default::default()
                 }
                 .with_self(crate::bridge::SELF_STATE.read(&local)),

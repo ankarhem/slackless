@@ -385,7 +385,11 @@ impl ChannelDetails {
                             .child("Renaming the default workspace channel updates it for all members (requires admin permission)."),
                     )
                 })
-                .child(crate::preferences::text_input_box(&draft, false, cx))
+                .child(
+                    div()
+                        .on_action(|_: &gpui_kit::component::input::Enter, _, _| {})
+                        .child(crate::preferences::text_input_box(&draft, false, cx)),
+                )
                 .child(
                     h_flex()
                         .flex_none()

@@ -8,14 +8,15 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{Escape as InputEscape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Anchor, App, AppContext as _, ClipboardItem, Context, Div, FontWeight, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, px,
+    Anchor, App, AppContext as _, ClipboardItem, Context, Div, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Window, div, img, px,
 };
 use slackless_core::types::UserId;
 
@@ -27,19 +28,39 @@ use crate::canvas::parse::{media_format_pill, resolve_canvas_emoji};
 use crate::canvas::{
     CanvasActions, CanvasChannelLookupFn, CanvasOpenChannelFn, CanvasOpenEmbedFn,
     CanvasOpenMediaFn, CanvasOpenProfileFn, CanvasUiState, CanvasUserLookupFn, commit_block_edit,
-    mutate_ui, section_delete_op, section_insert_after_op, section_replace_op,
+    current_canvas_doc, mutate_ui, section_delete_op, section_insert_after_op, section_replace_op,
+    ui_state,
 };
 
 /// Shared per-block render context passed across block callbacks, menus, and renderers.
 pub(super) struct CanvasBlockRenderCtx<'a> {
     pub(super) key: &'a str,
     pub(super) canvas: &'a CanvasDoc,
+    pub(super) server_md: &'a str,
     pub(super) ui: &'a CanvasUiState,
     pub(super) actions: &'a CanvasActions,
     pub(super) block_ix: usize,
     pub(super) section_id: Option<String>,
     pub(super) can_edit: bool,
     pub(super) is_fixture: bool,
+}
+
+/// Strip `\r` and `\n` from inline checklist item text so pasted or submitted labels never
+/// split across lines or corrupt checklist markdown.
+pub(crate) fn sanitize_checklist_item_label(raw: &str) -> String {
+    raw.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Compute the rendered column count for a table across both its header and body rows.
+pub(crate) fn table_column_count(header: &[String], rows: &[Vec<String>]) -> usize {
+    rows.iter()
+        .map(Vec::len)
+        .fold(header.len(), usize::max)
+        .max(1)
 }
 
 /// Drag payload and floating preview chip for drag-to-reorder canvas blocks (`F-COLLAB-144`).
@@ -143,10 +164,10 @@ pub(super) struct BlockCallbacks {
 pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCallbacks {
     let key = ctx.key;
     let canvas = ctx.canvas;
+    let server_base_md = (!ctx.is_fixture).then(|| ctx.server_md.to_owned());
     let block_ix = ctx.block_ix;
     let section_id = ctx.section_id.clone();
     let can_edit = ctx.can_edit;
-    let is_fixture = ctx.is_fixture;
     let actions = ctx.actions;
     let mut cbs = BlockCallbacks {
         on_open_media: actions.on_open_media.clone(),
@@ -168,13 +189,19 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id.clone();
         let cb = on_edit.clone();
+        let base_md = server_base_md.clone();
         Some(
             Rc::new(move |item_ix: usize, window: &mut Window, cx: &mut App| {
-                let mut updated = doc.clone();
+                let mut updated = current_canvas_doc(&k, &doc, cx);
+                let live_sid = updated
+                    .section_ids
+                    .get(block_ix)
+                    .and_then(|s| s.clone())
+                    .or_else(|| sid.clone());
                 if let Some(section_md) = updated.toggle_checklist_item(block_ix, item_ix) {
                     let full_md = updated.to_markdown();
-                    let op = section_replace_op(sid.clone(), section_md, full_md);
-                    commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                    let op = section_replace_op(live_sid, section_md, full_md);
+                    commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
                 }
             }) as Rc<dyn Fn(usize, &mut Window, &mut App)>,
         )
@@ -185,16 +212,22 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id.clone();
         let cb = on_edit.clone();
+        let base_md = server_base_md.clone();
         Some(
             Rc::new(move |item_ix: usize, window: &mut Window, cx: &mut App| {
-                let mut updated = doc.clone();
+                let mut updated = current_canvas_doc(&k, &doc, cx);
+                let live_sid = updated
+                    .section_ids
+                    .get(block_ix)
+                    .and_then(|s| s.clone())
+                    .or_else(|| sid.clone());
                 if let Some(res) = updated.delete_checklist_item(block_ix, item_ix) {
                     let full_md = updated.to_markdown();
                     let op = match res {
-                        Some(section_md) => section_replace_op(sid.clone(), section_md, full_md),
-                        None => section_delete_op(sid.clone(), full_md),
+                        Some(section_md) => section_replace_op(live_sid, section_md, full_md),
+                        None => section_delete_op(live_sid, full_md),
                     };
-                    commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                    commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
                 }
             }) as Rc<dyn Fn(usize, &mut Window, &mut App)>,
         )
@@ -205,13 +238,23 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id.clone();
         let cb = on_edit.clone();
+        let base_md = server_base_md.clone();
         Some(
             Rc::new(move |label: String, window: &mut Window, cx: &mut App| {
-                let mut updated = doc.clone();
-                if let Some(section_md) = updated.add_checklist_item(block_ix, label) {
+                let clean = sanitize_checklist_item_label(&label);
+                if clean.is_empty() {
+                    return;
+                }
+                let mut updated = current_canvas_doc(&k, &doc, cx);
+                let live_sid = updated
+                    .section_ids
+                    .get(block_ix)
+                    .and_then(|s| s.clone())
+                    .or_else(|| sid.clone());
+                if let Some(section_md) = updated.add_checklist_item(block_ix, clean) {
                     let full_md = updated.to_markdown();
-                    let op = section_replace_op(sid.clone(), section_md, full_md);
-                    commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                    let op = section_replace_op(live_sid, section_md, full_md);
+                    commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
                 }
             }) as Rc<dyn Fn(String, &mut Window, &mut App)>,
         )
@@ -222,12 +265,18 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id.clone();
         let cb = on_edit.clone();
+        let base_md = server_base_md.clone();
         Some(Rc::new(move |window: &mut Window, cx: &mut App| {
-            let mut updated = doc.clone();
+            let mut updated = current_canvas_doc(&k, &doc, cx);
+            let live_sid = updated
+                .section_ids
+                .get(block_ix)
+                .and_then(|s| s.clone())
+                .or_else(|| sid.clone());
             if let Some(section_md) = updated.table_add_row(block_ix) {
                 let full_md = updated.to_markdown();
-                let op = section_replace_op(sid.clone(), section_md, full_md);
-                commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                let op = section_replace_op(live_sid, section_md, full_md);
+                commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
             }
         }) as Rc<dyn Fn(&mut Window, &mut App)>)
     };
@@ -237,12 +286,18 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id.clone();
         let cb = on_edit.clone();
+        let base_md = server_base_md.clone();
         Some(Rc::new(move |window: &mut Window, cx: &mut App| {
-            let mut updated = doc.clone();
+            let mut updated = current_canvas_doc(&k, &doc, cx);
+            let live_sid = updated
+                .section_ids
+                .get(block_ix)
+                .and_then(|s| s.clone())
+                .or_else(|| sid.clone());
             if let Some(section_md) = updated.table_add_column(block_ix) {
                 let full_md = updated.to_markdown();
-                let op = section_replace_op(sid.clone(), section_md, full_md);
-                commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                let op = section_replace_op(live_sid, section_md, full_md);
+                commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
             }
         }) as Rc<dyn Fn(&mut Window, &mut App)>)
     };
@@ -252,13 +307,19 @@ pub(super) fn build_block_callbacks(ctx: &CanvasBlockRenderCtx<'_>) -> BlockCall
         let doc = canvas.clone();
         let sid = section_id;
         let cb = on_edit;
+        let base_md = server_base_md;
         Some(
             Rc::new(move |alt: String, window: &mut Window, cx: &mut App| {
-                let mut updated = doc.clone();
+                let mut updated = current_canvas_doc(&k, &doc, cx);
+                let live_sid = updated
+                    .section_ids
+                    .get(block_ix)
+                    .and_then(|s| s.clone())
+                    .or_else(|| sid.clone());
                 if let Some(section_md) = updated.set_image_alt(block_ix, alt) {
                     let full_md = updated.to_markdown();
-                    let op = section_replace_op(sid.clone(), section_md, full_md);
-                    commit_block_edit(&k, updated, op, is_fixture, cb.as_ref(), window, cx);
+                    let op = section_replace_op(live_sid, section_md, full_md);
+                    commit_block_edit(&k, updated, op, base_md.clone(), cb.as_ref(), window, cx);
                 }
             }) as Rc<dyn Fn(String, &mut Window, &mut App)>,
         )
@@ -278,6 +339,7 @@ pub(super) fn render_section_actions_button(
     let is_fixture = ctx.is_fixture;
     let key_owned = key.to_owned();
     let canvas_owned = ctx.canvas.clone();
+    let server_md_owned = ctx.server_md.to_owned();
     let section_id = ctx.section_id.clone();
     let on_edit = ctx.actions.on_edit.clone();
     Button::new(SharedString::from(format!(
@@ -308,6 +370,7 @@ pub(super) fn render_section_actions_button(
                 block_count: canvas_owned.blocks.len(),
                 is_fixture,
                 canvas: &canvas_owned,
+                server_md: &server_md_owned,
                 section_id: section_id.as_deref(),
                 on_edit: on_edit.as_ref(),
             };
@@ -324,6 +387,7 @@ pub(super) struct SectionEditCtx<'a> {
     pub(super) block_count: usize,
     pub(super) is_fixture: bool,
     pub(super) canvas: &'a CanvasDoc,
+    pub(super) server_md: &'a str,
     pub(super) section_id: Option<&'a str>,
     pub(super) on_edit: Option<&'a crate::canvas::CanvasEditFn>,
 }
@@ -338,23 +402,30 @@ pub(super) fn append_section_edit_menu_items(
         block_count,
         is_fixture,
         canvas,
+        server_md,
         section_id,
         on_edit,
     } = *ctx;
     let sid = section_id.map(str::to_owned);
-    let (c_up, k_up, e_up) = (canvas.clone(), key.to_owned(), on_edit.cloned());
+    let base_md = (!is_fixture).then(|| server_md.to_owned());
+    let (c_up, k_up, e_up, b_up) = (
+        canvas.clone(),
+        key.to_owned(),
+        on_edit.cloned(),
+        base_md.clone(),
+    );
     menu = menu.separator().item(
         PopupMenuItem::new("Move up")
             .disabled(block_ix == 0)
             .on_click(move |_, window, cx| {
                 if block_ix > 0 {
-                    let mut updated = c_up.clone();
+                    let mut updated = current_canvas_doc(&k_up, &c_up, cx);
                     if let Some(op) = updated.reorder_block_op(block_ix, block_ix - 1) {
                         commit_block_edit(
                             &k_up,
                             updated,
                             op,
-                            is_fixture,
+                            b_up.clone(),
                             e_up.as_ref(),
                             window,
                             cx,
@@ -364,64 +435,116 @@ pub(super) fn append_section_edit_menu_items(
             }),
     );
 
-    let (c_dn, k_dn, e_dn) = (canvas.clone(), key.to_owned(), on_edit.cloned());
+    let (c_dn, k_dn, e_dn, b_dn) = (
+        canvas.clone(),
+        key.to_owned(),
+        on_edit.cloned(),
+        base_md.clone(),
+    );
     menu = menu.item(
         PopupMenuItem::new("Move down")
             .disabled(block_ix + 1 >= block_count)
             .on_click(move |_, window, cx| {
-                let mut updated = c_dn.clone();
+                let mut updated = current_canvas_doc(&k_dn, &c_dn, cx);
                 if let Some(op) = updated.reorder_block_op(block_ix, block_ix + 1) {
-                    commit_block_edit(&k_dn, updated, op, is_fixture, e_dn.as_ref(), window, cx);
+                    commit_block_edit(&k_dn, updated, op, b_dn.clone(), e_dn.as_ref(), window, cx);
                 }
             }),
     );
 
-    let (c_dup, k_dup, e_dup, sid_dup) = (
+    let (c_dup, k_dup, e_dup, sid_dup, b_dup) = (
         canvas.clone(),
         key.to_owned(),
         on_edit.cloned(),
         sid.clone(),
+        base_md.clone(),
     );
     menu = menu.item(
         PopupMenuItem::new("Duplicate section").on_click(move |_, window, cx| {
-            let mut updated = c_dup.clone();
+            let mut updated = current_canvas_doc(&k_dup, &c_dup, cx);
+            let live_sid = updated
+                .section_ids
+                .get(block_ix)
+                .and_then(|s| s.clone())
+                .or_else(|| sid_dup.clone());
             let duplicated_md = updated.block_plain_text(block_ix).unwrap_or_default();
             if updated.duplicate_block(block_ix) {
                 let full_md = updated.to_markdown();
-                let op = section_insert_after_op(sid_dup.clone(), duplicated_md, full_md);
-                commit_block_edit(&k_dup, updated, op, is_fixture, e_dup.as_ref(), window, cx);
+                let op = section_insert_after_op(live_sid, duplicated_md, full_md);
+                commit_block_edit(
+                    &k_dup,
+                    updated,
+                    op,
+                    b_dup.clone(),
+                    e_dup.as_ref(),
+                    window,
+                    cx,
+                );
             }
         }),
     );
 
-    let (c_ins, k_ins, e_ins, sid_ins) = (
+    let (c_ins, k_ins, e_ins, sid_ins, b_ins) = (
         canvas.clone(),
         key.to_owned(),
         on_edit.cloned(),
         sid.clone(),
+        base_md.clone(),
     );
     menu = menu.item(
         PopupMenuItem::new("Insert section below").on_click(move |_, window, cx| {
-            let mut updated = c_ins.clone();
+            let mut updated = current_canvas_doc(&k_ins, &c_ins, cx);
+            let live_sid = updated
+                .section_ids
+                .get(block_ix)
+                .and_then(|s| s.clone())
+                .or_else(|| sid_ins.clone());
             let new_text = "New section".to_owned();
             if updated.insert_block_after(block_ix, CanvasBlock::Paragraph(new_text.clone())) {
                 let full_md = updated.to_markdown();
-                let op = section_insert_after_op(sid_ins.clone(), new_text, full_md);
-                commit_block_edit(&k_ins, updated, op, is_fixture, e_ins.as_ref(), window, cx);
+                let op = section_insert_after_op(live_sid, new_text, full_md);
+                commit_block_edit(
+                    &k_ins,
+                    updated,
+                    op,
+                    b_ins.clone(),
+                    e_ins.as_ref(),
+                    window,
+                    cx,
+                );
             }
         }),
     );
 
-    let (c_del, k_del, e_del, sid_del) = (canvas.clone(), key.to_owned(), on_edit.cloned(), sid);
+    let (c_del, k_del, e_del, sid_del, b_del) = (
+        canvas.clone(),
+        key.to_owned(),
+        on_edit.cloned(),
+        sid,
+        base_md,
+    );
     menu = menu
         .separator()
         .item(
             PopupMenuItem::new("Delete section").on_click(move |_, window, cx| {
-                let mut updated = c_del.clone();
+                let mut updated = current_canvas_doc(&k_del, &c_del, cx);
+                let live_sid = updated
+                    .section_ids
+                    .get(block_ix)
+                    .and_then(|s| s.clone())
+                    .or_else(|| sid_del.clone());
                 if updated.delete_block(block_ix) {
                     let full_md = updated.to_markdown();
-                    let op = section_delete_op(sid_del.clone(), full_md);
-                    commit_block_edit(&k_del, updated, op, is_fixture, e_del.as_ref(), window, cx);
+                    let op = section_delete_op(live_sid, full_md);
+                    commit_block_edit(
+                        &k_del,
+                        updated,
+                        op,
+                        b_del.clone(),
+                        e_del.as_ref(),
+                        window,
+                        cx,
+                    );
                 }
             }),
         );
@@ -486,15 +609,28 @@ pub(super) fn render_inline_section_actions_bar(
         );
 
     if can_edit {
-        let (c_up, k_up, e_up) = (canvas.clone(), key.to_owned(), on_edit.clone());
-        let (c_dn, k_dn, e_dn) = (canvas.clone(), key.to_owned(), on_edit.clone());
-        let (c_dup, k_dup, e_dup, sid_dup) = (
+        let base_md = (!is_fixture).then(|| ctx.server_md.to_owned());
+        let (c_up, k_up, e_up, b_up) = (
+            canvas.clone(),
+            key.to_owned(),
+            on_edit.clone(),
+            base_md.clone(),
+        );
+        let (c_dn, k_dn, e_dn, b_dn) = (
+            canvas.clone(),
+            key.to_owned(),
+            on_edit.clone(),
+            base_md.clone(),
+        );
+        let (c_dup, k_dup, e_dup, sid_dup, b_dup) = (
             canvas.clone(),
             key.to_owned(),
             on_edit.clone(),
             section_id.clone(),
+            base_md.clone(),
         );
-        let (c_del, k_del, e_del, sid_del) = (canvas.clone(), key.to_owned(), on_edit, section_id);
+        let (c_del, k_del, e_del, sid_del, b_del) =
+            (canvas.clone(), key.to_owned(), on_edit, section_id, base_md);
 
         bar = bar
             .when(block_ix > 0, |row| {
@@ -508,13 +644,13 @@ pub(super) fn render_inline_section_actions_bar(
                     .icon(IconName::ArrowUp)
                     .label("Move up")
                     .on_click(move |_, window, cx| {
-                        let mut updated = c_up.clone();
+                        let mut updated = current_canvas_doc(&k_up, &c_up, cx);
                         if let Some(op) = updated.reorder_block_op(block_ix, block_ix - 1) {
                             commit_block_edit(
                                 &k_up,
                                 updated,
                                 op,
-                                is_fixture,
+                                b_up.clone(),
                                 e_up.as_ref(),
                                 window,
                                 cx,
@@ -534,13 +670,13 @@ pub(super) fn render_inline_section_actions_bar(
                     .icon(IconName::ArrowDown)
                     .label("Move down")
                     .on_click(move |_, window, cx| {
-                        let mut updated = c_dn.clone();
+                        let mut updated = current_canvas_doc(&k_dn, &c_dn, cx);
                         if let Some(op) = updated.reorder_block_op(block_ix, block_ix + 1) {
                             commit_block_edit(
                                 &k_dn,
                                 updated,
                                 op,
-                                is_fixture,
+                                b_dn.clone(),
                                 e_dn.as_ref(),
                                 window,
                                 cx,
@@ -558,16 +694,21 @@ pub(super) fn render_inline_section_actions_bar(
                 .with_size(Size::XSmall)
                 .label("Duplicate")
                 .on_click(move |_, window, cx| {
-                    let mut updated = c_dup.clone();
+                    let mut updated = current_canvas_doc(&k_dup, &c_dup, cx);
+                    let live_sid = updated
+                        .section_ids
+                        .get(block_ix)
+                        .and_then(|s| s.clone())
+                        .or_else(|| sid_dup.clone());
                     let duplicated_md = updated.block_plain_text(block_ix).unwrap_or_default();
                     if updated.duplicate_block(block_ix) {
                         let full_md = updated.to_markdown();
-                        let op = section_insert_after_op(sid_dup.clone(), duplicated_md, full_md);
+                        let op = section_insert_after_op(live_sid, duplicated_md, full_md);
                         commit_block_edit(
                             &k_dup,
                             updated,
                             op,
-                            is_fixture,
+                            b_dup.clone(),
                             e_dup.as_ref(),
                             window,
                             cx,
@@ -585,15 +726,20 @@ pub(super) fn render_inline_section_actions_bar(
                 .icon(IconName::Trash)
                 .label("Delete")
                 .on_click(move |_, window, cx| {
-                    let mut updated = c_del.clone();
+                    let mut updated = current_canvas_doc(&k_del, &c_del, cx);
+                    let live_sid = updated
+                        .section_ids
+                        .get(block_ix)
+                        .and_then(|s| s.clone())
+                        .or_else(|| sid_del.clone());
                     if updated.delete_block(block_ix) {
                         let full_md = updated.to_markdown();
-                        let op = section_delete_op(sid_del.clone(), full_md);
+                        let op = section_delete_op(live_sid, full_md);
                         commit_block_edit(
                             &k_del,
                             updated,
                             op,
-                            is_fixture,
+                            b_del.clone(),
                             e_del.as_ref(),
                             window,
                             cx,
@@ -1345,6 +1491,7 @@ fn render_checklist_block(
                         .id(SharedString::from(format!(
                             "canvas-chk-{key}-{block_ix}-{item_ix}"
                         )))
+                        .debug_selector(|| format!("canvas-chk-{key}-{block_ix}-{item_ix}"))
                         .flex_1()
                         .min_w_0()
                         .gap_2()
@@ -1392,13 +1539,41 @@ fn render_checklist_block(
             let input_submit = input.clone();
             let k_submit = key.to_owned();
             let k_cancel = key.to_owned();
+            let k_esc_act = key.to_owned();
+            let k_esc_key = key.to_owned();
             col = col.child(
                 h_flex()
                     .gap_1p5()
                     .items_center()
                     .pt_1()
+                    .capture_action(move |_: &InputEscape, window, cx| {
+                        mutate_ui(
+                            &k_esc_act,
+                            |s| {
+                                s.adding_checklist_block = None;
+                                s.checklist_add_input = None;
+                            },
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            mutate_ui(
+                                &k_esc_key,
+                                |s| {
+                                    s.adding_checklist_block = None;
+                                    s.checklist_add_input = None;
+                                },
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(
-                        crate::preferences::text_input_box(&input, false, cx)
+                        crate::ui::forms::single_line_input_box(&input, cx)
                             .flex_1()
                             .min_w_0()
                             .bg(theme.background),
@@ -1412,7 +1587,9 @@ fn render_checklist_block(
                         .with_size(Size::XSmall)
                         .label("Add")
                         .on_click(move |_, window, cx| {
-                            let val = input_submit.read(cx).value().trim().to_owned();
+                            let val = sanitize_checklist_item_label(
+                                input_submit.read(cx).value().as_ref(),
+                            );
                             if !val.is_empty() {
                                 add_cb(val, window, cx);
                             }
@@ -1449,6 +1626,7 @@ fn render_checklist_block(
             );
         } else {
             let k_open = key.to_owned();
+            let add_cb_enter = add_cb;
             col = col.child(
                 h_flex().pt_0p5().child(
                     Button::new(SharedString::from(format!(
@@ -1461,10 +1639,46 @@ fn render_checklist_block(
                     .label("Add checklist item")
                     .on_click(move |_, window, cx| {
                         let input = cx.new(|cx| {
-                            TextareaState::new(window, cx)
-                                .placeholder("New checklist item…")
-                                .auto_grow(1, 2)
+                            InputState::new(window, cx).placeholder("New checklist item…")
                         });
+                        let input_id = input.entity_id();
+                        let wh = window.window_handle();
+                        let k_enter = k_open.clone();
+                        let cb_enter = add_cb_enter.clone();
+                        cx.subscribe(&input, move |inp, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                let val =
+                                    sanitize_checklist_item_label(inp.read(cx).value().as_ref());
+                                let k_run = k_enter.clone();
+                                let cb_run = cb_enter.clone();
+                                cx.defer(move |cx| {
+                                    let _ = wh.update(cx, |_, window, cx| {
+                                        let st = ui_state(&k_run, cx);
+                                        if st.adding_checklist_block == Some(block_ix)
+                                            && st
+                                                .checklist_add_input
+                                                .as_ref()
+                                                .is_some_and(|cur| cur.entity_id() == input_id)
+                                        {
+                                            if !val.is_empty() {
+                                                cb_run(val, window, cx);
+                                            }
+                                            mutate_ui(
+                                                &k_run,
+                                                |s| {
+                                                    s.adding_checklist_block = None;
+                                                    s.checklist_add_input = None;
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                        let focus_handle = input.read(cx).focus_handle(cx);
                         mutate_ui(
                             &k_open,
                             |s| {
@@ -1474,6 +1688,7 @@ fn render_checklist_block(
                             window,
                             cx,
                         );
+                        focus_handle.focus(window, cx);
                     }),
                 ),
             );
@@ -1497,15 +1712,34 @@ fn render_table_block(
     let border = theme.border;
     let zebra = theme.secondary.opacity(0.18);
     let header_bg = theme.secondary.opacity(0.6);
-    let col_count = header.len().max(1);
+    let col_count = table_column_count(header, rows);
+
+    // Stop click propagation from interactive inline mentions/links inside table cells so
+    // clicking a mention navigates without also triggering the cell's copy-to-clipboard handler.
+    let cell_cbs = BlockCallbacks {
+        on_open_profile: cbs.on_open_profile.clone().map(|cb| {
+            Rc::new(move |uid, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                cb(uid, window, cx);
+            }) as CanvasOpenProfileFn
+        }),
+        on_open_channel: cbs.on_open_channel.clone().map(|cb| {
+            Rc::new(move |cid, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                cb(cid, window, cx);
+            }) as CanvasOpenChannelFn
+        }),
+        ..cbs.clone()
+    };
 
     let make_cell = |row_id: &str, col_ix: usize, text: &str| {
         let display = resolve_canvas_emoji(text);
         let copy_val = display.clone();
+        let cell_id = format!("canvas-tbl-cell-{key}-{block_ix}-{row_id}-{col_ix}");
+        let cell_sel = cell_id.clone();
         div()
-            .id(SharedString::from(format!(
-                "canvas-tbl-cell-{key}-{block_ix}-{row_id}-{col_ix}"
-            )))
+            .id(SharedString::from(cell_id))
+            .debug_selector(move || cell_sel)
             .flex_1()
             .min_w_0()
             .px_3()
@@ -1528,7 +1762,7 @@ fn render_table_block(
             .child(render_inline_canvas_text(
                 &format!("canvas-t-{key}-{block_ix}-{row_id}-{col_ix}"),
                 text,
-                cbs,
+                &cell_cbs,
                 cx,
             ))
     };
@@ -1565,6 +1799,7 @@ fn render_table_block(
                 Button::new(SharedString::from(format!(
                     "canvas-tbl-add-row-{key}-{block_ix}"
                 )))
+                .debug_selector(|| format!("canvas-tbl-add-row-{key}-{block_ix}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Plus)
@@ -1578,6 +1813,7 @@ fn render_table_block(
                 Button::new(SharedString::from(format!(
                     "canvas-tbl-add-col-{key}-{block_ix}"
                 )))
+                .debug_selector(|| format!("canvas-tbl-add-col-{key}-{block_ix}"))
                 .ghost()
                 .with_size(Size::XSmall)
                 .icon(IconName::Plus)
@@ -1590,12 +1826,10 @@ fn render_table_block(
     let header_row = h_flex()
         .bg(header_bg)
         .font_weight(FontWeight::SEMIBOLD)
-        .children(
-            header
-                .iter()
-                .enumerate()
-                .map(|(col_ix, text)| make_cell("h", col_ix, text)),
-        );
+        .children((0..col_count).map(|col_ix| {
+            let text = header.get(col_ix).map(String::as_str).unwrap_or("");
+            make_cell("h", col_ix, text)
+        }));
 
     v_flex()
         .w_full()
@@ -1617,4 +1851,331 @@ fn render_table_block(
                     make_cell(&row_tag, col_ix, text)
                 }))
         }))
+}
+
+#[cfg(test)]
+mod block_fix_tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::base::Root;
+    use gpui_kit::gpui::{self, Modifiers, point};
+    use slackless_core::api::CanvasEditOp;
+
+    use super::*;
+    use crate::canvas::{CanvasUserProfile, clear_ui_store, live_canvas_view};
+
+    #[test]
+    fn sanitize_checklist_item_label_strips_newlines_and_trims() {
+        assert_eq!(sanitize_checklist_item_label("  Ship v1  "), "Ship v1");
+        assert_eq!(
+            sanitize_checklist_item_label("First line\r\n- [x] injected\nThird"),
+            "First line - [x] injected Third"
+        );
+        assert_eq!(sanitize_checklist_item_label(" \r\n\t "), "");
+    }
+
+    #[test]
+    fn table_column_count_pads_empty_and_short_headers_to_widest_row() {
+        assert_eq!(
+            table_column_count(&[], &[vec!["A".into(), "B".into(), "C".into()]]),
+            3
+        );
+        assert_eq!(
+            table_column_count(&["H1".into()], &[vec!["A".into(), "B".into()]]),
+            2
+        );
+        assert_eq!(table_column_count(&[], &[]), 1);
+    }
+
+    #[gpui::test]
+    fn checklist_inline_add_focuses_single_line_input_submits_on_enter_and_cancels_on_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct ChecklistHost {
+            doc: CanvasDoc,
+            edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+        }
+        impl Render for ChecklistHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let edits = self.edits.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0CHK",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(move |op, _, _| edits.borrow_mut().push(op))),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_in = edits.clone();
+        let doc = CanvasDoc::from_markdown("Tasks".into(), "Live".into(), "- [ ] Existing task");
+        let win = cx.open_window(
+            gpui::size(gpui::px(900.), gpui::px(700.)),
+            move |window, cx| {
+                let host = cx.new(|_| ChecklistHost {
+                    doc,
+                    edits: edits_in,
+                });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 1. Clicking "+ Add checklist item" opens single-line InputState and focuses it immediately.
+        let add_pt = vcx
+            .debug_bounds("canvas-chk-add-F0CHK-0")
+            .expect("add checklist button")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let inp = ui_state("F0CHK", cx)
+                .checklist_add_input
+                .expect("single-line InputState created");
+            assert!(
+                inp.read(cx).focus_handle(cx).is_focused(window),
+                "checklist add input must be focused immediately when opened"
+            );
+            // Submitting text containing newlines strips \r/\n so checklist markdown stays valid.
+            inp.update(cx, |st, cx| {
+                st.set_value("Line one\r\n- [x] injected", window, cx);
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                ui_state("F0CHK", cx).checklist_add_input.is_none(),
+                "PressEnter must submit and close checklist add input"
+            );
+        });
+        // Single-line InputState strips \r/\n in set_value before submit so checklist markdown
+        // never splits into an injected second task line.
+        assert!(
+            edits.borrow().iter().any(|op| matches!(
+                op,
+                CanvasEditOp::Replace { markdown, .. }
+                    if markdown == "- [ ] Existing task\n- [ ] Line one- [x] injected"
+            )),
+            "PressEnter must submit sanitized single-line checklist item, got {:?}",
+            edits.borrow()
+        );
+
+        // 2. Re-open and press Escape -> cancels without emitting another edit.
+        let count_before_esc = edits.borrow().len();
+        let add_pt2 = vcx
+            .debug_bounds("canvas-chk-add-F0CHK-0")
+            .expect("add checklist button 2")
+            .center();
+        vcx.simulate_click(add_pt2, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let inp = ui_state("F0CHK", cx)
+                .checklist_add_input
+                .expect("reopened input");
+            inp.update(cx, |st, cx| {
+                st.set_value("Should be cancelled", window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                ui_state("F0CHK", cx).checklist_add_input.is_none(),
+                "Escape must close inline checklist input"
+            );
+        });
+        assert_eq!(
+            edits.borrow().len(),
+            count_before_esc,
+            "Escape must cancel without submitting a checklist item"
+        );
+
+        // 3. Deferred PressEnter callback is ignored if the input was closed before it runs.
+        let add_pt3 = vcx
+            .debug_bounds("canvas-chk-add-F0CHK-0")
+            .expect("add checklist button 3")
+            .center();
+        vcx.simulate_click(add_pt3, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let inp = ui_state("F0CHK", cx)
+                .checklist_add_input
+                .expect("reopened input 3");
+            inp.update(cx, |st, cx| {
+                st.set_value("Stale deferred submit", window, cx);
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+            mutate_ui(
+                "F0CHK",
+                |s| {
+                    s.adding_checklist_block = None;
+                    s.checklist_add_input = None;
+                },
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            edits.borrow().len(),
+            count_before_esc,
+            "stale deferred PressEnter must not submit after input was closed"
+        );
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn table_pads_empty_header_and_mention_click_stops_cell_copy_propagation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct TableHost {
+            doc: CanvasDoc,
+            opened_profiles: Rc<RefCell<Vec<UserId>>>,
+        }
+        impl Render for TableHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let profiles = self.opened_profiles.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0TBL",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        user_lookup: Some(Rc::new(|uid| {
+                            (uid == "U01ALICE").then(|| CanvasUserProfile {
+                                user_id: uid.to_owned(),
+                                display_name: "Alice".to_owned(),
+                                title: None,
+                                handle: Some("alice".to_owned()),
+                            })
+                        })),
+                        on_open_profile: Some(Rc::new(move |uid, _, _| {
+                            profiles.borrow_mut().push(uid);
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let doc = CanvasDoc {
+            title: "Table".into(),
+            meta: "Live".into(),
+            blocks: vec![CanvasBlock::Table {
+                header: Vec::new(),
+                rows: vec![vec![
+                    "<@U01ALICE>".into(),
+                    "Plain cell".into(),
+                    "Third col".into(),
+                ]],
+            }],
+            section_ids: vec![None],
+        };
+        let opened_profiles: Rc<RefCell<Vec<UserId>>> = Rc::new(RefCell::new(Vec::new()));
+        let profiles_in = opened_profiles.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(900.), gpui::px(700.)),
+            move |window, cx| {
+                let host = cx.new(|_| TableHost {
+                    doc,
+                    opened_profiles: profiles_in,
+                });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+            let _ = window.draw(cx);
+        });
+
+        // Empty header must be padded to col_count (3) so columns stay aligned with body rows.
+        for col_ix in 0..3 {
+            let sel: &'static str =
+                Box::leak(format!("canvas-tbl-cell-F0TBL-0-h-{col_ix}").into_boxed_str());
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "padded header cell {sel} must render"
+            );
+        }
+
+        // Clicking the @Alice mention inside r0-0 opens profile and does NOT copy cell to clipboard.
+        let mention_cell = vcx
+            .debug_bounds("canvas-tbl-cell-F0TBL-0-r0-0")
+            .expect("mention table cell");
+        let mention_pt = point(
+            mention_cell.origin.x + px(24.),
+            mention_cell.origin.y + mention_cell.size.height / 2.,
+        );
+        vcx.simulate_click(mention_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            *opened_profiles.borrow(),
+            vec![UserId::from("U01ALICE")],
+            "clicking mention in table cell must invoke on_open_profile"
+        );
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("sentinel"),
+                "clicking interactive mention in table cell must NOT overwrite clipboard"
+            );
+        });
+
+        // Clicking a plain table cell still copies cell text to clipboard.
+        let plain_pt = vcx
+            .debug_bounds("canvas-tbl-cell-F0TBL-0-r0-1")
+            .expect("plain table cell")
+            .center();
+        vcx.simulate_click(plain_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("Plain cell"),
+                "clicking plain table cell must copy cell text"
+            );
+        });
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
 }

@@ -15,8 +15,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Anchor, App, AppContext as _, ClipboardItem, Div, Entity, FocusHandle, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Div, Entity, FocusHandle,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
@@ -33,22 +33,23 @@ use crate::canvas::editor::{CanvasEditorCtx, render_canvas_editor};
 use crate::canvas::export::{canvas_print_allowed, download_canvas_pdf, trigger_canvas_print};
 use crate::canvas::format::{canvas_file_markdown, detect_slash_query, is_image_filename};
 use crate::canvas::keyboard::{
-    CanvasActivation, CanvasFocusRegion, activate_focused_block, cycle_region, step_block,
-    toggle_section_actions_shortcut,
+    CanvasActivation, CanvasFocusRegion, activate_focused_block, clamp_visible_block, cycle_region,
+    step_visible_block, toggle_section_actions_visible,
 };
 use crate::canvas::model::{CanvasBlock, CanvasDoc, fixture};
 use crate::canvas::parse::{classify_media_url, resolve_canvas_emoji};
 use crate::canvas::share::render_share_panel;
 use crate::canvas::{
     CanvasActions, CanvasUiState, CanvasUploadCompleteFn, OpenBrowserFn, UploadedCanvasFile,
-    commit_block_edit, ensure_focus_handle, mutate_ui, section_replace_op, sync_editor_change,
-    ui_state,
+    commit_block_edit, current_canvas_doc, editor_is_dirty, ensure_focus_handle, mutate_ui,
+    reconcile_live_doc, section_replace_op, sync_editor_change, ui_state,
 };
 
 /// Shared document-level render context passed to header, banner, body, drawer, and key helpers.
 struct CanvasDocCtx<'a> {
     key: &'a str,
     canvas: &'a CanvasDoc,
+    server_md: String,
     ui: &'a CanvasUiState,
     actions: &'a CanvasActions,
     can_edit: bool,
@@ -65,7 +66,7 @@ pub fn canvas_view(
     const KEY: &str = "fixture";
     let state = ui_state(KEY, cx);
     let canvas = state.local_doc.unwrap_or_else(fixture);
-    render_canvas_doc(KEY, &canvas, query, search, actions, true, cx)
+    render_canvas_doc(KEY, &canvas, None, query, search, actions, cx)
 }
 
 /// Native live Canvas reader & editor (`F-COLLAB-125`, `F-COLLAB-132..136`, `F-SHELL-264`,
@@ -82,7 +83,19 @@ pub fn live_canvas_view(
     match loaded {
         None => render_loading_state(open_browser, cx),
         Some(Err(err)) => render_error_state(err, open_browser, cx),
-        Some(Ok(doc)) => render_canvas_doc(file_id, doc, query, search, actions, false, cx),
+        Some(Ok(doc)) => {
+            let state = reconcile_live_doc(file_id, doc, cx);
+            let active = state.local_doc.as_ref().unwrap_or(doc);
+            render_canvas_doc(
+                file_id,
+                active,
+                Some(doc.to_markdown()),
+                query,
+                search,
+                actions,
+                cx,
+            )
+        }
     }
 }
 
@@ -96,9 +109,14 @@ pub fn render_popout_canvas(
     is_fixture: bool,
     cx: &App,
 ) -> Stateful<Div> {
-    let state = ui_state(key, cx);
+    let state = if is_fixture {
+        ui_state(key, cx)
+    } else {
+        reconcile_live_doc(key, doc, cx)
+    };
     let active = state.local_doc.as_ref().unwrap_or(doc);
-    render_canvas_doc(key, active, query, search, actions, is_fixture, cx)
+    let live_server_md = (!is_fixture).then(|| doc.to_markdown());
+    render_canvas_doc(key, active, live_server_md, query, search, actions, cx)
 }
 
 /// "Read-only" pill shared by the canvas and list headers.
@@ -232,12 +250,14 @@ fn render_deleted_state(key: &str, is_fixture: bool, cx: &App) -> Stateful<Div> 
 fn render_canvas_doc(
     key: &str,
     canvas: &CanvasDoc,
+    live_server_md: Option<String>,
     query: &str,
     search: Option<&Entity<TextareaState>>,
     actions: CanvasActions,
-    is_fixture: bool,
     cx: &App,
 ) -> Stateful<Div> {
+    let is_fixture = live_server_md.is_none();
+    let server_md = live_server_md.unwrap_or_else(|| canvas.to_markdown());
     let ui = ui_state(key, cx);
     if ui.deleted {
         return render_deleted_state(key, is_fixture, cx);
@@ -246,6 +266,7 @@ fn render_canvas_doc(
     let doc_ctx = CanvasDocCtx {
         key,
         canvas,
+        server_md,
         ui: &ui,
         actions: &actions,
         can_edit: is_fixture
@@ -261,6 +282,7 @@ fn render_canvas_doc(
         .enumerate()
         .filter(|(_, b)| b.matches(&needle))
         .collect();
+    let visible_indices: Vec<usize> = filtered.iter().map(|(ix, _)| *ix).collect();
     let match_note = (!needle.is_empty()).then(|| {
         format!(
             "{} matching {}",
@@ -284,42 +306,67 @@ fn render_canvas_doc(
         )
     });
 
-    let header = render_canvas_header(&doc_ctx, cx);
-    let delete_confirm_bar = render_delete_confirm_bar(&doc_ctx, cx);
-    let updated_banner = render_updated_banner(&doc_ctx, cx);
-    let main_status_banner = render_status_banner(&doc_ctx, cx);
-    let find_bar = render_find_bar(&needle, match_note, search, cx);
-    let files_strip = render_files_strip(&doc_ctx, cx);
-    let document = render_document_body(&doc_ctx, filtered, &needle, cx);
+    let max_w = px(if ui.reader_mode { 680. } else { 760. });
+    let wrap_chrome = |el: AnyElement| {
+        div()
+            .w_full()
+            .max_w(max_w)
+            .mx_auto()
+            .px_8()
+            .pb_4()
+            .child(el)
+            .into_any_element()
+    };
+
+    let mut chrome_children: Vec<AnyElement> = Vec::new();
+    chrome_children.push(wrap_chrome(
+        render_canvas_header(&doc_ctx, cx).into_any_element(),
+    ));
+    if let Some(bar) = render_delete_confirm_bar(&doc_ctx, cx) {
+        chrome_children.push(wrap_chrome(bar.into_any_element()));
+    }
+    if let Some(banner) = render_draft_banner(&doc_ctx, cx) {
+        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    }
+    if let Some(banner) = render_updated_banner(&doc_ctx, cx) {
+        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    }
+    if let Some(banner) = render_status_banner(&doc_ctx, cx) {
+        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    }
+    if !ui.reader_mode {
+        if let Some(bar) = render_find_bar(&needle, match_note, search, cx) {
+            chrome_children.push(wrap_chrome(bar.into_any_element()));
+        }
+        if let Some(bar) = outline_bar {
+            chrome_children.push(wrap_chrome(bar.into_any_element()));
+        }
+        if let Some(strip) = render_files_strip(&doc_ctx, cx) {
+            chrome_children.push(wrap_chrome(strip.into_any_element()));
+        }
+    }
+    let block_start_ix = chrome_children.len();
+    let body_children = render_document_children(&doc_ctx, filtered, &needle, max_w, cx);
     let drawer = render_side_drawer(&doc_ctx, cx);
     let search_focus = search.map(|s| s.read(cx).focus_handle(cx));
-    let handle_key_down = build_canvas_key_handler(&doc_ctx, has_outline, search_focus);
+    let handle_key_down = build_canvas_key_handler(
+        &doc_ctx,
+        has_outline,
+        search_focus,
+        visible_indices,
+        block_start_ix,
+    );
 
-    let main_scroll = div()
+    let main_scroll = v_flex()
         .id("canvas-scroll")
         .flex_1()
         .min_w_0()
         .h_full()
         .overflow_y_scroll()
-        .child(
-            v_flex()
-                .w_full()
-                .max_w(px(if ui.reader_mode { 680. } else { 760. }))
-                .mx_auto()
-                .px_8()
-                .py_6()
-                .gap_4()
-                .child(header)
-                .children(delete_confirm_bar)
-                .children(updated_banner)
-                .children(main_status_banner)
-                .when(!ui.reader_mode, |col| {
-                    col.children(find_bar)
-                        .children(outline_bar)
-                        .children(files_strip)
-                })
-                .child(document),
-        );
+        .track_scroll(&ui.scroll_handle)
+        .py_6()
+        .children(chrome_children)
+        .children(body_children);
 
     let root = h_flex()
         .id(SharedString::from(format!("canvas-root-{key}")))
@@ -549,6 +596,8 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
     let key = doc_ctx.key;
     let key_edit = key.to_owned();
     let canvas_for_edit = doc_ctx.canvas.clone();
+    let server_md_for_edit = doc_ctx.server_md.clone();
+    let is_fixture = doc_ctx.is_fixture;
     let editing = doc_ctx.ui.editing;
     Some(
         Button::new(SharedString::from(format!("canvas-edit-toggle-{key}")))
@@ -563,21 +612,47 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
             .label(if editing { "Preview" } else { "Edit" })
             .tooltip("Toggle canvas reader / markdown editor")
             .on_click(move |_, window, cx| {
-                let md = canvas_for_edit.to_markdown();
-                let should_open = !ui_state(&key_edit, cx).editing;
-                let editor = if should_open {
-                    Some(cx.new(|cx| {
+                let prev = ui_state(&key_edit, cx);
+                let should_open = !prev.editing;
+                if should_open {
+                    if prev.editor.is_some() {
+                        // Resume preserved dirty draft without wiping in-progress edits.
+                        let latest_server = server_md_for_edit.clone();
+                        mutate_ui(
+                            &key_edit,
+                            |s| {
+                                s.editing = true;
+                                s.confirm_discard = false;
+                                s.emoji_popover_open = false;
+                                s.slash_menu_open = false;
+                                s.slash_dismissed_at = None;
+                                if !is_fixture
+                                    && s.base_revision_md
+                                        .as_deref()
+                                        .is_some_and(|b| b != latest_server.as_str())
+                                {
+                                    s.remote_changed_while_editing = true;
+                                }
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let md = canvas_for_edit.to_markdown();
+                    let base_md = if is_fixture {
+                        md.clone()
+                    } else {
+                        server_md_for_edit.clone()
+                    };
+                    let editor = cx.new(|cx| {
                         TextareaState::new(window, cx)
                             .auto_grow(10, 24)
                             .default_value(md.clone())
                             .placeholder("Write canvas markdown… (type / for insert commands)")
-                    }))
-                } else {
-                    None
-                };
-                if let Some(ref ed) = editor {
+                    });
                     let k_sub = key_edit.clone();
-                    cx.subscribe(ed, move |ed, event: &InputEvent, cx| {
+                    cx.subscribe(&editor, move |ed, event: &InputEvent, cx| {
                         if let InputEvent::Change = event {
                             let (val, slash_start) = {
                                 let st = ed.read(cx);
@@ -590,23 +665,49 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
                         }
                     })
                     .detach();
-                }
-                mutate_ui(
-                    &key_edit,
-                    |s| {
-                        s.editing = should_open;
-                        s.emoji_popover_open = false;
-                        s.slash_menu_open = false;
-                        s.slash_dismissed_at = None;
-                        if let Some(ed) = editor {
-                            s.undo_stack = vec![md];
+                    mutate_ui(
+                        &key_edit,
+                        |s| {
+                            s.editing = true;
+                            s.base_revision_md = Some(base_md);
+                            s.editor_initial_md = Some(md.clone());
+                            s.remote_changed_while_editing = false;
+                            s.confirm_discard = false;
+                            s.emoji_popover_open = false;
+                            s.slash_menu_open = false;
+                            s.slash_dismissed_at = None;
+                            s.undo_stack = vec![md.clone()];
                             s.redo_stack.clear();
-                            s.editor = Some(ed);
-                        }
-                    },
-                    window,
-                    cx,
-                );
+                            s.last_editor_text = Some(md);
+                            s.last_edit_at = None;
+                            s.editor = Some(editor);
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    let is_dirty = editor_is_dirty(&prev, cx);
+                    mutate_ui(
+                        &key_edit,
+                        |s| {
+                            s.editing = false;
+                            s.confirm_discard = false;
+                            s.emoji_popover_open = false;
+                            s.slash_menu_open = false;
+                            s.slash_dismissed_at = None;
+                            if !is_dirty {
+                                s.editor = None;
+                                s.base_revision_md = None;
+                                s.editor_initial_md = None;
+                                s.remote_changed_while_editing = false;
+                                s.last_editor_text = None;
+                                s.last_edit_at = None;
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                }
             }),
     )
 }
@@ -620,6 +721,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
     let key = doc_ctx.key;
     let k_up = key.to_owned();
     let doc_up = doc_ctx.canvas.clone();
+    let server_md_up = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.clone());
     let edit_cb = doc_ctx.actions.on_edit.clone();
     let is_fixture = doc_ctx.is_fixture;
 
@@ -634,6 +736,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
             .on_click(move |_, window, cx| {
                 let k_done = k_up.clone();
                 let doc_done = doc_up.clone();
+                let server_md_done = server_md_up.clone();
                 let edit_done = edit_cb.clone();
                 let on_done: CanvasUploadCompleteFn = Rc::new(
                     move |uploaded: UploadedCanvasFile, window: &mut Window, cx: &mut App| {
@@ -641,7 +744,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
                             return;
                         }
                         let md = canvas_file_markdown(&uploaded.filename, &uploaded.url);
-                        let mut updated = doc_done.clone();
+                        let mut updated = current_canvas_doc(&k_done, &doc_done, cx);
                         let block = if is_image_filename(&uploaded.filename) {
                             CanvasBlock::Image {
                                 url: uploaded.url.clone(),
@@ -667,7 +770,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
                             &k_done,
                             updated,
                             op,
-                            is_fixture,
+                            server_md_done.clone(),
                             edit_done.as_ref(),
                             window,
                             cx,
@@ -910,6 +1013,98 @@ fn render_delete_confirm_bar(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div
     )
 }
 
+/// Notice rendered in Preview mode when an unsaved editor draft has been preserved.
+fn render_draft_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
+    if doc_ctx.ui.editing || !editor_is_dirty(doc_ctx.ui, cx) {
+        return None;
+    }
+    let theme = cx.theme();
+    let key = doc_ctx.key;
+    let k_resume = key.to_owned();
+    let k_discard = key.to_owned();
+    let server_md_resume = doc_ctx.server_md.clone();
+    let is_fixture = doc_ctx.is_fixture;
+    Some(
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.warning.opacity(0.45))
+            .bg(theme.warning.opacity(0.12))
+            .text_xs()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Pencil)
+                            .size(px(14.))
+                            .text_color(theme.warning),
+                    )
+                    .child("Unsaved draft preserved."),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("canvas-draft-resume-{key}")))
+                            .debug_selector(|| format!("canvas-draft-resume-{key}"))
+                            .outline()
+                            .with_size(Size::XSmall)
+                            .label("Resume editing")
+                            .on_click(move |_, window, cx| {
+                                let latest_server = server_md_resume.clone();
+                                mutate_ui(
+                                    &k_resume,
+                                    |s| {
+                                        s.editing = true;
+                                        s.confirm_discard = false;
+                                        if !is_fixture
+                                            && s.base_revision_md
+                                                .as_deref()
+                                                .is_some_and(|b| b != latest_server.as_str())
+                                        {
+                                            s.remote_changed_while_editing = true;
+                                        }
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("canvas-draft-discard-{key}")))
+                            .debug_selector(|| format!("canvas-draft-discard-{key}"))
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .label("Discard draft")
+                            .on_click(move |_, window, cx| {
+                                mutate_ui(
+                                    &k_discard,
+                                    |s| {
+                                        s.editor = None;
+                                        s.base_revision_md = None;
+                                        s.editor_initial_md = None;
+                                        s.remote_changed_while_editing = false;
+                                        s.confirm_discard = false;
+                                        s.undo_stack.clear();
+                                        s.redo_stack.clear();
+                                        s.last_editor_text = None;
+                                        s.last_edit_at = None;
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    ),
+            ),
+    )
+}
+
 /// Unobtrusive "Canvas updated" live banner (`F-COLLAB-185`).
 fn render_updated_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
     let note = doc_ctx.actions.updated_note.clone()?;
@@ -944,6 +1139,8 @@ fn render_updated_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                 h_flex()
                     .gap_1()
                     .when_some(on_refresh, |row, refresh_cb| {
+                        let k_refresh = key.to_owned();
+                        let is_fixture = doc_ctx.is_fixture;
                         row.child(
                             Button::new(SharedString::from(format!("canvas-upd-refresh-{key}")))
                                 .debug_selector(|| format!("canvas-upd-refresh-{key}"))
@@ -951,7 +1148,21 @@ fn render_updated_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                                 .with_size(Size::XSmall)
                                 .icon(IconName::RefreshCw)
                                 .label("Refresh")
-                                .on_click(move |_, window, cx| refresh_cb(window, cx)),
+                                .on_click(move |_, window, cx| {
+                                    if !is_fixture {
+                                        mutate_ui(
+                                            &k_refresh,
+                                            |s| {
+                                                s.local_doc = None;
+                                                s.optimistic_base_md = None;
+                                                s.optimistic_intermediates.clear();
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    refresh_cb(window, cx);
+                                }),
                         )
                     })
                     .when_some(on_dismiss, |row, dismiss_cb| {
@@ -1235,18 +1446,30 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
     Some(strip)
 }
 
-fn render_document_body(
+fn render_document_children(
     doc_ctx: &CanvasDocCtx<'_>,
     filtered: Vec<(usize, &CanvasBlock)>,
     needle: &str,
+    max_w: gpui_kit::gpui::Pixels,
     cx: &App,
-) -> Div {
+) -> Vec<AnyElement> {
+    let wrap_centered = |el: AnyElement| {
+        div()
+            .w_full()
+            .max_w(max_w)
+            .mx_auto()
+            .px_8()
+            .child(el)
+            .into_any_element()
+    };
+
     if doc_ctx.ui.editing {
-        return if let Some(editor) = doc_ctx.ui.editor.clone() {
+        let editor_el = if let Some(editor) = doc_ctx.ui.editor.clone() {
             render_canvas_editor(
                 CanvasEditorCtx {
                     key: doc_ctx.key,
                     canvas: doc_ctx.canvas,
+                    server_md: doc_ctx.server_md.clone(),
                     ui: doc_ctx.ui,
                     editor,
                     on_edit: doc_ctx.actions.on_edit.clone(),
@@ -1258,24 +1481,31 @@ fn render_document_body(
         } else {
             v_flex()
         };
+        return vec![wrap_centered(editor_el.into_any_element())];
     }
 
     if filtered.is_empty() {
-        return v_flex().py_8().items_center().child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(if needle.is_empty() {
-                    "This canvas is empty."
-                } else {
-                    "No matching sections in this canvas."
-                }),
-        );
+        return vec![wrap_centered(
+            v_flex()
+                .py_8()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if needle.is_empty() {
+                            "This canvas is empty."
+                        } else {
+                            "No matching sections in this canvas."
+                        }),
+                )
+                .into_any_element(),
+        )];
     }
 
     filtered
         .into_iter()
-        .fold(v_flex().gap_3(), |doc_col, (block_ix, block)| {
+        .map(|(block_ix, block)| {
             let section_id = doc_ctx
                 .canvas
                 .section_ids
@@ -1284,6 +1514,7 @@ fn render_document_body(
             let block_ctx = CanvasBlockRenderCtx {
                 key: doc_ctx.key,
                 canvas: doc_ctx.canvas,
+                server_md: &doc_ctx.server_md,
                 ui: doc_ctx.ui,
                 actions: doc_ctx.actions,
                 block_ix,
@@ -1291,8 +1522,16 @@ fn render_document_body(
                 can_edit: doc_ctx.can_edit,
                 is_fixture: doc_ctx.is_fixture,
             };
-            doc_col.child(render_block_row(&block_ctx, block, cx))
+            div()
+                .w_full()
+                .max_w(max_w)
+                .mx_auto()
+                .px_8()
+                .pb_3()
+                .child(render_block_row(&block_ctx, block, cx))
+                .into_any_element()
         })
+        .collect()
 }
 
 fn render_block_row(
@@ -1316,6 +1555,7 @@ fn render_block_row(
         .then(|| render_inline_section_actions_bar(ctx, block_md.clone(), cx));
 
     let canvas_ctx = ctx.canvas.clone();
+    let server_md_ctx = ctx.server_md.to_owned();
     let key_ctx = key.to_owned();
     let on_edit_ctx = ctx.actions.on_edit.clone();
     let on_pin_ctx = ctx.actions.on_pin_tab.clone();
@@ -1327,6 +1567,7 @@ fn render_block_row(
     let drag_key_over = key.to_owned();
     let drag_key_drop = key.to_owned();
     let canvas_drop = ctx.canvas.clone();
+    let server_md_drop = (!is_fixture).then(|| ctx.server_md.to_owned());
     let on_edit_drop = ctx.actions.on_edit.clone();
     let k_focus = key.to_owned();
 
@@ -1362,13 +1603,13 @@ fn render_block_row(
                     if drag.key != drag_key_drop || drag.from_ix == block_ix {
                         return;
                     }
-                    let mut updated = canvas_drop.clone();
+                    let mut updated = current_canvas_doc(&drag_key_drop, &canvas_drop, cx);
                     if let Some(op) = updated.reorder_block_op(drag.from_ix, block_ix) {
                         commit_block_edit(
                             &drag_key_drop,
                             updated,
                             op,
-                            is_fixture,
+                            server_md_drop.clone(),
                             on_edit_drop.as_ref(),
                             window,
                             cx,
@@ -1430,6 +1671,7 @@ fn render_block_row(
                 block_count,
                 is_fixture,
                 canvas: &canvas_ctx,
+                server_md: &server_md_ctx,
                 section_id: sid_ctx.as_deref(),
                 on_edit: on_edit_ctx.as_ref(),
             };
@@ -1495,17 +1737,32 @@ fn any_canvas_input_focused(
     cx: &App,
 ) -> bool {
     search_focus.is_some_and(|fh| fh.is_focused(window))
+        || state
+            .checklist_add_input
+            .as_ref()
+            .is_some_and(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
         || [
             state.editor.as_ref(),
             state.comment_input.as_ref(),
             state.reply_input.as_ref(),
             state.share_target_input.as_ref(),
             state.image_alt_input.as_ref(),
-            state.checklist_add_input.as_ref(),
         ]
         .into_iter()
         .flatten()
         .any(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+}
+
+fn scroll_focused_visible_into_view(
+    state: &CanvasUiState,
+    visible_indices: &[usize],
+    block_start_ix: usize,
+) {
+    if let Some(focused) = state.keyboard.focused_block
+        && let Some(vis_pos) = visible_indices.iter().position(|&ix| ix == focused)
+    {
+        state.scroll_handle.scroll_to_item(block_start_ix + vis_pos);
+    }
 }
 
 /// Keyboard handler for focus regions (`F6`/`Shift+F6`), block navigation (`Up`/`Down`),
@@ -1515,11 +1772,13 @@ fn build_canvas_key_handler(
     doc_ctx: &CanvasDocCtx<'_>,
     has_outline: bool,
     search_focus: Option<FocusHandle>,
+    visible_indices: Vec<usize>,
+    block_start_ix: usize,
 ) -> impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static {
     let key_kb = doc_ctx.key.to_owned();
     let doc_kb = doc_ctx.canvas.clone();
+    let server_md_kb = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.clone());
     let can_edit = doc_ctx.can_edit;
-    let is_fixture = doc_ctx.is_fixture;
     let on_edit_kb = doc_ctx.actions.on_edit.clone();
     let on_media_kb = doc_ctx.actions.on_open_media.clone();
     let on_embed_kb = doc_ctx.actions.on_open_embed.clone();
@@ -1543,11 +1802,10 @@ fn build_canvas_key_handler(
                         has_outline && !s.reader_mode,
                         s.comments_open,
                     );
-                    if s.keyboard.region == CanvasFocusRegion::Document
-                        && s.keyboard.focused_block.is_none()
-                        && !doc_kb.blocks.is_empty()
-                    {
-                        s.keyboard.focused_block = Some(0);
+                    if s.keyboard.region == CanvasFocusRegion::Document {
+                        s.keyboard.focused_block =
+                            clamp_visible_block(s.keyboard.focused_block, &visible_indices);
+                        scroll_focused_visible_into_view(s, &visible_indices, block_start_ix);
                     }
                 },
                 window,
@@ -1574,11 +1832,11 @@ fn build_canvas_key_handler(
         if (k == "." && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform)
             || (k == "." && ks.modifiers.secondary(cx) && ks.modifiers.shift)
         {
-            let count = doc_kb.blocks.len();
             mutate_ui(
                 &key_kb,
                 |s| {
-                    let _ = toggle_section_actions_shortcut(&mut s.keyboard, count);
+                    let _ = toggle_section_actions_visible(&mut s.keyboard, &visible_indices);
+                    scroll_focused_visible_into_view(s, &visible_indices, block_start_ix);
                 },
                 window,
                 cx,
@@ -1589,12 +1847,12 @@ fn build_canvas_key_handler(
         if state.keyboard.region == CanvasFocusRegion::Document {
             if k == "up" || k == "down" {
                 let delta = if k == "up" { -1 } else { 1 };
-                let count = doc_kb.blocks.len();
                 mutate_ui(
                     &key_kb,
                     |s| {
                         s.keyboard.focused_block =
-                            step_block(s.keyboard.focused_block, delta, count);
+                            step_visible_block(s.keyboard.focused_block, delta, &visible_indices);
+                        scroll_focused_visible_into_view(s, &visible_indices, block_start_ix);
                     },
                     window,
                     cx,
@@ -1603,14 +1861,17 @@ fn build_canvas_key_handler(
                 return;
             }
             if k == "enter" || k == "space" {
-                let Some(act) = activate_focused_block(&doc_kb, state.keyboard.focused_block)
-                else {
+                let visible_focus = state
+                    .keyboard
+                    .focused_block
+                    .filter(|ix| visible_indices.contains(ix));
+                let Some(act) = activate_focused_block(&doc_kb, visible_focus) else {
                     return;
                 };
                 match act {
                     CanvasActivation::ToggleChecklist { block_ix, item_ix } => {
                         if can_edit {
-                            let mut updated = doc_kb.clone();
+                            let mut updated = current_canvas_doc(&key_kb, &doc_kb, cx);
                             let sid = updated.section_ids.get(block_ix).and_then(|s| s.clone());
                             if let Some(section_md) =
                                 updated.toggle_checklist_item(block_ix, item_ix)
@@ -1621,7 +1882,7 @@ fn build_canvas_key_handler(
                                     &key_kb,
                                     updated,
                                     op,
-                                    is_fixture,
+                                    server_md_kb.clone(),
                                     on_edit_kb.as_ref(),
                                     window,
                                     cx,
@@ -1650,5 +1911,340 @@ fn build_canvas_key_handler(
                 cx.stop_propagation();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod render_regression_tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::base::Root;
+    use gpui_kit::gpui::{self, Context, Modifiers, Render};
+
+    use super::*;
+    use crate::canvas::{clear_ui_store, cycle_canvas_focus_region};
+
+    #[gpui::test]
+    fn live_canvas_optimistic_block_edits_compose_rapid_clicks_and_clear_on_server_sync(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct OptimisticHost {
+            doc: CanvasDoc,
+            edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+        }
+        impl Render for OptimisticHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let edits = self.edits.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0OPT",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(move |op, _, _| edits.borrow_mut().push(op))),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let initial_md = "- [ ] Task A\n- [ ] Task B\n\n| H1 |\n| --- |\n| V1 |";
+        let doc = CanvasDoc::from_markdown("Optimistic".into(), "Live".into(), initial_md);
+        let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_in = edits.clone();
+        let host_slot: Rc<RefCell<Option<Entity<OptimisticHost>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(900.), gpui::px(900.)),
+            move |window, cx| {
+                let host = cx.new(|_| OptimisticHost {
+                    doc,
+                    edits: edits_in,
+                });
+                *host_in.borrow_mut() = Some(host.clone());
+                Root::new(host, window, cx)
+            },
+        );
+        let host = host_slot.borrow_mut().take().expect("OptimisticHost");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // Rapidly toggle both checklist items and add a table row + column before any server reply.
+        for sel in [
+            "canvas-chk-F0OPT-0-0",
+            "canvas-chk-F0OPT-0-1",
+            "canvas-tbl-add-row-F0OPT-1",
+            "canvas-tbl-add-col-F0OPT-1",
+        ] {
+            let pt = vcx.debug_bounds(sel).expect(sel).center();
+            vcx.simulate_click(pt, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        let composed_doc = vcx.read(|cx| {
+            ui_state("F0OPT", cx)
+                .local_doc
+                .expect("live optimistic local_doc must be active")
+        });
+        let composed_md = composed_doc.to_markdown();
+        assert!(
+            composed_md.contains("- [x] Task A") && composed_md.contains("- [x] Task B"),
+            "rapid checklist toggles must compose instead of overwriting each other: {composed_md}"
+        );
+        assert!(
+            composed_md.contains("| H1 | Column 2 |"),
+            "rapid table +Row/+Col clicks must compose on top of optimistic doc: {composed_md}"
+        );
+        assert_eq!(edits.borrow().len(), 4);
+
+        // Once the server CanvasDoc catches up, optimistic local_doc clears cleanly.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.doc = composed_doc;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            assert!(
+                ui_state("F0OPT", cx).local_doc.is_none(),
+                "optimistic local_doc must clear once incoming server doc matches"
+            );
+        });
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn manual_refresh_clears_pending_optimistic_live_doc(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct RefreshHost {
+            doc: CanvasDoc,
+            refreshed: Rc<RefCell<usize>>,
+        }
+        impl Render for RefreshHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let refreshed = self.refreshed.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0REF",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(|_, _, _| {})),
+                        updated_note: Some("Canvas updated".to_owned()),
+                        on_refresh_canvas: Some(Rc::new(move |_, _| {
+                            *refreshed.borrow_mut() += 1;
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let refreshed = Rc::new(RefCell::new(0usize));
+        let refreshed_in = refreshed.clone();
+        let doc = CanvasDoc::from_markdown("Ref".into(), "Live".into(), "- [ ] Task A");
+        let win = cx.open_window(
+            gpui::size(gpui::px(900.), gpui::px(700.)),
+            move |window, cx| {
+                let host = cx.new(|_| RefreshHost {
+                    doc,
+                    refreshed: refreshed_in,
+                });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // Create a pending optimistic block edit.
+        let chk_pt = vcx
+            .debug_bounds("canvas-chk-F0REF-0-0")
+            .expect("checklist item")
+            .center();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(ui_state("F0REF", cx).local_doc.is_some());
+        });
+
+        // Clicking explicit Refresh must clear optimistic state and invoke the refresh callback.
+        let refresh_pt = vcx
+            .debug_bounds("canvas-upd-refresh-F0REF")
+            .expect("refresh button")
+            .center();
+        vcx.simulate_click(refresh_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let st = ui_state("F0REF", cx);
+            assert!(st.local_doc.is_none());
+            assert!(st.optimistic_base_md.is_none());
+            assert!(st.optimistic_intermediates.is_empty());
+        });
+        assert_eq!(*refreshed.borrow(), 1);
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn filtered_keyboard_navigation_steps_only_visible_blocks_and_scrolls_into_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct NavHost {
+            doc: CanvasDoc,
+            query: String,
+            edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+        }
+        impl Render for NavHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let edits = self.edits.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0NAV",
+                    Some(&loaded),
+                    &self.query,
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(move |op, _, _| edits.borrow_mut().push(op))),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let mut blocks = vec![
+            CanvasBlock::Checklist(vec![(false, "Hidden task".into())]),
+            CanvasBlock::Paragraph("Target alpha block".into()),
+            CanvasBlock::Paragraph("Hidden filler 1".into()),
+            CanvasBlock::Paragraph("Hidden filler 2".into()),
+            CanvasBlock::Paragraph("Target beta block".into()),
+        ];
+        for i in 0..10 {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Long scrolling section {i} with enough copy to fill the short viewport."
+            )));
+        }
+        let doc = CanvasDoc {
+            title: "Nav".into(),
+            meta: "Live".into(),
+            section_ids: vec![None; blocks.len()],
+            blocks,
+        };
+        let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_in = edits.clone();
+        let host_slot: Rc<RefCell<Option<Entity<NavHost>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(700.), gpui::px(240.)),
+            move |window, cx| {
+                let host = cx.new(|_| NavHost {
+                    doc,
+                    query: "target".into(),
+                    edits: edits_in,
+                });
+                *host_in.borrow_mut() = Some(host.clone());
+                Root::new(host, window, cx)
+            },
+        );
+        let host = host_slot.borrow_mut().take().expect("NavHost");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            // Pre-seed focus on hidden block 0 (the checklist) and focus the canvas root.
+            let _ = cycle_canvas_focus_region("F0NAV", true, false, window, cx);
+            mutate_ui(
+                "F0NAV",
+                |s| {
+                    s.keyboard.region = CanvasFocusRegion::Document;
+                    s.keyboard.focused_block = Some(0);
+                },
+                window,
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+
+        // Pressing Space while focused_block points to a hidden checklist must NOT mutate it.
+        vcx.simulate_keystrokes("space");
+        vcx.run_until_parked();
+        assert!(
+            edits.borrow().is_empty(),
+            "Space/Enter must never mutate a hidden filtered-out checklist block"
+        );
+
+        // Down steps strictly through visible indices [1, 4], skipping hidden blocks 0, 2, 3.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read(|cx| ui_state("F0NAV", cx).keyboard.focused_block),
+            Some(1)
+        );
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read(|cx| ui_state("F0NAV", cx).keyboard.focused_block),
+            Some(4)
+        );
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read(|cx| ui_state("F0NAV", cx).keyboard.focused_block),
+            Some(4),
+            "Down must clamp at the last visible block"
+        );
+
+        // Clear filter so all 15 blocks render in the 240px viewport, then step down to the end
+        // and verify canvas-scroll scrolled into view via ScrollHandle::scroll_to_item.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.query.clear();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        for _ in 0..12 {
+            vcx.simulate_keystrokes("down");
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let scroll_y = vcx.read(|cx| ui_state("F0NAV", cx).scroll_handle.offset().y);
+        assert!(
+            scroll_y < px(0.),
+            "keyboard navigation down a tall canvas must scroll canvas-scroll into view, got offset.y = {scroll_y:?}"
+        );
+        vcx.update(|_, cx| clear_ui_store(cx));
     }
 }

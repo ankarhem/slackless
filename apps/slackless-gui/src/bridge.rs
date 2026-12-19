@@ -260,13 +260,47 @@ pub(crate) const ZOOM: LocalKey<usize, usize> = LocalKey::new(
             .filter(|level| *level < crate::zoom::FACTORS.len())
     },
 );
-/// All Preferences settings.
+/// Encode app-wide [`Settings`] while omitting per-workspace `palette` so writing global
+/// settings across all workspaces never leaks one workspace's color theme into another.
+fn encode_settings(settings: &Settings) -> Option<String> {
+    let mut value = serde_json::to_value(settings).ok()?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("palette");
+    }
+    serde_json::to_string(&value).ok()
+}
+
+/// All Preferences settings (app-wide; per-workspace color theme lives in [`WORKSPACE_PALETTE`]).
 pub(crate) const SETTINGS: LocalKey<Settings, Settings> = LocalKey::new(
     "preferences_settings",
     "preferences",
+    encode_settings,
+    json_decode,
+);
+/// Per-workspace color theme palette chosen in Preferences (kept separate from app-wide
+/// [`SETTINGS`] so global preference edits in one workspace never overwrite another workspace's
+/// theme).
+pub(crate) const WORKSPACE_PALETTE: LocalKey<theme::Palette, theme::Palette> = LocalKey::new(
+    "workspace_palette",
+    "workspace color theme",
     json_encode,
     json_decode,
 );
+
+/// Parse a legacy `"palette"` field stored inside a pre-split [`SETTINGS`] JSON payload.
+fn parse_legacy_settings_palette(raw: &str) -> Option<theme::Palette> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let palette = value.get("palette")?;
+    serde_json::from_value(palette.clone()).ok()
+}
+
+/// Read a workspace's persisted color theme palette from [`WORKSPACE_PALETTE`], falling back to
+/// a legacy `"palette"` field stored inside [`SETTINGS`] on pre-split databases.
+pub(crate) fn read_workspace_palette(local: &HashMap<String, String>) -> Option<theme::Palette> {
+    WORKSPACE_PALETTE
+        .read(local)
+        .or_else(|| SETTINGS.raw(local).and_then(parse_legacy_settings_palette))
+}
 /// Cached `(members, apps)` counts per channel.
 pub(crate) const CHANNEL_COUNTS_CACHE: LocalKey<ChannelCounts, ChannelCounts> = LocalKey::new(
     "channel_counts_cache",
@@ -1207,6 +1241,42 @@ impl CoreBridge {
         })
     }
 
+    /// Live mode: persist app-wide [`Settings`] (which omits per-workspace `palette`) off the UI
+    /// thread while preserving any legacy `"palette"` field from [`SETTINGS`] into
+    /// [`WORKSPACE_PALETTE`] first if [`WORKSPACE_PALETTE`] is still unset. `None` offline.
+    pub fn remember_settings(
+        &self,
+        settings: &Settings,
+    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.store.clone()?;
+        let encoded = (SETTINGS.encode)(settings)?;
+        let what = SETTINGS.what;
+        Some(async move {
+            let Ok(mut store) = store.lock() else {
+                return;
+            };
+            if matches!(store.local(&team, WORKSPACE_PALETTE.key), Ok(None))
+                && let Some(legacy_palette) = store
+                    .local(&team, SETTINGS.key)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| parse_legacy_settings_palette(&raw))
+                && let Some(encoded_palette) = (WORKSPACE_PALETTE.encode)(&legacy_palette)
+                && let Err(e) = store.set_local(&team, WORKSPACE_PALETTE.key, &encoded_palette)
+            {
+                tracing::warn!(
+                    what = WORKSPACE_PALETTE.what,
+                    error = %e,
+                    "could not migrate legacy workspace palette"
+                );
+            }
+            if let Err(e) = store.set_local(&team, SETTINGS.key, &encoded) {
+                tracing::warn!(what, error = %e, "could not persist local state");
+            }
+        })
+    }
+
     /// The Preferences settings saved locally; `None` offline or before the first save.
     #[cfg(test)]
     pub fn settings(&self) -> Option<Settings> {
@@ -1630,6 +1700,11 @@ mod tests {
         run_ready(bridge.remember(&FONT, &1).unwrap());
         run_ready(bridge.remember(&ZOOM, &4).unwrap());
         run_ready(bridge.remember(&SETTINGS, &settings).unwrap());
+        run_ready(
+            bridge
+                .remember(&WORKSPACE_PALETTE, &theme::Palette::Lagoon)
+                .expect("remember workspace palette"),
+        );
         run_ready(bridge.remember(&DRAFTS, drafts.as_slice()).unwrap());
         run_ready(
             bridge
@@ -1679,6 +1754,80 @@ mod tests {
         assert_eq!(decoded_settings.keywords, "deploy, urgent");
         assert!(!decoded_settings.enter_sends);
         assert_eq!(bridge.settings().unwrap().keywords, "deploy, urgent");
+        assert_eq!(WORKSPACE_PALETTE.read(&local), Some(theme::Palette::Lagoon));
+        assert_eq!(read_workspace_palette(&local), Some(theme::Palette::Lagoon));
+        // New SETTINGS writes omit `palette`, while legacy DBs with `"palette"` inside
+        // `preferences_settings` still decode cleanly via `read_workspace_palette`.
+        let raw_settings = SETTINGS.raw(&local).expect("encoded settings raw");
+        assert!(
+            !raw_settings.contains("\"palette\""),
+            "encoded SETTINGS must omit per-workspace palette: {raw_settings}"
+        );
+        let mut legacy_local = HashMap::new();
+        legacy_local.insert(
+            SETTINGS.name().into(),
+            r#"{"palette":"Aubergine","clock_24h":true}"#.into(),
+        );
+        assert_eq!(
+            read_workspace_palette(&legacy_local),
+            Some(theme::Palette::Aubergine)
+        );
+        legacy_local.insert(
+            WORKSPACE_PALETTE.name().into(),
+            serde_json::to_string(&theme::Palette::Jade).expect("encode jade"),
+        );
+        assert_eq!(
+            read_workspace_palette(&legacy_local),
+            Some(theme::Palette::Jade),
+            "explicit WORKSPACE_PALETTE must take precedence over legacy SETTINGS.palette"
+        );
+
+        // `remember_settings` migrates a legacy `SETTINGS.palette` into `WORKSPACE_PALETTE`
+        // before overwriting `SETTINGS`, and leaves an existing `WORKSPACE_PALETTE` untouched.
+        let legacy_bridge = memory_bridge();
+        legacy_bridge
+            .store()
+            .expect("legacy bridge store")
+            .lock()
+            .expect("lock legacy bridge store")
+            .set_local(
+                &TeamId::from("T0TEST"),
+                SETTINGS.name(),
+                r#"{"palette":"Jade","clock_24h":false}"#,
+            )
+            .expect("seed legacy SETTINGS");
+        let updated = Settings {
+            clock_24h: true,
+            palette: theme::Palette::Aubergine,
+            ..Settings::default()
+        };
+        run_ready(
+            legacy_bridge
+                .remember_settings(&updated)
+                .expect("remember_settings"),
+        );
+        let migrated_local = legacy_bridge.all_local();
+        assert_eq!(
+            WORKSPACE_PALETTE.read(&migrated_local),
+            Some(theme::Palette::Jade),
+            "remember_settings must preserve legacy SETTINGS.palette in WORKSPACE_PALETTE"
+        );
+        assert_eq!(
+            read_workspace_palette(&migrated_local),
+            Some(theme::Palette::Jade)
+        );
+        assert!(
+            SETTINGS
+                .read(&migrated_local)
+                .expect("migrated settings")
+                .clock_24h
+        );
+        assert!(
+            !SETTINGS
+                .raw(&migrated_local)
+                .expect("migrated raw settings")
+                .contains("\"palette\"")
+        );
         assert_eq!(DRAFTS.read(&local), Some(drafts.clone()));
         assert_eq!(bridge.read_local(&DRAFTS), Some(drafts));
         assert_eq!(

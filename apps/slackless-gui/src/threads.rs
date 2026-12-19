@@ -174,6 +174,12 @@ pub enum ThreadPanelEvent {
     RetryOutbox(i64),
     /// Discard a durable V13 outbox reply shown inline at the bottom of this thread.
     DiscardOutbox(i64),
+    /// A thread reply draft changed (saved, updated, or cleared) and should be synced to Slack.
+    SyncDraft {
+        channel: ChannelId,
+        thread_ts: Ts,
+        text: String,
+    },
 }
 
 /// Avatar chip size and the text-column inset (avatar plus its gap), mirroring `messages.rs`
@@ -271,6 +277,9 @@ pub struct ThreadPanel {
     cache_lru: Vec<(ChannelId, Ts)>,
     /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
     drafts: std::collections::HashMap<(ChannelId, Ts), String>,
+    /// Last draft text synced to (or merged from) Slack cloud per `(channel, thread_ts)`, used to
+    /// suppress redundant `ThreadPanelEvent::SyncDraft` emissions when a draft is unchanged.
+    synced_drafts: std::collections::HashMap<(ChannelId, Ts), String>,
     /// Whether the "Replying in thread" hint above the composer shows (Reply in thread action).
     reply_hint: bool,
     /// Message currently edited in place; its WYSIWYG draft lives in `edit_composer`.
@@ -340,7 +349,9 @@ impl ThreadPanel {
                         ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
                         ComposerEvent::SubmitWithFiles { content, files } => {
                             if let Some((channel, thread_ts)) = this.thread.clone() {
-                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
+                                let key = (channel.clone(), thread_ts.clone());
+                                this.drafts.remove(&key);
+                                this.emit_draft_sync(key, String::new(), cx);
                                 cx.emit(ThreadPanelEvent::ReplyWithFiles {
                                     channel,
                                     thread_ts,
@@ -368,7 +379,9 @@ impl ThreadPanel {
                         }
                         ComposerEvent::Schedule { text, when } => {
                             if let Some((channel, thread_ts)) = this.thread.clone() {
-                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
+                                let key = (channel.clone(), thread_ts.clone());
+                                this.drafts.remove(&key);
+                                this.emit_draft_sync(key, String::new(), cx);
                                 cx.emit(ThreadPanelEvent::Schedule {
                                     channel,
                                     thread_ts,
@@ -418,6 +431,7 @@ impl ThreadPanel {
                 cache: std::collections::HashMap::new(),
                 cache_lru: Vec::new(),
                 drafts: std::collections::HashMap::new(),
+                synced_drafts: std::collections::HashMap::new(),
                 reply_hint: false,
                 editing: None,
                 edit_composer,
@@ -596,10 +610,126 @@ impl ThreadPanel {
             .update(cx, |composer, cx| composer.set_enter_sends(enter_sends, cx));
     }
 
+    /// Record a draft text change for `key` if it differs from the last cloud-synced value,
+    /// returning `Some((channel, thread_ts, normalized_text))` when a cloud sync is needed.
+    fn take_draft_sync(
+        &mut self,
+        key: (ChannelId, Ts),
+        text: String,
+    ) -> Option<(ChannelId, Ts, String)> {
+        let normalized = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text
+        };
+        let prev = self.synced_drafts.get(&key).map_or("", String::as_str);
+        if normalized == prev {
+            return None;
+        }
+        if normalized.is_empty() {
+            self.synced_drafts.remove(&key);
+        } else {
+            self.synced_drafts.insert(key.clone(), normalized.clone());
+        }
+        Some((key.0, key.1, normalized))
+    }
+
+    fn emit_draft_sync(&mut self, key: (ChannelId, Ts), text: String, cx: &mut Context<Self>) {
+        if let Some((channel, thread_ts, text)) = self.take_draft_sync(key, text) {
+            cx.emit(ThreadPanelEvent::SyncDraft {
+                channel,
+                thread_ts,
+                text,
+            });
+        }
+    }
+
+    fn defer_draft_sync(
+        &self,
+        channel: ChannelId,
+        thread_ts: Ts,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |panel, cx| {
+                if panel
+                    .synced_drafts
+                    .get(&(channel.clone(), thread_ts.clone()))
+                    .map_or("", String::as_str)
+                    == text
+                {
+                    cx.emit(ThreadPanelEvent::SyncDraft {
+                        channel,
+                        thread_ts,
+                        text,
+                    });
+                }
+            });
+        });
+    }
+
+    /// Save the open thread's reply composer text into `self.drafts` and return
+    /// `Some((channel, thread_ts, text))` if it changed since the last cloud sync.
+    pub fn save_draft(&mut self, cx: &mut Context<Self>) -> Option<(ChannelId, Ts, String)> {
+        let key = self.thread.clone()?;
+        let text = self.composer.read(cx).text();
+        if text.trim().is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key.clone(), text.clone());
+        }
+        self.take_draft_sync(key, text)
+    }
+
+    /// Merge a cloud-synced thread draft from Slack (`Event::CloudDrafts`) without clobbering
+    /// an existing non-empty local draft or text the user is actively typing in the open composer.
+    /// Returns `true` when the cloud draft was applied.
+    pub fn merge_cloud_draft(
+        &mut self,
+        channel: ChannelId,
+        thread_ts: Ts,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if thread_ts.as_str().is_empty() || text.trim().is_empty() {
+            return false;
+        }
+        let key = (channel, thread_ts);
+        if self.thread.as_ref() == Some(&key) {
+            let current = self.composer.read(cx).text();
+            if !current.trim().is_empty() {
+                self.synced_drafts.insert(key, text);
+                return false;
+            }
+            self.drafts.insert(key.clone(), text.clone());
+            self.synced_drafts.insert(key, text.clone());
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft(&text, cx));
+            cx.notify();
+            return true;
+        }
+        if self
+            .drafts
+            .get(&key)
+            .is_some_and(|existing| !existing.trim().is_empty())
+        {
+            self.synced_drafts.insert(key, text);
+            return false;
+        }
+        self.drafts.insert(key.clone(), text.clone());
+        self.synced_drafts.insert(key, text);
+        true
+    }
+
     /// Clear the reply composer's draft (e.g. after confirming a Custom Schedule Send).
     pub fn clear_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(key) = &self.thread {
-            self.drafts.remove(key);
+        if let Some(key) = self.thread.clone() {
+            self.drafts.remove(&key);
+            if let Some((channel, thread_ts, text)) = self.take_draft_sync(key, String::new()) {
+                self.defer_draft_sync(channel, thread_ts, text, cx);
+            }
         }
         self.composer
             .update(cx, |composer, cx| composer.load_draft("", cx));
@@ -719,13 +849,8 @@ impl ThreadPanel {
         let key = (channel.clone(), thread_ts.clone());
         let switching = self.thread.as_ref() != Some(&key);
         if switching {
-            if let Some(prev) = self.thread.clone() {
-                let prev_text = self.composer.read(cx).text();
-                if prev_text.trim().is_empty() {
-                    self.drafts.remove(&prev);
-                } else {
-                    self.drafts.insert(prev, prev_text);
-                }
+            if let Some((prev_channel, prev_thread_ts, prev_text)) = self.save_draft(cx) {
+                self.defer_draft_sync(prev_channel, prev_thread_ts, prev_text, cx);
             }
             let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
             self.composer
@@ -1146,7 +1271,9 @@ impl ThreadPanel {
         let Some((channel, thread_ts)) = self.thread.clone() else {
             return;
         };
-        self.drafts.remove(&(channel.clone(), thread_ts.clone()));
+        let key = (channel.clone(), thread_ts.clone());
+        self.drafts.remove(&key);
+        self.emit_draft_sync(key, String::new(), cx);
         // Skip synthetic optimistic echo while offline in live mode so the durable V13 inline
         // outbox card renders cleanly without duplicating the reply.
         if self.fixtures.sample || !self.offline {
@@ -1231,6 +1358,14 @@ impl ThreadPanel {
                 let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
                 self.sync_list(show_deleted, false);
             }
+            if !text.trim().is_empty() {
+                self.drafts.insert(key.clone(), text.to_owned());
+            } else {
+                self.drafts.remove(&key);
+            }
+            if let Some((ch, ts, sync_text)) = self.take_draft_sync(key, text.to_owned()) {
+                self.defer_draft_sync(ch, ts, sync_text, cx);
+            }
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(text, cx));
             cx.notify();
@@ -1253,14 +1388,18 @@ impl ThreadPanel {
         cx: &mut Context<Self>,
     ) {
         let key = (channel.clone(), thread_ts.clone());
+        if !text.trim().is_empty() {
+            self.drafts.insert(key.clone(), text.to_owned());
+        } else {
+            self.drafts.remove(&key);
+        }
         if self.thread.as_ref() == Some(&key) {
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(text, cx));
             cx.notify();
-        } else if !text.trim().is_empty() {
-            self.drafts.insert(key, text.to_owned());
-        } else {
-            self.drafts.remove(&key);
+        }
+        if let Some((ch, ts, sync_text)) = self.take_draft_sync(key, text.to_owned()) {
+            self.defer_draft_sync(ch, ts, sync_text, cx);
         }
     }
 
@@ -1630,6 +1769,7 @@ impl ThreadPanel {
                 self.cache.remove(&key);
                 self.cache_lru.retain(|k| k != &key);
                 self.drafts.remove(&key);
+                self.emit_draft_sync(key, String::new(), cx);
             }
             self.composer
                 .update(cx, |composer, cx| composer.load_draft("", cx));
@@ -2269,7 +2409,16 @@ impl Render for ThreadPanel {
                             .with_size(Size::Small)
                             .icon(IconName::X)
                             .tooltip("Close")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadPanelEvent::Close))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some((channel, thread_ts, text)) = this.save_draft(cx) {
+                                    cx.emit(ThreadPanelEvent::SyncDraft {
+                                        channel,
+                                        thread_ts,
+                                        text,
+                                    });
+                                }
+                                cx.emit(ThreadPanelEvent::Close);
+                            })),
                     ),
             );
 
@@ -4711,5 +4860,201 @@ mod tests {
                 assert_eq!(p.composer.read(cx).text(), "preserved while closed");
             });
         });
+    }
+
+    #[gpui::test]
+    fn merge_cloud_draft_populates_empty_thread_without_clobbering_local_draft(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let root_a_ts = Ts::from("1700099000.000100");
+        let root_b_ts = Ts::from("1700099001.000100");
+        let root_c_ts = Ts::from("1700099002.000100");
+        let root_a = Message {
+            ts: root_a_ts.clone(),
+            user: Some(me.clone()),
+            text: "thread A".into(),
+            ..Default::default()
+        };
+        let root_b = Message {
+            ts: root_b_ts.clone(),
+            user: Some(me.clone()),
+            text: "thread B".into(),
+            ..Default::default()
+        };
+        let root_c = Message {
+            ts: root_c_ts.clone(),
+            user: Some(me),
+            text: "thread C".into(),
+            ..Default::default()
+        };
+
+        let synced: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_cb = synced.clone();
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ThreadPanelEvent, _| {
+                if let ThreadPanelEvent::SyncDraft {
+                    channel,
+                    thread_ts,
+                    text,
+                } = ev
+                {
+                    synced_cb
+                        .borrow_mut()
+                        .push((channel.clone(), thread_ts.clone(), text.clone()));
+                }
+            })
+            .detach();
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                // 1. Cloud draft for closed thread A populates drafts and loads on open.
+                assert!(p.merge_cloud_draft(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    "from phone".into(),
+                    cx,
+                ));
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_a_ts.clone()))
+                        .map(String::as_str),
+                    Some("from phone")
+                );
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "from phone");
+
+                // 2. Switching away from untouched cloud draft A to thread B must NOT emit SyncDraft.
+                p.open(ch.clone(), root_b_ts.clone(), Some(root_b), cx);
+                assert_eq!(p.composer.read(cx).text(), "");
+
+                // 3. Cloud draft for currently open thread B with empty composer loads immediately.
+                assert!(p.merge_cloud_draft(
+                    ch.clone(),
+                    root_b_ts.clone(),
+                    "cloud draft for open thread".into(),
+                    cx,
+                ));
+                assert_eq!(p.composer.read(cx).text(), "cloud draft for open thread");
+
+                // 4. Seed a non-empty local draft for closed thread C, then verify merge_cloud_draft
+                //    does NOT clobber it while still recording the remote draft in synced_drafts.
+                p.drafts
+                    .insert((ch.clone(), root_c_ts.clone()), "local wip".into());
+                assert!(!p.merge_cloud_draft(
+                    ch.clone(),
+                    root_c_ts.clone(),
+                    "remote draft".into(),
+                    cx,
+                ));
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_c_ts.clone()))
+                        .map(String::as_str),
+                    Some("local wip")
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            synced.borrow().is_empty(),
+            "untouched merged cloud drafts must not echo SyncDraft back to Slack: {:?}",
+            synced.borrow()
+        );
+
+        // 5. Editing open thread B and switching away emits SyncDraft with the edited text.
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.composer
+                    .update(cx, |c, cx| c.load_draft("edited on desktop", cx));
+                p.open(ch.clone(), root_c_ts.clone(), Some(root_c), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            synced.borrow().as_slice(),
+            &[(
+                ch.clone(),
+                root_b_ts.clone(),
+                "edited on desktop".to_owned()
+            )]
+        );
+        synced.borrow_mut().clear();
+
+        // 6. Clearing local text on thread C after closed-thread local-vs-cloud conflict emits
+        //    SyncDraft { text: "" } so Slack deletes the remote cloud draft.
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                assert_eq!(p.composer.read(cx).text(), "local wip");
+                p.composer.update(cx, |c, cx| c.load_draft("", cx));
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            synced.borrow().as_slice(),
+            &[(ch.clone(), root_c_ts, String::new())],
+            "clearing local draft after closed-thread conflict must emit empty SyncDraft"
+        );
+        synced.borrow_mut().clear();
+
+        // 7. Cloud draft for currently open thread A must NOT clobber non-empty text, and
+        //    subsequently clearing local text emits SyncDraft { text: "" }.
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                assert_eq!(p.composer.read(cx).text(), "from phone");
+                assert!(!p.merge_cloud_draft(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    "stale remote overwrite".into(),
+                    cx,
+                ));
+                assert_eq!(p.composer.read(cx).text(), "from phone");
+                p.composer.update(cx, |c, cx| c.load_draft("", cx));
+                p.open(ch.clone(), root_b_ts.clone(), None, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            synced.borrow().as_slice(),
+            &[(ch.clone(), root_a_ts.clone(), String::new())],
+            "clearing local draft after open-thread conflict must emit empty SyncDraft"
+        );
+        synced.borrow_mut().clear();
+
+        // 8. A stale deferred sync scheduled on switch must NOT overtake a newer synchronous save_draft.
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.composer.update(cx, |c, cx| c.load_draft("v1", cx));
+                p.open(ch.clone(), root_a_ts.clone(), None, cx);
+                p.open(ch.clone(), root_b_ts.clone(), None, cx);
+                p.composer.update(cx, |c, cx| c.load_draft("v2", cx));
+                assert_eq!(
+                    p.save_draft(cx),
+                    Some((ch.clone(), root_b_ts.clone(), "v2".to_owned()))
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            synced.borrow().is_empty(),
+            "stale deferred SyncDraft('v1') must be suppressed after newer synchronous save_draft('v2'): {:?}",
+            synced.borrow()
+        );
     }
 }

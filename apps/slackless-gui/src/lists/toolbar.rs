@@ -1,8 +1,56 @@
 //! Live Slack List toolbar, search bar, inline add-item bar, CSV import/export, and sharing menu.
 
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::input::{Enter, Escape, InputEvent};
 
 use super::*;
+
+fn submit_new_item(
+    list_key: &str,
+    primary_col_id: &str,
+    input: &Entity<InputState>,
+    create_cb: &CreateListItemFn,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !panel_state(list_key, cx).adding {
+        return;
+    }
+    let text = input.read(cx).value().trim().to_owned();
+    if text.is_empty() {
+        return;
+    }
+    mutate_panel(
+        list_key,
+        |s| {
+            s.adding = false;
+            s.new_item_input = None;
+        },
+        window,
+        cx,
+    );
+    focus_list_root(list_key, window, cx);
+    create_cb(
+        vec![ListCellInput {
+            column_id: primary_col_id.to_owned(),
+            value: ListCellInputValue::Text(text),
+        }],
+        window,
+        cx,
+    );
+}
+
+fn cancel_new_item(list_key: &str, window: &mut Window, cx: &mut App) {
+    mutate_panel(
+        list_key,
+        |s| {
+            s.adding = false;
+            s.new_item_input = None;
+        },
+        window,
+        cx,
+    );
+    focus_list_root(list_key, window, cx);
+}
 
 pub(super) struct ToolbarCounts<'a> {
     pub(super) visible_count: usize,
@@ -42,8 +90,13 @@ pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<D
             let create_cb = actions.on_create_item.clone()?;
             let primary_col_id = data.columns.get(primary_ix)?.id.clone();
             let input_submit = input.clone();
+            let input_enter = input.clone();
             let key_save = list_key.clone();
+            let key_enter = list_key.clone();
             let key_cancel = list_key.clone();
+            let key_esc = list_key.clone();
+            let col_enter = primary_col_id.clone();
+            let cb_enter = create_cb.clone();
             let m = crate::preferences::control_metrics(cx);
             Some(
                 h_flex()
@@ -56,16 +109,31 @@ pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<D
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary.opacity(0.3))
+                    .capture_action(move |action: &Enter, window, cx| {
+                        if !action.secondary && !action.shift {
+                            submit_new_item(
+                                &key_enter,
+                                &col_enter,
+                                &input_enter,
+                                &cb_enter,
+                                window,
+                                cx,
+                            );
+                        }
+                        cx.stop_propagation();
+                    })
+                    .capture_action(move |_: &Escape, window, cx| {
+                        cancel_new_item(&key_esc, window, cx);
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .debug_selector(|| "list-live-add-input".to_owned())
                             .flex_1()
                             .min_w_0()
                             .child(
-                                Textarea::new(&input)
-                                    .with_size(m.input_size)
-                                    .appearance(false)
-                                    .bordered(false),
+                                crate::ui::forms::single_line_input_box(&input, cx)
+                                    .bg(theme.background),
                             ),
                     )
                     .child(
@@ -75,26 +143,14 @@ pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<D
                             .with_size(Size::XSmall)
                             .label("Add")
                             .on_click(move |_, window, cx| {
-                                let text = input_submit.read(cx).value().trim().to_owned();
-                                if !text.is_empty() {
-                                    mutate_panel(
-                                        &key_save,
-                                        |s| {
-                                            s.adding = false;
-                                            s.new_item_input = None;
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                    create_cb(
-                                        vec![ListCellInput {
-                                            column_id: primary_col_id.clone(),
-                                            value: ListCellInputValue::Text(text),
-                                        }],
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                submit_new_item(
+                                    &key_save,
+                                    &primary_col_id,
+                                    &input_submit,
+                                    &create_cb,
+                                    window,
+                                    cx,
+                                );
                             }),
                     )
                     .child(
@@ -103,15 +159,7 @@ pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<D
                             .with_size(Size::XSmall)
                             .icon(IconName::X)
                             .on_click(move |_, window, cx| {
-                                mutate_panel(
-                                    &key_cancel,
-                                    |s| {
-                                        s.adding = false;
-                                        s.new_item_input = None;
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                cancel_new_item(&key_cancel, window, cx);
                             }),
                     ),
             )
@@ -184,6 +232,7 @@ pub(super) fn render_live_toolbar(
         primary_ix,
         state,
         actions,
+        raw_data: _,
     } = *ctx;
     let ToolbarCounts {
         visible_count,
@@ -235,9 +284,12 @@ pub(super) fn render_live_toolbar(
                 }),
         )
         .child(div().flex_1())
-        .when(
-            actions.on_create_item.is_some() && !data.columns.is_empty(),
-            |row| {
+        .when_some(
+            actions
+                .on_create_item
+                .clone()
+                .zip(data.columns.get(primary_ix).map(|c| c.id.clone())),
+            |row, (create_cb, primary_col_id)| {
                 let key_add = list_key.clone();
                 row.child(
                     Button::new("list-live-add-item")
@@ -248,8 +300,40 @@ pub(super) fn render_live_toolbar(
                         .label("Add item")
                         .on_click(move |_, window, cx| {
                             let input = cx.new(|cx| {
-                                TextareaState::new(window, cx).placeholder("New item title…")
+                                InputState::new(window, cx).placeholder("New item title…")
                             });
+                            let win = window.window_handle();
+                            let key_sub = key_add.clone();
+                            let col_sub = primary_col_id.clone();
+                            let cb_sub = create_cb.clone();
+                            cx.subscribe(&input, move |inp, event: &InputEvent, cx| {
+                                if matches!(
+                                    event,
+                                    InputEvent::PressEnter {
+                                        secondary: false,
+                                        ..
+                                    }
+                                ) {
+                                    let inp = inp.clone();
+                                    let key_sub = key_sub.clone();
+                                    let col_sub = col_sub.clone();
+                                    let cb_sub = cb_sub.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = win.update(cx, |_, window, cx| {
+                                            submit_new_item(
+                                                &key_sub,
+                                                &col_sub,
+                                                &inp,
+                                                &cb_sub,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                }
+                            })
+                            .detach();
+                            let focus_input = input.clone();
                             mutate_panel(
                                 &key_add,
                                 |s| {
@@ -259,6 +343,7 @@ pub(super) fn render_live_toolbar(
                                 window,
                                 cx,
                             );
+                            focus_input.read(cx).focus_handle(cx).focus(window, cx);
                         }),
                 )
             },
@@ -533,4 +618,153 @@ pub(super) fn render_live_toolbar(
                     .on_click(move |_, window, cx| open(window, cx)),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::gpui::{self, Context, IntoElement, Modifiers, Render};
+    use std::cell::RefCell;
+
+    #[gpui::test]
+    fn add_item_opens_focused_submits_on_enter_without_newlines_and_cancels_on_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        let data = SlackListData {
+            file_id: "F0ADD".into(),
+            title: "Tasks".into(),
+            description: String::new(),
+            columns: vec![SlackListColumn {
+                id: "C_TITLE".into(),
+                key: "title".into(),
+                name: "Task".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            }],
+            rows: Vec::new(),
+        };
+        let created: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let created_in = created.clone();
+        let data_in = data.clone();
+
+        struct AddHost {
+            data: SlackListData,
+            fixtures: Fixtures,
+            created: Rc<RefCell<Vec<String>>>,
+        }
+        impl Render for AddHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let created = self.created.clone();
+                let loaded = Ok(self.data.clone());
+                live_list_view(
+                    Some(&loaded),
+                    &self.fixtures,
+                    "",
+                    None,
+                    None,
+                    ListActions {
+                        on_create_item: Some(Rc::new(move |cells, _, _| {
+                            if let Some(ListCellInput {
+                                value: ListCellInputValue::Text(t),
+                                ..
+                            }) = cells.into_iter().next()
+                            {
+                                created.borrow_mut().push(t);
+                            }
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            }
+        }
+
+        let win = cx.open_window(
+            gpui::size(gpui::px(1000.), gpui::px(700.)),
+            move |window, cx| {
+                let host = cx.new(|_| AddHost {
+                    data: data_in,
+                    fixtures: crate::fixtures::load(),
+                    created: created_in,
+                });
+                gpui_kit::base::Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+
+        // 1. Clicking Add item opens the single-line input ALREADY focused.
+        let add_pt = vcx
+            .debug_bounds("list-live-add-item")
+            .expect("list-live-add-item")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let inp = panel_state("F0ADD", cx)
+                .new_item_input
+                .expect("Add item must create single-line InputState");
+            assert!(
+                inp.read(cx).focus_handle(cx).is_focused(window),
+                "Add item input must be focused immediately on open"
+            );
+        });
+
+        // 2. Typing without an extra click + pressing Enter submits without embedded newlines.
+        vcx.simulate_input("Ship release");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                !panel_state("F0ADD", cx).adding,
+                "pressing Enter must submit and close Add item bar"
+            );
+        });
+        assert_eq!(created.borrow().as_slice(), ["Ship release"]);
+        assert!(
+            !created.borrow()[0].contains('\n'),
+            "submitted item must not contain embedded newlines"
+        );
+
+        // 3. Re-opening Add item and pressing Escape cancels without creating an item.
+        let add_pt2 = vcx
+            .debug_bounds("list-live-add-item")
+            .expect("list-live-add-item")
+            .center();
+        vcx.simulate_click(add_pt2, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("Draft to cancel");
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                !panel_state("F0ADD", cx).adding,
+                "pressing Escape must cancel and close Add item bar"
+            );
+            clear_ui_store(cx);
+        });
+        assert_eq!(
+            created.borrow().len(),
+            1,
+            "canceling Add item with Escape must not emit on_create_item"
+        );
+    }
 }

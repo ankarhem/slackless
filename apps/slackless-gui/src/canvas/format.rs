@@ -496,24 +496,69 @@ pub(crate) fn insert_markdown_table(text: &str, selection: Range<usize>) -> (Str
     insert_text_at(text, sel, &snippet)
 }
 
-/// Locate the markdown pipe table covering `cursor` (or the last table in `text`), returning
-/// `(start_line_ix, end_line_ix_exclusive)`.
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    // Single-line backtick spans (e.g. ````inline````) are not fenced code blocks.
+    if ch == '`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+/// Locate the markdown pipe table covering `cursor_line` (or the last table in `lines`), returning
+/// `(start_line_ix, end_line_ix_exclusive)`. Skips fenced code blocks (` ``` ` / `~~~`) and
+/// recognizes valid GFM tables with or without leading pipes (`Col 1 | Col 2\n--- | ---`).
 fn find_markdown_table_lines(lines: &[&str], cursor_line: usize) -> Option<(usize, usize)> {
-    let is_table_line = |l: &str| {
-        let t = l.trim();
-        t.contains('|') && (t.starts_with('|') || is_markdown_table_separator(t))
-    };
+    let mut in_code = vec![false; lines.len()];
+    let mut open_fence: Option<(char, usize)> = None;
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some((fch, flen)) = open_fence {
+            in_code[idx] = true;
+            if is_fence_close(trimmed, fch, flen) {
+                open_fence = None;
+            }
+        } else if let Some(fence) = parse_fence_open(trimmed) {
+            in_code[idx] = true;
+            open_fence = Some(fence);
+        }
+    }
+
     let mut tables = Vec::new();
-    let mut i = 0;
+    let mut i = 1;
     while i < lines.len() {
-        if is_table_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_table_line(lines[i]) {
-                i += 1;
+        if !in_code[i]
+            && !in_code[i - 1]
+            && is_markdown_table_separator(lines[i])
+            && lines[i - 1].contains('|')
+            && !is_markdown_table_separator(lines[i - 1])
+        {
+            let start = i - 1;
+            let mut end = i + 1;
+            while end < lines.len() && !in_code[end] {
+                let trimmed = lines[end].trim();
+                if trimmed.is_empty()
+                    || !trimmed.contains('|')
+                    || is_markdown_table_separator(trimmed)
+                {
+                    break;
+                }
+                end += 1;
             }
-            if i - start >= 2 {
-                tables.push((start, i));
-            }
+            tables.push((start, end));
+            i = end + 1;
         } else {
             i += 1;
         }
@@ -539,16 +584,20 @@ pub(crate) fn add_table_row_at(text: &str, cursor: usize) -> (String, Range<usiz
         let c = clamp_boundary(text, cursor);
         return insert_markdown_table(text, c..c);
     };
-    let header = split_markdown_table_row(lines[start]);
-    let col_count = header.len().max(1);
+    let mut header = split_markdown_table_row(lines[start]);
+    let mut col_count = header.len().max(1);
     let mut rows = Vec::new();
     for &line in &lines[start + 1..end] {
         if is_markdown_table_separator(line) {
             continue;
         }
-        let mut cells = split_markdown_table_row(line);
-        cells.resize(col_count, String::new());
+        let cells = split_markdown_table_row(line);
+        col_count = col_count.max(cells.len());
         rows.push(cells);
+    }
+    header.resize(col_count, String::new());
+    for row in &mut rows {
+        row.resize(col_count, String::new());
     }
     rows.push(vec![String::new(); col_count]);
     let rebuilt = serialize_markdown_table(&header, &rows);
@@ -565,16 +614,21 @@ pub(crate) fn add_table_column_at(text: &str, cursor: usize) -> (String, Range<u
         return insert_markdown_table(text, c..c);
     };
     let mut header = split_markdown_table_row(lines[start]);
-    header.push(format!("Column {}", header.len() + 1));
-    let col_count = header.len();
+    let mut base_cols = header.len().max(1);
     let mut rows = Vec::new();
     for &line in &lines[start + 1..end] {
         if is_markdown_table_separator(line) {
             continue;
         }
-        let mut cells = split_markdown_table_row(line);
-        cells.resize(col_count, String::new());
+        let cells = split_markdown_table_row(line);
+        base_cols = base_cols.max(cells.len());
         rows.push(cells);
+    }
+    header.resize(base_cols, String::new());
+    header.push(format!("Column {}", header.len() + 1));
+    let col_count = header.len();
+    for row in &mut rows {
+        row.resize(col_count, String::new());
     }
     let rebuilt = serialize_markdown_table(&header, &rows);
     replace_line_range(&lines, start, end, &rebuilt)
@@ -748,5 +802,71 @@ mod utf8_tests {
         assert!(!is_image_filename("svg"));
         assert!(is_image_filename("photo.PNG"));
         assert!(is_image_filename("diagram.svg"));
+    }
+
+    #[test]
+    fn find_markdown_table_skips_fenced_code_blocks_and_supports_pipeless_gfm_tables() {
+        // Pipes inside ``` and ~~~ fenced code blocks must NEVER be treated as tables.
+        let backtick_code = "```markdown\n| Fake | Table |\n| --- | --- |\n| 1 | 2 |\n```";
+        let bt_lines: Vec<&str> = backtick_code.lines().collect();
+        assert_eq!(find_markdown_table_lines(&bt_lines, 2), None);
+
+        let tilde_code = "~~~\nFake | Table\n--- | ---\n1 | 2\n~~~";
+        let tilde_lines: Vec<&str> = tilde_code.lines().collect();
+        assert_eq!(find_markdown_table_lines(&tilde_lines, 2), None);
+
+        // Adding a row when only a fenced code block contains pipes leaves the code block untouched.
+        let (after_code_row, _) = add_table_row_at(backtick_code, backtick_code.len());
+        assert!(
+            after_code_row.starts_with(backtick_code),
+            "code block pipes must stay intact: {after_code_row}"
+        );
+        assert!(
+            after_code_row.contains("| Column 1 | Column 2 | Column 3 |"),
+            "should insert a new table outside the code block"
+        );
+
+        // Valid GFM table WITHOUT leading/trailing pipes is detected and edited cleanly.
+        let gfm = "Col 1 | Col 2\n--- | ---\nVal 1 | Val 2";
+        let gfm_lines: Vec<&str> = gfm.lines().collect();
+        assert_eq!(find_markdown_table_lines(&gfm_lines, 1), Some((0, 3)));
+
+        let (gfm_row, _) = add_table_row_at(gfm, 0);
+        assert_eq!(gfm_row.lines().count(), 4);
+        assert!(gfm_row.contains("| Col 1 | Col 2 |"));
+        assert!(gfm_row.contains("| Val 1 | Val 2 |"));
+
+        let (gfm_col, _) = add_table_column_at(gfm, 0);
+        assert!(gfm_col.contains("| Col 1 | Col 2 | Column 3 |"));
+        assert!(gfm_col.contains("| Val 1 | Val 2 |  |"));
+
+        // Consecutive pipe lines without a separator line are NOT a table.
+        let non_table = "| not a table |\n| still not a table |";
+        let non_lines: Vec<&str> = non_table.lines().collect();
+        assert_eq!(find_markdown_table_lines(&non_lines, 0), None);
+    }
+
+    #[test]
+    fn table_add_row_and_col_preserve_pipes_inside_inline_backtick_code_spans() {
+        let md = "| Expr | Desc |\n| --- | --- |\n| `a | b` | bitwise or |";
+
+        let (with_row, _) = add_table_row_at(md, 0);
+        assert_eq!(
+            with_row,
+            "| Expr | Desc |\n| --- | --- |\n| `a \\| b` | bitwise or |\n|  |  |"
+        );
+
+        let (with_col, _) = add_table_column_at(md, 0);
+        assert_eq!(
+            with_col,
+            "| Expr | Desc | Column 3 |\n| --- | --- | --- |\n| `a \\| b` | bitwise or |  |"
+        );
+
+        // Round-tripping + Row after + Col preserves the 3-column structure without adding bogus columns.
+        let (with_col_and_row, _) = add_table_row_at(&with_col, 0);
+        assert_eq!(
+            with_col_and_row,
+            "| Expr | Desc | Column 3 |\n| --- | --- | --- |\n| `a \\| b` | bitwise or |  |\n|  |  |  |"
+        );
     }
 }

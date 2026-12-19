@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
@@ -27,7 +27,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use slackless_core::api::SavedMark;
 use slackless_core::types::{ChannelId, File, Ts};
@@ -39,6 +39,107 @@ const DAY: u64 = 86_400;
 const HOUR: u64 = 3_600;
 const MINUTE: u64 = 60;
 
+type OnCustomDatetimeConfirm = Rc<dyn Fn(u64, String, String, &mut Window, &mut App)>;
+
+struct CustomDatetimeDialogView {
+    subtitle: &'static str,
+    confirm_label: &'static str,
+    date_state: Entity<InputState>,
+    time_state: Entity<InputState>,
+    on_confirm: OnCustomDatetimeConfirm,
+    _subs: Vec<Subscription>,
+}
+
+impl CustomDatetimeDialogView {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let d = self.date_state.read(cx).value().trim().to_owned();
+        let t = self.time_state.read(cx).value().trim().to_owned();
+        let Some(at) = crate::messages::parse_local_schedule(&d, &t) else {
+            crate::actions::notify(
+                "Invalid date or time",
+                "Use YYYY-MM-DD and HH:MM in the future.",
+                window,
+                cx,
+            );
+            return;
+        };
+        let on_confirm = self.on_confirm.clone();
+        window.close_dialog(cx);
+        on_confirm(at, d, t, window, cx);
+    }
+}
+
+impl Render for CustomDatetimeDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, bg) = (theme.muted_foreground, theme.background);
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(div().text_xs().text_color(muted).child(self.subtitle))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("Date"),
+                            )
+                            .child(
+                                crate::ui::forms::single_line_input_box(&self.date_state, cx)
+                                    .bg(bg),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(120.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("Time"),
+                            )
+                            .child(
+                                crate::ui::forms::single_line_input_box(&self.time_state, cx)
+                                    .bg(bg),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new("custom-datetime-cancel")
+                                .outline()
+                                .label("Cancel"),
+                            cx,
+                        )
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new("custom-datetime-save")
+                                .primary()
+                                .label(self.confirm_label),
+                            cx,
+                        )
+                        .debug_selector(|| "custom-datetime-save".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
 /// Open a local date/time dialog (`YYYY-MM-DD`, `HH:MM`) shared by custom reminders and
 /// custom message scheduling.
 pub fn open_custom_datetime_dialog(
@@ -49,102 +150,51 @@ pub fn open_custom_datetime_dialog(
     cx: &mut App,
     on_confirm: impl Fn(u64, String, String, &mut Window, &mut App) + 'static,
 ) {
-    let on_confirm = std::rc::Rc::new(on_confirm);
+    let on_confirm: OnCustomDatetimeConfirm = Rc::new(on_confirm);
     let (default_date, default_time) = crate::messages::default_custom_datetime();
-    let date_state = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("YYYY-MM-DD");
-        s.set_value(default_date, window, cx);
-        s
+    let view = cx.new(|cx| {
+        let date_state = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("YYYY-MM-DD");
+            s.set_value(default_date, window, cx);
+            s
+        });
+        let time_state = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("HH:MM");
+            s.set_value(default_time, window, cx);
+            s
+        });
+        let _subs = vec![
+            cx.subscribe_in(
+                &date_state,
+                window,
+                |this: &mut CustomDatetimeDialogView, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &time_state,
+                window,
+                |this: &mut CustomDatetimeDialogView, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit(window, cx);
+                    }
+                },
+            ),
+        ];
+        CustomDatetimeDialogView {
+            subtitle,
+            confirm_label,
+            date_state,
+            time_state,
+            on_confirm,
+            _subs,
+        }
     });
-    let time_state = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("HH:MM");
-        s.set_value(default_time, window, cx);
-        s
-    });
-    let initial_focus = time_state.read(cx).focus_handle(cx);
-    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
-        let theme = cx.theme();
-        let (muted, bg) = (theme.muted_foreground, theme.background);
-        let (date_state, time_state, on_confirm) =
-            (date_state.clone(), time_state.clone(), on_confirm.clone());
-        dialog.title(title).w(px(400.)).child(
-            v_flex()
-                .gap_3()
-                .p_4()
-                .child(div().text_xs().text_color(muted).child(subtitle))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child("Date"),
-                                )
-                                .child(
-                                    crate::ui::forms::single_line_input_box(&date_state, cx).bg(bg),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(120.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child("Time"),
-                                )
-                                .child(
-                                    crate::ui::forms::single_line_input_box(&time_state, cx).bg(bg),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("custom-datetime-cancel")
-                                    .outline()
-                                    .label("Cancel"),
-                                cx,
-                            )
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            crate::preferences::form_button(
-                                Button::new("custom-datetime-save")
-                                    .primary()
-                                    .label(confirm_label),
-                                cx,
-                            )
-                            .debug_selector(|| "custom-datetime-save".to_owned())
-                            .on_click(move |_, window, cx| {
-                                let d = date_state.read(cx).value().trim().to_owned();
-                                let t = time_state.read(cx).value().trim().to_owned();
-                                let Some(at) = crate::messages::parse_local_schedule(&d, &t) else {
-                                    crate::actions::notify(
-                                        "Invalid date or time",
-                                        "Use YYYY-MM-DD and HH:MM in the future.",
-                                        window,
-                                        cx,
-                                    );
-                                    return;
-                                };
-                                window.close_dialog(cx);
-                                on_confirm(at, d, t, window, cx);
-                            }),
-                        ),
-                ),
-        )
+    let initial_focus = view.read(cx).time_state.read(cx).focus_handle(cx);
+    crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, _| {
+        dialog.title(title).w(px(400.)).child(view.clone())
     });
 }
 
@@ -2959,5 +3009,121 @@ mod tests {
                 assert_eq!(v.thread_root_for(0, &ch, &reply), Some(root));
             });
         });
+    }
+
+    #[gpui::test]
+    fn custom_datetime_dialog_submits_on_enter_in_date_and_time_inputs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = LaterView::new(cx);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+
+        // 1. Default Time input is focused on open; pressing Enter submits and closes dialog.
+        let confirmed: Rc<RefCell<Vec<(u64, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let confirmed_in = confirmed.clone();
+        vcx.update(|window, cx| {
+            open_custom_datetime_dialog(
+                "Set a custom reminder",
+                "Enter a local date and time.",
+                "Set reminder",
+                window,
+                cx,
+                move |at, d, t, _, _| {
+                    confirmed_in.borrow_mut().push((at, d, t));
+                },
+            );
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "PressEnter in Time input must submit and close dialog"
+            );
+        });
+        assert_eq!(
+            confirmed.borrow().len(),
+            1,
+            "PressEnter in Time input must invoke on_confirm"
+        );
+
+        // 2. Shift+Tab focuses Date input (or direct PressEnter on Date input) and submits too.
+        let confirmed2: Rc<RefCell<Vec<(u64, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let confirmed2_in = confirmed2.clone();
+        vcx.update(|window, cx| {
+            let on_confirm: OnCustomDatetimeConfirm = Rc::new(move |at, d, t, _, _| {
+                confirmed2_in.borrow_mut().push((at, d, t));
+            });
+            let (default_date, default_time) = crate::messages::default_custom_datetime();
+            let view = cx.new(|cx| {
+                let date_state = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value(default_date, window, cx);
+                    s
+                });
+                let time_state = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value(default_time, window, cx);
+                    s
+                });
+                let _subs = vec![
+                    cx.subscribe_in(
+                        &date_state,
+                        window,
+                        |this: &mut CustomDatetimeDialogView, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                this.submit(window, cx);
+                            }
+                        },
+                    ),
+                    cx.subscribe_in(
+                        &time_state,
+                        window,
+                        |this: &mut CustomDatetimeDialogView, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                this.submit(window, cx);
+                            }
+                        },
+                    ),
+                ];
+                CustomDatetimeDialogView {
+                    subtitle: "Enter a local date and time.",
+                    confirm_label: "Set reminder",
+                    date_state,
+                    time_state,
+                    on_confirm,
+                    _subs,
+                }
+            });
+            let date_focus = view.read(cx).date_state.read(cx).focus_handle(cx);
+            crate::ui::open_dialog_focused(window, cx, date_focus, move |dialog, _, _| {
+                dialog.title("Schedule").w(px(400.)).child(view.clone())
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "PressEnter in Date input must submit and close dialog"
+            );
+        });
+        assert_eq!(
+            confirmed2.borrow().len(),
+            1,
+            "PressEnter in Date input must invoke on_confirm"
+        );
     }
 }

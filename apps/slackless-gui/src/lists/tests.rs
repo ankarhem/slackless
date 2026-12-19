@@ -958,6 +958,12 @@ fn live_list_detail_drawer_board_toolbar_and_share_tabs_emit_actions(
         .center();
     vcx.simulate_click(del_pt, gpui::Modifiers::default());
     vcx.run_until_parked();
+    assert!(
+        deleted.borrow().is_empty(),
+        "Delete must open confirmation dialog before deleting"
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
     assert_eq!(deleted.borrow().as_slice(), ["Rec01"]);
 
     // 2. Switch to Board layout & click all 3 Share panel tabs (Access / Settings / Share),
@@ -1029,7 +1035,7 @@ fn live_list_detail_drawer_board_toolbar_and_share_tabs_emit_actions(
     // 3. Inline add-item bar (`render_live_add_bar`): open, type a new item title, click Add -> closes bar.
     vcx.update(|window, cx| {
         let inp = cx.new(|cx| {
-            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            let mut st = gpui_kit::component::input::InputState::new(window, cx);
             st.set_value("Polish release checklist", window, cx);
             st
         });
@@ -1061,14 +1067,19 @@ fn live_list_detail_drawer_board_toolbar_and_share_tabs_emit_actions(
     vcx.update(|window, cx| {
         select_list_record("F0LIST1", "Rec01", &data, cx);
         let inp = cx.new(|cx| {
-            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            let mut st = gpui_kit::component::input::InputState::new(window, cx);
             st.set_value("2026-12-31", window, cx);
             st
         });
         mutate_panel(
             "F0LIST1",
             |st| {
-                st.editing_cell = Some(("Rec01".into(), "C_DUE".into(), inp));
+                st.editing_cell = Some(EditingCell {
+                    row_id: "Rec01".into(),
+                    col_id: "C_DUE".into(),
+                    input: CellEditorInput::SingleLine(inp),
+                    error: None,
+                });
             },
             window,
             cx,
@@ -1100,14 +1111,19 @@ fn live_list_detail_drawer_board_toolbar_and_share_tabs_emit_actions(
     // Link cell editor Save + Cancel + Detail close + toolbar Add item / Toggle archived / Archive completed.
     vcx.update(|window, cx| {
         let inp = cx.new(|cx| {
-            let mut st = gpui_kit::component::input::TextareaState::new(window, cx);
+            let mut st = gpui_kit::component::input::InputState::new(window, cx);
             st.set_value("https://example.com/v2", window, cx);
             st
         });
         mutate_panel(
             "F0LIST1",
             |st| {
-                st.editing_cell = Some(("Rec01".into(), "C_URL".into(), inp));
+                st.editing_cell = Some(EditingCell {
+                    row_id: "Rec01".into(),
+                    col_id: "C_URL".into(),
+                    input: CellEditorInput::SingleLine(inp),
+                    error: None,
+                });
             },
             window,
             cx,
@@ -2130,22 +2146,30 @@ fn list_detail_drawer_toggles_multi_user_assignees_and_rejects_non_finite_number
         );
     }
 
-    // 4. Numeric detail save rejects non-finite `"NaN"`/`"inf"`/`"-inf"` from `Number` and accepts finite floats.
+    // 4. Numeric detail save rejects non-finite `"NaN"`/`"inf"`/`"-inf"` with an inline error (no mutation) and accepts finite floats.
     for (raw, expect_num) in [
         ("NaN", None),
         ("inf", None),
         ("-inf", None),
         ("42.5", Some(42.5)),
     ] {
+        let before_len = updates.borrow().len();
         vcx.update(|window, cx| {
             let inp = cx.new(|cx| {
-                let mut st = TextareaState::new(window, cx);
+                let mut st = gpui_kit::component::input::InputState::new(window, cx);
                 st.set_value(raw, window, cx);
                 st
             });
             mutate_panel(
                 "F0DETB",
-                |s| s.editing_cell = Some(("R1".into(), "C_SCORE".into(), inp)),
+                |s| {
+                    s.editing_cell = Some(EditingCell {
+                        row_id: "R1".into(),
+                        col_id: "C_SCORE".into(),
+                        input: CellEditorInput::SingleLine(inp),
+                        error: None,
+                    });
+                },
                 window,
                 cx,
             );
@@ -2157,20 +2181,36 @@ fn list_detail_drawer_toggles_multi_user_assignees_and_rejects_non_finite_number
             .center();
         vcx.simulate_click(save_pt, Modifiers::default());
         vcx.run_until_parked();
-        let log = updates.borrow();
-        let last = log.last().expect("score save update");
-        assert_eq!(last.1.column_id, "C_SCORE");
         match expect_num {
-            Some(expected) => assert!(
-                matches!(&last.1.value, ListCellInputValue::Number(nums) if nums == &[expected]),
-                "finite float {raw:?} must emit Number({expected}); got {:?}",
-                last.1.value
-            ),
-            None => assert!(
-                matches!(&last.1.value, ListCellInputValue::Text(s) if s == raw),
-                "non-finite {raw:?} must be rejected from Number and fall back to Text; got {:?}",
-                last.1.value
-            ),
+            Some(expected) => {
+                let log = updates.borrow();
+                assert_eq!(log.len(), before_len + 1);
+                let last = log.last().expect("score save update");
+                assert_eq!(last.1.column_id, "C_SCORE");
+                assert!(
+                    matches!(&last.1.value, ListCellInputValue::Number(nums) if nums == &[expected]),
+                    "finite float {raw:?} must emit Number({expected}); got {:?}",
+                    last.1.value
+                );
+            }
+            None => {
+                assert_eq!(
+                    updates.borrow().len(),
+                    before_len,
+                    "non-finite {raw:?} must not emit a cell update"
+                );
+                let has_error = vcx.read(|cx| {
+                    panel_state("F0DETB", cx)
+                        .editing_cell
+                        .as_ref()
+                        .and_then(|e| e.error.as_ref())
+                        .is_some()
+                });
+                assert!(
+                    has_error,
+                    "non-finite {raw:?} must keep cell editor open with an inline error"
+                );
+            }
         }
     }
 

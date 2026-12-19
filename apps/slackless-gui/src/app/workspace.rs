@@ -626,7 +626,7 @@ pub(super) fn subscribe_workspace(
         cx.subscribe_in(
             &views.thread,
             window,
-            |this: &mut App, _, event: &ThreadPanelEvent, window, cx| match event {
+            |this: &mut App, thread, event: &ThreadPanelEvent, window, cx| match event {
                 ThreadPanelEvent::PickReaction { ts, position } => {
                     let target = PickerTarget::ThreadMessage(ts.clone());
                     this.open_picker(target, *position, window, cx);
@@ -647,6 +647,12 @@ pub(super) fn subscribe_workspace(
                     this.open_picker(PickerTarget::ThreadEdit, *position, window, cx);
                 }
                 ThreadPanelEvent::Close => {
+                    if *thread == this.thread
+                        && let Some((channel, thread_ts, text)) =
+                            this.thread.update(cx, |panel, cx| panel.save_draft(cx))
+                    {
+                        this.sync_thread_draft(channel, thread_ts, text);
+                    }
                     if this.activity_split_thread_open() {
                         this.close_activity_split_in(window, cx);
                     } else {
@@ -834,6 +840,15 @@ pub(super) fn subscribe_workspace(
                 }
                 ThreadPanelEvent::DiscardOutbox(id) => {
                     this.bridge.send(MessagingCommand::DiscardOutboxItem(*id));
+                }
+                ThreadPanelEvent::SyncDraft {
+                    channel,
+                    thread_ts,
+                    text,
+                } => {
+                    if *thread == this.thread {
+                        this.sync_thread_draft(channel.clone(), thread_ts.clone(), text.clone());
+                    }
                 }
             },
         ),

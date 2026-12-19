@@ -26,6 +26,14 @@ pub(in crate::preferences) fn quick_reaction_preview_art(
     }
 }
 
+fn visible_nav_tab_count(settings: &Settings) -> usize {
+    usize::from(settings.show_home)
+        + usize::from(settings.show_dms)
+        + usize::from(settings.show_activity)
+        + usize::from(settings.show_files)
+        + usize::from(settings.show_later)
+}
+
 impl Preferences {
     pub(super) fn navigation(&mut self, cx: &mut Context<Self>) -> Div {
         // Normalize corrupted/duplicate nav_order so every slot appears exactly once with unique IDs.
@@ -48,6 +56,16 @@ impl Preferences {
             }
         }
         self.settings.nav_order = normalized;
+        if visible_nav_tab_count(&self.settings) == 0 {
+            self.settings.show_home = true;
+        }
+        let visible_count = visible_nav_tab_count(&self.settings);
+        let theme = cx.theme();
+        let (fill, fill_fg, input_border) = (
+            theme.sidebar_accent,
+            theme.sidebar_accent_foreground,
+            theme.input,
+        );
         let order = self.settings.nav_order;
         let rows: Vec<Div> = order
             .iter()
@@ -60,7 +78,43 @@ impl Preferences {
                     3 => ("nav-files", "Files", |s| &mut s.show_files),
                     _ => ("nav-later", "Later / To-dos", |s| &mut s.show_later),
                 };
-                let cb = self.checkbox(id, label, flag, cx);
+                let on = *flag(&mut self.settings);
+                let locked = on && visible_count <= 1;
+                let cb = h_flex()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .items_center()
+                    .gap_2()
+                    .py_0p5()
+                    .text_sm()
+                    .when(locked, |el| el.opacity(0.6).cursor_default())
+                    .when(!locked, |el| el.cursor_pointer())
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex_none()
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .when(on, |b| b.bg(fill).border_color(fill))
+                            .when(!on, |b| b.border_color(input_border))
+                            .when(on, |b| {
+                                b.child(
+                                    Icon::new(IconName::Check).text_color(fill_fg).size(px(12.)),
+                                )
+                            }),
+                    )
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let currently_on = *flag(&mut this.settings);
+                        if currently_on && visible_nav_tab_count(&this.settings) <= 1 {
+                            return;
+                        }
+                        *flag(&mut this.settings) = !currently_on;
+                        this.changed(cx);
+                    }));
                 h_flex()
                     .items_center()
                     .justify_between()
@@ -102,7 +156,7 @@ impl Preferences {
         v_flex()
             .child(self.group(
                 "Show & order navigation tabs",
-                Some("Choose which tabs appear in the left rail and reorder them."),
+                Some("Choose which tabs appear in the left rail and reorder them. At least one tab must remain visible."),
                 v_flex().gap_1().children(rows),
                 cx,
             ))
@@ -494,5 +548,65 @@ impl Preferences {
                 v_flex().gap_1().child(confirm).child(no_bg),
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui;
+
+    #[gpui::test]
+    fn navigation_prevents_hiding_the_last_visible_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut prefs_slot = None;
+        let win = cx.open_window(gpui::size(gpui::px(900.), gpui::px(800.)), |window, cx| {
+            let prefs = Preferences::new(window, cx);
+            prefs_slot = Some(prefs.clone());
+            gpui_kit::base::Root::new(prefs, window, cx)
+        });
+        let prefs = prefs_slot.expect("Preferences");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| p.show(Section::Navigation, cx));
+            let _ = window.draw(cx);
+        });
+
+        // Uncheck DMs, Activity, Files, Later -> only Home remains visible.
+        for id in ["nav-dms", "nav-activity", "nav-files", "nav-later"] {
+            let pt = vcx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("expected {id} checkbox"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+        }
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let s = prefs.read(cx).settings();
+            assert!(s.show_home);
+            assert_eq!(visible_nav_tab_count(s), 1);
+        });
+
+        // Clicking Home when it is the last visible tab must NOT hide it.
+        let home_pt = vcx
+            .debug_bounds("nav-home")
+            .expect("nav-home checkbox")
+            .center();
+        vcx.simulate_click(home_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let s = prefs.read(cx).settings();
+            assert!(
+                s.show_home,
+                "last visible nav tab (Home) must stay checked when clicked"
+            );
+            assert_eq!(visible_nav_tab_count(s), 1);
+        });
     }
 }

@@ -44,6 +44,11 @@ impl App {
         }
         let prev = self.right_pane;
         if prev.is_thread() && !next.is_thread() {
+            if let Some((channel, thread_ts, text)) =
+                self.thread.update(cx, |panel, cx| panel.save_draft(cx))
+            {
+                self.sync_thread_draft(channel, thread_ts, text);
+            }
             self.messages
                 .update(cx, |list, cx| list.set_open_thread(None, cx));
             self.unreads
@@ -1203,7 +1208,15 @@ impl App {
                 let mut recent = RECENT_PLACES.read(&local).unwrap_or_default();
                 recent.retain(|c| !c.as_str().is_empty());
                 let search_history = SEARCH_HISTORY.read(&local).unwrap_or_default();
-                let explicit_palette = SETTINGS.read(&local).map(|s| s.palette);
+                let explicit_palette = crate::bridge::read_workspace_palette(&local);
+                if let Some(palette) = explicit_palette
+                    && crate::bridge::WORKSPACE_PALETTE.read(&local).is_none()
+                    && let Some(write) = self
+                        .bridge
+                        .remember(&crate::bridge::WORKSPACE_PALETTE, &palette)
+                {
+                    cx.background_executor().spawn(write).detach();
+                }
                 state.chosen = chosen;
                 state.outbox = initial_outbox;
                 state.reload = reload;

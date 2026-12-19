@@ -29,6 +29,15 @@ pub(super) fn skin_tone_wire_value(skin_tone: usize) -> String {
     }
 }
 
+/// Tracks the last applied `(dm_sound, vip_sound)` per [`App`] entity so changing either in
+/// Preferences previews the newly picked sound alongside [`App::sound_choice`].
+#[derive(Default)]
+struct ExtraSoundChoices {
+    by_app: HashMap<gpui::EntityId, (usize, usize)>,
+}
+
+impl gpui::Global for ExtraSoundChoices {}
+
 impl App {
     /// The "+" menu's Link item and the bar's "Add a bookmark": the add-link dialog for the
     /// open conversation.
@@ -77,16 +86,58 @@ impl App {
         }
     }
 
+    /// Persist app-wide [`crate::preferences::Settings`] across every workspace slot's bridge
+    /// (including the active workspace, without double-writing), migrating any unvisited
+    /// workspace's legacy `SETTINGS.palette` into `WORKSPACE_PALETTE` before overwriting
+    /// `SETTINGS`.
+    pub(in crate::app) fn remember_settings_all_workspaces(
+        &self,
+        settings: &crate::preferences::Settings,
+        cx: &Context<Self>,
+    ) {
+        let mut wrote_active = false;
+        for ix in 0..self.slots.len() {
+            if ix == self.workspace {
+                wrote_active = true;
+            }
+            if let Some(write) = self
+                .workspace_bridge(ix)
+                .and_then(|bridge| bridge.remember_settings(settings))
+            {
+                cx.background_executor().spawn(write).detach();
+            }
+        }
+        if !wrote_active && let Some(write) = self.bridge.remember_settings(settings) {
+            cx.background_executor().spawn(write).detach();
+        }
+    }
+
     pub(super) fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_usergroup_router(cx);
         let settings = self.preferences.read(cx).settings().clone();
-        // Slack plays a sound when it is picked in Preferences.
+        // Slack plays a sound when any notification sound (general, DM, or VIP) is picked in Preferences.
+        let mut preview_sound = None;
         if self
             .sound_choice
             .replace(settings.sound)
             .is_some_and(|before| before != settings.sound)
         {
-            self.play_sound(settings.sound, cx);
+            preview_sound = Some(settings.sound);
+        }
+        let app_id = cx.entity_id();
+        let prev_extra = cx
+            .default_global::<ExtraSoundChoices>()
+            .by_app
+            .insert(app_id, (settings.dm_sound, settings.vip_sound));
+        if let Some((prev_dm, prev_vip)) = prev_extra {
+            if prev_dm != settings.dm_sound {
+                preview_sound = Some(settings.dm_sound);
+            } else if prev_vip != settings.vip_sound {
+                preview_sound = Some(settings.vip_sound);
+            }
+        }
+        if let Some(choice) = preview_sound {
+            self.play_sound(choice, cx);
         }
         // Turning "pause notifications on a status" on or off applies to the statuses set now,
         // in every workspace.
@@ -115,6 +166,12 @@ impl App {
         };
         if palette_changed {
             self.ws.explicit_palette = Some(settings.palette);
+            if let Some(write) = self
+                .bridge
+                .remember(&crate::bridge::WORKSPACE_PALETTE, &settings.palette)
+            {
+                cx.background_executor().spawn(write).detach();
+            }
         }
         let theme_key = (
             theme,
@@ -261,9 +318,7 @@ impl App {
             let picker_tone = u8::try_from(settings.skin_tone.min(5) + 1).unwrap_or(1);
             self.emoji_picker
                 .update(cx, |picker, cx| picker.restore(None, Some(picker_tone), cx));
-            if let Some(write) = self.bridge.remember(&EMOJI_TONE, &picker_tone) {
-                cx.background_executor().spawn(write).detach();
-            }
+            self.remember_all_workspaces(&EMOJI_TONE, &picker_tone, cx);
         }
         if let Some(prev) = self.saved_settings.as_ref()
             && *prev != settings
@@ -516,7 +571,12 @@ impl App {
                 }
             }
             self.saved_settings = Some(settings.clone());
-            if let Some(write) = self.bridge.remember(&SETTINGS, &settings) {
+            self.remember_settings_all_workspaces(&settings, cx);
+            if let Some(explicit_palette) = self.ws.explicit_palette
+                && let Some(write) = self
+                    .bridge
+                    .remember(&crate::bridge::WORKSPACE_PALETTE, &explicit_palette)
+            {
                 cx.background_executor().spawn(write).detach();
             }
             if reload_deleted {
@@ -2013,6 +2073,348 @@ mod tests {
         assert!(
             vcx.debug_bounds("switcher-mention-pill-0").is_some(),
             "open_switcher must sync updated fixtures.counts into QuickSwitcher"
+        );
+    }
+
+    #[::gpui::test]
+    fn secondary_workspace_global_settings_and_emoji_tone_persist_without_overwriting_primary_palette(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (b0, _c0) = cx.update(|cx| make_live_ws("T0ALPHA_SP", "Alpha", "C0ALPHA", cx));
+        let (b1, _c1) = cx.update(|cx| make_live_ws("T0BETA_SP", "Beta", "C0BETA", cx));
+        // Seed workspace 0 with an explicit Lagoon palette in WORKSPACE_PALETTE.
+        if let Some(store0) = b0.store() {
+            store0
+                .lock()
+                .expect("lock store0")
+                .set_local(
+                    &TeamId::from("T0ALPHA_SP"),
+                    crate::bridge::WORKSPACE_PALETTE.name(),
+                    &serde_json::to_string(&Palette::Lagoon).expect("encode Lagoon"),
+                )
+                .expect("seed workspace 0 palette");
+        }
+        let mut fx = b0.snapshot(&HashMap::new()).expect("snapshot");
+        fx.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0ALPHA_SP"),
+                name: "Alpha".into(),
+                domain: "t0alpha_sp".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0BETA_SP"),
+                name: "Beta".into(),
+                domain: "t0beta_sp".into(),
+                ..Default::default()
+            },
+        ]);
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![b0, b1], window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // Switch to workspace 1 and edit app-wide settings (enter_sends, clock_24h, vip_users,
+        // skin_tone) AND workspace 1's per-workspace palette.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert_eq!(app.ws.explicit_palette, Some(Palette::Lagoon));
+                app.switch_workspace(1, window, cx);
+                assert_eq!(app.workspace, 1);
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.enter_sends = false;
+                next.clock_24h = true;
+                next.vip_users = "@ada, U999".to_owned();
+                next.skin_tone = 3;
+                next.palette = Palette::Aubergine;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Workspace 0 must have the updated global SETTINGS & EMOJI_TONE while preserving Lagoon!
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            let local0 = a.workspace_bridge(0).expect("bridge 0").all_local();
+            let local1 = a.workspace_bridge(1).expect("bridge 1").all_local();
+
+            for (ix, local) in [(0, &local0), (1, &local1)] {
+                let s = SETTINGS
+                    .read(local)
+                    .expect("workspace must persist app-wide SETTINGS");
+                assert!(
+                    !s.enter_sends,
+                    "workspace {ix} must persist enter_sends=false"
+                );
+                assert!(s.clock_24h, "workspace {ix} must persist clock_24h=true");
+                assert_eq!(
+                    s.vip_users, "@ada, U999",
+                    "workspace {ix} must persist vip_users"
+                );
+                assert_eq!(
+                    EMOJI_TONE.read(local),
+                    Some(4),
+                    "workspace {ix} must persist EMOJI_TONE"
+                );
+            }
+            assert_eq!(
+                crate::bridge::WORKSPACE_PALETTE.read(&local0),
+                Some(Palette::Lagoon),
+                "workspace 0 WORKSPACE_PALETTE must remain Lagoon"
+            );
+            assert_eq!(
+                crate::bridge::read_workspace_palette(&local0),
+                Some(Palette::Lagoon),
+                "workspace 0 resolved palette must remain Lagoon"
+            );
+            assert_eq!(
+                crate::bridge::WORKSPACE_PALETTE.read(&local1),
+                Some(Palette::Aubergine),
+                "workspace 1 WORKSPACE_PALETTE must persist Aubergine"
+            );
+        });
+    }
+
+    #[::gpui::test]
+    fn unvisited_secondary_workspace_preserves_legacy_settings_palette_after_global_pref_edit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (b0, _c0) = cx.update(|cx| make_live_ws("T0ALPHA_LP", "Alpha", "C0ALPHA", cx));
+        let (b1, _c1) = cx.update(|cx| make_live_ws("T0BETA_LP", "Beta", "C0BETA", cx));
+        // Seed unvisited secondary workspace 1 with a legacy pre-split `SETTINGS.palette = "Jade"`
+        // and NO `WORKSPACE_PALETTE` key.
+        if let Some(store1) = b1.store() {
+            store1
+                .lock()
+                .expect("lock store1")
+                .set_local(
+                    &TeamId::from("T0BETA_LP"),
+                    SETTINGS.name(),
+                    r#"{"palette":"Jade","clock_24h":false}"#,
+                )
+                .expect("seed workspace 1 legacy SETTINGS");
+        }
+        let mut fx = b0.snapshot(&HashMap::new()).expect("snapshot");
+        fx.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0ALPHA_LP"),
+                name: "Alpha".into(),
+                domain: "t0alpha_lp".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0BETA_LP"),
+                name: "Beta".into(),
+                domain: "t0beta_lp".into(),
+                ..Default::default()
+            },
+        ]);
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![b0, b1], window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // While staying on Workspace 0 (never visiting Workspace 1), edit a global preference.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert_eq!(app.workspace, 0);
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.clock_24h = true;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Workspace 1's legacy Jade palette must have been migrated to WORKSPACE_PALETTE before
+        // SETTINGS was rewritten, and switching to Workspace 1 must restore Jade.
+        vcx.update(|window, cx| {
+            let local1 = app
+                .read(cx)
+                .workspace_bridge(1)
+                .expect("bridge 1")
+                .all_local();
+            assert!(
+                SETTINGS
+                    .read(&local1)
+                    .expect("workspace 1 SETTINGS")
+                    .clock_24h,
+                "workspace 1 must receive the global clock_24h=true update"
+            );
+            assert_eq!(
+                crate::bridge::WORKSPACE_PALETTE.read(&local1),
+                Some(Palette::Jade),
+                "workspace 1 legacy SETTINGS.palette must be migrated to WORKSPACE_PALETTE"
+            );
+            assert_eq!(
+                crate::bridge::read_workspace_palette(&local1),
+                Some(Palette::Jade),
+                "workspace 1 resolved palette must remain Jade"
+            );
+            app.update(cx, |app, cx| {
+                app.switch_workspace(1, window, cx);
+                assert_eq!(
+                    app.ws.explicit_palette,
+                    Some(Palette::Jade),
+                    "switching to previously unvisited workspace 1 must restore Jade"
+                );
+                assert_eq!(app.applied_theme.1, Palette::Jade);
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn apply_preferences_previews_dm_sound_and_vip_sound_on_change(cx: &mut gpui::TestAppContext) {
+        #[derive(Clone, Default)]
+        struct SoundRecordingPlatform {
+            played: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl platform::Notifier for SoundRecordingPlatform {
+            fn notify(&self, _: &str, _: &str) {}
+        }
+        impl platform::BadgeSetter for SoundRecordingPlatform {
+            fn set_badge(&self, _: Option<&str>) {}
+        }
+        impl platform::IconSetter for SoundRecordingPlatform {
+            fn set_icon(&self, _: &[u8]) {}
+        }
+        impl platform::AboutPanel for SoundRecordingPlatform {
+            fn show_about(&self) {}
+        }
+        impl platform::FullScreenItem for SoundRecordingPlatform {
+            fn drop_system_full_screen_item(&self) {}
+        }
+        impl platform::SoundPlayer for SoundRecordingPlatform {
+            fn play_sound(&self, data: &[u8]) {
+                self.played
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(data.to_vec());
+            }
+        }
+        impl platform::StatusBarItem for SoundRecordingPlatform {
+            fn update_status_bar(&self, _: Option<&[u8]>, _: &platform::StatusBarState) {}
+            fn take_status_bar_action(&self) -> Option<platform::StatusBarAction> {
+                None
+            }
+        }
+        impl platform::AttentionRequester for SoundRecordingPlatform {
+            fn request_attention(&self, _: bool) {}
+        }
+        impl platform::SpellChecker for SoundRecordingPlatform {
+            fn check_spelling(&self, _: &str, _: Option<&str>) -> Vec<platform::Misspelling> {
+                Vec::new()
+            }
+            fn spelling_guesses(&self, _: &str, _: Option<&str>) -> Vec<String> {
+                Vec::new()
+            }
+            fn learn_word(&self, _: &str) {}
+        }
+        impl platform::ShellOpener for SoundRecordingPlatform {
+            fn open_file(&self, _: &std::path::Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn reveal_in_file_manager(&self, _: &std::path::Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn open_url_in_browser(&self, _: &str, _: platform::BrowserApp) -> bool {
+                false
+            }
+        }
+        impl platform::LaunchAtLogin for SoundRecordingPlatform {
+            fn set_launch_at_login(&self, _: bool) {}
+        }
+        impl platform::CalendarProvider for SoundRecordingPlatform {
+            fn is_calendar_busy(&self) -> Option<bool> {
+                None
+            }
+        }
+        impl platform::SpeechAnnouncer for SoundRecordingPlatform {
+            fn announce(&self, _: &str) {}
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        let recorder = SoundRecordingPlatform::default();
+        let played = recorder.played.clone();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.os = Rc::new(recorder.clone());
+
+                // 1. Changing dm_sound plays preview for the new dm_sound choice.
+                app.sound = Some((2, vec![22]));
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.dm_sound = 2;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+
+                // 2. Changing vip_sound plays preview for the new vip_sound choice.
+                app.sound = Some((3, vec![33]));
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.vip_sound = 3;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+
+                // 3. Changing an unrelated preference does not replay any sound.
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.clock_24h = !next.clock_24h;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+            });
+        });
+
+        let calls = played
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            calls,
+            vec![vec![22], vec![33]],
+            "changing dm_sound and vip_sound must each trigger a preview playback once"
         );
     }
 }

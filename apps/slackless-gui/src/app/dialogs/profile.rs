@@ -81,6 +81,477 @@ pub(crate) fn detect_locked_profile_fields(
     locked
 }
 
+/// Validate a non-empty IANA time zone string (e.g. `"Europe/Stockholm"`, `"America/New_York"`,
+/// `"America/Argentina/Buenos_Aires"`, `"Etc/GMT+5"`, `"UTC"`).
+pub(crate) fn is_valid_timezone(raw: &str) -> bool {
+    let tz = raw.trim();
+    if tz.is_empty() || tz.len() > 64 || tz.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if tz.starts_with('/') || tz.ends_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = tz.split('/').collect();
+    match segments.len() {
+        1 => matches!(
+            tz,
+            "UTC"
+                | "GMT"
+                | "UCT"
+                | "CET"
+                | "EET"
+                | "WET"
+                | "MET"
+                | "EST"
+                | "CST"
+                | "MST"
+                | "PST"
+                | "HST"
+                | "EST5EDT"
+                | "CST6CDT"
+                | "MST7MDT"
+                | "PST8PDT"
+        ),
+        2 | 3 => segments.iter().all(|seg| {
+            !seg.is_empty()
+                && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+        }),
+        _ => false,
+    }
+}
+
+/// Stateful body for Slack's "Edit your profile" dialog so unlocked inputs submit on Enter,
+/// timezone validation renders inline, and subscriptions drop cleanly on close.
+struct ProfileEditorDialogView {
+    app: gpui::WeakEntity<App>,
+    origin_ws: usize,
+    origin_epoch: u64,
+    display_in: Entity<InputState>,
+    title_in: Entity<InputState>,
+    phone_in: Entity<InputState>,
+    pronouns_in: Entity<InputState>,
+    tz_in: Entity<InputState>,
+    initial_display: String,
+    initial_title: String,
+    initial_phone: String,
+    initial_pronouns: String,
+    initial_pronouns_trimmed: String,
+    initial_tz: String,
+    initial_tz_trimmed: String,
+    loaded_fields: Vec<(String, String)>,
+    loaded_locks: Vec<(String, String)>,
+    locked_map: HashMap<String, String>,
+    show_pronouns: bool,
+    tz_error: Option<&'static str>,
+    _subs: Vec<Subscription>,
+}
+
+impl ProfileEditorDialogView {
+    fn lock_reason(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| self.locked_map.get(*k).cloned())
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let d_locked = self
+            .lock_reason(&["display_name", "display name"])
+            .is_some();
+        let t_locked = self.lock_reason(&["title"]).is_some();
+        let p_locked = self.lock_reason(&["phone"]).is_some();
+        let pr_locked = self.lock_reason(&["pronouns"]).is_some();
+        let tz_locked = self.lock_reason(&["tz", "time zone", "timezone"]).is_some();
+
+        let pronouns_val = self.pronouns_in.read(cx).value().trim().to_owned();
+        let tz_val = self.tz_in.read(cx).value().trim().to_owned();
+        if !tz_locked
+            && tz_val != self.initial_tz_trimmed
+            && !tz_val.is_empty()
+            && !is_valid_timezone(&tz_val)
+        {
+            self.tz_error = Some(
+                "Enter a valid IANA time zone (e.g. Europe/Stockholm or UTC), or leave blank to clear.",
+            );
+            cx.notify();
+            notify(
+                "Invalid time zone",
+                "Use an IANA time zone like Europe/Stockholm or UTC, or leave blank to clear.",
+                window,
+                cx,
+            );
+            return;
+        }
+        self.tz_error = None;
+        let show_pr = self.show_pronouns;
+        let update = slackless_core::api::ProfileUpdate {
+            display_name: (!d_locked).then(|| self.display_in.read(cx).value().trim().to_owned()),
+            title: (!t_locked).then(|| self.title_in.read(cx).value().trim().to_owned()),
+            phone: (!p_locked).then(|| self.phone_in.read(cx).value().trim().to_owned()),
+            pronouns: (!pr_locked && pronouns_val != self.initial_pronouns_trimmed)
+                .then(|| pronouns_val.clone()),
+            tz: (!tz_locked && tz_val != self.initial_tz_trimmed).then_some(tz_val),
+            ..Default::default()
+        };
+        let origin_ws = self.origin_ws;
+        let origin_epoch = self.origin_epoch;
+        let fields_save = self.loaded_fields.clone();
+        let locks_save = self.loaded_locks.clone();
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| {
+                if app.workspace_epoch != origin_epoch {
+                    return;
+                }
+                let me_id = app.fixtures.self_user.clone();
+                app.profile.update(cx, |profile, cx| {
+                    profile.set_show_pronouns(show_pr, cx);
+                    profile.set_user_profile(
+                        me_id,
+                        (!pronouns_val.is_empty()).then_some(pronouns_val),
+                        fields_save,
+                        locks_save,
+                        cx,
+                    );
+                });
+                let mut settings = app.preferences.read(cx).settings().clone();
+                if settings.show_pronouns != show_pr {
+                    settings.show_pronouns = show_pr;
+                    app.preferences.update(cx, |prefs, cx| {
+                        prefs.load_settings(settings.clone(), window, cx);
+                    });
+                    if let Some(ref mut saved) = app.saved_settings {
+                        saved.show_pronouns = show_pr;
+                    }
+                    app.remember_settings_all_workspaces(&settings, cx);
+                }
+                if !app.fixtures.sample
+                    && let Some(bridge) = app.workspace_bridge(origin_ws)
+                {
+                    bridge.send(WorkspaceCommand::UpdateProfile { update });
+                }
+                notify(
+                    "Profile updated",
+                    "Your profile changes were saved.",
+                    window,
+                    cx,
+                );
+            });
+        }
+        window.close_dialog(cx);
+    }
+}
+
+impl Render for ProfileEditorDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, border, card_bg, danger) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.secondary.opacity(0.45),
+            theme.danger,
+        );
+        let display_lock = self.lock_reason(&["display_name", "display name"]);
+        let title_lock = self.lock_reason(&["title"]);
+        let phone_lock = self.lock_reason(&["phone"]);
+        let pronouns_lock = self.lock_reason(&["pronouns"]);
+        let tz_lock = self.lock_reason(&["tz", "time zone", "timezone"]);
+
+        let field = |label: &'static str,
+                     state: &Entity<InputState>,
+                     current_val: &str,
+                     lock: Option<&str>| {
+            if let Some(reason) = lock {
+                let shown = if current_val.trim().is_empty() {
+                    "(Managed by organization)".to_owned()
+                } else {
+                    current_val.to_owned()
+                };
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(label),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .bg(card_bg)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(
+                                        Icon::new(IconName::Lock).size(px(10.)).text_color(muted),
+                                    )
+                                    .child("Locked"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .text_sm()
+                            .text_color(muted)
+                            .child(shown),
+                    )
+                    .child(div().text_xs().text_color(muted).child(reason.to_owned()))
+            } else {
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(label),
+                    )
+                    .child(crate::ui::forms::single_line_input_box(state, cx))
+            }
+        };
+
+        let show_pronouns_val = self.show_pronouns;
+        let view_weak = cx.weak_entity();
+        let show_pronouns_toggle =
+            gpui_kit::component::checkbox::Checkbox::new("profile-show-pronouns")
+                .debug_selector(|| "profile-show-pronouns".to_owned())
+                .label("Display pronouns on my profile")
+                .checked(show_pronouns_val)
+                .on_click(move |checked, _, cx| {
+                    let val = *checked;
+                    let _ = view_weak.update(cx, |this, cx| {
+                        this.show_pronouns = val;
+                        cx.notify();
+                    });
+                });
+
+        let this_photo = self.app.clone();
+        let origin_ws = self.origin_ws;
+        let origin_epoch = self.origin_epoch;
+        let max_body_h = (window.viewport_size().height * 0.78).max(px(360.));
+        let tz_error = self.tz_error;
+
+        v_flex()
+            .id("edit-profile-body")
+            .max_h(max_body_h)
+            .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Profile photo"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("PNG, JPG, GIF or WebP up to 10 MB"),
+                            ),
+                    )
+                    .child(
+                        preferences::form_button(
+                            Button::new("profile-upload-photo")
+                                .debug_selector(|| "profile-upload-photo".to_owned())
+                                .outline()
+                                .icon(IconName::Image)
+                                .label("Upload photo\u{2026}"),
+                            cx,
+                        )
+                        .on_click(move |_, window, cx| {
+                            let this_u = this_photo.clone();
+                            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("Choose profile photo".into()),
+                            });
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                        return;
+                                    };
+                                    let Some(path) = paths.into_iter().next() else {
+                                        return;
+                                    };
+                                    let filename = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "avatar.png".to_owned());
+                                    // Off the UI thread; the 10 MB limit is checked on
+                                    // the file's size before anything is read.
+                                    let bytes = match cx
+                                        .background_executor()
+                                        .spawn(read_profile_photo(path))
+                                        .await
+                                    {
+                                        Ok(bytes) => bytes,
+                                        Err(PhotoReadError::TooLarge) => {
+                                            let _ = cx.update(|window, cx| {
+                                                notify(
+                                                    "Photo too large",
+                                                    "Choose an image smaller than 10 MB.",
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                            return;
+                                        }
+                                        Err(PhotoReadError::Unreadable(err)) => {
+                                            let _ = cx.update(|window, cx| {
+                                                notify(
+                                                    "Could not read photo",
+                                                    err.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                            return;
+                                        }
+                                    };
+                                    let _ = cx.update(|window, cx| {
+                                        let sent = this_u
+                                            .update(cx, |app, _| {
+                                                if app.workspace_epoch != origin_epoch {
+                                                    return false;
+                                                }
+                                                if !app.fixtures.sample
+                                                    && let Some(bridge) =
+                                                        app.workspace_bridge(origin_ws)
+                                                {
+                                                    bridge.send(WorkspaceCommand::SetUserPhoto {
+                                                        filename: filename.clone(),
+                                                        bytes,
+                                                    });
+                                                }
+                                                true
+                                            })
+                                            .unwrap_or(false);
+                                        if sent {
+                                            notify(
+                                                "Profile photo",
+                                                format!("Uploading {filename}\u{2026}"),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                })
+                                .detach();
+                        }),
+                    ),
+            )
+            .child(field(
+                "Display name",
+                &self.display_in,
+                &self.initial_display,
+                display_lock.as_deref(),
+            ))
+            .child(field(
+                "Title",
+                &self.title_in,
+                &self.initial_title,
+                title_lock.as_deref(),
+            ))
+            .child(field(
+                "Phone",
+                &self.phone_in,
+                &self.initial_phone,
+                phone_lock.as_deref(),
+            ))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(field(
+                        "Pronouns",
+                        &self.pronouns_in,
+                        &self.initial_pronouns,
+                        pronouns_lock.as_deref(),
+                    ))
+                    .child(show_pronouns_toggle)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if show_pronouns_val {
+                                "Visible on your profile by default."
+                            } else {
+                                "Hidden from teammates on your profile preview."
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field(
+                        "Time zone",
+                        &self.tz_in,
+                        &self.initial_tz,
+                        tz_lock.as_deref(),
+                    ))
+                    .when_some(tz_error, |col, msg| {
+                        col.child(
+                            div()
+                                .debug_selector(|| "profile-tz-error".to_owned())
+                                .text_xs()
+                                .text_color(danger)
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        preferences::form_button(
+                            Button::new("profile-edit-cancel").outline().label("Cancel"),
+                            cx,
+                        )
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        preferences::form_button(
+                            Button::new("profile-edit-save")
+                                .primary()
+                                .label("Save Changes"),
+                            cx,
+                        )
+                        .debug_selector(|| "profile-edit-save".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                    ),
+            )
+    }
+}
+
 impl App {
     /// Whether Preferences pauses notifications on a status.
     pub(in crate::app) fn pause_on_status(&self, cx: &gpui_kit::gpui::App) -> bool {
@@ -320,7 +791,6 @@ impl App {
             .loaded_locked_fields(&self.fixtures.self_user);
         let locked_map = detect_locked_profile_fields(me.as_ref(), &loaded_locks);
         let initial_show_pronouns = self.preferences.read(cx).settings().show_pronouns;
-        let show_pronouns_state = Rc::new(Cell::new(initial_show_pronouns));
         let initial_pronouns = loaded_pronouns
             .or_else(|| me.as_ref().and_then(|u| u.profile.pronouns.clone()))
             .or_else(|| {
@@ -332,417 +802,112 @@ impl App {
             .unwrap_or_default();
         let initial_pronouns_trimmed = initial_pronouns.trim().to_owned();
         let initial_tz = me.as_ref().and_then(|u| u.tz.clone()).unwrap_or_default();
-
-        let display_in = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Display name");
-            s.set_value(initial_display.clone(), window, cx);
-            s
-        });
-        let title_in = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("What I do (e.g. Developer)");
-            s.set_value(initial_title.clone(), window, cx);
-            s
-        });
-        let phone_in = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Phone number");
-            s.set_value(initial_phone.clone(), window, cx);
-            s
-        });
-        let pronouns_in = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Pronouns (optional)");
-            s.set_value(initial_pronouns.clone(), window, cx);
-            s
-        });
-        let tz_in = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("Time zone (e.g. Europe/Stockholm)");
-            s.set_value(initial_tz.clone(), window, cx);
-            s
-        });
+        let initial_tz_trimmed = initial_tz.trim().to_owned();
 
         let this = cx.entity().downgrade();
         let origin_ws = self.workspace;
         let origin_epoch = self.workspace_epoch;
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let theme = cx.theme();
-            let (muted, border, card_bg) = (
-                theme.muted_foreground,
-                theme.border,
-                theme.secondary.opacity(0.45),
-            );
-            let lock_reason = |keys: &[&str]| -> Option<String> {
-                keys.iter().find_map(|k| locked_map.get(*k).cloned())
-            };
-            let display_lock = lock_reason(&["display_name", "display name"]);
-            let title_lock = lock_reason(&["title"]);
-            let phone_lock = lock_reason(&["phone"]);
-            let pronouns_lock = lock_reason(&["pronouns"]);
-            let tz_lock = lock_reason(&["tz", "time zone", "timezone"]);
-
-            let field = |label: &'static str,
-                         state: &Entity<InputState>,
-                         current_val: &str,
-                         lock: Option<&str>| {
-                if let Some(reason) = lock {
-                    let shown = if current_val.trim().is_empty() {
-                        "(Managed by organization)".to_owned()
-                    } else {
-                        current_val.to_owned()
-                    };
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child(label),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded_sm()
-                                        .bg(card_bg)
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child(
-                                            Icon::new(IconName::Lock)
-                                                .size(px(10.))
-                                                .text_color(muted),
-                                        )
-                                        .child("Locked"),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(border)
-                                .bg(card_bg)
-                                .text_sm()
-                                .text_color(muted)
-                                .child(shown),
-                        )
-                        .child(div().text_xs().text_color(muted).child(reason.to_owned()))
-                } else {
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(label),
-                        )
-                        .child(crate::ui::forms::single_line_input_box(state, cx))
-                }
-            };
-            let show_pronouns_val = show_pronouns_state.get();
-            let show_pronouns_toggle = {
-                let flag = show_pronouns_state.clone();
-                gpui_kit::component::checkbox::Checkbox::new("profile-show-pronouns")
-                    .debug_selector(|| "profile-show-pronouns".to_owned())
-                    .label("Display pronouns on my profile")
-                    .checked(show_pronouns_val)
-                    .on_click(move |checked, window, _| {
-                        flag.set(*checked);
-                        window.refresh();
-                    })
-            };
-            let this_save = this.clone();
-            let (d_save, t_save, p_save, pr_save, tz_save, fields_save, locks_save) = (
-                display_in.clone(),
-                title_in.clone(),
-                phone_in.clone(),
-                pronouns_in.clone(),
-                tz_in.clone(),
-                loaded_fields.clone(),
-                loaded_locks.clone(),
-            );
-            let initial_pronouns_save = initial_pronouns_trimmed.clone();
-            let (d_locked, t_locked, p_locked, pr_locked, tz_locked) = (
-                display_lock.is_some(),
-                title_lock.is_some(),
-                phone_lock.is_some(),
-                pronouns_lock.is_some(),
-                tz_lock.is_some(),
-            );
-            let show_pronouns_save = show_pronouns_state.clone();
-            let this_photo = this.clone();
-            let max_body_h = (window.viewport_size().height * 0.78).max(px(360.));
-            dialog.title("Edit your profile").w(px(460.)).child(
-                v_flex()
-                    .id("edit-profile-body")
-                    .max_h(max_body_h)
-                    .overflow_y_scroll()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Profile photo"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("PNG, JPG, GIF or WebP up to 10 MB"),
-                                    ),
-                            )
-                            .child(
-                                preferences::form_button(
-                                    Button::new("profile-upload-photo")
-                                        .debug_selector(|| "profile-upload-photo".to_owned())
-                                        .outline()
-                                        .icon(IconName::Image)
-                                        .label("Upload photo\u{2026}"),
-                                    cx,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let this_u = this_photo.clone();
-                                    let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                        files: true,
-                                        directories: false,
-                                        multiple: false,
-                                        prompt: Some("Choose profile photo".into()),
-                                    });
-                                    window
-                                        .spawn(cx, async move |cx| {
-                                            let Ok(Ok(Some(paths))) = rx.await else {
-                                                return;
-                                            };
-                                            let Some(path) = paths.into_iter().next() else {
-                                                return;
-                                            };
-                                            let filename = path
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| "avatar.png".to_owned());
-                                            // Off the UI thread; the 10 MB limit is checked on
-                                            // the file's size before anything is read.
-                                            let bytes = match cx
-                                                .background_executor()
-                                                .spawn(read_profile_photo(path))
-                                                .await
-                                            {
-                                                Ok(bytes) => bytes,
-                                                Err(PhotoReadError::TooLarge) => {
-                                                    let _ = cx.update(|window, cx| {
-                                                        notify(
-                                                            "Photo too large",
-                                                            "Choose an image smaller than 10 MB.",
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    return;
-                                                }
-                                                Err(PhotoReadError::Unreadable(err)) => {
-                                                    let _ = cx.update(|window, cx| {
-                                                        notify(
-                                                            "Could not read photo",
-                                                            err.to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    return;
-                                                }
-                                            };
-                                            let _ = cx.update(|window, cx| {
-                                                let sent = this_u
-                                                    .update(cx, |app, _| {
-                                                        if app.workspace_epoch != origin_epoch {
-                                                            return false;
-                                                        }
-                                                        if !app.fixtures.sample
-                                                            && let Some(bridge) =
-                                                                app.workspace_bridge(origin_ws)
-                                                        {
-                                                            bridge.send(
-                                                                WorkspaceCommand::SetUserPhoto {
-                                                                    filename: filename.clone(),
-                                                                    bytes,
-                                                                },
-                                                            );
-                                                        }
-                                                        true
-                                                    })
-                                                    .unwrap_or(false);
-                                                if sent {
-                                                    notify(
-                                                        "Profile photo",
-                                                        format!("Uploading {filename}\u{2026}"),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                }),
-                            ),
-                    )
-                    .child(field(
-                        "Display name",
-                        &display_in,
-                        &initial_display,
-                        display_lock.as_deref(),
-                    ))
-                    .child(field(
-                        "Title",
-                        &title_in,
-                        &initial_title,
-                        title_lock.as_deref(),
-                    ))
-                    .child(field(
-                        "Phone",
-                        &phone_in,
-                        &initial_phone,
-                        phone_lock.as_deref(),
-                    ))
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(field(
-                                "Pronouns",
-                                &pronouns_in,
-                                &initial_pronouns,
-                                pronouns_lock.as_deref(),
-                            ))
-                            .child(show_pronouns_toggle)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(if show_pronouns_val {
-                                        "Visible on your profile by default."
-                                    } else {
-                                        "Hidden from teammates on your profile preview."
-                                    }),
-                            ),
-                    )
-                    .child(field("Time zone", &tz_in, &initial_tz, tz_lock.as_deref()))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .pt_2()
-                            .child(
-                                preferences::form_button(
-                                    Button::new("profile-edit-cancel").outline().label("Cancel"),
-                                    cx,
-                                )
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                preferences::form_button(
-                                    Button::new("profile-edit-save")
-                                        .primary()
-                                        .label("Save Changes"),
-                                    cx,
-                                )
-                                .debug_selector(|| "profile-edit-save".to_owned())
-                                .on_click(move |_, window, cx| {
-                                    let pronouns_val = pr_save.read(cx).value().trim().to_owned();
-                                    let tz_val = tz_save.read(cx).value().trim().to_owned();
-                                    let show_pr = show_pronouns_save.get();
-                                    let update = slackless_core::api::ProfileUpdate {
-                                        display_name: (!d_locked)
-                                            .then(|| d_save.read(cx).value().trim().to_owned()),
-                                        title: (!t_locked)
-                                            .then(|| t_save.read(cx).value().trim().to_owned()),
-                                        phone: (!p_locked)
-                                            .then(|| p_save.read(cx).value().trim().to_owned()),
-                                        pronouns: (!pr_locked
-                                            && pronouns_val != initial_pronouns_save)
-                                            .then(|| pronouns_val.clone()),
-                                        tz: (!tz_locked && !tz_val.is_empty()).then_some(tz_val),
-                                        ..Default::default()
-                                    };
-                                    if let Some(app) = this_save.upgrade() {
-                                        app.update(cx, |app, cx| {
-                                            if app.workspace_epoch != origin_epoch {
-                                                return;
-                                            }
-                                            let me_id = app.fixtures.self_user.clone();
-                                            app.profile.update(cx, |profile, cx| {
-                                                profile.set_show_pronouns(show_pr, cx);
-                                                profile.set_user_profile(
-                                                    me_id,
-                                                    (!pronouns_val.is_empty())
-                                                        .then_some(pronouns_val),
-                                                    fields_save.clone(),
-                                                    locks_save.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                            let mut settings =
-                                                app.preferences.read(cx).settings().clone();
-                                            if settings.show_pronouns != show_pr {
-                                                settings.show_pronouns = show_pr;
-                                                app.preferences.update(cx, |prefs, cx| {
-                                                    prefs.load_settings(
-                                                        settings.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                                if let Some(ref mut saved) = app.saved_settings {
-                                                    saved.show_pronouns = show_pr;
-                                                }
-                                                if let Some(write) = app
-                                                    .workspace_bridge(origin_ws)
-                                                    .and_then(|b| b.remember(&SETTINGS, &settings))
-                                                {
-                                                    cx.background_executor().spawn(write).detach();
-                                                }
-                                            }
-                                            if !app.fixtures.sample
-                                                && let Some(bridge) =
-                                                    app.workspace_bridge(origin_ws)
-                                            {
-                                                bridge.send(WorkspaceCommand::UpdateProfile {
-                                                    update,
-                                                });
-                                            }
-                                            notify(
-                                                "Profile updated",
-                                                "Your profile changes were saved.",
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                            ),
-                    ),
-            )
+        let view = cx.new(|cx| {
+            let display_in = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("Display name");
+                s.set_value(initial_display.clone(), window, cx);
+                s
+            });
+            let title_in = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("What I do (e.g. Developer)");
+                s.set_value(initial_title.clone(), window, cx);
+                s
+            });
+            let phone_in = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("Phone number");
+                s.set_value(initial_phone.clone(), window, cx);
+                s
+            });
+            let pronouns_in = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("Pronouns (optional)");
+                s.set_value(initial_pronouns.clone(), window, cx);
+                s
+            });
+            let tz_in = cx.new(|cx| {
+                let mut s =
+                    InputState::new(window, cx).placeholder("Time zone (e.g. Europe/Stockholm)");
+                s.set_value(initial_tz.clone(), window, cx);
+                s
+            });
+            let mut subs = Vec::with_capacity(5);
+            for input in [&display_in, &title_in, &phone_in, &pronouns_in] {
+                subs.push(cx.subscribe_in(
+                    input,
+                    window,
+                    |this: &mut ProfileEditorDialogView, _, event: &InputEvent, window, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.save(window, cx);
+                        }
+                    },
+                ));
+            }
+            subs.push(cx.subscribe_in(
+                &tz_in,
+                window,
+                |this: &mut ProfileEditorDialogView, _, event: &InputEvent, window, cx| match event
+                {
+                    InputEvent::PressEnter { .. } => this.save(window, cx),
+                    InputEvent::Change if this.tz_error.is_some() => {
+                        this.tz_error = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+            ProfileEditorDialogView {
+                app: this,
+                origin_ws,
+                origin_epoch,
+                display_in,
+                title_in,
+                phone_in,
+                pronouns_in,
+                tz_in,
+                initial_display,
+                initial_title,
+                initial_phone,
+                initial_pronouns,
+                initial_pronouns_trimmed,
+                initial_tz,
+                initial_tz_trimmed,
+                loaded_fields,
+                loaded_locks,
+                locked_map,
+                show_pronouns: initial_show_pronouns,
+                tz_error: None,
+                _subs: subs,
+            }
+        });
+        let initial_focus = {
+            let v = view.read(cx);
+            [
+                (
+                    &v.display_in,
+                    v.lock_reason(&["display_name", "display name"]).is_some(),
+                ),
+                (&v.title_in, v.lock_reason(&["title"]).is_some()),
+                (&v.phone_in, v.lock_reason(&["phone"]).is_some()),
+                (&v.pronouns_in, v.lock_reason(&["pronouns"]).is_some()),
+                (
+                    &v.tz_in,
+                    v.lock_reason(&["tz", "time zone", "timezone"]).is_some(),
+                ),
+            ]
+            .into_iter()
+            .find(|(_, locked)| !*locked)
+            .map(|(input, _)| input.read(cx).focus_handle(cx))
+            .unwrap_or_else(|| v.display_in.read(cx).focus_handle(cx))
+        };
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, _| {
+            dialog
+                .title("Edit your profile")
+                .w(px(460.))
+                .child(view.clone())
         });
     }
 
@@ -1383,5 +1548,321 @@ mod tests {
                 "stale Save Changes must NOT mutate preferences after workspace_epoch change"
             );
         });
+    }
+
+    #[test]
+    fn timezone_format_validation_accepts_iana_zones_and_rejects_malformed() {
+        for good in [
+            "Europe/Stockholm",
+            "America/New_York",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+5",
+            "Etc/GMT-2",
+            "UTC",
+            "GMT",
+        ] {
+            assert!(
+                is_valid_timezone(good),
+                "expected valid timezone {good:?} to pass"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "Stockholm",
+            "not a timezone",
+            "Europe/",
+            "/Stockholm",
+            "Europe//Stockholm",
+            "Europe/Stock holm",
+            "123/456",
+            "A/B/C/D",
+            "Europe/Stockholm!",
+        ] {
+            assert!(
+                !is_valid_timezone(bad),
+                "expected invalid timezone {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[::gpui::test]
+    fn profile_editor_focuses_first_input_submits_on_enter_validates_and_clears_timezone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Profile, TeamId, User};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0PROFTZ");
+        let me_id = UserId::from("U0ME");
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "TZ Co".into(),
+                        domain: "tzco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_users(
+                    &team_id,
+                    &[User {
+                        id: me_id.clone(),
+                        name: "me".into(),
+                        real_name: Some("Self User".into()),
+                        tz: Some("Europe/Stockholm".into()),
+                        profile: Profile {
+                            display_name: Some("Self".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                )
+                .expect("upsert self user");
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: me_id.clone(),
+                workspace_url: "https://tzco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        let _ = core.drain_commands();
+
+        // 1. Opening focuses first input (`display_in`), and PressEnter submits immediately.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_profile_editor(window, cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                window.focused_input(cx).map(|i| i.value(cx)),
+                Some(SharedString::from("Self")),
+                "Profile Editor must focus the first unlocked input (display_name) on open"
+            );
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "PressEnter in Profile Editor input must save and close dialog"
+            );
+        });
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+                    if update.tz.is_none()
+            )),
+            "PressEnter with unchanged tz must emit UpdateProfile without tz override: {cmds:?}"
+        );
+
+        // 2. Invalid non-empty timezone keeps dialog open with inline error, and clearing tz to
+        //    empty emits `tz: Some("")` so the user can clear their timezone override.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_profile_editor(window, cx));
+            let _ = window.draw(cx);
+        });
+        // Tab from display_name -> title -> phone -> pronouns -> tz (or update focused input via direct tabbing).
+        // Use a direct view instance to verify invalid tz and clearing tz deterministically.
+        let view_slot: Rc<RefCell<Option<Entity<ProfileEditorDialogView>>>> =
+            Rc::new(RefCell::new(None));
+        let view_in = view_slot.clone();
+        let app_weak = app.downgrade();
+        vcx.update(|window, cx| {
+            window.close_dialog(cx);
+            let view = cx.new(|cx| {
+                let display_in = cx.new(|cx| InputState::new(window, cx));
+                let title_in = cx.new(|cx| InputState::new(window, cx));
+                let phone_in = cx.new(|cx| InputState::new(window, cx));
+                let pronouns_in = cx.new(|cx| InputState::new(window, cx));
+                let tz_in = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value("not a tz".to_owned(), window, cx);
+                    s
+                });
+                ProfileEditorDialogView {
+                    app: app_weak,
+                    origin_ws: 0,
+                    origin_epoch: app.read(cx).workspace_epoch,
+                    display_in,
+                    title_in,
+                    phone_in,
+                    pronouns_in,
+                    tz_in,
+                    initial_display: String::new(),
+                    initial_title: String::new(),
+                    initial_phone: String::new(),
+                    initial_pronouns: String::new(),
+                    initial_pronouns_trimmed: String::new(),
+                    initial_tz: "Europe/Stockholm".to_owned(),
+                    initial_tz_trimmed: "Europe/Stockholm".to_owned(),
+                    loaded_fields: Vec::new(),
+                    loaded_locks: Vec::new(),
+                    locked_map: HashMap::new(),
+                    show_pronouns: true,
+                    tz_error: None,
+                    _subs: Vec::new(),
+                }
+            });
+            *view_in.borrow_mut() = Some(view.clone());
+            window.open_dialog(cx, move |dialog, _, _| dialog.child(view.clone()));
+            let _ = window.draw(cx);
+        });
+        let view = view_slot
+            .borrow_mut()
+            .take()
+            .expect("ProfileEditorDialogView");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.save(window, cx));
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "invalid non-empty timezone must keep Profile Editor dialog open"
+            );
+            assert!(
+                view.read(cx).tz_error.is_some(),
+                "invalid non-empty timezone must set inline tz_error"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("profile-tz-error").is_some(),
+            "inline profile-tz-error must render on invalid timezone"
+        );
+        assert!(
+            core.drain_commands().is_empty(),
+            "invalid timezone must not emit UpdateProfile"
+        );
+
+        // Clearing `tz_in` to "" must emit `tz: Some("")` and close the dialog.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.tz_in
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                v.save(window, cx);
+            });
+            assert!(
+                !window.has_active_dialog(cx),
+                "clearing timezone to empty must save and close dialog"
+            );
+        });
+        let clear_cmds = core.drain_commands();
+        assert!(
+            clear_cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+                    if update.tz.as_deref() == Some("")
+            )),
+            "clearing timezone must emit UpdateProfile with tz: Some(\"\"), got {clear_cmds:?}"
+        );
+
+        // 3. Unmodified Slack timezone outside the single-segment allowlist (e.g. "Japan") must
+        //    NOT block saving unrelated profile edits when the user did not change tz.
+        let view2_slot: Rc<RefCell<Option<Entity<ProfileEditorDialogView>>>> =
+            Rc::new(RefCell::new(None));
+        let view2_in = view2_slot.clone();
+        let app_weak2 = app.downgrade();
+        vcx.update(|window, cx| {
+            let view = cx.new(|cx| {
+                let display_in = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value("Renamed Self".to_owned(), window, cx);
+                    s
+                });
+                let title_in = cx.new(|cx| InputState::new(window, cx));
+                let phone_in = cx.new(|cx| InputState::new(window, cx));
+                let pronouns_in = cx.new(|cx| InputState::new(window, cx));
+                let tz_in = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_value("Japan".to_owned(), window, cx);
+                    s
+                });
+                ProfileEditorDialogView {
+                    app: app_weak2,
+                    origin_ws: 0,
+                    origin_epoch: app.read(cx).workspace_epoch,
+                    display_in,
+                    title_in,
+                    phone_in,
+                    pronouns_in,
+                    tz_in,
+                    initial_display: "Self".to_owned(),
+                    initial_title: String::new(),
+                    initial_phone: String::new(),
+                    initial_pronouns: String::new(),
+                    initial_pronouns_trimmed: String::new(),
+                    initial_tz: "Japan".to_owned(),
+                    initial_tz_trimmed: "Japan".to_owned(),
+                    loaded_fields: Vec::new(),
+                    loaded_locks: Vec::new(),
+                    locked_map: HashMap::new(),
+                    show_pronouns: true,
+                    tz_error: None,
+                    _subs: Vec::new(),
+                }
+            });
+            *view2_in.borrow_mut() = Some(view.clone());
+            window.open_dialog(cx, move |dialog, _, _| dialog.child(view.clone()));
+            let _ = window.draw(cx);
+        });
+        let view2 = view2_slot
+            .borrow_mut()
+            .take()
+            .expect("ProfileEditorDialogView 2");
+        vcx.update(|window, cx| {
+            view2.update(cx, |v, cx| v.save(window, cx));
+            assert!(
+                !window.has_active_dialog(cx),
+                "untouched Slack timezone outside allowlist must not block unrelated profile saves"
+            );
+        });
+        let unchanged_tz_cmds = core.drain_commands();
+        assert!(
+            unchanged_tz_cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::UpdateProfile { update })
+                    if update.display_name.as_deref() == Some("Renamed Self")
+                        && update.tz.is_none()
+            )),
+            "unrelated edit with untouched tz must emit UpdateProfile without tz, got {unchanged_tz_cmds:?}"
+        );
     }
 }

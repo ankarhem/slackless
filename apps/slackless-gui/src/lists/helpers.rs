@@ -1,11 +1,181 @@
 //! Slack Lists cell formatting, filtering/sorting, CSV/JSON import & export, and item comment threads.
 
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::input::{Escape, InputEvent};
 
 use super::*;
 
 pub(crate) use slackless_core::domain::lists::parse_csv_rows;
 pub(super) use slackless_core::domain::lists::{map_csv_row_to_cells, row_cell};
+
+/// Whether a Slack List column kind edits as a single-line `InputState` rather than a multi-line
+/// `TextareaState`.
+pub(super) fn is_single_line_cell_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "date" | "todo_due_date" | "due_date" | "number" | "rating" | "currency" | "link"
+    )
+}
+
+/// Placeholder copy for an inline typed cell editor.
+pub(super) fn cell_input_placeholder(kind: &str) -> &'static str {
+    match kind {
+        "date" | "todo_due_date" | "due_date" => "YYYY-MM-DD",
+        "number" | "rating" | "currency" => "Enter a number…",
+        "link" => "https://example.com",
+        _ => "Enter text…",
+    }
+}
+
+/// Validate and convert a typed Slack List cell editor draft into a [`ListCellInputValue`].
+///
+/// Empty input clears the cell. Invalid typed inputs (`number`/`rating`/`currency`, `date`,
+/// `link`) return an inline validation message instead of silently falling back to
+/// [`ListCellInputValue::Text`].
+pub(super) fn validate_and_parse_cell_input(
+    kind: &str,
+    raw: &str,
+) -> Result<ListCellInputValue, String> {
+    let trimmed = raw.trim();
+    match kind {
+        "date" | "todo_due_date" | "due_date" => {
+            if trimmed.is_empty() {
+                return Ok(ListCellInputValue::Date(Vec::new()));
+            }
+            let bytes = trimmed.as_bytes();
+            let strict_shape = bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-';
+            if strict_shape && slackless_core::store::Date::parse(trimmed).is_some() {
+                Ok(ListCellInputValue::Date(vec![trimmed.to_owned()]))
+            } else {
+                Err("Enter a valid date in YYYY-MM-DD format (e.g. 2026-12-31).".to_owned())
+            }
+        }
+        "number" | "rating" | "currency" => {
+            if trimmed.is_empty() {
+                return Ok(ListCellInputValue::Clear);
+            }
+            match trimmed.parse::<f64>() {
+                Ok(n) if n.is_finite() => Ok(ListCellInputValue::Number(vec![n])),
+                _ => Err("Enter a valid number (e.g. 42 or 3.5).".to_owned()),
+            }
+        }
+        "link" => {
+            if trimmed.is_empty() {
+                return Ok(ListCellInputValue::Clear);
+            }
+            match crate::bookmarks::sanitize_bookmark_url(trimmed) {
+                Some(url) => Ok(ListCellInputValue::Link {
+                    url,
+                    display_name: None,
+                }),
+                None => Err("Enter a valid http:// or https:// URL.".to_owned()),
+            }
+        }
+        _ => {
+            if trimmed.is_empty() {
+                Ok(ListCellInputValue::Clear)
+            } else {
+                Ok(ListCellInputValue::Text(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
+/// Convert an outgoing [`ListCellInputValue`] into the expected optimistic [`SlackListCellValue`].
+pub(super) fn input_value_to_cell_value(value: &ListCellInputValue) -> SlackListCellValue {
+    match value {
+        ListCellInputValue::Text(s) => SlackListCellValue::Text(s.clone()),
+        ListCellInputValue::Checkbox(b) => SlackListCellValue::Checkbox(*b),
+        ListCellInputValue::Select(opts) => SlackListCellValue::Select(opts.clone()),
+        ListCellInputValue::Date(dates) => dates
+            .first()
+            .cloned()
+            .map(SlackListCellValue::Date)
+            .unwrap_or(SlackListCellValue::Empty),
+        ListCellInputValue::Users(users) => SlackListCellValue::Users(users.clone()),
+        ListCellInputValue::Number(nums) => nums
+            .first()
+            .map(|n| SlackListCellValue::Number(n.to_string()))
+            .unwrap_or(SlackListCellValue::Empty),
+        ListCellInputValue::Link { url, display_name } => SlackListCellValue::Link {
+            label: display_name.clone().unwrap_or_else(|| url.clone()),
+            url: url.clone(),
+        },
+        ListCellInputValue::Clear => SlackListCellValue::Empty,
+    }
+}
+
+/// Parse a Slack rating star string (one or more `'★'` characters, e.g. `"★★★"`) into its star count.
+pub(super) fn parse_rating_stars(s: &str) -> Option<usize> {
+    (!s.is_empty() && s.chars().all(|c| c == '★')).then(|| s.chars().count())
+}
+
+/// Compare two optional list cell values for optimistic overlay reconciliation, normalizing
+/// `None` vs `Empty`/`Checkbox(false)`/`Text("")`, equivalent finite numbers (`"42"` vs `"42.0"`),
+/// rating star strings (`"★★★"`) against their numeric value (`"3"`), and links whose server
+/// response populated a display title for the same URL.
+pub(super) fn cells_equivalent(
+    a: Option<&SlackListCellValue>,
+    b: Option<&SlackListCellValue>,
+) -> bool {
+    fn norm(v: Option<&SlackListCellValue>) -> Option<&SlackListCellValue> {
+        match v {
+            None | Some(SlackListCellValue::Empty) | Some(SlackListCellValue::Checkbox(false)) => {
+                None
+            }
+            Some(SlackListCellValue::Text(s)) if s.is_empty() => None,
+            Some(other) => Some(other),
+        }
+    }
+    match (norm(a), norm(b)) {
+        (None, None) => true,
+        (Some(SlackListCellValue::Number(na)), Some(SlackListCellValue::Number(nb))) => {
+            if na == nb {
+                return true;
+            }
+            match (na.trim().parse::<f64>(), nb.trim().parse::<f64>()) {
+                (Ok(fa), Ok(fb)) if fa.is_finite() && fb.is_finite() => fa == fb,
+                _ => false,
+            }
+        }
+        (Some(SlackListCellValue::Text(stars)), Some(SlackListCellValue::Number(n)))
+        | (Some(SlackListCellValue::Number(n)), Some(SlackListCellValue::Text(stars))) => {
+            parse_rating_stars(stars)
+                .is_some_and(|count| n.trim().parse::<f64>().ok() == Some(count as f64))
+        }
+        (
+            Some(SlackListCellValue::Link { url: ua, .. }),
+            Some(SlackListCellValue::Link { url: ub, .. }),
+        ) => ua == ub,
+        (Some(va), Some(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+/// Filter all assignable workspace users (non-deleted, non-bot) across the entire workspace
+/// without any upfront cap, returning `(user_id, display_name, handle)` tuples.
+pub(super) fn filter_assignable_users(
+    fixtures: &Fixtures,
+    query: &str,
+) -> Vec<(UserId, String, String)> {
+    let needle = query.trim().to_ascii_lowercase();
+    fixtures
+        .people()
+        .filter(|u| !u.deleted && !u.is_bot)
+        .filter_map(|u| {
+            let display = fixtures.user_name(&u.id).to_owned();
+            let handle = u.name.clone();
+            let matches = needle.is_empty()
+                || display.to_ascii_lowercase().contains(&needle)
+                || u.display_name().to_ascii_lowercase().contains(&needle)
+                || handle.to_ascii_lowercase().contains(&needle)
+                || u.real_name
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(&needle))
+                || u.id.as_str().to_ascii_lowercase().contains(&needle);
+            matches.then_some((u.id.clone(), display, handle))
+        })
+        .collect()
+}
 
 pub(super) fn live_column_icon(kind: &str) -> IconName {
     match kind {
@@ -157,6 +327,41 @@ pub(crate) fn is_row_completed(row: &SlackListRow, columns: &[SlackListColumn]) 
     })
 }
 
+/// Whether a server row carries an explicit archived indicator cell (`archived` / `is_archived`).
+pub(super) fn is_server_row_archived(row: &SlackListRow) -> bool {
+    for key in ["archived", "is_archived"] {
+        match row.cells.get(key) {
+            Some(SlackListCellValue::Checkbox(true)) => return true,
+            Some(SlackListCellValue::Text(s)) if s.eq_ignore_ascii_case("true") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `row` is archived either optimistically in `archived` or explicitly on the server row.
+pub(super) fn is_row_archived(row: &SlackListRow, archived: &HashSet<String>) -> bool {
+    archived.contains(&row.id) || is_server_row_archived(row)
+}
+
+/// Reconcile local optimistic `archived_rows` against a freshly loaded server [`SlackListData`]:
+/// prunes IDs no longer present on the server (confirmed archived/deleted) as well as IDs already
+/// marked archived on the server row.
+pub(super) fn reconcile_archived_rows_set(
+    archived_rows: &mut HashSet<String>,
+    data: &SlackListData,
+) -> bool {
+    let before = archived_rows.len();
+    let active_ids: HashSet<&str> = data
+        .rows
+        .iter()
+        .filter(|r| !is_server_row_archived(r))
+        .map(|r| r.id.as_str())
+        .collect();
+    archived_rows.retain(|id| active_ids.contains(id.as_str()));
+    archived_rows.len() != before
+}
+
 /// IDs of completed, not-yet-archived rows in the current list view (`F-COLLAB-257`).
 pub(crate) fn completed_row_ids(
     data: &SlackListData,
@@ -164,7 +369,9 @@ pub(crate) fn completed_row_ids(
 ) -> Vec<String> {
     data.rows
         .iter()
-        .filter(|row| !already_archived.contains(&row.id) && is_row_completed(row, &data.columns))
+        .filter(|row| {
+            !is_row_archived(row, already_archived) && is_row_completed(row, &data.columns)
+        })
         .map(|row| row.id.clone())
         .collect()
 }
@@ -181,7 +388,11 @@ pub(crate) fn filter_archived_rows(
     }
     indices
         .into_iter()
-        .filter(|&ix| data.rows.get(ix).is_none_or(|r| !archived.contains(&r.id)))
+        .filter(|&ix| {
+            data.rows
+                .get(ix)
+                .is_none_or(|r| !is_row_archived(r, archived))
+        })
         .collect()
 }
 
@@ -228,7 +439,7 @@ pub(crate) fn subtask_rows_for_parent(
         .iter()
         .enumerate()
         .filter(|(_, row)| {
-            (show_archived || !archived.contains(&row.id))
+            (show_archived || !is_row_archived(row, archived))
                 && subtask_parent_id(row, &data.columns).as_deref() == Some(parent_id)
         })
         .map(|(ix, _)| ix)
@@ -573,8 +784,18 @@ pub(super) fn render_record_comments_section(
                     .collect()
             })
             .unwrap_or_default();
+        let key_esc = list_key.to_owned();
         section = section
-            .child(crate::preferences::text_input_box(&input, true, cx))
+            .child(
+                div()
+                    .w_full()
+                    .capture_action(move |_: &Escape, window, cx| {
+                        mutate_panel(&key_esc, |s| s.comment_input = None, window, cx);
+                        focus_list_root(&key_esc, window, cx);
+                        cx.stop_propagation();
+                    })
+                    .child(crate::preferences::text_input_box(&input, true, cx)),
+            )
             .when(!mention_matches.is_empty(), |col| {
                 let mut picks = v_flex()
                     .gap_0p5()
@@ -669,7 +890,9 @@ pub(super) fn render_record_comments_section(
                         }
                     })
                     .detach();
+                    let focus_input = input.clone();
                     mutate_panel(&key_open, |s| s.comment_input = Some(input), window, cx);
+                    focus_input.read(cx).focus_handle(cx).focus(window, cx);
                 }),
         );
     }
@@ -932,5 +1155,195 @@ mod tests {
                 (fallback_channel, Ts::from("F0LIST1-Rec01"))
             );
         });
+    }
+
+    #[test]
+    fn validate_and_parse_cell_input_rejects_invalid_typed_values_and_accepts_valid_ones() {
+        // Number / rating / currency columns reject non-numeric and non-finite inputs.
+        for kind in ["number", "rating", "currency"] {
+            assert!(validate_and_parse_cell_input(kind, "abc").is_err());
+            assert!(validate_and_parse_cell_input(kind, "NaN").is_err());
+            assert!(validate_and_parse_cell_input(kind, "inf").is_err());
+            assert!(validate_and_parse_cell_input(kind, "-inf").is_err());
+            assert!(matches!(
+                validate_and_parse_cell_input(kind, "42.5"),
+                Ok(ListCellInputValue::Number(ref nums)) if nums == &[42.5]
+            ));
+            assert!(matches!(
+                validate_and_parse_cell_input(kind, "   "),
+                Ok(ListCellInputValue::Clear)
+            ));
+        }
+
+        // Date columns require valid calendar YYYY-MM-DD dates (including leap-year check).
+        for kind in ["date", "todo_due_date", "due_date"] {
+            assert!(validate_and_parse_cell_input(kind, "not-a-date").is_err());
+            assert!(validate_and_parse_cell_input(kind, "2026-13-01").is_err());
+            assert!(validate_and_parse_cell_input(kind, "2026-02-29").is_err());
+            assert!(validate_and_parse_cell_input(kind, "2026-1-5").is_err());
+            assert!(matches!(
+                validate_and_parse_cell_input(kind, "2024-02-29"),
+                Ok(ListCellInputValue::Date(ref d)) if d == &["2024-02-29"]
+            ));
+            assert!(matches!(
+                validate_and_parse_cell_input(kind, "2026-12-31"),
+                Ok(ListCellInputValue::Date(ref d)) if d == &["2026-12-31"]
+            ));
+            assert!(matches!(
+                validate_and_parse_cell_input(kind, ""),
+                Ok(ListCellInputValue::Date(ref d)) if d.is_empty()
+            ));
+        }
+
+        // Link columns only allow valid http:// or https:// URLs.
+        assert!(validate_and_parse_cell_input("link", "javascript:alert(1)").is_err());
+        assert!(validate_and_parse_cell_input("link", "file:///etc/passwd").is_err());
+        assert!(validate_and_parse_cell_input("link", "ftp://example.com").is_err());
+        assert!(validate_and_parse_cell_input("link", "https://").is_err());
+        assert!(matches!(
+            validate_and_parse_cell_input("link", "https://example.com/spec"),
+            Ok(ListCellInputValue::Link { ref url, display_name: None })
+                if url == "https://example.com/spec"
+        ));
+        assert!(matches!(
+            validate_and_parse_cell_input("link", "http://localhost:8080/ok"),
+            Ok(ListCellInputValue::Link { ref url, display_name: None })
+                if url == "http://localhost:8080/ok"
+        ));
+        assert!(matches!(
+            validate_and_parse_cell_input("link", ""),
+            Ok(ListCellInputValue::Clear)
+        ));
+
+        // Plain text accepts arbitrary strings and clears when blank/whitespace.
+        assert!(matches!(
+            validate_and_parse_cell_input("text", "  hello world  "),
+            Ok(ListCellInputValue::Text(ref s)) if s == "hello world"
+        ));
+        assert!(matches!(
+            validate_and_parse_cell_input("text", "   "),
+            Ok(ListCellInputValue::Clear)
+        ));
+        assert!(matches!(
+            validate_and_parse_cell_input("text", ""),
+            Ok(ListCellInputValue::Clear)
+        ));
+    }
+
+    #[test]
+    fn cells_equivalent_normalizes_empty_text_false_checkbox_and_rating_stars() {
+        // Unchecked checkboxes and empty text strings normalize to None/Empty.
+        assert!(cells_equivalent(
+            None,
+            Some(&SlackListCellValue::Checkbox(false))
+        ));
+        assert!(cells_equivalent(
+            Some(&SlackListCellValue::Empty),
+            Some(&SlackListCellValue::Checkbox(false))
+        ));
+        assert!(!cells_equivalent(
+            None,
+            Some(&SlackListCellValue::Checkbox(true))
+        ));
+        assert!(cells_equivalent(
+            None,
+            Some(&SlackListCellValue::Text(String::new()))
+        ));
+        assert!(cells_equivalent(
+            Some(&SlackListCellValue::Empty),
+            Some(&SlackListCellValue::Text(String::new()))
+        ));
+        assert!(!cells_equivalent(
+            None,
+            Some(&SlackListCellValue::Text("x".into()))
+        ));
+
+        // Rating star strings reconcile against numeric cell values symmetrically.
+        let three_stars = SlackListCellValue::Text("★★★".into());
+        let num_three = SlackListCellValue::Number("3".into());
+        let num_three_float = SlackListCellValue::Number("3.0".into());
+        let num_four = SlackListCellValue::Number("4".into());
+        assert!(cells_equivalent(Some(&three_stars), Some(&num_three)));
+        assert!(cells_equivalent(Some(&num_three), Some(&three_stars)));
+        assert!(cells_equivalent(Some(&three_stars), Some(&num_three_float)));
+        assert!(!cells_equivalent(Some(&three_stars), Some(&num_four)));
+        assert!(!cells_equivalent(
+            Some(&SlackListCellValue::Text("★★★☆".into())),
+            Some(&num_three)
+        ));
+        assert!(!cells_equivalent(
+            Some(&SlackListCellValue::Text("abc".into())),
+            Some(&num_three)
+        ));
+    }
+
+    #[test]
+    fn filter_assignable_users_finds_colleagues_past_index_40() {
+        use slackless_core::types::{Profile, User};
+
+        let mut fixtures = crate::fixtures::load();
+        let users: Vec<User> = (0..55)
+            .map(|i| User {
+                id: UserId::from(format!("U{i:03}")),
+                name: format!("member_{i:02}"),
+                real_name: Some(format!("Member {i:02}")),
+                profile: Profile {
+                    display_name: Some(format!("Colleague {i:02}")),
+                    real_name: Some(format!("Member {i:02}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        fixtures.replace_users(users);
+
+        let all = filter_assignable_users(&fixtures, "");
+        assert_eq!(all.len(), 55, "must not cap workspace users at 40");
+
+        let found = filter_assignable_users(&fixtures, "Colleague 47");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, UserId::from("U047"));
+    }
+
+    #[test]
+    fn reconcile_archived_rows_set_prunes_removed_and_server_archived_rows() {
+        let data = SlackListData {
+            file_id: "F_REC".into(),
+            title: "Sprint".into(),
+            description: String::new(),
+            columns: Vec::new(),
+            rows: vec![
+                SlackListRow {
+                    id: "R_ACTIVE".into(),
+                    cells: HashMap::new(),
+                },
+                SlackListRow {
+                    id: "R_SERVER_ARCH".into(),
+                    cells: HashMap::from([("archived".into(), SlackListCellValue::Checkbox(true))]),
+                },
+            ],
+        };
+        let mut archived = HashSet::from([
+            "R_GONE".to_owned(),
+            "R_SERVER_ARCH".to_owned(),
+            "R_ACTIVE".to_owned(),
+        ]);
+        assert!(reconcile_archived_rows_set(&mut archived, &data));
+        assert!(
+            !archived.contains("R_GONE"),
+            "rows absent from server reload must be pruned from archived_rows"
+        );
+        assert!(
+            !archived.contains("R_SERVER_ARCH"),
+            "rows marked archived on server must be pruned from local optimistic set"
+        );
+        assert!(
+            archived.contains("R_ACTIVE"),
+            "optimistically archived row still present as active remains tracked"
+        );
+        assert!(
+            is_row_archived(&data.rows[1], &archived),
+            "server-archived row is still recognized as archived"
+        );
     }
 }

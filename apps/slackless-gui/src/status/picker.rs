@@ -317,6 +317,9 @@ impl Render for StatusPicker {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.emoji_open = !this.emoji_open;
+                        if this.emoji_open {
+                            this.clear_open = false;
+                        }
                         cx.notify();
                     })),
             )
@@ -522,6 +525,9 @@ impl Render for StatusPicker {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.clear_open = !this.clear_open;
+                        if this.clear_open {
+                            this.emoji_open = false;
+                        }
                         cx.notify();
                     })),
             )
@@ -777,5 +783,96 @@ impl Render for StatusPicker {
             .children(upcoming)
             .child(visibility_cue)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod popover_tests {
+    use super::*;
+    use gpui_kit::gpui;
+
+    #[gpui::test]
+    fn emoji_and_duration_popovers_are_mutually_exclusive(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let picker = StatusPicker::new(fx.clone(), window, cx);
+            *slot_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::base::Root::new(picker, window, cx)
+        });
+        let picker = slot.borrow_mut().take().expect("StatusPicker");
+
+        // Load a status so both `status-emoji` and `status-clear-after` triggers render.
+        vcx.update(|window, cx| {
+            picker.update(cx, |p, cx| {
+                p.edit(
+                    Some(&UserStatus {
+                        emoji: "coffee".into(),
+                        text: "On a break".into(),
+                        clear_after: 0,
+                        pause: false,
+                        expiration: None,
+                        source: StatusSource::Manual,
+                    }),
+                    "Acme".into(),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let emoji_pt = vcx
+            .debug_bounds("status-emoji")
+            .expect("status-emoji trigger")
+            .center();
+        vcx.simulate_click(emoji_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let p = picker.read(cx);
+            assert!(p.emoji_open && !p.clear_open);
+        });
+
+        // Opening Duration dropdown closes the emoji grid.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let clear_pt = vcx
+            .debug_bounds("status-clear-after")
+            .expect("status-clear-after trigger")
+            .center();
+        vcx.simulate_click(clear_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let p = picker.read(cx);
+            assert!(
+                p.clear_open && !p.emoji_open,
+                "opening Duration dropdown must close emoji grid"
+            );
+        });
+
+        // Opening emoji grid closes the Duration dropdown.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let emoji_pt = vcx
+            .debug_bounds("status-emoji")
+            .expect("status-emoji trigger")
+            .center();
+        vcx.simulate_click(emoji_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let p = picker.read(cx);
+            assert!(
+                p.emoji_open && !p.clear_open,
+                "opening emoji grid must close Duration dropdown"
+            );
+        });
     }
 }

@@ -647,8 +647,25 @@ impl App {
             .unwrap_or_else(|| channel.to_string())
     }
 
+    /// Sync a thread reply draft to Slack (`drafts.create` / `drafts.update` / `drafts.delete`
+    /// scoped to `thread_ts`) when running in live mode.
+    pub(super) fn sync_thread_draft(&self, channel: ChannelId, thread_ts: Ts, text: String) {
+        if !self.fixtures.sample && !thread_ts.as_str().is_empty() {
+            self.bridge.send(MessagingCommand::SyncThreadDraft {
+                channel,
+                thread_ts,
+                text,
+            });
+        }
+    }
+
     /// Store the composer's text as the open conversation's draft (blank removes it).
     pub(super) fn save_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some((channel, thread_ts, text)) =
+            self.thread.update(cx, |panel, cx| panel.save_draft(cx))
+        {
+            self.sync_thread_draft(channel, thread_ts, text);
+        }
         let text = self.composer.read(cx).text();
         let saved = self
             .drafts
@@ -892,6 +909,19 @@ impl App {
             {
                 thread.update(cx, |panel, cx| {
                     panel.restore_reply_draft(&spec.channel, thread_ts, &spec.text, cx);
+                });
+            }
+            let is_sample = self
+                .workspace_fixtures(origin_workspace)
+                .map_or(self.fixtures.sample, |fx| fx.sample);
+            if !is_sample
+                && !thread_ts.as_str().is_empty()
+                && let Some(bridge) = self.workspace_bridge(origin_workspace)
+            {
+                bridge.send(MessagingCommand::SyncThreadDraft {
+                    channel: spec.channel,
+                    thread_ts: thread_ts.clone(),
+                    text: spec.text,
                 });
             }
             return;

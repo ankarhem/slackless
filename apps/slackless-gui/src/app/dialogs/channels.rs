@@ -2,6 +2,25 @@
 
 use super::super::*;
 
+/// Validate an external Slack Connect recipient email address: non-empty local part,
+/// single `@`, non-empty domain containing `.` (with non-empty labels), and no whitespace.
+fn is_valid_share_email(raw: &str) -> bool {
+    let email = raw.trim();
+    if email.is_empty() || email.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
+        return false;
+    }
+    domain.split('.').all(|label| !label.is_empty())
+}
+
 /// Stateful body for the "Create a channel" dialog so typing in the name input
 /// immediately re-renders the normalized `#slug` preview without clicking elsewhere.
 struct CreateChannelDialogView {
@@ -9,7 +28,45 @@ struct CreateChannelDialogView {
     name_state: Entity<InputState>,
     purpose_state: Entity<TextareaState>,
     is_private: bool,
+    is_sample: bool,
     _sub: Subscription,
+}
+
+impl CreateChannelDialogView {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slug =
+            channel_details::normalize_channel_slug(self.name_state.read(cx).value().as_ref());
+        if slug.is_empty() {
+            actions::notify(
+                "Enter a channel name",
+                "Channel names use lowercase letters, numbers, and hyphens.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let purpose = self.purpose_state.read(cx).value().trim().to_owned();
+        let is_private = self.is_private;
+        let app = self.app.clone();
+        window.close_dialog(cx);
+        let _ = app.update(cx, |app, cx| {
+            if app.fixtures.sample {
+                actions::notify(
+                    "Needs a live workspace",
+                    "Sign in to a Slack workspace to create new channels.",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            app.bridge.send(ChannelCommand::CreateChannel {
+                name: slug.clone(),
+                is_private,
+                purpose: (!purpose.is_empty()).then_some(purpose),
+            });
+            actions::notify("Creating channel", format!("#{slug}"), window, cx);
+        });
+    }
 }
 
 impl Render for CreateChannelDialogView {
@@ -26,7 +83,9 @@ impl Render for CreateChannelDialogView {
         let private_now = self.is_private;
         let raw_name = self.name_state.read(cx).value().to_string();
         let slug = channel_details::normalize_channel_slug(&raw_name);
-        let preview = if slug.is_empty() {
+        let slug_empty = slug.is_empty();
+        let is_sample = self.is_sample;
+        let preview = if slug_empty {
             String::new()
         } else if private_now {
             format!("Will create private channel #{slug}")
@@ -128,6 +187,22 @@ impl Render for CreateChannelDialogView {
                     )
                     .child(preferences::text_input_box(&self.purpose_state, true, cx).bg(bg)),
             )
+            .when(is_sample, |col| {
+                col.child(
+                    div()
+                        .debug_selector(|| "create-ch-sample-notice".to_owned())
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(input_border)
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            "Sample workspace — sign in to a live workspace to create channels.",
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .justify_end()
@@ -141,36 +216,14 @@ impl Render for CreateChannelDialogView {
                     )
                     .child(
                         preferences::form_button(
-                            Button::new("create-ch-submit").primary().label("Create"),
+                            Button::new("create-ch-submit")
+                                .primary()
+                                .disabled(slug_empty)
+                                .label("Create"),
                             cx,
                         )
                         .debug_selector(|| "create-ch-submit".to_owned())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let slug = channel_details::normalize_channel_slug(
-                                this.name_state.read(cx).value().as_ref(),
-                            );
-                            if slug.is_empty() {
-                                actions::notify(
-                                    "Enter a channel name",
-                                    "Channel names use lowercase letters, numbers, and hyphens.",
-                                    window,
-                                    cx,
-                                );
-                                return;
-                            }
-                            let purpose = this.purpose_state.read(cx).value().trim().to_owned();
-                            let is_private = this.is_private;
-                            let app = this.app.clone();
-                            window.close_dialog(cx);
-                            let _ = app.update(cx, |app, cx| {
-                                app.bridge.send(ChannelCommand::CreateChannel {
-                                    name: slug.clone(),
-                                    is_private,
-                                    purpose: (!purpose.is_empty()).then_some(purpose),
-                                });
-                                actions::notify("Creating channel", format!("#{slug}"), window, cx);
-                            });
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             )
     }
@@ -284,6 +337,7 @@ impl Render for AddPeopleDialogView {
                                     Button::new("add-people-confirm")
                                         .debug_selector(|| "add-people-confirm".to_owned())
                                         .primary()
+                                        .disabled(count == 0)
                                         .label(if is_dm { "Open group DM" } else { "Add" }),
                                     cx,
                                 )
@@ -344,6 +398,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
+        let is_sample = self.fixtures.sample;
         let view = cx.new(|cx| {
             let name_state =
                 cx.new(|cx| InputState::new(window, cx).placeholder("e.g. plan-budget"));
@@ -352,16 +407,22 @@ impl App {
                     .placeholder("What is this channel about? (optional)")
                     .auto_grow(1, 3)
             });
-            let _sub = cx.subscribe(&name_state, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
+            let _sub = cx.subscribe_in(
+                &name_state,
+                window,
+                |this: &mut CreateChannelDialogView, _, event: &InputEvent, window, cx| match event
+                {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    _ => {}
+                },
+            );
             CreateChannelDialogView {
                 app: this,
                 name_state,
                 purpose_state,
                 is_private: false,
+                is_sample,
                 _sub,
             }
         });
@@ -386,28 +447,21 @@ impl App {
         let fixtures = self.fixtures.clone();
         let conv = fixtures.conversation(&channel).cloned();
         let is_dm = conv.as_ref().is_some_and(|c| c.is_im || c.is_mpim);
-        let existing: HashSet<UserId> = if is_dm {
-            let mut set = HashSet::new();
-            set.insert(fixtures.self_user.clone());
-            if let Some(c) = &conv {
-                if let Some(u) = &c.user {
-                    set.insert(u.clone());
-                }
-                set.extend(c.members.iter().cloned());
+        let mut existing: HashSet<UserId> = HashSet::new();
+        if let Some(c) = &conv {
+            if is_dm || c.is_member {
+                existing.insert(fixtures.self_user.clone());
             }
-            if let Some((open_ch, members)) = &self.open_members
-                && *open_ch == channel
-            {
-                set.extend(members.iter().cloned());
+            if is_dm && let Some(u) = &c.user {
+                existing.insert(u.clone());
             }
-            set
-        } else {
-            self.open_members
-                .as_ref()
-                .filter(|(c, _)| *c == channel)
-                .map(|(_, m)| m.iter().cloned().collect())
-                .unwrap_or_default()
-        };
+            existing.extend(c.members.iter().cloned());
+        }
+        if let Some((open_ch, members)) = &self.open_members
+            && *open_ch == channel
+        {
+            existing.extend(members.iter().cloned());
+        }
         let candidates: Vec<(UserId, String, String)> = fixtures
             .people()
             .filter(|u| !u.deleted && !u.is_bot && u.id.as_str() != "USLACKBOT")
@@ -493,34 +547,8 @@ impl App {
                 channel: channel.clone(),
             });
         }
-        // Slack's title row: group DM participants with a Users icon, a private channel's lock,
-        // else the hash beside the name in the dialog's bold display size.
-        let title_name: SharedString = if is_mpim {
-            self.fixtures.conversation_label(&conversation).into()
-        } else if conversation.is_private {
-            conversation
-                .name
-                .as_deref()
-                .unwrap_or_else(|| channel.as_str())
-                .to_owned()
-                .into()
-        } else {
-            format!(
-                "# {}",
-                conversation
-                    .name
-                    .as_deref()
-                    .unwrap_or_else(|| channel.as_str())
-            )
-            .into()
-        };
-        let title_icon = if is_mpim {
-            Some(IconName::Users)
-        } else if conversation.is_private {
-            Some(IconName::Lock)
-        } else {
-            None
-        };
+        // Slack's title row is derived dynamically from `details` so optimistic renames update
+        // the dialog header immediately without closing and reopening the modal.
         let details = self.details.clone();
         let focus_find_people = Rc::new(Cell::new(tab == channel_details::DetailsTab::Members));
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -529,6 +557,8 @@ impl App {
             if focus_find_people.replace(false) {
                 details.read(cx).find_people_focus(cx).focus(window, cx);
             }
+            let (title_icon, title_name) = details.read(cx).dialog_title();
+            let title_dbg = title_name.clone();
             let mut title = h_flex()
                 .flex_1()
                 .min_w_0()
@@ -539,7 +569,13 @@ impl App {
             if let Some(icon) = title_icon {
                 title = title.child(Icon::new(icon).flex_none());
             }
-            title = title.child(div().min_w_0().truncate().child(title_name.clone()));
+            title = title.child(
+                div()
+                    .debug_selector(move || format!("details-dialog-title-{title_dbg}"))
+                    .min_w_0()
+                    .truncate()
+                    .child(title_name),
+            );
             // Slack's 580pt dialog: its rules run edge to edge, so the content pads itself and
             // the title row carries the close X.
             let title_row = h_flex()
@@ -581,6 +617,7 @@ impl App {
                     channel: channel.clone(),
                     name: name.clone(),
                 });
+                window.refresh();
                 actions::notify("Renamed channel", format!("#{name}"), window, cx);
             }
             ChannelDetailsEvent::Archive(channel) => {
@@ -828,7 +865,7 @@ impl App {
                                     )
                                     .on_click(move |_, window, cx| {
                                         let email = email_submit.read(cx).value().trim().to_owned();
-                                        if !email.contains('@') {
+                                        if !is_valid_share_email(&email) {
                                             notify(
                                                 "Invalid email",
                                                 "Enter a valid email address to send a Slack Connect invitation.",
@@ -1434,6 +1471,252 @@ mod tests {
                 Command::Huddle(HuddleCommand::Join { channel, .. }) if channel == &c1
             )),
             "StartHuddle must NOT target active channel C1, got: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn share_channel_email_validation_rejects_malformed_addresses() {
+        for bad in [
+            "",
+            "   ",
+            "@",
+            "a@",
+            "@b.com",
+            "a b@c.com",
+            "a\tb@c.com",
+            "a@b@c.com",
+            "a@localhost",
+            "a@.com",
+            "a@b.",
+            "a@b..com",
+        ] {
+            assert!(
+                !is_valid_share_email(bad),
+                "expected malformed email {bad:?} to be rejected"
+            );
+        }
+        for good in [
+            "partner@company.com",
+            "first.last+tag@sub.company.co.uk",
+            "  ops@example.io ",
+        ] {
+            assert!(
+                is_valid_share_email(good),
+                "expected valid email {good:?} to be accepted"
+            );
+        }
+    }
+
+    #[::gpui::test]
+    fn create_channel_enter_submit_disabled_empty_add_people_disabled_and_details_live_title(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let team_id = TeamId::from("T0DLG");
+        let c1 = ChannelId::from("C0GEN");
+        let u_peer = UserId::from("U0PEER");
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Dialog Co".into(),
+                        domain: "dialogco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: c1.clone(),
+                        name: Some("ops".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_users(
+                    &team_id,
+                    &[
+                        User {
+                            id: UserId::from("U0ME"),
+                            name: "me".into(),
+                            real_name: Some("Self".into()),
+                            ..Default::default()
+                        },
+                        User {
+                            id: u_peer.clone(),
+                            name: "peer".into(),
+                            real_name: Some("Peer User".into()),
+                            ..Default::default()
+                        },
+                    ],
+                )
+                .expect("upsert users");
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://dialogco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (app, vcx) = mount_app(fx, bridge, cx);
+        let _ = core.drain_commands();
+
+        // 1. Create Channel: disabled submit with empty slug, Enter submits once slug is non-empty.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_create_channel(window, cx));
+            let _ = window.draw(cx);
+        });
+        let create_pt = vcx
+            .debug_bounds("create-ch-submit")
+            .expect("create-ch-submit button")
+            .center();
+        vcx.simulate_click(create_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "disabled Create button must not close dialog when slug is empty"
+            );
+        });
+        assert!(core.drain_commands().is_empty());
+
+        vcx.simulate_input("Release Ops");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "PressEnter in Create Channel name input must submit and close dialog"
+            );
+        });
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Channel(ChannelCommand::CreateChannel { name, .. }) if name == "release-ops"
+            )),
+            "PressEnter must emit ChannelCommand::CreateChannel('release-ops'), got {cmds:?}"
+        );
+
+        // 2. Add People: confirm button disabled when 0 selected; clicking does nothing until a row is picked.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_add_people(c1.clone(), window, cx));
+            let _ = window.draw(cx);
+        });
+        let confirm_pt = vcx
+            .debug_bounds("add-people-confirm")
+            .expect("add-people-confirm button")
+            .center();
+        vcx.simulate_click(confirm_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "disabled Add button must keep dialog open when 0 people are selected"
+            );
+        });
+        assert!(core.drain_commands().is_empty());
+        let row_pt = vcx
+            .debug_bounds("add-people-row-0")
+            .expect("add-people-row-0")
+            .center();
+        vcx.simulate_click(row_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let confirm_pt = vcx
+            .debug_bounds("add-people-confirm")
+            .expect("add-people-confirm button")
+            .center();
+        vcx.simulate_click(confirm_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let invite_cmds = core.drain_commands();
+        assert!(
+            invite_cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Channel(ChannelCommand::InviteToChannel { channel, users })
+                    if channel == &c1 && users.as_slice() == std::slice::from_ref(&u_peer)
+            )),
+            "clicking Add after selecting a person must emit InviteToChannel, got {invite_cmds:?}"
+        );
+
+        // 3. Channel Details: renaming updates dialog header title dynamically while open.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_channel_details(&c1, channel_details::DetailsTab::About, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("details-dialog-title-# ops").is_some(),
+            "Channel Details header must initially render # ops"
+        );
+        let edit_pt = vcx
+            .debug_bounds("details-edit-Name")
+            .expect("details-edit-Name")
+            .center();
+        vcx.simulate_click(edit_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_input("2");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        let new_title = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            app.read(cx).details.read(cx).dialog_title().1
+        });
+        assert_ne!(
+            new_title.as_ref(),
+            "# ops",
+            "PressEnter after typing into focused Name draft must rename channel"
+        );
+        assert!(
+            new_title.contains('2'),
+            "renamed title must include typed character, got {new_title:?}"
+        );
+        let title_sel: &'static str =
+            Box::leak(format!("details-dialog-title-{new_title}").into_boxed_str());
+        assert!(
+            vcx.debug_bounds(title_sel).is_some(),
+            "renaming channel in Channel Details must immediately update the dialog header title"
+        );
+        vcx.update(|window, cx| window.close_dialog(cx));
+
+        // 4. External Share: rejects malformed emails without closing dialog, accepts valid email.
+        let _ = core.drain_commands();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_share_channel_external_dialog(c1.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("a b@c.com");
+        vcx.run_until_parked();
+        let send_pt = vcx
+            .debug_bounds("connect-invite-send")
+            .expect("connect-invite-send")
+            .center();
+        vcx.simulate_click(send_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "malformed external-share email must keep dialog open"
+            );
+        });
+        assert!(
+            core.drain_commands().is_empty(),
+            "malformed email must not emit InviteSharedChannel"
         );
     }
 }

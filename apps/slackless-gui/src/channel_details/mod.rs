@@ -124,6 +124,7 @@ pub(super) enum EditField {
 pub(super) struct Editing {
     field: EditField,
     draft: Entity<TextareaState>,
+    _sub: Option<Subscription>,
 }
 
 pub struct ChannelDetails {
@@ -416,6 +417,37 @@ impl ChannelDetails {
             .unwrap_or_default()
     }
 
+    /// Dynamic dialog header `(icon, title)` reflecting optimistic renames (`local_name`)
+    /// immediately while the dialog stays open.
+    pub fn dialog_title(
+        &self,
+    ) -> (
+        Option<gpui_kit::assets::IconName>,
+        gpui_kit::gpui::SharedString,
+    ) {
+        use gpui_kit::assets::IconName;
+        use slackless_core::types::ConversationKind;
+        let Some(conversation) = self.conversation() else {
+            return (None, format!("# {}", self.channel).into());
+        };
+        let is_mpim = conversation.kind() == ConversationKind::Mpim;
+        let name = self
+            .local_name
+            .as_deref()
+            .or(conversation.name.as_deref())
+            .unwrap_or_else(|| self.channel.as_str());
+        if is_mpim {
+            (
+                Some(IconName::Users),
+                self.fixtures.conversation_label(conversation).into(),
+            )
+        } else if conversation.is_private {
+            (Some(IconName::Lock), name.to_owned().into())
+        } else {
+            (None, format!("# {name}").into())
+        }
+    }
+
     /// Begin editing `field`: the card swaps to a draft box with Save / Cancel.
     fn edit(&mut self, field: EditField, window: &mut Window, cx: &mut Context<Self>) {
         let conversation = self.conversation().cloned().unwrap_or_default();
@@ -428,40 +460,83 @@ impl ChannelDetails {
             EditField::Topic => self.topic(&conversation),
             EditField::Description => self.purpose(&conversation),
         };
+        let is_name = field == EditField::Name;
         let draft = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .placeholder(match field {
                     EditField::Name => "channel-name",
                     EditField::Topic => "Add a topic",
                     EditField::Description => "Add a description",
                 })
-                .auto_grow(1, if field == EditField::Name { 1 } else { 3 })
+                .auto_grow(1, if is_name { 1 } else { 3 });
+            if is_name {
+                state = state.submit_on_enter(true);
+            }
+            state
         });
         if !initial.is_empty() {
             draft.update(cx, |state, cx| state.set_value(initial, window, cx));
         }
-        self.editing = Some(Editing { field, draft });
+        let _sub = is_name.then(|| {
+            cx.subscribe_in(
+                &draft,
+                window,
+                |this: &mut Self, draft, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.save_edit(cx),
+                    InputEvent::Change => {
+                        let raw = draft.read(cx).value();
+                        if raw.contains(['\n', '\r']) {
+                            let cleaned = raw.replace(['\r', '\n'], " ");
+                            draft.update(cx, |state, cx| state.set_value(cleaned, window, cx));
+                        }
+                    }
+                    _ => {}
+                },
+            )
+        });
+        draft.read(cx).focus_handle(cx).focus(window, cx);
+        self.editing = Some(Editing { field, draft, _sub });
         cx.notify();
     }
 
     /// Save the open draft: the root posts it; the card already shows the new value.
     fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(editing) = self.editing.take() else {
+        let Some(field) = self.editing.as_ref().map(|editing| editing.field) else {
             return;
         };
-        let text = editing.draft.read(cx).value().trim().to_owned();
-        match editing.field {
+        let text = self
+            .editing
+            .as_ref()
+            .map(|editing| editing.draft.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        match field {
             EditField::Name => {
                 let slug = normalize_channel_slug(&text);
-                if !slug.is_empty() {
-                    self.local_name = Some(slug.clone());
-                    cx.emit(ChannelDetailsEvent::Rename {
-                        channel: self.channel.clone(),
-                        name: slug,
-                    });
+                if slug.is_empty() {
+                    let window_handle = self.window_handle;
+                    cx.spawn(async move |_, cx| {
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            crate::actions::notify(
+                                "Invalid channel name",
+                                "Channel names use lowercase letters, numbers, and hyphens.",
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .detach();
+                    cx.notify();
+                    return;
                 }
+                self.editing = None;
+                self.local_name = Some(slug.clone());
+                cx.emit(ChannelDetailsEvent::Rename {
+                    channel: self.channel.clone(),
+                    name: slug,
+                });
             }
             EditField::Topic => {
+                self.editing = None;
                 self.local_topic = Some(text.clone());
                 cx.emit(ChannelDetailsEvent::SetTopic {
                     channel: self.channel.clone(),
@@ -469,6 +544,7 @@ impl ChannelDetails {
                 });
             }
             EditField::Description => {
+                self.editing = None;
                 self.local_purpose = Some(text.clone());
                 cx.emit(ChannelDetailsEvent::SetPurpose {
                     channel: self.channel.clone(),
@@ -477,5 +553,128 @@ impl ChannelDetails {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod edit_ux_tests {
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn edit_focuses_draft_name_submits_on_enter_validates_slug_and_updates_dialog_title(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fixtures = crate::fixtures::load();
+        let ch = ChannelId::from("C_EDIT_UX");
+        fixtures.channels.push(Conversation {
+            id: ch.clone(),
+            name: Some("old-name".into()),
+            is_channel: true,
+            is_member: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fixtures);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let fx_in = fx.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let entity = ChannelDetails::new(fx_in, window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let details = mounted.borrow_mut().take().expect("ChannelDetails");
+
+        let renamed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let renamed_sub = renamed.clone();
+        vcx.update(|window, cx| {
+            cx.subscribe(&details, move |_, ev: &ChannelDetailsEvent, _| {
+                if let ChannelDetailsEvent::Rename { name, .. } = ev {
+                    renamed_sub.borrow_mut().push(name.clone());
+                }
+            })
+            .detach();
+            details.update(cx, |d, cx| {
+                d.open(
+                    fx.clone(),
+                    ch.clone(),
+                    Vec::new(),
+                    false,
+                    DetailsTab::About,
+                    cx,
+                );
+                assert_eq!(d.dialog_title().1.as_ref(), "# old-name");
+                // Clicking Edit on Topic/Description/Name focuses the draft immediately.
+                for field in [EditField::Topic, EditField::Description, EditField::Name] {
+                    d.edit(field, window, cx);
+                    let draft = d.editing.as_ref().expect("editing active").draft.clone();
+                    assert!(
+                        draft.read(cx).focus_handle(cx).is_focused(window),
+                        "Edit({field:?}) must focus its draft input immediately"
+                    );
+                }
+            });
+        });
+
+        // Empty / invalid slug keeps editor open instead of closing silently.
+        vcx.update(|window, cx| {
+            details.update(cx, |d, cx| {
+                let draft = d.editing.as_ref().expect("editing name").draft.clone();
+                draft.update(cx, |s, cx| s.set_value("---", window, cx));
+                d.save_edit(cx);
+                assert!(
+                    d.editing.is_some(),
+                    "invalid slug must keep Name editor open instead of closing silently"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            renamed.borrow().is_empty(),
+            "invalid slug must not emit Rename"
+        );
+
+        // Newlines pasted into Name are stripped, and PressEnter submits & updates dialog_title().
+        vcx.update(|window, cx| {
+            details.update(cx, |d, cx| {
+                let draft = d.editing.as_ref().expect("editing name").draft.clone();
+                draft.update(cx, |s, cx| s.replace_all("New\nChannel", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let draft = details
+                .read(cx)
+                .editing
+                .as_ref()
+                .expect("editing name")
+                .draft
+                .clone();
+            assert!(
+                !draft.read(cx).value().contains('\n'),
+                "Name draft must strip embedded newlines"
+            );
+            draft.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(renamed.borrow().as_slice(), ["new-channel"]);
+        vcx.read(|cx| {
+            let d = details.read(cx);
+            assert!(d.editing.is_none(), "valid PressEnter must close editor");
+            assert_eq!(
+                d.dialog_title().1.as_ref(),
+                "# new-channel",
+                "dialog_title must immediately reflect the renamed channel"
+            );
+        });
     }
 }

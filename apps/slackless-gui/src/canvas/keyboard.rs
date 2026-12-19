@@ -75,6 +75,7 @@ pub fn cycle_region(
 
 /// Move `focused_block` by `delta` (`-1` for Up, `+1` for Down) within `0..block_count`
 /// (`F-COLLAB-194`).
+#[cfg(test)]
 pub fn step_block(current: Option<usize>, delta: isize, block_count: usize) -> Option<usize> {
     if block_count == 0 {
         return None;
@@ -128,8 +129,71 @@ pub fn activate_focused_block(
     }
 }
 
+/// Clamp `current` to a visible block index: keeps `current` if it is still visible,
+/// otherwise resets to the first visible block (or `None` when no blocks match the filter).
+pub(crate) fn clamp_visible_block(
+    current: Option<usize>,
+    visible_indices: &[usize],
+) -> Option<usize> {
+    if let Some(ix) = current
+        && visible_indices.contains(&ix)
+    {
+        return Some(ix);
+    }
+    visible_indices.first().copied()
+}
+
+/// Move `focused_block` by `delta` (`-1` for Up, `+1` for Down) strictly across `visible_indices`
+/// (`F-COLLAB-194`). If `current` is `None` or currently filtered out, selects the first visible
+/// block for downward movement or the last visible block for upward movement.
+pub(crate) fn step_visible_block(
+    current: Option<usize>,
+    delta: isize,
+    visible_indices: &[usize],
+) -> Option<usize> {
+    if visible_indices.is_empty() {
+        return None;
+    }
+    match current.and_then(|cur| visible_indices.iter().position(|&ix| ix == cur)) {
+        None => {
+            if delta >= 0 {
+                visible_indices.first().copied()
+            } else {
+                visible_indices.last().copied()
+            }
+        }
+        Some(pos) => {
+            let next_pos = (pos as isize + delta).clamp(0, (visible_indices.len() - 1) as isize);
+            visible_indices.get(next_pos as usize).copied()
+        }
+    }
+}
+
+/// Toggle the inline Section Actions menu strictly for a visible block (`Cmd+Shift+.` / `.`,
+/// `F-COLLAB-196`). Resets focus to the first visible block if the previously focused block is
+/// hidden, and closes the menu when no blocks are visible.
+pub(crate) fn toggle_section_actions_visible(
+    state: &mut CanvasKeyboardState,
+    visible_indices: &[usize],
+) -> Option<usize> {
+    let Some(target) = clamp_visible_block(state.focused_block, visible_indices) else {
+        state.focused_block = None;
+        state.section_menu_block = None;
+        return None;
+    };
+    state.region = CanvasFocusRegion::Document;
+    state.focused_block = Some(target);
+    if state.section_menu_block == Some(target) {
+        state.section_menu_block = None;
+    } else {
+        state.section_menu_block = Some(target);
+    }
+    state.section_menu_block
+}
+
 /// Toggle the inline Section Actions menu for the focused block (`Cmd+Shift+.` / `.`, `F-COLLAB-196`).
 /// Returns the block index whose menu is now open, or `None` if closed.
+#[cfg(test)]
 pub fn toggle_section_actions_shortcut(
     state: &mut CanvasKeyboardState,
     block_count: usize,
@@ -150,4 +214,48 @@ pub fn toggle_section_actions_shortcut(
         state.section_menu_block = Some(target);
     }
     state.section_menu_block
+}
+
+#[cfg(test)]
+mod visible_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn step_visible_block_navigates_only_filtered_indices_and_clamps_hidden_focus() {
+        let visible = [2, 5, 9];
+        assert_eq!(step_visible_block(None, 1, &visible), Some(2));
+        assert_eq!(step_visible_block(None, -1, &visible), Some(9));
+        assert_eq!(step_visible_block(Some(2), 1, &visible), Some(5));
+        assert_eq!(step_visible_block(Some(5), 1, &visible), Some(9));
+        assert_eq!(step_visible_block(Some(9), 1, &visible), Some(9));
+        assert_eq!(step_visible_block(Some(9), -1, &visible), Some(5));
+        assert_eq!(step_visible_block(Some(2), -1, &visible), Some(2));
+
+        // Previously focused block filtered out -> resets cleanly to visible range.
+        assert_eq!(step_visible_block(Some(4), 1, &visible), Some(2));
+        assert_eq!(step_visible_block(Some(4), -1, &visible), Some(9));
+        assert_eq!(step_visible_block(Some(2), 1, &[]), None);
+    }
+
+    #[test]
+    fn toggle_section_actions_visible_skips_hidden_blocks_and_handles_empty_filter() {
+        let mut kb = CanvasKeyboardState {
+            region: CanvasFocusRegion::Document,
+            focused_block: Some(1), // hidden
+            section_menu_block: Some(1),
+        };
+        assert_eq!(toggle_section_actions_visible(&mut kb, &[3, 6]), Some(3));
+        assert_eq!(kb.focused_block, Some(3));
+        assert_eq!(kb.section_menu_block, Some(3));
+
+        // Pressing again closes menu on block 3.
+        assert_eq!(toggle_section_actions_visible(&mut kb, &[3, 6]), None);
+        assert_eq!(kb.section_menu_block, None);
+
+        // Empty filter clears focus and section menu.
+        kb.section_menu_block = Some(3);
+        assert_eq!(toggle_section_actions_visible(&mut kb, &[]), None);
+        assert_eq!(kb.focused_block, None);
+        assert_eq!(kb.section_menu_block, None);
+    }
 }

@@ -10566,6 +10566,8 @@ fn wired_live_canvas_and_list_tabs_dispatch_all_collab_and_channel_commands(
         .center();
     cx.simulate_click(del_btn, gpui::Modifiers::default());
     cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     let add_btn = cx
         .debug_bounds("list-live-add-item")
         .expect("list add item button")

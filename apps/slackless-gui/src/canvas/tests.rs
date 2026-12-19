@@ -3651,10 +3651,6 @@ fn canvas_section_context_menu_alt_text_and_fixture_share_actions_work(
 
     // Right-click middle block (block 1) and run Move up, Move down, Duplicate, Insert below, Delete,
     // Copy markdown, and Export Markdown (toast-producing copy actions last so no toast covers menu).
-    let blk1 = vcx
-        .debug_bounds("canvas-blk-F0CTX-1")
-        .expect("canvas-blk-F0CTX-1")
-        .center();
     for (keys, expected_edits) in [
         ("down down enter", 1usize),
         ("down down down enter", 2),
@@ -3662,6 +3658,10 @@ fn canvas_section_context_menu_alt_text_and_fixture_share_actions_work(
         ("down down down down down enter", 4),
         ("down down down down down down enter", 5),
     ] {
+        let blk1 = vcx
+            .debug_bounds("canvas-blk-F0CTX-1")
+            .expect("canvas-blk-F0CTX-1")
+            .center();
         vcx.simulate_mouse_down(blk1, MouseButton::Right, Modifiers::default());
         vcx.simulate_mouse_up(blk1, MouseButton::Right, Modifiers::default());
         vcx.update(|window, cx| {
@@ -3687,11 +3687,17 @@ fn canvas_section_context_menu_alt_text_and_fixture_share_actions_work(
     });
     vcx.simulate_keystrokes("down enter");
     vcx.run_until_parked();
+    // After the 5 optimistic live mutations above (move up -> move down -> duplicate ->
+    // insert below -> delete), block 0 is `"Body line"` and block 1 is `"New section"`.
     assert_eq!(
         vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
-        Some("Body line")
+        Some("New section")
     );
 
+    let blk1 = vcx
+        .debug_bounds("canvas-blk-F0CTX-1")
+        .expect("canvas-blk-F0CTX-1")
+        .center();
     vcx.simulate_mouse_down(blk1, MouseButton::Right, Modifiers::default());
     vcx.simulate_mouse_up(blk1, MouseButton::Right, Modifiers::default());
     vcx.update(|window, cx| {

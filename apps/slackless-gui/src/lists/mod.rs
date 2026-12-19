@@ -5,19 +5,20 @@
 //! drawer editing (text, date, number, link, select, assignee, checkbox), delete item, and
 //! CSV/JSON export (`docs/research/api-canvases-lists.md`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Div, Entity, FontWeight, Global, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    App, AppContext as _, Div, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::api::{
     ListAccessLevel, ListCellInput, ListCellInputValue, ListMeta, SlackListCellValue,
@@ -38,15 +39,97 @@ pub enum ListLayout {
     Board,
 }
 
+/// Single-line (`InputState`) or multi-line (`TextareaState`) backing control for an inline
+/// list cell editor in the item detail drawer.
+#[derive(Clone)]
+enum CellEditorInput {
+    SingleLine(Entity<InputState>),
+    MultiLine(Entity<TextareaState>),
+}
+
+impl CellEditorInput {
+    fn value(&self, cx: &App) -> String {
+        match self {
+            Self::SingleLine(input) => input.read(cx).value().to_string(),
+            Self::MultiLine(ta) => ta.read(cx).value().to_string(),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::SingleLine(input) => input.read(cx).focus_handle(cx).focus(window, cx),
+            Self::MultiLine(ta) => ta.read(cx).focus_handle(cx).focus(window, cx),
+        }
+    }
+
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            Self::SingleLine(input) => input.read(cx).focus_handle(cx).is_focused(window),
+            Self::MultiLine(ta) => ta.read(cx).focus_handle(cx).is_focused(window),
+        }
+    }
+}
+
+/// Active inline cell editor state in the item detail drawer.
+#[derive(Clone)]
+struct EditingCell {
+    row_id: String,
+    col_id: String,
+    input: CellEditorInput,
+    error: Option<String>,
+}
+
+/// Open filterable assignee picker state inside the item detail drawer.
+#[derive(Clone)]
+struct AssigneePickerState {
+    row_id: String,
+    col_id: String,
+    filter: Entity<InputState>,
+    selected_ix: Option<usize>,
+}
+
+/// Optimistic in-flight cell mutation overlaid on top of the last loaded server [`SlackListData`]
+/// so rapid toggles (checkbox, multi-select, assignee) compose cleanly before `Event::ListLoaded`
+/// returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCellEdit {
+    /// Server value observed when the first in-flight edit started.
+    base: Option<SlackListCellValue>,
+    /// Earlier optimistic values submitted before a subsequent rapid edit, so a slightly delayed
+    /// reload for click 1 does not revert click 2.
+    intermediate: Vec<SlackListCellValue>,
+    /// Latest expected cell value after optimistic edits.
+    value: SlackListCellValue,
+}
+
+impl PendingCellEdit {
+    fn is_active_for_server(&self, server_val: Option<&SlackListCellValue>) -> bool {
+        if cells_equivalent(server_val, Some(&self.value)) {
+            return false;
+        }
+        cells_equivalent(server_val, self.base.as_ref())
+            || self
+                .intermediate
+                .iter()
+                .any(|mid| cells_equivalent(server_val, Some(mid)))
+    }
+}
+
 #[derive(Clone)]
 struct ListPanelState {
     layout: ListLayout,
     hidden_cols: HashSet<String>,
     selected_record_id: Option<String>,
+    /// Keyboard-focused row ID for `Up`/`Down`/`Enter` navigation in `render_live_list`.
+    focused_row_id: Option<String>,
+    /// Persistent root focus handle for keyboard navigation in `render_live_list`.
+    focus_handle: Option<FocusHandle>,
     adding: bool,
-    new_item_input: Option<Entity<TextareaState>>,
-    /// Currently edited `(row_id, col_id, input)` in the item detail drawer.
-    editing_cell: Option<(String, String, Entity<TextareaState>)>,
+    new_item_input: Option<Entity<InputState>>,
+    /// Currently edited cell in the item detail drawer (with optional inline validation error).
+    editing_cell: Option<EditingCell>,
+    /// Open filterable assignee picker in the item detail drawer.
+    assignee_picker: Option<AssigneePickerState>,
     /// Mutable local list data for fixture mode.
     fixture_data: Option<SlackListData>,
     /// Optimistically archived record IDs (`F-COLLAB-255`, `F-COLLAB-256`, `F-COLLAB-257`).
@@ -90,9 +173,12 @@ impl Default for ListPanelState {
             layout: ListLayout::Table,
             hidden_cols: HashSet::new(),
             selected_record_id: None,
+            focused_row_id: None,
+            focus_handle: None,
             adding: false,
             new_item_input: None,
             editing_cell: None,
+            assignee_picker: None,
             fixture_data: None,
             archived_rows: HashSet::new(),
             show_archived: false,
@@ -118,7 +204,10 @@ impl Default for ListPanelState {
 
 /// Shared render context passed across list table/board, toolbar, and detail-drawer builders.
 struct ListRenderCtx<'a> {
+    /// Effective list data with any active optimistic cell edits overlaid.
     data: &'a SlackListData,
+    /// Last server-loaded list data before optimistic overlays (used as `base` for new edits).
+    raw_data: &'a SlackListData,
     fixtures: &'a Fixtures,
     list_key: &'a str,
     primary_ix: usize,
@@ -130,6 +219,8 @@ struct ListRenderCtx<'a> {
 #[derive(Default)]
 struct ListUiStore {
     panels: HashMap<String, ListPanelState>,
+    /// Optimistic pending cell overlay map keyed by `(list_id, row_id, col_id)`.
+    pending_cells: HashMap<(String, String, String), PendingCellEdit>,
     /// Server-fetched record comment threads keyed by `(list_id, record_id)` (`F-COLLAB-250`).
     record_comments: HashMap<(String, String), Vec<(String, String)>>,
     /// Resolved `(channel, thread_ts)` reply target per `(list_id, record_id)` derived from
@@ -141,12 +232,13 @@ struct ListUiStore {
 
 impl Global for ListUiStore {}
 
-/// Clear cached per-list UI panels, comments, and metadata when switching workspaces so one
-/// workspace's list state never leaks into another.
+/// Clear cached per-list UI panels, pending cell overlays, comments, and metadata when switching
+/// workspaces so one workspace's list state never leaks into another.
 pub fn clear_ui_store(cx: &mut App) {
     if cx.has_global::<ListUiStore>() {
         let store = cx.global_mut::<ListUiStore>();
         store.panels.clear();
+        store.pending_cells.clear();
         store.record_comments.clear();
         store.record_comment_targets.clear();
         store.list_meta.clear();
@@ -235,13 +327,261 @@ pub fn set_list_status(list_id: &str, is_err: bool, msg: String, cx: &mut App) {
 /// Threads view).
 pub fn select_list_record(list_id: &str, record_id: &str, data: &SlackListData, cx: &mut App) {
     if data.rows.iter().any(|r| r.id == record_id) {
+        let _ = ensure_focus_handle(list_id, cx);
         let entry = cx
             .default_global::<ListUiStore>()
             .panels
             .entry(list_id.to_owned())
             .or_default();
         entry.selected_record_id = Some(record_id.to_owned());
+        entry.focused_row_id = Some(record_id.to_owned());
     }
+}
+
+/// Reconcile optimistic list UI state (pending cell overlays, archived row IDs, and stale row
+/// selection/focus) against a freshly loaded server [`SlackListData`] (`Event::ListLoaded`).
+pub fn reconcile_list_loaded(list_id: &str, data: &SlackListData, cx: &mut App) {
+    if !cx.has_global::<ListUiStore>() {
+        return;
+    }
+    let store = cx.global_mut::<ListUiStore>();
+    store
+        .pending_cells
+        .retain(|(lid, row_id, col_id), pending| {
+            if lid != list_id {
+                return true;
+            }
+            let Some(row) = data.rows.iter().find(|r| r.id == *row_id) else {
+                return false;
+            };
+            let server_val = data
+                .columns
+                .iter()
+                .find(|c| c.id == *col_id || c.key == *col_id)
+                .and_then(|col| row_cell(row, col))
+                .or_else(|| row.cells.get(col_id));
+            pending.is_active_for_server(server_val)
+        });
+    if let Some(panel) = store.panels.get_mut(list_id) {
+        reconcile_archived_rows_set(&mut panel.archived_rows, data);
+        if panel
+            .selected_record_id
+            .as_deref()
+            .is_some_and(|id| !data.rows.iter().any(|r| r.id == id))
+        {
+            panel.selected_record_id = None;
+            panel.editing_cell = None;
+            panel.comment_input = None;
+            panel.assignee_picker = None;
+        }
+        if panel
+            .focused_row_id
+            .as_deref()
+            .is_some_and(|id| !data.rows.iter().any(|r| r.id == id))
+        {
+            panel.focused_row_id = None;
+        }
+    }
+}
+
+/// Roll back optimistic in-flight cell edits after a failed `lists.cells.update` request so the
+/// UI immediately reverts to the last confirmed server values.
+pub(crate) fn rollback_pending_cells(cx: &mut App) {
+    if cx.has_global::<ListUiStore>() {
+        cx.global_mut::<ListUiStore>().pending_cells.clear();
+    }
+}
+
+/// Roll back optimistic archived-row markers across all list panels after a failed
+/// `lists.records.archive` request so rows reappear immediately.
+pub(crate) fn rollback_optimistic_archives(cx: &mut App) {
+    if cx.has_global::<ListUiStore>() {
+        for panel in cx.global_mut::<ListUiStore>().panels.values_mut() {
+            panel.archived_rows.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_pending_cell_for_test(
+    list_id: &str,
+    row_id: &str,
+    col_id: &str,
+    base: Option<SlackListCellValue>,
+    value: SlackListCellValue,
+    cx: &mut App,
+) {
+    cx.default_global::<ListUiStore>().pending_cells.insert(
+        (list_id.to_owned(), row_id.to_owned(), col_id.to_owned()),
+        PendingCellEdit {
+            base,
+            intermediate: Vec::new(),
+            value,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn pending_cell_count_for_test(cx: &App) -> usize {
+    cx.try_global::<ListUiStore>()
+        .map(|s| s.pending_cells.len())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_archived_row_for_test(list_id: &str, row_id: &str, cx: &mut App) {
+    cx.default_global::<ListUiStore>()
+        .panels
+        .entry(list_id.to_owned())
+        .or_default()
+        .archived_rows
+        .insert(row_id.to_owned());
+}
+
+#[cfg(test)]
+pub(crate) fn archived_row_count_for_test(list_id: &str, cx: &App) -> usize {
+    cx.try_global::<ListUiStore>()
+        .and_then(|s| s.panels.get(list_id))
+        .map(|p| p.archived_rows.len())
+        .unwrap_or(0)
+}
+
+/// Lazily create and store the live list root's [`FocusHandle`] so keyboard navigation
+/// (`Up`/`Down`/`Enter`/`Escape`) works without callers manually pre-seeding it.
+pub(super) fn ensure_focus_handle(key: &str, cx: &mut App) -> FocusHandle {
+    if let Some(fh) = cx
+        .try_global::<ListUiStore>()
+        .and_then(|s| s.panels.get(key))
+        .and_then(|p| p.focus_handle.clone())
+    {
+        return fh;
+    }
+    let fh = cx.focus_handle();
+    cx.default_global::<ListUiStore>()
+        .panels
+        .entry(key.to_owned())
+        .or_default()
+        .focus_handle = Some(fh.clone());
+    fh
+}
+
+/// Focus the live list root container so subsequent `Up`/`Down`/`Enter`/`Escape` keystrokes
+/// route to `render_live_list`.
+pub(super) fn focus_list_root(key: &str, window: &mut Window, cx: &mut App) {
+    let fh = ensure_focus_handle(key, cx);
+    fh.focus(window, cx);
+}
+
+/// Read the effective cell value for `(list_id, row_id, col_id)`, overlaying any active
+/// optimistic pending edit on top of `server_val`.
+pub(super) fn effective_cell_value_in_store(
+    list_id: &str,
+    row_id: &str,
+    col_id: &str,
+    server_val: Option<&SlackListCellValue>,
+    cx: &App,
+) -> Option<SlackListCellValue> {
+    if let Some(store) = cx.try_global::<ListUiStore>()
+        && !store.pending_cells.is_empty()
+        && let Some(pending) =
+            store
+                .pending_cells
+                .get(&(list_id.to_owned(), row_id.to_owned(), col_id.to_owned()))
+        && pending.is_active_for_server(server_val)
+    {
+        return Some(pending.value.clone());
+    }
+    server_val.cloned()
+}
+
+/// Record an optimistic pending cell edit for `(list_id, row_id, col_id)` so rapid consecutive
+/// mutations compose against the expected value before `Event::ListLoaded` returns.
+pub(super) fn record_pending_cell_edit(
+    list_id: &str,
+    row_id: &str,
+    col_id: &str,
+    server_val: Option<&SlackListCellValue>,
+    input_value: &ListCellInputValue,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let next_val = input_value_to_cell_value(input_value);
+    let key = (list_id.to_owned(), row_id.to_owned(), col_id.to_owned());
+    let store = cx.default_global::<ListUiStore>();
+    match store.pending_cells.get_mut(&key) {
+        Some(existing) if existing.is_active_for_server(server_val) => {
+            if !cells_equivalent(Some(&existing.value), Some(&next_val))
+                && !existing
+                    .intermediate
+                    .iter()
+                    .any(|m| cells_equivalent(Some(m), Some(&existing.value)))
+            {
+                existing.intermediate.push(existing.value.clone());
+            }
+            existing.value = next_val;
+        }
+        _ => {
+            store.pending_cells.insert(
+                key,
+                PendingCellEdit {
+                    base: server_val.cloned(),
+                    intermediate: Vec::new(),
+                    value: next_val,
+                },
+            );
+        }
+    }
+    window.refresh();
+}
+
+/// Return `data` with any active optimistic pending cell edits for `data.file_id` overlaid.
+/// Borrows `data` with zero cloning when no pending edits apply to this list.
+pub(super) fn overlay_list_data<'a>(data: &'a SlackListData, cx: &App) -> Cow<'a, SlackListData> {
+    let Some(store) = cx.try_global::<ListUiStore>() else {
+        return Cow::Borrowed(data);
+    };
+    if store.pending_cells.is_empty() {
+        return Cow::Borrowed(data);
+    }
+    let active_edits: Vec<(&str, &str, &SlackListCellValue)> = store
+        .pending_cells
+        .iter()
+        .filter_map(|((lid, row_id, col_id), pending)| {
+            if lid != &data.file_id {
+                return None;
+            }
+            let row = data.rows.iter().find(|r| r.id == *row_id)?;
+            let server_val = data
+                .columns
+                .iter()
+                .find(|c| c.id == *col_id || c.key == *col_id)
+                .and_then(|col| row_cell(row, col))
+                .or_else(|| row.cells.get(col_id));
+            pending.is_active_for_server(server_val).then_some((
+                row_id.as_str(),
+                col_id.as_str(),
+                &pending.value,
+            ))
+        })
+        .collect();
+    if active_edits.is_empty() {
+        return Cow::Borrowed(data);
+    }
+    let mut cloned = data.clone();
+    for (row_id, col_id, value) in active_edits {
+        if let Some(row) = cloned.rows.iter_mut().find(|r| r.id == row_id) {
+            // Update both `col.id` and `col.key` if the server stored the cell under `col.key`.
+            if let Some(col) = cloned.columns.iter().find(|c| c.id == col_id)
+                && !col.key.is_empty()
+                && col.key != col.id
+                && row.cells.contains_key(&col.key)
+            {
+                row.cells.insert(col.key.clone(), value.clone());
+            }
+            row.cells.insert(col_id.to_owned(), value.clone());
+        }
+    }
+    Cow::Owned(cloned)
 }
 
 pub(super) fn list_meta(file_id: &str, cx: &App) -> Option<ListMeta> {

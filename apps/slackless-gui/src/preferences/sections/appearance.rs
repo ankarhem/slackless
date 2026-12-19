@@ -2,6 +2,27 @@
 
 use super::*;
 
+#[derive(Default)]
+struct CustomHexErrorState {
+    errors: std::collections::HashMap<gpui_kit::gpui::EntityId, &'static str>,
+}
+
+impl gpui_kit::gpui::Global for CustomHexErrorState {}
+
+fn custom_hex_error(id: gpui_kit::gpui::EntityId, cx: &App) -> Option<&'static str> {
+    cx.try_global::<CustomHexErrorState>()
+        .and_then(|state| state.errors.get(&id).copied())
+}
+
+fn set_custom_hex_error(id: gpui_kit::gpui::EntityId, error: Option<&'static str>, cx: &mut App) {
+    let errors = &mut cx.default_global::<CustomHexErrorState>().errors;
+    if let Some(msg) = error {
+        errors.insert(id, msg);
+    } else {
+        errors.remove(&id);
+    }
+}
+
 impl Preferences {
     pub(super) fn appearance(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
@@ -103,15 +124,29 @@ impl Preferences {
         };
         let m = self.metrics();
         let custom_hex_row = {
+            let entity_id = cx.entity_id();
             let input_border = cx.theme().input;
+            let danger = cx.theme().danger;
             let mono = cx.theme().mono_font_family.clone();
             let sb_preview = theme::parse_hex_rgb(&self.custom_sidebar_hex.read(cx).value())
                 .map(theme::swatch_color);
             let ac_preview = theme::parse_hex_rgb(&self.custom_accent_hex.read(cx).value())
                 .map(theme::swatch_color);
+            if sb_preview.is_some()
+                && ac_preview.is_some()
+                && custom_hex_error(entity_id, cx).is_some()
+            {
+                set_custom_hex_error(entity_id, None, cx);
+            }
+            let hex_error = custom_hex_error(entity_id, cx);
             let hex_box = |state: &Entity<InputState>,
                            preview: Option<gpui_kit::gpui::Hsla>,
                            swatch_selector: &'static str| {
+                let box_border = if hex_error.is_some() && preview.is_none() {
+                    danger
+                } else {
+                    input_border
+                };
                 h_flex()
                     .items_center()
                     .gap_1()
@@ -121,7 +156,7 @@ impl Preferences {
                     .h(m.height)
                     .rounded_md()
                     .border_1()
-                    .border_color(input_border)
+                    .border_color(box_border)
                     .when_some(preview, |row, col| {
                         row.child(
                             div()
@@ -145,31 +180,77 @@ impl Preferences {
                         ),
                     )
             };
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(hex_box(
-                    &self.custom_sidebar_hex,
-                    sb_preview,
-                    "custom-sidebar-hex-swatch",
-                ))
-                .child(hex_box(
-                    &self.custom_accent_hex,
-                    ac_preview,
-                    "custom-accent-hex-swatch",
-                ))
+            v_flex()
+                .gap_1()
                 .child(
-                    self.btn(Button::new("custom-hex-apply").outline().label("Apply hex"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let sb =
-                                theme::parse_hex_rgb(&this.custom_sidebar_hex.read(cx).value());
-                            let ac = theme::parse_hex_rgb(&this.custom_accent_hex.read(cx).value());
-                            if let (Some(sidebar), Some(accent)) = (sb, ac) {
-                                this.settings.palette = Palette::CustomHex { sidebar, accent };
-                                this.changed(cx);
-                            }
-                        })),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(hex_box(
+                            &self.custom_sidebar_hex,
+                            sb_preview,
+                            "custom-sidebar-hex-swatch",
+                        ))
+                        .child(hex_box(
+                            &self.custom_accent_hex,
+                            ac_preview,
+                            "custom-accent-hex-swatch",
+                        ))
+                        .child(
+                            self.btn(Button::new("custom-hex-apply").outline().label("Apply hex"))
+                                .debug_selector(|| "custom-hex-apply".to_owned())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let sb = theme::parse_hex_rgb(
+                                        &this.custom_sidebar_hex.read(cx).value(),
+                                    );
+                                    let ac = theme::parse_hex_rgb(
+                                        &this.custom_accent_hex.read(cx).value(),
+                                    );
+                                    let id = cx.entity_id();
+                                    match (sb, ac) {
+                                        (Some(sidebar), Some(accent)) => {
+                                            set_custom_hex_error(id, None, cx);
+                                            this.settings.palette =
+                                                Palette::CustomHex { sidebar, accent };
+                                            this.changed(cx);
+                                        }
+                                        (None, None) => {
+                                            set_custom_hex_error(
+                                                id,
+                                                Some("Enter valid 6-digit hex colors (e.g. #3F0E40 and #1164A3)."),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                        (None, Some(_)) => {
+                                            set_custom_hex_error(
+                                                id,
+                                                Some("Sidebar color must be a valid 6-digit hex value (e.g. #3F0E40)."),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                        (Some(_), None) => {
+                                            set_custom_hex_error(
+                                                id,
+                                                Some("Accent color must be a valid 6-digit hex value (e.g. #1164A3)."),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        ),
                 )
+                .when_some(hex_error, |col, msg| {
+                    col.child(
+                        div()
+                            .debug_selector(|| "custom-hex-error".to_owned())
+                            .text_xs()
+                            .text_color(danger)
+                            .child(msg),
+                    )
+                })
         };
         let slack_theme_row = {
             v_flex().gap_2().child(
@@ -189,6 +270,7 @@ impl Preferences {
                                 if let Some((sidebar, accent)) =
                                     theme::parse_slack_theme_string(&raw)
                                 {
+                                    set_custom_hex_error(cx.entity_id(), None, cx);
                                     this.settings.palette = Palette::CustomHex { sidebar, accent };
                                     this.custom_sidebar_hex.update(cx, |s, cx| {
                                         s.set_value(theme::format_hex_rgb(sidebar), window, cx)
@@ -363,5 +445,90 @@ impl Preferences {
                     })
                     .child(name),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui;
+
+    #[gpui::test]
+    fn appearance_apply_hex_shows_inline_error_on_invalid_hex_and_clears_on_valid(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut prefs_slot = None;
+        let win = cx.open_window(
+            gpui::size(gpui::px(1100.), gpui::px(2400.)),
+            |window, cx| {
+                let prefs = Preferences::new(window, cx);
+                prefs_slot = Some(prefs.clone());
+                gpui_kit::base::Root::new(prefs, window, cx)
+            },
+        );
+        let prefs = prefs_slot.expect("Preferences");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.show(Section::Appearance, cx);
+                p.custom_sidebar_hex
+                    .update(cx, |s, cx| s.set_value("not-hex".to_owned(), window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("custom-hex-error").is_none());
+
+        let apply_pt = vcx
+            .debug_bounds("custom-hex-apply")
+            .expect("custom-hex-apply button")
+            .center();
+        vcx.simulate_click(apply_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                prefs.read(cx).settings().palette,
+                Palette::Default,
+                "invalid hex must not overwrite palette"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("custom-hex-error").is_some(),
+            "clicking Apply hex with invalid input must render inline custom-hex-error"
+        );
+
+        // Fixing the sidebar hex clears the inline error and applies CustomHex cleanly.
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.custom_sidebar_hex
+                    .update(cx, |s, cx| s.set_value("#123456".to_owned(), window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("custom-hex-error").is_none(),
+            "fixing hex input to valid 6-digit hex must clear custom-hex-error"
+        );
+        let apply_pt = vcx
+            .debug_bounds("custom-hex-apply")
+            .expect("custom-hex-apply button")
+            .center();
+        vcx.simulate_click(apply_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert_eq!(
+                prefs.read(cx).settings().palette,
+                Palette::CustomHex {
+                    sidebar: 0x123456,
+                    accent: 0x1164A3,
+                }
+            );
+        });
     }
 }

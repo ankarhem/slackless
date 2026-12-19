@@ -1,11 +1,11 @@
 //! Standalone native GPUI window wrapper hosting [`Preferences`] (`F-CORE-011`).
 
-use gpui_kit::component::{ActiveTheme as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Task, Window, WindowBounds, WindowOptions, div, point,
-    px, size,
+    Focusable, FontWeight, InputPreference, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    WindowBounds, WindowOptions, div, point, px, size,
 };
 
 use super::Preferences;
@@ -32,11 +32,38 @@ impl PreferencesWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let subscriptions = vec![cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && window.focused(cx).is_none() {
-                window.focus(&this.focus, cx);
-            }
-        })];
+        let win_handle = window.window_handle();
+        let prefs_esc = preferences.clone();
+        let subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && window.focused(cx).is_none() {
+                    window.focus(&this.focus, cx);
+                }
+            }),
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() != win_handle
+                    || event.input_preference == InputPreference::CharacterInput
+                    || event.keystroke.key.as_str() != "escape"
+                    || event.keystroke.modifiers.modified()
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                let closed_select = prefs_esc.update(cx, |p, cx| {
+                    if p.open_select.take().is_some() {
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                cx.stop_propagation();
+                if !closed_select {
+                    prefs_esc.update(cx, |p, cx| p.stop_mic_probe(cx));
+                    window.remove_window();
+                }
+            }),
+        ];
         Self {
             preferences,
             focus,
@@ -107,4 +134,65 @@ pub fn open_preferences_window(
         cx.new(|cx| PreferencesWindow::new(preferences, window, cx))
     });
     cx.spawn(async move |_| Ok(opening.await?.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui;
+
+    #[gpui::test]
+    fn preferences_window_escape_closes_open_select_first_then_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let prefs_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = prefs_slot.clone();
+        let handle = cx.open_window(size(px(920.), px(640.)), move |window, cx| {
+            let prefs = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(prefs.clone());
+            let view = cx.new(|cx| PreferencesWindow::new(prefs, window, cx));
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+        let win_any: gpui::AnyWindowHandle = handle.into();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win_any, cx);
+
+        vcx.update(|window, cx| {
+            prefs.update(cx, |p, cx| {
+                p.open_select = Some("appearance-font");
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.update(|_, cx| cx.windows().contains(&win_any)));
+
+        // 1. First Escape closes the open select dropdown without closing the window.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| cx.windows().contains(&win_any)),
+            "Escape with an open_select dropdown must keep the Preferences window open"
+        );
+        vcx.read(|cx| {
+            assert_eq!(
+                prefs.read(cx).open_select,
+                None,
+                "Escape must close the active open_select dropdown"
+            );
+        });
+
+        // 2. Second Escape (no dropdown open) closes the Preferences window.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        drop(vcx);
+        assert!(
+            !cx.update(|cx| cx.windows()).contains(&win_any),
+            "Escape with no open_select dropdown must close the Preferences window"
+        );
+    }
 }

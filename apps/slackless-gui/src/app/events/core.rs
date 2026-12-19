@@ -464,6 +464,22 @@ impl App {
                     // rather than leave it for whichever DM opens next.
                     self.pending_dm = None;
                 }
+                let mut rolled_back = false;
+                if error.starts_with("canvases.edit:") {
+                    crate::canvas::rollback_live_optimistic_edits(cx);
+                    rolled_back = true;
+                }
+                if error.starts_with("lists.cells.update:") {
+                    crate::lists::rollback_pending_cells(cx);
+                    rolled_back = true;
+                }
+                if error.starts_with("lists.records.archive:") {
+                    crate::lists::rollback_optimistic_archives(cx);
+                    rolled_back = true;
+                }
+                if rolled_back {
+                    cx.notify();
+                }
                 if let Some(title) = user_facing_error_title(error) {
                     notify(title, error.clone(), window, cx);
                 }
@@ -1279,6 +1295,19 @@ impl App {
     ) {
         let mut added = false;
         for draft in cloud_drafts {
+            if let Some(root) = draft
+                .thread_ts
+                .as_ref()
+                .filter(|ts| !ts.as_str().is_empty())
+            {
+                let channel = draft.channel.clone();
+                let root = root.clone();
+                let text = draft.text.clone();
+                self.thread.update(cx, |panel, cx| {
+                    panel.merge_cloud_draft(channel, root, text, cx);
+                });
+                continue;
+            }
             let has_local = self
                 .drafts
                 .read(cx)
@@ -1475,7 +1504,10 @@ impl App {
         match event {
             Event::ListLoaded { file_id, list } => {
                 let value = match list {
-                    Ok(data) => Ok((**data).clone()),
+                    Ok(data) => {
+                        crate::lists::reconcile_list_loaded(file_id, data, cx);
+                        Ok((**data).clone())
+                    }
                     Err(err) => Err(err.clone()),
                 };
                 self.ws.lists.insert(file_id.clone(), value);
@@ -2441,5 +2473,165 @@ mod tests {
                 "stripping 'thread-' must match ThreadPanel's sequenced suggestion key"
             );
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn list_mutation_errors_roll_back_optimistic_pending_cells_and_archives(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::api::SlackListCellValue;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Team, TeamId, UserId};
+        use slackless_core::{Event, SharedStore};
+
+        use super::{App, CoreBridge};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::lists::clear_ui_store(cx);
+        });
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0LIST");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Lists".into(),
+                        domain: "lists".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://lists.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        let notifies = Rc::new(Cell::new(0usize));
+        let _sub = vcx.update(|_, cx| {
+            let n = notifies.clone();
+            let sub = cx.observe(&app, move |_, _| n.set(n.get() + 1));
+            crate::lists::seed_pending_cell_for_test(
+                "F0LIST1",
+                "R1",
+                "C1",
+                None,
+                SlackListCellValue::Checkbox(true),
+                cx,
+            );
+            crate::lists::seed_archived_row_for_test("F0LIST1", "R2", cx);
+            crate::lists::seed_archived_row_for_test("F0LIST2", "R9", cx);
+            assert_eq!(crate::lists::pending_cell_count_for_test(cx), 1);
+            assert_eq!(crate::lists::archived_row_count_for_test("F0LIST1", cx), 1);
+            assert_eq!(crate::lists::archived_row_count_for_test("F0LIST2", cx), 1);
+            sub
+        });
+
+        // 1. lists.cells.update error clears pending_cells without disturbing archived_rows.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Error("lists.cells.update: slack api error: not_allowed".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                crate::lists::pending_cell_count_for_test(cx),
+                0,
+                "lists.cells.update error must clear optimistic pending_cells"
+            );
+            assert_eq!(
+                crate::lists::archived_row_count_for_test("F0LIST1", cx),
+                1,
+                "lists.cells.update error must not clear archived_rows"
+            );
+        });
+        assert!(
+            notifies.get() >= 1,
+            "lists.cells.update rollback must notify the view"
+        );
+
+        // 2. lists.records.archive error clears archived_rows across all panels.
+        let before_archive_notifies = notifies.get();
+        vcx.update(|_, cx| {
+            crate::lists::seed_pending_cell_for_test(
+                "F0LIST1",
+                "R1",
+                "C1",
+                None,
+                SlackListCellValue::Text("keep".into()),
+                cx,
+            );
+            handle.emit(
+                Event::Error("lists.records.archive: slack api error: not_allowed".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                crate::lists::archived_row_count_for_test("F0LIST1", cx),
+                0,
+                "lists.records.archive error must clear archived_rows on panel 1"
+            );
+            assert_eq!(
+                crate::lists::archived_row_count_for_test("F0LIST2", cx),
+                0,
+                "lists.records.archive error must clear archived_rows on panel 2"
+            );
+            assert_eq!(
+                crate::lists::pending_cell_count_for_test(cx),
+                1,
+                "lists.records.archive error must not clear pending_cells"
+            );
+            crate::lists::clear_ui_store(cx);
+        });
+        assert!(
+            notifies.get() > before_archive_notifies,
+            "lists.records.archive rollback must notify the view"
+        );
     }
 }

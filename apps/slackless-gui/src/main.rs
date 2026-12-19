@@ -205,9 +205,7 @@ fn main() {
             .map(|_| COLOR_MODE.read(&local).unwrap_or(AppearanceMode::System))
         {
             let saved = SETTINGS.read(&local);
-            let palette = saved
-                .as_ref()
-                .map(|s| s.palette)
+            let palette = crate::bridge::read_workspace_palette(&local)
                 .or(fixtures.palette)
                 .unwrap_or(theme::Palette::Default);
             let darker_sidebars = saved.as_ref().is_some_and(|s| s.darker_sidebars);
