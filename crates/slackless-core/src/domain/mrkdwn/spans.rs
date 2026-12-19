@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::types::rich_text::BroadcastRange;
 use crate::types::{ChannelId, UserId, UsergroupId};
 
-use super::doc::{Atom, Doc, LineKind, Style};
+use super::doc::{Atom, Attrs, Doc, LineKind, Style};
 use super::parse::{ParsedDoc, Piece};
 
 pub(super) const FENCE: &str = "```";
@@ -626,6 +626,12 @@ impl Doc {
     }
 }
 
+fn piece_attrs<'a>(piece: &'a Piece<'_>) -> &'a Attrs {
+    match piece {
+        Piece::Text { attrs, .. } | Piece::Atom { attrs, .. } => attrs,
+    }
+}
+
 fn write_inline(
     doc: &Doc,
     parsed: &ParsedDoc,
@@ -633,39 +639,65 @@ fn write_inline(
     keep_underline: bool,
     out: &mut String,
 ) {
-    let mut open: Vec<Style> = Vec::new();
-    for piece in parsed.pieces(doc, range) {
-        match piece {
-            Piece::Text { text, attrs } => {
-                retarget(&mut open, attrs.style, keep_underline, out);
-                let is_code = attrs.style.contains(Style::CODE);
-                let label = |out: &mut String| {
-                    if is_code {
-                        out.push('`');
+    let pieces = parsed.pieces(doc, range);
+    let mut open: Vec<(Style, &'static str)> = Vec::new();
+    let mut i = 0usize;
+    while i < pieces.len() {
+        let attrs = piece_attrs(&pieces[i]);
+        retarget(&mut open, attrs.style, &pieces, i, keep_underline, out);
+        if let Some(url) = &attrs.link {
+            let start = i;
+            let style = attrs.style;
+            while i < pieces.len()
+                && piece_attrs(&pieces[i]).style == style
+                && piece_attrs(&pieces[i]).link.as_deref() == Some(url.as_ref())
+            {
+                i += 1;
+            }
+            let group = &pieces[start..i];
+            let is_code = style.contains(Style::CODE);
+            let bare_url = matches!(
+                group,
+                [Piece::Text { text, .. }] if *text == url.as_ref()
+            );
+            out.push('<');
+            escape_into(out, url);
+            if !bare_url {
+                out.push('|');
+                if is_code {
+                    out.push('`');
+                }
+                for piece in group {
+                    match piece {
+                        Piece::Text { text, .. } => escape_into(out, text),
+                        Piece::Atom {
+                            atom: Atom::Emoji(name),
+                            ..
+                        } if !is_code => {
+                            out.extend([":", name.as_ref(), ":"]);
+                        }
+                        Piece::Atom { text, .. } => escape_into(out, text),
                     }
-                    escape_into(out, text);
-                    if is_code {
-                        out.push('`');
-                    }
-                };
-                match &attrs.link {
-                    Some(url) if url.as_ref() == text => {
-                        out.push('<');
-                        escape_into(out, url);
-                        out.push('>');
-                    }
-                    Some(url) => {
-                        out.push('<');
-                        escape_into(out, url);
-                        out.push('|');
-                        label(out);
-                        out.push('>');
-                    }
-                    None => label(out),
+                }
+                if is_code {
+                    out.push('`');
                 }
             }
-            Piece::Atom { atom, style, .. } => {
-                retarget(&mut open, style, keep_underline, out);
+            out.push('>');
+            continue;
+        }
+        match &pieces[i] {
+            Piece::Text { text, attrs } => {
+                let is_code = attrs.style.contains(Style::CODE);
+                if is_code {
+                    out.push('`');
+                }
+                escape_into(out, text);
+                if is_code {
+                    out.push('`');
+                }
+            }
+            Piece::Atom { atom, .. } => {
                 let (before, name, after) = match atom {
                     Atom::User(id) => ("<@", id.as_str(), ">"),
                     Atom::Channel(id) => ("<#", id.as_str(), ">"),
@@ -676,46 +708,135 @@ fn write_inline(
                 out.extend([before, name, after]);
             }
         }
+        i += 1;
     }
-    retarget(&mut open, Style::NONE, keep_underline, out);
+    retarget(
+        &mut open,
+        Style::NONE,
+        &pieces,
+        pieces.len(),
+        keep_underline,
+        out,
+    );
 }
 
-fn retarget(open: &mut Vec<Style>, want: Style, keep_underline: bool, out: &mut String) {
-    let open_tag = |style: Style| -> Option<&'static str> {
-        match style {
-            Style::BOLD => Some("*"),
-            Style::ITALIC => Some("_"),
-            Style::STRIKE => Some("~"),
-            Style::UNDERLINE if keep_underline => Some("<u>"),
-            _ => None,
-        }
-    };
-    let close_tag = |style: Style| -> Option<&'static str> {
-        match style {
-            Style::BOLD => Some("*"),
-            Style::ITALIC => Some("_"),
-            Style::STRIKE => Some("~"),
-            Style::UNDERLINE if keep_underline => Some("</u>"),
-            _ => None,
-        }
-    };
+fn retarget(
+    open: &mut Vec<(Style, &'static str)>,
+    want: Style,
+    pieces: &[Piece<'_>],
+    idx: usize,
+    keep_underline: bool,
+    out: &mut String,
+) {
     let keep = open
         .iter()
-        .position(|style| !want.contains(*style))
+        .position(|(style, _)| !want.contains(*style))
         .unwrap_or(open.len());
-    for style in open.drain(keep..).rev() {
-        if let Some(tag) = close_tag(style) {
-            out.push_str(tag);
-        }
+    for (_, close_tag) in open.drain(keep..).rev() {
+        out.push_str(close_tag);
     }
     for style in [Style::BOLD, Style::ITALIC, Style::STRIKE, Style::UNDERLINE] {
         if want.contains(style)
-            && !open.contains(&style)
-            && let Some(tag) = open_tag(style)
+            && !open.iter().any(|(s, _)| *s == style)
+            && let Some((open_tag, close_tag)) =
+                style_tags(style, open, pieces, idx, keep_underline, out)
         {
-            open.push(style);
-            out.push_str(tag);
+            open.push((style, close_tag));
+            out.push_str(open_tag);
         }
+    }
+}
+
+fn style_tags(
+    style: Style,
+    outer_open: &[(Style, &'static str)],
+    pieces: &[Piece<'_>],
+    idx: usize,
+    keep_underline: bool,
+    out: &str,
+) -> Option<(&'static str, &'static str)> {
+    match style {
+        Style::BOLD => {
+            if keep_underline && needs_double_delim(style, '*', outer_open, pieces, idx, out) {
+                Some(("**", "**"))
+            } else {
+                Some(("*", "*"))
+            }
+        }
+        Style::ITALIC => Some(("_", "_")),
+        Style::STRIKE => {
+            if keep_underline && needs_double_delim(style, '~', outer_open, pieces, idx, out) {
+                Some(("~~", "~~"))
+            } else {
+                Some(("~", "~"))
+            }
+        }
+        Style::UNDERLINE if keep_underline => Some(("<u>", "</u>")),
+        _ => None,
+    }
+}
+
+fn needs_double_delim(
+    style: Style,
+    marker: char,
+    outer_open: &[(Style, &'static str)],
+    pieces: &[Piece<'_>],
+    idx: usize,
+    out: &str,
+) -> bool {
+    let prev = out.chars().next_back();
+    let mut run_end = idx + 1;
+    while run_end < pieces.len() {
+        let s = piece_attrs(&pieces[run_end]).style;
+        if !s.contains(style) || outer_open.iter().any(|(o, _)| !s.contains(*o)) {
+            break;
+        }
+        run_end += 1;
+    }
+    let next = next_emitted_char(pieces, outer_open, run_end);
+    let abuts = |ch: Option<char>| ch.is_some_and(|c| c.is_alphanumeric() || c == marker);
+    abuts(prev) || abuts(next)
+}
+
+fn next_emitted_char(
+    pieces: &[Piece<'_>],
+    outer_open: &[(Style, &'static str)],
+    run_end: usize,
+) -> Option<char> {
+    let next = pieces.get(run_end)?;
+    let next_attrs = piece_attrs(next);
+    if let Some((_, close_tag)) = outer_open
+        .iter()
+        .rev()
+        .find(|(s, _)| !next_attrs.style.contains(*s))
+    {
+        return close_tag.chars().next();
+    }
+    for (s, ch) in [
+        (Style::BOLD, '*'),
+        (Style::ITALIC, '_'),
+        (Style::STRIKE, '~'),
+        (Style::UNDERLINE, '<'),
+    ] {
+        if next_attrs.style.contains(s) && !outer_open.iter().any(|(o, _)| *o == s) {
+            return Some(ch);
+        }
+    }
+    if next_attrs.link.is_some() {
+        return Some('<');
+    }
+    match next {
+        Piece::Text { text, attrs } => {
+            if attrs.style.contains(Style::CODE) {
+                Some('`')
+            } else {
+                text.chars().next()
+            }
+        }
+        Piece::Atom { atom, .. } => Some(match atom {
+            Atom::Emoji(_) => ':',
+            _ => '<',
+        }),
     }
 }
 
@@ -1028,10 +1149,27 @@ impl Reader<'_> {
     fn wrapped(&mut self, line: &str, range: Range<usize>, active: Style) -> Option<usize> {
         let marker = line[range.clone()].chars().next()?;
         let (style, _) = WRAPPERS.into_iter().find(|(_, m)| *m == marker)?;
+        if active.contains(style) {
+            return None;
+        }
+        if matches!(style, Style::BOLD | Style::STRIKE) {
+            let double = if style == Style::BOLD { "**" } else { "~~" };
+            if line[range.clone()].starts_with(double) {
+                let inner_start = range.start + 2;
+                let first = line[inner_start..range.end].chars().next()?;
+                if first.is_whitespace() || first == marker {
+                    return None;
+                }
+                let close = find_closing_double(line, inner_start, range.end, double, marker)?;
+                self.doc.append(double);
+                self.inline(line, inner_start..close, active.with(style));
+                self.doc.append(double);
+                return Some(close + 2 - range.start);
+            }
+        }
         let is_word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
         let inner_start = range.start + 1;
-        let opens = !active.contains(style)
-            && !is_word(line[..range.start].chars().next_back())
+        let opens = !is_word(line[..range.start].chars().next_back())
             && line[inner_start..range.end]
                 .chars()
                 .next()
@@ -1047,6 +1185,47 @@ impl Reader<'_> {
         self.doc.append(m);
         Some(close + 1 - range.start)
     }
+}
+
+fn find_closing_double(
+    line: &str,
+    inner_start: usize,
+    end: usize,
+    double: &str,
+    marker: char,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = inner_start;
+    while i + 2 <= end {
+        match bytes[i] {
+            b'`' => {
+                if let Some(rel) = line[i + 1..end].find('`')
+                    && rel > 0
+                {
+                    i = i + 1 + rel + 1;
+                    continue;
+                }
+            }
+            b'<' => {
+                if let Some(ref_len) = slack_reference_len(&line[i..end]) {
+                    i += ref_len;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if line[i..end].starts_with(double)
+            && line[inner_start..i]
+                .chars()
+                .next_back()
+                .is_some_and(|before| !before.is_whitespace() && before != marker)
+        {
+            return Some(i);
+        }
+        let ch = line[i..end].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1102,6 +1281,125 @@ mod tests {
         assert_eq!(
             mrkdwn_to_plain("Due <!date^1700000000^{date}^https://example.com|Nov 14>"),
             "Due Nov 14"
+        );
+    }
+
+    #[test]
+    fn intraword_bold_and_strike_round_trip_through_draft() {
+        for (input, styled_offset, plain_offset, expected_style) in [
+            ("foo**bar**baz", 5, 1, Style::BOLD),
+            ("foo~~bar~~baz", 5, 1, Style::STRIKE),
+            ("**foo**bar", 2, 8, Style::BOLD),
+            ("foo**bar**", 5, 1, Style::BOLD),
+            ("~~foo~~bar", 2, 8, Style::STRIKE),
+            ("foo~~bar~~", 5, 1, Style::STRIKE),
+        ] {
+            let doc = from_mrkdwn(input, &PlainDirectory);
+            let draft = doc.to_draft();
+            assert_eq!(draft, input, "draft must keep double markers for {input:?}");
+            let restored = from_mrkdwn(&draft, &PlainDirectory);
+            assert_eq!(restored.text(), input);
+            let parsed = restored.parse();
+            assert!(
+                parsed
+                    .attrs_at(&restored, styled_offset)
+                    .style
+                    .contains(expected_style),
+                "expected {expected_style:?} at offset {styled_offset} in {input:?}"
+            );
+            assert!(
+                !parsed
+                    .attrs_at(&restored, plain_offset)
+                    .style
+                    .contains(expected_style),
+                "expected plain at offset {plain_offset} in {input:?}"
+            );
+            assert_eq!(restored.to_draft(), input);
+        }
+
+        // Multiple intraword spans separated by punctuation must not misparse across spans.
+        let multi = from_mrkdwn("foo**a**, *b*", &PlainDirectory);
+        assert_eq!(multi.to_draft(), "foo**a**, *b*");
+        let multi_parsed = multi.parse();
+        assert!(multi_parsed.attrs_at(&multi, 5).style.contains(Style::BOLD));
+        assert!(!multi_parsed.attrs_at(&multi, 8).style.contains(Style::BOLD));
+        assert!(
+            multi_parsed
+                .attrs_at(&multi, 11)
+                .style
+                .contains(Style::BOLD)
+        );
+
+        // Normal standalone `*bold*` and `~strike~` remain single-marker in drafts.
+        let standalone = from_mrkdwn("hello *bold* and ~strike~", &PlainDirectory);
+        assert_eq!(standalone.to_draft(), "hello *bold* and ~strike~");
+    }
+
+    #[test]
+    fn linked_atoms_preserve_urls_in_mrkdwn_draft_and_restore() {
+        struct EmojiDir;
+        impl Directory for EmojiDir {
+            fn mention(&self, id: &UserId) -> String {
+                match id.as_str() {
+                    "U1" => "Alice".into(),
+                    other => other.into(),
+                }
+            }
+            fn channel_name(&self, id: &ChannelId) -> String {
+                id.as_str().to_owned()
+            }
+            fn emoji_text(&self, shortcode: &str) -> Option<String> {
+                match shortcode {
+                    "rocket" => Some("🚀".into()),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut emoji_doc = Doc::default();
+        emoji_doc.append("[");
+        emoji_doc.append_atom(Atom::Emoji(Arc::from("rocket")), "🚀");
+        emoji_doc.append("](https://example.com)");
+        assert_eq!(emoji_doc.to_mrkdwn(), "<https://example.com|:rocket:>");
+        assert_eq!(emoji_doc.to_draft(), "<https://example.com|:rocket:>");
+        let emoji_restored = from_mrkdwn(&emoji_doc.to_draft(), &EmojiDir);
+        assert_eq!(emoji_restored.text(), "[🚀](https://example.com)");
+        assert_eq!(emoji_restored.atoms().len(), 1);
+        assert_eq!(
+            emoji_restored
+                .parse()
+                .attrs_at(&emoji_restored, 1)
+                .link
+                .as_deref(),
+            Some("https://example.com")
+        );
+
+        let mut mention_doc = Doc::default();
+        mention_doc.append("[");
+        mention_doc.append_atom(Atom::User(UserId::from("U1")), "@Alice");
+        mention_doc.append("](https://example.com)");
+        assert_eq!(mention_doc.to_mrkdwn(), "<https://example.com|@Alice>");
+        assert_eq!(mention_doc.to_draft(), "<https://example.com|@Alice>");
+        let mention_restored = from_mrkdwn(&mention_doc.to_draft(), &EmojiDir);
+        assert_eq!(mention_restored.text(), "[@Alice](https://example.com)");
+        assert_eq!(
+            mention_restored
+                .parse()
+                .attrs_at(&mention_restored, 1)
+                .link
+                .as_deref(),
+            Some("https://example.com")
+        );
+
+        let mut mixed_doc = Doc::default();
+        mixed_doc.append("[ship ");
+        mixed_doc.append_atom(Atom::Emoji(Arc::from("rocket")), "🚀");
+        mixed_doc.append(" with ");
+        mixed_doc.append_atom(Atom::User(UserId::from("U1")), "@Alice");
+        mixed_doc.append("](https://example.com)");
+        assert_eq!(
+            mixed_doc.to_mrkdwn(),
+            "<https://example.com|ship :rocket: with @Alice>"
         );
     }
 }

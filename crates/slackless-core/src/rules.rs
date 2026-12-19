@@ -347,7 +347,7 @@ pub fn evaluate_rules_with_semantic(
         if !rule.enabled || !rule.has_any_condition() {
             continue;
         }
-        let outcome = match_single_rule(rule, ctx, semantic_scorer);
+        let outcome = match_single_rule(rule, ctx, semantic_scorer, true);
         if let Some(err) = outcome.regex_error {
             eval.regex_errors.push((rule.id.clone(), err));
             continue;
@@ -390,7 +390,7 @@ pub fn test_rule_with_semantic(
         };
     }
 
-    let outcome = match_single_rule(rule, sample, semantic_scorer);
+    let outcome = match_single_rule(rule, sample, semantic_scorer, false);
     let summary = if let Some(ref err) = outcome.regex_error {
         format!("Invalid regex: {err}")
     } else if outcome.matched {
@@ -427,6 +427,7 @@ fn match_single_rule(
     rule: &NotificationRule,
     ctx: &RuleContext<'_>,
     semantic_scorer: Option<SemanticScorer<'_>>,
+    short_circuit: bool,
 ) -> SingleMatchOutcome {
     let mut matched = true;
     let mut regex_error = None;
@@ -545,12 +546,16 @@ fn match_single_rule(
     }
 
     // 7. Optional semantic topic (`semantic_topic`) — only invoked when topic is configured AND
-    //    a semantic scorer is provided (keeps hot path zero-overhead when unused).
-    if let Some(topic) = rule
-        .semantic_topic
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    //    a semantic scorer is provided (keeps hot path zero-overhead when unused). When
+    //    `short_circuit` is enabled (live message evaluation) and an earlier clause already
+    //    failed, skip invoking `scorer` completely so non-matching messages never load ONNX or
+    //    run inference.
+    if (!short_circuit || matched)
+        && let Some(topic) = rule
+            .semantic_topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         let threshold = rule.effective_semantic_threshold();
         if let Some(scorer) = semantic_scorer {
@@ -954,6 +959,111 @@ mod tests {
         let preview_high = test_rule_with_semantic(&rule, &sample_ctx(), Some(&high_scorer));
         assert!(preview_high.matched);
         assert_eq!(preview_high.semantic_score, Some(0.78));
+    }
+
+    #[test]
+    fn evaluate_rules_short_circuits_semantic_scorer_while_test_preview_always_scores() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rule = NotificationRule {
+            id: "r-sc".into(),
+            name: "Scoped semantic alert".into(),
+            enabled: true,
+            action: RuleAction::PriorityHighlight,
+            from_users: vec!["@alice".into()],
+            in_channels: vec!["#incidents".into()],
+            mentions_me: true,
+            semantic_topic: Some("database outage".into()),
+            semantic_threshold: Some(0.60),
+            ..Default::default()
+        };
+
+        let calls = AtomicUsize::new(0);
+        let scorer = |_text: &str, _topic: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(0.85_f32)
+        };
+
+        // (a) Live evaluation (`short_circuit = true`) must NOT invoke `scorer` when any earlier
+        //     clause fails (`in_channels`, `from_users`, `mentions_me`).
+        let mut wrong_channel = sample_ctx();
+        wrong_channel.channel_id = "C_RANDOM";
+        wrong_channel.channel_name = Some("random");
+        wrong_channel.mentions_me = true;
+        assert_eq!(
+            evaluate_rules_with_semantic(
+                std::slice::from_ref(&rule),
+                &wrong_channel,
+                Some(&scorer),
+            )
+            .action,
+            None
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "scorer must be skipped when in_channels fails"
+        );
+
+        let mut wrong_sender = sample_ctx();
+        wrong_sender.sender_id = Some("U02BOB");
+        wrong_sender.sender_handle = Some("bob");
+        wrong_sender.sender_display_name = Some("Bob Jones");
+        wrong_sender.mentions_me = true;
+        assert_eq!(
+            evaluate_rules_with_semantic(
+                std::slice::from_ref(&rule),
+                &wrong_sender,
+                Some(&scorer),
+            )
+            .action,
+            None
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "scorer must be skipped when from_users fails"
+        );
+
+        let no_mention = sample_ctx(); // mentions_me == false
+        assert_eq!(
+            evaluate_rules_with_semantic(std::slice::from_ref(&rule), &no_mention, Some(&scorer))
+                .action,
+            None
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "scorer must be skipped when mentions_me fails"
+        );
+
+        // When every earlier clause passes, `scorer` is invoked exactly once and the rule matches.
+        let mut matching = sample_ctx();
+        matching.mentions_me = true;
+        assert_eq!(
+            evaluate_rules_with_semantic(std::slice::from_ref(&rule), &matching, Some(&scorer))
+                .action,
+            Some(RuleAction::PriorityHighlight)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "scorer must run once when earlier clauses pass"
+        );
+
+        // (b) Preferences live preview (`short_circuit = false`) still invokes `scorer` even when
+        //     an earlier clause fails so users see every clause's score/pass/fail diagnostics.
+        calls.store(0, Ordering::SeqCst);
+        let preview = test_rule_with_semantic(&rule, &wrong_channel, Some(&scorer));
+        assert!(!preview.matched);
+        assert_eq!(preview.semantic_score, Some(0.85));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "test preview must still invoke scorer for per-clause diagnostics"
+        );
+        assert!(preview.summary.contains("in_channels"));
+        assert!(preview.reasons.iter().any(|r| r.contains("semantic topic")));
     }
 
     #[test]

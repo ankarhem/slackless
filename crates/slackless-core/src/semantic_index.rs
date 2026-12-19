@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use slackless_store::semantic::SemanticSearchFilter;
 use slackless_store::{
     DEFAULT_RRF_K, Has, SearchFilters, SearchMode, SearchQuery, SearchSort, SemanticDocInput,
     SemanticDocKind, SemanticHit, SemanticIndex, SemanticIndexStats, Store, UserSummary,
@@ -28,6 +29,132 @@ use crate::search::{
 const EMBED_BATCH_SIZE: usize = 32;
 /// Minimum cosine similarity for semantic candidates (filters orthogonal noise).
 const DEFAULT_MIN_SIMILARITY: f32 = 0.08;
+/// Factor by which `candidate_limit` widens on each pass when post-filters starve the initial
+/// top-K pre-fetch (`40 -> 160 -> 640 -> 2560`), matching `search.rs`.
+const SEMANTIC_WIDEN_FACTOR: usize = 4;
+const MIN_MAX_SEMANTIC_CANDIDATES: usize = 2_560;
+const MESSAGE_SEARCH_KINDS: &[SemanticDocKind] = &[
+    SemanticDocKind::Message,
+    SemanticDocKind::Snippet,
+    SemanticDocKind::Canvas,
+    SemanticDocKind::FileTranscript,
+];
+
+fn initial_candidate_limit(limit: usize) -> usize {
+    limit.saturating_mul(3).max(40)
+}
+
+fn max_candidate_limit(initial_limit: usize) -> usize {
+    initial_limit
+        .saturating_mul(64)
+        .max(MIN_MAX_SEMANTIC_CANDIDATES)
+}
+
+struct ResolvedSqlFilter {
+    in_channels: Vec<String>,
+    exclude_channels: Vec<String>,
+    after_ts: Option<String>,
+    before_ts: Option<String>,
+}
+
+impl ResolvedSqlFilter {
+    fn as_filter(&self) -> SemanticSearchFilter<'_> {
+        SemanticSearchFilter {
+            in_channels: &self.in_channels,
+            exclude_channels: &self.exclude_channels,
+            after_ts: self.after_ts.as_deref(),
+            before_ts: self.before_ts.as_deref(),
+        }
+    }
+}
+
+fn push_unique_ci(out: &mut Vec<String>, seen_lower: &mut HashSet<String>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    if seen_lower.insert(value.to_ascii_lowercase()) {
+        out.push(value.to_owned());
+    }
+}
+
+/// Resolve `SearchQuery` channel names and date bounds into SQL-pushable [`SemanticSearchFilter`]
+/// parameters across `ws_channels` (one `channel_id -> channel_name` map per searched workspace).
+fn resolve_sql_filter(
+    query: &SearchQuery,
+    ws_channels: &[HashMap<String, String>],
+) -> ResolvedSqlFilter {
+    let f = &query.filters;
+
+    let mut in_channels = Vec::new();
+    if !f.in_channels.is_empty() {
+        let mut seen = HashSet::new();
+        for cand in &f.in_channels {
+            let norm = cand.trim_start_matches('#');
+            if norm.is_empty() {
+                continue;
+            }
+            push_unique_ci(&mut in_channels, &mut seen, norm);
+            for channels in ws_channels {
+                for (ch_id, ch_name) in channels {
+                    if ch_id.eq_ignore_ascii_case(norm)
+                        || ch_name.trim_start_matches('#').eq_ignore_ascii_case(norm)
+                    {
+                        push_unique_ci(&mut in_channels, &mut seen, ch_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut exclude_channels = Vec::new();
+    if !f.exclude_channels.is_empty() {
+        let norms: Vec<&str> = f
+            .exclude_channels
+            .iter()
+            .map(|c| c.trim_start_matches('#'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut seen = HashSet::new();
+        for &norm in &norms {
+            push_unique_ci(&mut exclude_channels, &mut seen, norm);
+        }
+        // Only push a name-resolved channel ID into the workspace-agnostic SQL NOT IN clause if
+        // no other searched workspace uses that same ID for a non-excluded channel.
+        let mut non_excluded_ids_lower: HashSet<String> = HashSet::new();
+        for channels in ws_channels {
+            for (ch_id, ch_name) in channels {
+                let excluded_here = norms.iter().any(|norm| {
+                    ch_id.eq_ignore_ascii_case(norm)
+                        || ch_name.trim_start_matches('#').eq_ignore_ascii_case(norm)
+                });
+                if !excluded_here {
+                    non_excluded_ids_lower.insert(ch_id.to_ascii_lowercase());
+                }
+            }
+        }
+        for channels in ws_channels {
+            for (ch_id, ch_name) in channels {
+                let excluded_here = norms.iter().any(|norm| {
+                    ch_id.eq_ignore_ascii_case(norm)
+                        || ch_name.trim_start_matches('#').eq_ignore_ascii_case(norm)
+                });
+                if excluded_here && !non_excluded_ids_lower.contains(&ch_id.to_ascii_lowercase()) {
+                    push_unique_ci(&mut exclude_channels, &mut seen, ch_id);
+                }
+            }
+        }
+    }
+
+    let after_ts = f.after.map(|d| (d.unix_start() + 86_400).to_string());
+    let before_ts = f.before.map(|d| d.unix_start().to_string());
+
+    ResolvedSqlFilter {
+        in_channels,
+        exclude_channels,
+        after_ts,
+        before_ts,
+    }
+}
 
 /// Cooperative CPU pacing between embedding batches so long background indexing runs never
 /// starve the UI thread, huddle audio, or other background work of CPU time.
@@ -498,25 +625,35 @@ pub fn hybrid_search_stores(
     }
     validate_index_model(index, embedder)?;
 
-    let candidate_limit = (limit.saturating_mul(3)).max(40);
+    let initial_limit = initial_candidate_limit(limit);
+    let max_limit = max_candidate_limit(initial_limit);
     let workspaces: Vec<TeamId> = targets.iter().map(|t| t.workspace.clone()).collect();
+    let ws_channels: Vec<HashMap<String, String>> =
+        if query.filters.in_channels.is_empty() && query.filters.exclude_channels.is_empty() {
+            Vec::new()
+        } else {
+            targets
+                .iter()
+                .map(|t| {
+                    let store = read_store(&t.store);
+                    store.channel_names(&t.workspace).unwrap_or_default()
+                })
+                .collect()
+        };
+    let resolved_filter = resolve_sql_filter(query, &ws_channels);
+    let sql_filter = resolved_filter.as_filter();
     let query_vec = embedder.embed_query(&free_text)?;
-    let sem_raw = index
-        .search(
-            &query_vec,
-            Some(&workspaces),
-            Some(&[
-                SemanticDocKind::Message,
-                SemanticDocKind::Snippet,
-                SemanticDocKind::Canvas,
-                SemanticDocKind::FileTranscript,
-            ]),
-            candidate_limit,
-            DEFAULT_MIN_SIMILARITY,
-        )
-        .map_err(|e| format!("semantic vector search failed: {e}"))?;
-
-    let semantic_hits = hydrate_semantic_hits_from_targets(targets, &sem_raw, query)?;
+    let params = SemanticSearchParams {
+        index,
+        query_vec: &query_vec,
+        workspaces: &workspaces,
+        sql_filter: &sql_filter,
+        query,
+        limit,
+        initial_limit,
+        max_limit,
+    };
+    let semantic_hits = search_and_hydrate_from_targets(targets, &params)?;
 
     match mode {
         SearchMode::Keyword => unreachable!(),
@@ -541,9 +678,8 @@ pub fn hybrid_search_stores(
             })
         }
         SearchMode::Hybrid => {
-            let fts_res =
-                search_across_stores(targets, query, SearchSort::Relevant, candidate_limit)
-                    .map_err(|e| e.to_string())?;
+            let fts_res = search_across_stores(targets, query, SearchSort::Relevant, initial_limit)
+                .map_err(|e| e.to_string())?;
             let mut fused = fuse_unified_hits(fts_res.hits, semantic_hits, sort, limit);
             fused.truncate(limit);
             Ok(UnifiedSearchResults {
@@ -576,7 +712,8 @@ pub fn hybrid_search_disk_archives(
     }
     validate_index_model(index, embedder)?;
 
-    let candidate_limit = (limit.saturating_mul(3)).max(40);
+    let initial_limit = initial_candidate_limit(limit);
+    let max_limit = max_candidate_limit(initial_limit);
     let mut opened: Vec<(TeamId, Option<String>, Store)> = Vec::new();
     let mut workspace_ids: Vec<TeamId> = Vec::new();
     let mut seen_ws: HashSet<TeamId> = HashSet::new();
@@ -629,23 +766,29 @@ pub fn hybrid_search_disk_archives(
         });
     }
 
+    let ws_channels: Vec<HashMap<String, String>> =
+        if query.filters.in_channels.is_empty() && query.filters.exclude_channels.is_empty() {
+            Vec::new()
+        } else {
+            opened
+                .iter()
+                .map(|(ws, _, store)| store.channel_names(ws).unwrap_or_default())
+                .collect()
+        };
+    let resolved_filter = resolve_sql_filter(query, &ws_channels);
+    let sql_filter = resolved_filter.as_filter();
     let query_vec = embedder.embed_query(&free_text)?;
-    let sem_raw = index
-        .search(
-            &query_vec,
-            Some(&workspace_ids),
-            Some(&[
-                SemanticDocKind::Message,
-                SemanticDocKind::Snippet,
-                SemanticDocKind::Canvas,
-                SemanticDocKind::FileTranscript,
-            ]),
-            candidate_limit,
-            DEFAULT_MIN_SIMILARITY,
-        )
-        .map_err(|e| format!("semantic vector search failed: {e}"))?;
-
-    let semantic_hits = hydrate_semantic_hits_from_stores(&opened, &sem_raw, query)?;
+    let params = SemanticSearchParams {
+        index,
+        query_vec: &query_vec,
+        workspaces: &workspace_ids,
+        sql_filter: &sql_filter,
+        query,
+        limit,
+        initial_limit,
+        max_limit,
+    };
+    let semantic_hits = search_and_hydrate_from_stores(&opened, &params)?;
 
     match mode {
         SearchMode::Keyword => unreachable!(),
@@ -668,7 +811,7 @@ pub fn hybrid_search_disk_archives(
         }
         SearchMode::Hybrid => {
             let fts_res =
-                search_disk_archives(archives, query, SearchSort::Relevant, candidate_limit)
+                search_disk_archives(archives, query, SearchSort::Relevant, initial_limit)
                     .map_err(|e| e.to_string())?;
             let fused = fuse_unified_hits(fts_res.hits, semantic_hits, sort, limit);
             Ok(UnifiedSearchResults {
@@ -699,72 +842,117 @@ pub fn hybrid_search_huddle_transcripts_across_stores(
     }
     validate_index_model(index, embedder)?;
 
-    let candidate_limit = (limit.saturating_mul(3)).max(40);
+    let initial_limit = initial_candidate_limit(limit);
+    let max_limit = max_candidate_limit(initial_limit);
     let workspaces: Vec<TeamId> = targets.iter().map(|t| t.workspace.clone()).collect();
     let query_vec = embedder.embed_query(query)?;
-    let sem_raw = index
-        .search(
-            &query_vec,
-            Some(&workspaces),
-            Some(&[SemanticDocKind::HuddleTranscript]),
-            candidate_limit,
-            DEFAULT_MIN_SIMILARITY,
-        )
-        .map_err(|e| format!("semantic huddle transcript search failed: {e}"))?;
-
     let lang_prefix = lang
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
-    // One read per workspace, not per hit; each hit fills its own slot so the similarity order
-    // holds.
-    let mut slots: Vec<Option<UnifiedTranscriptHit>> = sem_raw.iter().map(|_| None).collect();
-    for target in targets {
-        if !sem_raw.iter().any(|hit| hit.workspace == target.workspace) {
-            continue;
-        }
-        let store = read_store(&target.store);
-        let channels = store.channel_names(&target.workspace).unwrap_or_default();
-        for (slot, hit) in slots.iter_mut().zip(&sem_raw) {
-            if hit.workspace != target.workspace {
-                continue;
-            }
-            let Ok(seg_id) = hit.doc_id.parse::<i64>() else {
-                continue;
-            };
-            let Ok(Some(segment)) = store.huddle_transcript_segment(&target.workspace, seg_id)
-            else {
-                continue;
-            };
-            if let Some(ref lp) = lang_prefix
-                && !segment
-                    .lang
-                    .as_deref()
-                    .is_some_and(|l| l.to_ascii_lowercase().starts_with(lp))
-            {
-                continue;
-            }
-            let speaker_name = segment
-                .speaker_id
-                .as_ref()
-                .and_then(|u| store.user_display(&target.workspace, u).ok().flatten());
-            *slot = Some(UnifiedTranscriptHit {
-                workspace: target.workspace.clone(),
-                workspace_name: target.workspace_name.clone(),
-                channel_name: channels.get(segment.channel.as_str()).cloned(),
-                speaker_name,
-                segment,
+
+    let mut channel_cache: HashMap<TeamId, HashMap<String, String>> = HashMap::new();
+    let mut accepted: HashMap<(TeamId, String), UnifiedTranscriptHit> = HashMap::new();
+    let mut rejected: HashSet<(TeamId, String)> = HashSet::new();
+    let mut candidate_limit = initial_limit;
+
+    let mut semantic_hits: Vec<UnifiedTranscriptHit> = loop {
+        let sem_raw = index
+            .search_filtered(
+                &query_vec,
+                Some(&workspaces),
+                Some(&[SemanticDocKind::HuddleTranscript]),
+                &SemanticSearchFilter::default(),
+                candidate_limit,
+                DEFAULT_MIN_SIMILARITY,
+            )
+            .map_err(|e| format!("semantic huddle transcript search failed: {e}"))?;
+        let raw_len = sem_raw.len();
+
+        // One read per workspace per pass, only for workspaces with uncached candidate hits.
+        for target in targets {
+            let has_pending = sem_raw.iter().any(|hit| {
+                if hit.workspace != target.workspace {
+                    return false;
+                }
+                let key = (hit.workspace.clone(), hit.doc_id.clone());
+                !accepted.contains_key(&key) && !rejected.contains(&key)
             });
+            if !has_pending {
+                continue;
+            }
+            let store = read_store(&target.store);
+            let channels = channel_cache
+                .entry(target.workspace.clone())
+                .or_insert_with(|| store.channel_names(&target.workspace).unwrap_or_default());
+            for hit in &sem_raw {
+                if hit.workspace != target.workspace {
+                    continue;
+                }
+                let key = (hit.workspace.clone(), hit.doc_id.clone());
+                if accepted.contains_key(&key) || rejected.contains(&key) {
+                    continue;
+                }
+                let Ok(seg_id) = hit.doc_id.parse::<i64>() else {
+                    rejected.insert(key);
+                    continue;
+                };
+                let Ok(Some(segment)) = store.huddle_transcript_segment(&target.workspace, seg_id)
+                else {
+                    rejected.insert(key);
+                    continue;
+                };
+                if let Some(ref lp) = lang_prefix
+                    && !segment
+                        .lang
+                        .as_deref()
+                        .is_some_and(|l| l.to_ascii_lowercase().starts_with(lp))
+                {
+                    rejected.insert(key);
+                    continue;
+                }
+                let speaker_name = segment
+                    .speaker_id
+                    .as_ref()
+                    .and_then(|u| store.user_display(&target.workspace, u).ok().flatten());
+                accepted.insert(
+                    key,
+                    UnifiedTranscriptHit {
+                        workspace: target.workspace.clone(),
+                        workspace_name: target.workspace_name.clone(),
+                        channel_name: channels.get(segment.channel.as_str()).cloned(),
+                        speaker_name,
+                        segment,
+                    },
+                );
+            }
         }
-    }
-    let mut semantic_hits: Vec<UnifiedTranscriptHit> = slots.into_iter().flatten().collect();
+
+        let matched_count = sem_raw
+            .iter()
+            .filter(|hit| accepted.contains_key(&(hit.workspace.clone(), hit.doc_id.clone())))
+            .count();
+        if matched_count >= limit || raw_len < candidate_limit || candidate_limit >= max_limit {
+            let mut out = Vec::with_capacity(matched_count);
+            for hit in sem_raw {
+                if let Some(th) = accepted.remove(&(hit.workspace, hit.doc_id)) {
+                    out.push(th);
+                }
+            }
+            break out;
+        }
+
+        candidate_limit = candidate_limit
+            .saturating_mul(SEMANTIC_WIDEN_FACTOR)
+            .min(max_limit);
+    };
 
     if mode == SearchMode::Semantic {
         semantic_hits.truncate(limit);
         return Ok(semantic_hits);
     }
 
-    let fts_hits = search_huddle_transcripts_across_stores(targets, query, lang, candidate_limit);
+    let fts_hits = search_huddle_transcripts_across_stores(targets, query, lang, initial_limit);
     Ok(fuse_transcript_hits(fts_hits, semantic_hits, limit))
 }
 
@@ -788,7 +976,8 @@ pub fn hybrid_search_huddle_transcripts_in_disk_archives(
     }
     validate_index_model(index, embedder)?;
 
-    let candidate_limit = (limit.saturating_mul(3)).max(40);
+    let initial_limit = initial_candidate_limit(limit);
+    let max_limit = max_candidate_limit(initial_limit);
     let mut store_by_ws: HashMap<TeamId, Rc<Store>> = HashMap::new();
     let mut workspaces: Vec<TeamId> = Vec::new();
     for (ws, path) in archives {
@@ -816,71 +1005,111 @@ pub fn hybrid_search_huddle_transcripts_in_disk_archives(
         return Ok(Vec::new());
     }
     let query_vec = embedder.embed_query(query)?;
-    let sem_raw = index
-        .search(
-            &query_vec,
-            Some(&workspaces),
-            Some(&[SemanticDocKind::HuddleTranscript]),
-            candidate_limit,
-            DEFAULT_MIN_SIMILARITY,
-        )
-        .map_err(|e| format!("semantic huddle transcript search failed: {e}"))?;
-
     let mut channel_names: HashMap<TeamId, HashMap<String, String>> = HashMap::new();
+    let mut ws_names: HashMap<TeamId, Option<String>> = HashMap::new();
     let lang_prefix = lang
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    let mut accepted: HashMap<(TeamId, String), UnifiedTranscriptHit> = HashMap::new();
+    let mut rejected: HashSet<(TeamId, String)> = HashSet::new();
+    let mut candidate_limit = initial_limit;
 
-    let mut semantic_hits = Vec::new();
-    for hit in sem_raw {
-        let Ok(seg_id) = hit.doc_id.parse::<i64>() else {
-            continue;
-        };
-        let Some(store) = store_by_ws.get(&hit.workspace) else {
-            continue;
-        };
-        let Ok(Some(segment)) = store.huddle_transcript_segment(&hit.workspace, seg_id) else {
-            continue;
-        };
-        if let Some(ref lp) = lang_prefix
-            && !segment
-                .lang
-                .as_deref()
-                .is_some_and(|l| l.to_ascii_lowercase().starts_with(lp))
-        {
-            continue;
+    let mut semantic_hits: Vec<UnifiedTranscriptHit> = loop {
+        let sem_raw = index
+            .search_filtered(
+                &query_vec,
+                Some(&workspaces),
+                Some(&[SemanticDocKind::HuddleTranscript]),
+                &SemanticSearchFilter::default(),
+                candidate_limit,
+                DEFAULT_MIN_SIMILARITY,
+            )
+            .map_err(|e| format!("semantic huddle transcript search failed: {e}"))?;
+        let raw_len = sem_raw.len();
+
+        for hit in &sem_raw {
+            let key = (hit.workspace.clone(), hit.doc_id.clone());
+            if accepted.contains_key(&key) || rejected.contains(&key) {
+                continue;
+            }
+            let Ok(seg_id) = hit.doc_id.parse::<i64>() else {
+                rejected.insert(key);
+                continue;
+            };
+            let Some(store) = store_by_ws.get(&hit.workspace) else {
+                rejected.insert(key);
+                continue;
+            };
+            let Ok(Some(segment)) = store.huddle_transcript_segment(&hit.workspace, seg_id) else {
+                rejected.insert(key);
+                continue;
+            };
+            if let Some(ref lp) = lang_prefix
+                && !segment
+                    .lang
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().starts_with(lp))
+            {
+                rejected.insert(key);
+                continue;
+            }
+            let ws_name = ws_names
+                .entry(hit.workspace.clone())
+                .or_insert_with(|| {
+                    store
+                        .team(&hit.workspace)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.name)
+                        .filter(|n| !n.trim().is_empty())
+                })
+                .clone();
+            let channels = channel_names
+                .entry(hit.workspace.clone())
+                .or_insert_with(|| store.channel_names(&hit.workspace).unwrap_or_default());
+            let channel_name = channels.get(segment.channel.as_str()).cloned();
+            let speaker_name = segment
+                .speaker_id
+                .as_ref()
+                .and_then(|u| store.user_display(&hit.workspace, u).ok().flatten());
+            accepted.insert(
+                key,
+                UnifiedTranscriptHit {
+                    workspace: hit.workspace.clone(),
+                    workspace_name: ws_name,
+                    channel_name,
+                    speaker_name,
+                    segment,
+                },
+            );
         }
-        let ws_name = store
-            .team(&hit.workspace)
-            .ok()
-            .flatten()
-            .map(|t| t.name)
-            .filter(|n| !n.trim().is_empty());
-        let channels = channel_names
-            .entry(hit.workspace.clone())
-            .or_insert_with(|| store.channel_names(&hit.workspace).unwrap_or_default());
-        let channel_name = channels.get(segment.channel.as_str()).cloned();
-        let speaker_name = segment
-            .speaker_id
-            .as_ref()
-            .and_then(|u| store.user_display(&hit.workspace, u).ok().flatten());
-        semantic_hits.push(UnifiedTranscriptHit {
-            workspace: hit.workspace,
-            workspace_name: ws_name,
-            channel_name,
-            speaker_name,
-            segment,
-        });
-    }
+
+        let matched_count = sem_raw
+            .iter()
+            .filter(|hit| accepted.contains_key(&(hit.workspace.clone(), hit.doc_id.clone())))
+            .count();
+        if matched_count >= limit || raw_len < candidate_limit || candidate_limit >= max_limit {
+            let mut out = Vec::with_capacity(matched_count);
+            for hit in sem_raw {
+                if let Some(th) = accepted.remove(&(hit.workspace, hit.doc_id)) {
+                    out.push(th);
+                }
+            }
+            break out;
+        }
+
+        candidate_limit = candidate_limit
+            .saturating_mul(SEMANTIC_WIDEN_FACTOR)
+            .min(max_limit);
+    };
 
     if mode == SearchMode::Semantic {
         semantic_hits.truncate(limit);
         return Ok(semantic_hits);
     }
 
-    let fts_hits =
-        search_huddle_transcripts_in_disk_archives(archives, query, lang, candidate_limit);
+    let fts_hits = search_huddle_transcripts_in_disk_archives(archives, query, lang, initial_limit);
     Ok(fuse_transcript_hits(fts_hits, semantic_hits, limit))
 }
 
@@ -1016,62 +1245,180 @@ fn load_hydrate_meta(store: &Store, ws: &TeamId, fallback_name: Option<&str>) ->
     }
 }
 
-fn hydrate_semantic_hits_from_targets(
-    targets: &[WorkspaceSearchTarget],
-    raw_hits: &[SemanticHit],
-    query: &SearchQuery,
-) -> std::result::Result<Vec<UnifiedSearchHit>, String> {
-    // One read per workspace, not per hit; each hit fills its own slot so the similarity order
-    // holds.
-    let mut slots: Vec<Option<UnifiedSearchHit>> = raw_hits.iter().map(|_| None).collect();
-    for target in targets {
-        if !raw_hits.iter().any(|sem| sem.workspace == target.workspace) {
-            continue;
-        }
-        let store = read_store(&target.store);
-        let meta = load_hydrate_meta(&store, &target.workspace, target.workspace_name.as_deref());
-        for (slot, sem) in slots.iter_mut().zip(raw_hits) {
-            if sem.workspace == target.workspace {
-                *slot = hydrate_one_hit(&store, sem, &meta, query);
-            }
-        }
-    }
-    let mut seen_keys: HashSet<HitKey> = HashSet::new();
-    Ok(slots
-        .into_iter()
-        .flatten()
-        .filter(|hit| seen_keys.insert(hit_key(hit)))
-        .collect())
+type RawHitKey = (TeamId, SemanticDocKind, String);
+
+struct SemanticSearchParams<'a> {
+    index: &'a SemanticIndex,
+    query_vec: &'a [f32],
+    workspaces: &'a [TeamId],
+    sql_filter: &'a SemanticSearchFilter<'a>,
+    query: &'a SearchQuery,
+    limit: usize,
+    initial_limit: usize,
+    max_limit: usize,
 }
 
-fn hydrate_semantic_hits_from_stores(
+fn search_and_hydrate_from_targets(
+    targets: &[WorkspaceSearchTarget],
+    params: &SemanticSearchParams<'_>,
+) -> std::result::Result<Vec<UnifiedSearchHit>, String> {
+    let mut meta_cache: HashMap<TeamId, HydrateMeta> = HashMap::new();
+    let mut accepted: HashMap<RawHitKey, UnifiedSearchHit> = HashMap::new();
+    let mut rejected: HashSet<RawHitKey> = HashSet::new();
+    let mut candidate_limit = params.initial_limit;
+
+    loop {
+        let sem_raw = params
+            .index
+            .search_filtered(
+                params.query_vec,
+                Some(params.workspaces),
+                Some(MESSAGE_SEARCH_KINDS),
+                params.sql_filter,
+                candidate_limit,
+                DEFAULT_MIN_SIMILARITY,
+            )
+            .map_err(|e| format!("semantic vector search failed: {e}"))?;
+        let raw_len = sem_raw.len();
+
+        // One read per workspace per pass, only for workspaces with newly returned candidates.
+        for target in targets {
+            let has_pending = sem_raw.iter().any(|sem| {
+                if sem.workspace != target.workspace {
+                    return false;
+                }
+                let key = (sem.workspace.clone(), sem.kind, sem.doc_id.clone());
+                !accepted.contains_key(&key) && !rejected.contains(&key)
+            });
+            if !has_pending {
+                continue;
+            }
+            let store = read_store(&target.store);
+            let meta = meta_cache
+                .entry(target.workspace.clone())
+                .or_insert_with(|| {
+                    load_hydrate_meta(&store, &target.workspace, target.workspace_name.as_deref())
+                });
+            for sem in &sem_raw {
+                if sem.workspace != target.workspace {
+                    continue;
+                }
+                let key = (sem.workspace.clone(), sem.kind, sem.doc_id.clone());
+                if accepted.contains_key(&key) || rejected.contains(&key) {
+                    continue;
+                }
+                if let Some(hit) = hydrate_one_hit(&store, sem, meta, params.query) {
+                    accepted.insert(key, hit);
+                } else {
+                    rejected.insert(key);
+                }
+            }
+        }
+
+        let mut unique_keys: HashSet<HitKey> = HashSet::new();
+        for sem in &sem_raw {
+            let key = (sem.workspace.clone(), sem.kind, sem.doc_id.clone());
+            if let Some(hit) = accepted.get(&key) {
+                unique_keys.insert(hit_key(hit));
+            }
+        }
+        if unique_keys.len() >= params.limit
+            || raw_len < candidate_limit
+            || candidate_limit >= params.max_limit
+        {
+            let mut seen_keys: HashSet<HitKey> = HashSet::new();
+            let mut out = Vec::with_capacity(unique_keys.len());
+            for sem in sem_raw {
+                let key = (sem.workspace, sem.kind, sem.doc_id);
+                if let Some(hit) = accepted.remove(&key)
+                    && seen_keys.insert(hit_key(&hit))
+                {
+                    out.push(hit);
+                }
+            }
+            return Ok(out);
+        }
+
+        candidate_limit = candidate_limit
+            .saturating_mul(SEMANTIC_WIDEN_FACTOR)
+            .min(params.max_limit);
+    }
+}
+
+fn search_and_hydrate_from_stores(
     stores: &[(TeamId, Option<String>, Store)],
-    raw_hits: &[SemanticHit],
-    query: &SearchQuery,
+    params: &SemanticSearchParams<'_>,
 ) -> std::result::Result<Vec<UnifiedSearchHit>, String> {
     let mut by_ws: HashMap<&str, &(TeamId, Option<String>, Store)> = HashMap::new();
     for entry in stores {
         by_ws.insert(entry.0.as_str(), entry);
     }
     let mut meta_cache: HashMap<TeamId, HydrateMeta> = HashMap::new();
-    let mut out = Vec::new();
-    let mut seen_keys: HashSet<HitKey> = HashSet::new();
+    let mut accepted: HashMap<RawHitKey, UnifiedSearchHit> = HashMap::new();
+    let mut rejected: HashSet<RawHitKey> = HashSet::new();
+    let mut candidate_limit = params.initial_limit;
 
-    for sem in raw_hits {
-        let Some((_, fallback, store)) = by_ws.get(sem.workspace.as_str()) else {
-            continue;
-        };
-        let meta = meta_cache
-            .entry(sem.workspace.clone())
-            .or_insert_with(|| load_hydrate_meta(store, &sem.workspace, fallback.as_deref()));
-        if let Some(hit) = hydrate_one_hit(store, sem, meta, query) {
-            let key = hit_key(&hit);
-            if seen_keys.insert(key) {
-                out.push(hit);
+    loop {
+        let sem_raw = params
+            .index
+            .search_filtered(
+                params.query_vec,
+                Some(params.workspaces),
+                Some(MESSAGE_SEARCH_KINDS),
+                params.sql_filter,
+                candidate_limit,
+                DEFAULT_MIN_SIMILARITY,
+            )
+            .map_err(|e| format!("semantic vector search failed: {e}"))?;
+        let raw_len = sem_raw.len();
+
+        for sem in &sem_raw {
+            let key = (sem.workspace.clone(), sem.kind, sem.doc_id.clone());
+            if accepted.contains_key(&key) || rejected.contains(&key) {
+                continue;
+            }
+            let Some((_, fallback, store)) = by_ws.get(sem.workspace.as_str()) else {
+                rejected.insert(key);
+                continue;
+            };
+            let meta = meta_cache
+                .entry(sem.workspace.clone())
+                .or_insert_with(|| load_hydrate_meta(store, &sem.workspace, fallback.as_deref()));
+            if let Some(hit) = hydrate_one_hit(store, sem, meta, params.query) {
+                accepted.insert(key, hit);
+            } else {
+                rejected.insert(key);
             }
         }
+
+        let mut unique_keys: HashSet<HitKey> = HashSet::new();
+        for sem in &sem_raw {
+            let key = (sem.workspace.clone(), sem.kind, sem.doc_id.clone());
+            if let Some(hit) = accepted.get(&key) {
+                unique_keys.insert(hit_key(hit));
+            }
+        }
+        if unique_keys.len() >= params.limit
+            || raw_len < candidate_limit
+            || candidate_limit >= params.max_limit
+        {
+            let mut seen_keys: HashSet<HitKey> = HashSet::new();
+            let mut out = Vec::with_capacity(unique_keys.len());
+            for sem in sem_raw {
+                let key = (sem.workspace, sem.kind, sem.doc_id);
+                if let Some(hit) = accepted.remove(&key)
+                    && seen_keys.insert(hit_key(&hit))
+                {
+                    out.push(hit);
+                }
+            }
+            return Ok(out);
+        }
+
+        candidate_limit = candidate_limit
+            .saturating_mul(SEMANTIC_WIDEN_FACTOR)
+            .min(params.max_limit);
     }
-    Ok(out)
 }
 
 fn hydrate_one_hit(
@@ -2992,5 +3339,187 @@ mod tests {
             vec![clean_ts.as_str()],
             "-confidential must exclude hits where confidential appears only in snippet, canvas, file name, attachment, or transcript"
         );
+    }
+
+    #[test]
+    fn filtered_semantic_and_hybrid_search_do_not_starve_behind_high_similarity_distractors() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T_STARVE");
+        let ch_noise = ChannelId::from("C_NOISE");
+        let ch_small = ChannelId::from("C_SMALL");
+        let u_bob = UserId::from("U_BOB");
+        let u_alice = UserId::from("U_ALICE");
+
+        seed_ws(
+            &mut store, "T_STARVE", "Acme", "C_NOISE", "noise", "U_BOB", "bob",
+        );
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch_small.clone(),
+                    name: Some("small".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert #small");
+        store
+            .upsert_user(
+                &ws,
+                &User {
+                    id: u_alice.clone(),
+                    name: "alice".into(),
+                    profile: Profile {
+                        display_name: Some("alice".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("upsert @alice");
+
+        // 60 exact-query distractors in #noise from @bob (dated 2024-01-10), strictly exceeding
+        // the initial `candidate_limit` (40 for `limit = 10`).
+        let distractors: Vec<Message> = (0..60)
+            .map(|i| Message {
+                ts: Ts::from(format!("17048448{i:02}.000000")),
+                user: Some(u_bob.clone()),
+                text: "incident failover checklist".into(),
+                ..Default::default()
+            })
+            .collect();
+        store
+            .upsert_messages(&ws, &ch_noise, &distractors)
+            .expect("upsert distractors");
+
+        // 1 target message in #small from @alice (dated 2025-06-15) with slightly lower cosine
+        // similarity than the 60 exact distractors, so global top-40 would starve it completely.
+        let target_ts = Ts::from("1749945600.000000");
+        store
+            .upsert_message(
+                &ws,
+                &ch_small,
+                &Message {
+                    ts: target_ts.clone(),
+                    user: Some(u_alice.clone()),
+                    text: "incident failover checklist quarterly review notes".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert target");
+
+        // Also seed 60 English huddle transcript distractors + 1 Swedish target segment to verify
+        // progressive widening on huddle `lang` post-filtering.
+        for i in 0..60_i64 {
+            store
+                .insert_huddle_transcript_segment(
+                    &ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ch_noise,
+                        call_id: "R_NOISE",
+                        thread_root_ts: None,
+                        speaker_id: Some(&u_bob),
+                        lang: Some("en-US"),
+                        source: "parakeet-v3",
+                        text: "incident failover checklist",
+                        at_ms: 1_704_844_800_000 + i * 1_000,
+                    },
+                )
+                .expect("insert en huddle distractor");
+        }
+        store
+            .insert_huddle_transcript_segment(
+                &ws,
+                &NewHuddleTranscriptSegment {
+                    channel: &ch_small,
+                    call_id: "R_SV_TARGET",
+                    thread_root_ts: None,
+                    speaker_id: Some(&u_alice),
+                    lang: Some("sv-SE"),
+                    source: "parakeet-v3",
+                    text: "incident failover checklist svenska anteckningar",
+                    at_ms: 1_749_945_600_000,
+                },
+            )
+            .expect("insert sv huddle target");
+
+        let emb = HashProjectionEmbedder::new(64);
+        let mut index = SemanticIndex::open_in_memory().expect("in-memory index");
+        index_store_documents(&store, &mut index, &emb, None, |_| {}).expect("index docs");
+
+        let targets = vec![WorkspaceSearchTarget {
+            workspace: ws,
+            workspace_name: Some("Acme".into()),
+            store: Arc::new(Mutex::new(store)),
+        }];
+
+        // Sanity check: unfiltered top-10 is 100% #noise / @bob distractors.
+        let unfiltered = hybrid_search_stores(
+            &targets,
+            &index,
+            &emb,
+            &SearchQuery::parse("incident failover checklist"),
+            SearchMode::Semantic,
+            SearchSort::Relevant,
+            10,
+        )
+        .expect("unfiltered semantic search");
+        assert_eq!(unfiltered.hits.len(), 10);
+        assert!(
+            unfiltered.hits.iter().all(|h| h.channel == ch_noise),
+            "distractors must dominate unfiltered top-10 to make this test meaningful"
+        );
+
+        // SQL-pushed filters (`in:#small`, `-in:#noise`, `after:2025-01-01`) AND progressive-widen
+        // post-filters (`from:@alice`, `-from:@bob`) must ALL return the single target hit!
+        for raw_q in [
+            "incident failover checklist in:#small",
+            "incident failover checklist -in:#noise",
+            "incident failover checklist after:2025-01-01",
+            "incident failover checklist from:@alice",
+            "incident failover checklist -from:@bob",
+        ] {
+            for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+                let res = hybrid_search_stores(
+                    &targets,
+                    &index,
+                    &emb,
+                    &SearchQuery::parse(raw_q),
+                    mode,
+                    SearchSort::Relevant,
+                    10,
+                )
+                .expect("filtered search");
+                assert_eq!(
+                    res.hits.len(),
+                    1,
+                    "query={raw_q:?} mode={mode:?} starved instead of returning target"
+                );
+                assert_eq!(res.hits[0].channel, ch_small, "query={raw_q:?}");
+                assert_eq!(res.hits[0].message.ts, target_ts, "query={raw_q:?}");
+            }
+        }
+
+        // Huddle transcript `lang` post-filter must also widen past the 60 English distractors.
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            let sv_hits = hybrid_search_huddle_transcripts_across_stores(
+                &targets,
+                &index,
+                &emb,
+                "incident failover checklist",
+                Some("sv"),
+                mode,
+                10,
+            )
+            .expect("huddle sv search");
+            assert_eq!(
+                sv_hits.len(),
+                1,
+                "huddle lang=sv mode={mode:?} starved behind 60 English distractors"
+            );
+            assert_eq!(sv_hits[0].segment.call_id, "R_SV_TARGET");
+        }
     }
 }

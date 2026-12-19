@@ -117,6 +117,32 @@ pub struct SemanticHit {
     pub score: f32,
 }
 
+/// Optional SQL-level metadata filters pushed down into [`SemanticIndex::search_filtered`].
+///
+/// Empty `in_channels` / `exclude_channels` slices and `None` timestamp bounds leave that
+/// dimension unfiltered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemanticSearchFilter<'a> {
+    /// If non-empty, only score rows whose `channel_id` matches one of these values
+    /// (ASCII case-insensitive).
+    pub in_channels: &'a [String],
+    /// Skip rows whose `channel_id` matches any of these values (ASCII case-insensitive).
+    pub exclude_channels: &'a [String],
+    /// Inclusive lower timestamp bound (`ts >= after_ts`), compared numerically.
+    pub after_ts: Option<&'a str>,
+    /// Exclusive upper timestamp bound (`ts < before_ts`), compared numerically.
+    pub before_ts: Option<&'a str>,
+}
+
+fn parse_ts_bound(raw: &str) -> Option<(&str, f64)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    val.is_finite().then_some((trimmed, val))
+}
+
 /// A [`SemanticHit`] with its position in the scan, ordered best first: by score (descending),
 /// then `ts` (newest first), then `doc_id`, then scan order. A max-heap of them keeps the worst
 /// retained hit on top.
@@ -627,10 +653,51 @@ impl SemanticIndex {
         limit: usize,
         min_score: f32,
     ) -> Result<Vec<SemanticHit>> {
+        self.search_filtered(
+            query_embedding,
+            workspaces,
+            kinds,
+            &SemanticSearchFilter::default(),
+            limit,
+            min_score,
+        )
+    }
+
+    /// Like [`Self::search`], additionally pushing `channel_id` and numeric `ts` bounds from
+    /// `filter` directly into the SQL `WHERE` clause so filtered searches never starve behind
+    /// higher-similarity distractors outside the requested channel or date window.
+    pub fn search_filtered(
+        &self,
+        query_embedding: &[f32],
+        workspaces: Option<&[TeamId]>,
+        kinds: Option<&[SemanticDocKind]>,
+        filter: &SemanticSearchFilter<'_>,
+        limit: usize,
+        min_score: f32,
+    ) -> Result<Vec<SemanticHit>> {
         if limit == 0 || query_embedding.is_empty() {
             return Ok(Vec::new());
         }
         if workspaces.is_some_and(|w| w.is_empty()) || kinds.is_some_and(|k| k.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let after_bound = match filter.after_ts {
+            Some(raw) => match parse_ts_bound(raw) {
+                Some(parsed) => Some(parsed),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        let before_bound = match filter.before_ts {
+            Some(raw) => match parse_ts_bound(raw) {
+                Some(parsed) => Some(parsed),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        if let (Some((_, after)), Some((_, before))) = (after_bound, before_bound)
+            && after >= before
+        {
             return Ok(Vec::new());
         }
 
@@ -664,6 +731,32 @@ impl SemanticIndex {
             for kind in kind_list {
                 args.push(SqlValue::Text(kind.as_str().to_owned()));
             }
+        }
+        if !filter.in_channels.is_empty() {
+            let ph = std::iter::repeat_n("?", filter.in_channels.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(" AND channel_id COLLATE NOCASE IN ({ph})"));
+            for ch in filter.in_channels {
+                args.push(SqlValue::Text(ch.clone()));
+            }
+        }
+        if !filter.exclude_channels.is_empty() {
+            let ph = std::iter::repeat_n("?", filter.exclude_channels.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(" AND channel_id COLLATE NOCASE NOT IN ({ph})"));
+            for ch in filter.exclude_channels {
+                args.push(SqlValue::Text(ch.clone()));
+            }
+        }
+        if let Some((after_str, _)) = after_bound {
+            sql.push_str(" AND ts != '' AND CAST(ts AS REAL) >= CAST(? AS REAL)");
+            args.push(SqlValue::Text(after_str.to_owned()));
+        }
+        if let Some((before_str, _)) = before_bound {
+            sql.push_str(" AND ts != '' AND CAST(ts AS REAL) < CAST(? AS REAL)");
+            args.push(SqlValue::Text(before_str.to_owned()));
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1351,6 +1444,292 @@ mod tests {
         assert!(
             bytes_after < bytes_before,
             "vacuum should shrink allocated pages ({bytes_after} < {bytes_before})"
+        );
+    }
+
+    #[test]
+    fn search_filtered_pushes_channel_and_numeric_ts_bounds_into_sql() {
+        let mut idx = SemanticIndex::open_in_memory().expect("in-memory index");
+        idx.ensure_model("test-model", 4).expect("ensure_model");
+        let ws = TeamId::from("T1");
+
+        // 60 perfect-match distractors in C_NOISE + 1 lower-similarity target in C_SMALL.
+        let mut docs: Vec<SemanticDocInput> = (0..60)
+            .map(|i| SemanticDocInput {
+                workspace: ws.clone(),
+                kind: SemanticDocKind::Message,
+                doc_id: format!("C_NOISE:17000001{i:02}.000000"),
+                channel_id: "C_NOISE".into(),
+                ts: format!("17000001{i:02}.000000"),
+                content_hash: format!("h-noise-{i}"),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+            })
+            .collect();
+        docs.push(SemanticDocInput {
+            workspace: ws.clone(),
+            kind: SemanticDocKind::Message,
+            doc_id: "C_SMALL:1700000200.000000".into(),
+            channel_id: "C_SMALL".into(),
+            ts: "1700000200.000000".into(),
+            content_hash: "h-small".into(),
+            embedding: vec![0.5, 0.866_025_4, 0.0, 0.0],
+        });
+        // Two extra rows with 9-digit vs 10-digit epoch seconds to verify numeric (not string)
+        // timestamp comparison.
+        docs.push(SemanticDocInput {
+            workspace: ws.clone(),
+            kind: SemanticDocKind::Message,
+            doc_id: "C_EPOCH:999999999.000000".into(),
+            channel_id: "C_EPOCH".into(),
+            ts: "999999999.000000".into(),
+            content_hash: "h-9d".into(),
+            embedding: vec![0.6, 0.8, 0.0, 0.0],
+        });
+        docs.push(SemanticDocInput {
+            workspace: ws.clone(),
+            kind: SemanticDocKind::Message,
+            doc_id: "C_EPOCH:1000000000.000000".into(),
+            channel_id: "C_EPOCH".into(),
+            ts: "1000000000.000000".into(),
+            content_hash: "h-10d".into(),
+            embedding: vec![0.6, 0.8, 0.0, 0.0],
+        });
+        idx.upsert_batch(&docs).expect("upsert docs");
+
+        let query = [1.0_f32, 0.0, 0.0, 0.0];
+
+        // Global top-10 is 100% C_NOISE distractors.
+        let global = idx
+            .search(&query, Some(std::slice::from_ref(&ws)), None, 10, 0.1)
+            .expect("global search");
+        assert_eq!(global.len(), 10);
+        assert!(global.iter().all(|h| h.channel_id == "C_NOISE"));
+
+        // `in_channels` SQL pushdown finds C_SMALL immediately (case-insensitive) even with limit=10.
+        let in_small = ["c_small".to_owned()];
+        let small_hits = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    in_channels: &in_small,
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("in_channels search");
+        assert_eq!(small_hits.len(), 1);
+        assert_eq!(small_hits[0].doc_id, "C_SMALL:1700000200.000000");
+
+        // `exclude_channels` SQL pushdown skips all 60 C_NOISE rows and surfaces C_SMALL.
+        let excl = ["C_NOISE".to_owned(), "C_EPOCH".to_owned()];
+        let excl_hits = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    exclude_channels: &excl,
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("exclude_channels search");
+        assert_eq!(excl_hits.len(), 1);
+        assert_eq!(excl_hits[0].doc_id, "C_SMALL:1700000200.000000");
+
+        // Numeric timestamp bounds compare 9-digit < 10-digit accurately (string compare would fail).
+        let in_epoch = ["C_EPOCH".to_owned()];
+        let after_10d = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    in_channels: &in_epoch,
+                    after_ts: Some("1000000000"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("after 10d");
+        assert_eq!(after_10d.len(), 1);
+        assert_eq!(after_10d[0].doc_id, "C_EPOCH:1000000000.000000");
+
+        let before_10d = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    in_channels: &in_epoch,
+                    before_ts: Some("1000000000"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("before 10d");
+        assert_eq!(before_10d.len(), 1);
+        assert_eq!(before_10d[0].doc_id, "C_EPOCH:999999999.000000");
+
+        // Timestamp bound alone bypasses all 60 earlier C_NOISE distractors.
+        let after_noise = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000200"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("after noise");
+        assert_eq!(after_noise.len(), 1);
+        assert_eq!(after_noise[0].doc_id, "C_SMALL:1700000200.000000");
+
+        // Contradictory or non-numeric timestamp bounds return empty cleanly.
+        assert!(
+            idx.search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000200"),
+                    before_ts: Some("1700000200"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("empty window")
+            .is_empty()
+        );
+        assert!(
+            idx.search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("not-a-ts"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("invalid ts bound")
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_filtered_bounded_timestamp_window() {
+        let mut idx = SemanticIndex::open_in_memory().expect("in-memory index");
+        idx.ensure_model("test-model", 4).expect("ensure_model");
+        let ws = TeamId::from("T1");
+
+        let docs: Vec<SemanticDocInput> = [
+            "1700000100.000000",
+            "1700000200.000000",
+            "1700000250.000000",
+            "1700000300.000000",
+            "1700000400.000000",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ts)| SemanticDocInput {
+            workspace: ws.clone(),
+            kind: SemanticDocKind::Message,
+            doc_id: format!("C1:{ts}"),
+            channel_id: "C1".into(),
+            ts: ts.into(),
+            content_hash: format!("h-{i}"),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+        })
+        .collect();
+        idx.upsert_batch(&docs).expect("upsert docs");
+
+        let query = [1.0_f32, 0.0, 0.0, 0.0];
+
+        // Valid window `[200, 300)`: inclusive lower bound, exclusive upper bound.
+        let half_open = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000200"),
+                    before_ts: Some("1700000300"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("half-open window");
+        let half_open_ids: Vec<&str> = half_open.iter().map(|h| h.doc_id.as_str()).collect();
+        assert_eq!(
+            half_open_ids,
+            vec!["C1:1700000250.000000", "C1:1700000200.000000"]
+        );
+
+        // Narrow window strictly selecting only the single interior doc.
+        let interior = idx
+            .search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000201"),
+                    before_ts: Some("1700000300"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("interior window");
+        let interior_ids: Vec<&str> = interior.iter().map(|h| h.doc_id.as_str()).collect();
+        assert_eq!(interior_ids, vec!["C1:1700000250.000000"]);
+
+        // Equal bounds (`after == before`) return empty even when a doc sits on that timestamp.
+        assert!(
+            idx.search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000250"),
+                    before_ts: Some("1700000250"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("equal bounds")
+            .is_empty()
+        );
+
+        // Inverted bounds (`after > before`) return empty.
+        assert!(
+            idx.search_filtered(
+                &query,
+                Some(std::slice::from_ref(&ws)),
+                None,
+                &SemanticSearchFilter {
+                    after_ts: Some("1700000300"),
+                    before_ts: Some("1700000200"),
+                    ..Default::default()
+                },
+                10,
+                0.1,
+            )
+            .expect("inverted bounds")
+            .is_empty()
         );
     }
 }

@@ -667,26 +667,34 @@ fn line_elements(
                     continue;
                 }
             },
-            Piece::Atom { atom, style, .. } => {
-                let style = text_style(style);
-                match atom {
-                    Atom::User(id) => RichTextElement::User(UserElement {
-                        user_id: id.clone(),
+            Piece::Atom { atom, text, attrs } => {
+                let style = text_style(attrs.style);
+                if let Some(url) = &attrs.link {
+                    RichTextElement::Link(LinkElement {
+                        url: url.to_string(),
+                        text: (url.as_ref() != text).then(|| text.to_owned()),
                         style,
-                    }),
-                    Atom::Channel(id) => RichTextElement::Channel(ChannelElement {
-                        channel_id: id.clone(),
-                        style,
-                    }),
-                    Atom::Usergroup(id) => RichTextElement::Usergroup(UsergroupElement {
-                        usergroup_id: id.clone(),
-                        style,
-                    }),
-                    Atom::Broadcast(range) => RichTextElement::Broadcast(BroadcastElement {
-                        range: range.clone(),
-                        style,
-                    }),
-                    Atom::Emoji(shortcode) => emoji(shortcode, style),
+                    })
+                } else {
+                    match atom {
+                        Atom::User(id) => RichTextElement::User(UserElement {
+                            user_id: id.clone(),
+                            style,
+                        }),
+                        Atom::Channel(id) => RichTextElement::Channel(ChannelElement {
+                            channel_id: id.clone(),
+                            style,
+                        }),
+                        Atom::Usergroup(id) => RichTextElement::Usergroup(UsergroupElement {
+                            usergroup_id: id.clone(),
+                            style,
+                        }),
+                        Atom::Broadcast(range) => RichTextElement::Broadcast(BroadcastElement {
+                            range: range.clone(),
+                            style,
+                        }),
+                        Atom::Emoji(shortcode) => emoji(shortcode, style),
+                    }
                 }
             }
         };
@@ -825,6 +833,16 @@ fn push(elements: &mut Vec<RichTextElement>, element: RichTextElement) {
         {
             last.text.push_str(&next.text);
         }
+        (Some(RichTextElement::Link(last)), RichTextElement::Link(next))
+            if last.url == next.url
+                && last.style == next.style
+                && last.text.is_some()
+                && next.text.is_some() =>
+        {
+            if let (Some(a), Some(b)) = (&mut last.text, &next.text) {
+                a.push_str(b);
+            }
+        }
         _ => elements.push(element),
     }
 }
@@ -833,5 +851,101 @@ fn extend_line(elements: &mut Vec<RichTextElement>, line: Vec<RichTextElement>) 
     push(elements, text("\n", None));
     for element in line {
         push(elements, element);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UserId;
+
+    #[test]
+    fn linked_atoms_emit_link_elements_without_dropping_urls() {
+        let mut doc = Doc::default();
+        doc.append("[");
+        doc.append_atom(Atom::Emoji(Arc::from("rocket")), "🚀");
+        doc.append("](https://example.com) *[");
+        doc.append_atom(Atom::User(UserId::from("U1")), "@Alice");
+        doc.append("](https://example.com)* [check ");
+        doc.append_atom(Atom::Emoji(Arc::from("rocket")), "🚀");
+        doc.append(" out](https://example.com)");
+
+        let rt = doc.to_rich_text();
+        let [RichTextContainer::Section(sec)] = rt.elements.as_slice() else {
+            panic!("expected single section, got {:?}", rt.elements);
+        };
+        assert_eq!(
+            sec.elements,
+            vec![
+                RichTextElement::Link(LinkElement {
+                    url: "https://example.com".to_owned(),
+                    text: Some("🚀".to_owned()),
+                    style: None,
+                }),
+                text(" ", None),
+                RichTextElement::Link(LinkElement {
+                    url: "https://example.com".to_owned(),
+                    text: Some("@Alice".to_owned()),
+                    style: Some(TextStyle {
+                        bold: true,
+                        ..TextStyle::default()
+                    }),
+                }),
+                text(" ", None),
+                RichTextElement::Link(LinkElement {
+                    url: "https://example.com".to_owned(),
+                    text: Some("check 🚀 out".to_owned()),
+                    style: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_coalesces_matching_links_and_keeps_mismatched_links_separate() {
+        let bold = Some(TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        });
+        let link = |url: &str, text: Option<&str>, style: Option<TextStyle>| {
+            RichTextElement::Link(LinkElement {
+                url: url.to_owned(),
+                text: text.map(str::to_owned),
+                style,
+            })
+        };
+
+        // Matching URL, style, and both Some(text) coalesce.
+        let mut elems = Vec::new();
+        push(&mut elems, link("https://a.example", Some("foo "), None));
+        push(&mut elems, link("https://a.example", Some("bar"), None));
+        assert_eq!(
+            elems,
+            vec![link("https://a.example", Some("foo bar"), None)]
+        );
+
+        // Different URLs stay separate.
+        let mut diff_url = Vec::new();
+        push(&mut diff_url, link("https://a.example", Some("a"), None));
+        push(&mut diff_url, link("https://b.example", Some("b"), None));
+        assert_eq!(diff_url.len(), 2);
+
+        // Same URL, different style stay separate.
+        let mut diff_style = Vec::new();
+        push(&mut diff_style, link("https://a.example", Some("a"), None));
+        push(&mut diff_style, link("https://a.example", Some("b"), bold));
+        assert_eq!(diff_style.len(), 2);
+
+        // Same URL & style, but last.text is None stays separate (and is not dropped).
+        let mut last_none = Vec::new();
+        push(&mut last_none, link("https://a.example", None, None));
+        push(&mut last_none, link("https://a.example", Some("b"), None));
+        assert_eq!(last_none.len(), 2);
+
+        // Same URL & style, but next.text is None stays separate (and is not dropped).
+        let mut next_none = Vec::new();
+        push(&mut next_none, link("https://a.example", Some("a"), None));
+        push(&mut next_none, link("https://a.example", None, None));
+        assert_eq!(next_none.len(), 2);
     }
 }

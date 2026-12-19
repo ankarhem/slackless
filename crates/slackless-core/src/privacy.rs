@@ -95,7 +95,17 @@ pub fn strip_tracking_params_in_text(text: &str) -> String {
         // Keep trailing sentence punctuation (`.` / `,` / `;`) outside the URL.
         let trimmed = candidate.trim_end_matches(['.', ',', ';']);
         let trailing = &candidate[trimmed.len()..];
-        out.push_str(&strip_tracking_params(trimmed));
+        if trimmed.contains("&amp;") {
+            let unescaped = trimmed.replace("&amp;", "&");
+            let cleaned = strip_tracking_params(&unescaped);
+            if cleaned == unescaped {
+                out.push_str(trimmed);
+            } else {
+                out.push_str(&cleaned.replace('&', "&amp;"));
+            }
+        } else {
+            out.push_str(&strip_tracking_params(trimmed));
+        }
         out.push_str(trailing);
         rest = &after[end..];
     }
@@ -304,6 +314,57 @@ mod tests {
                 "Check https://example.com/a?utm_campaign=q4&x=1 and https://example.com/b?fbclid=99."
             ),
             "Check https://example.com/a?x=1 and https://example.com/b."
+        );
+    }
+
+    #[test]
+    fn strip_tracking_params_in_text_handles_mrkdwn_amp_escaping() {
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "Check https://example.com/post?utm_source=twitter&amp;id=42"
+            ),
+            "Check https://example.com/post?id=42"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "Check https://example.com/post?id=42&amp;utm_source=twitter"
+            ),
+            "Check https://example.com/post?id=42"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "Check https://example.com/post?a=1&amp;utm_source=twitter&amp;b=2"
+            ),
+            "Check https://example.com/post?a=1&amp;b=2"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text("Check https://example.com/post?a=1&amp;b=2"),
+            "Check https://example.com/post?a=1&amp;b=2"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "<https://example.com/post?utm_source=x&amp;id=42|label>"
+            ),
+            "<https://example.com/post?id=42|label>"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "<https://example.com/post?a=1&amp;utm_source=x&amp;b=2|label>"
+            ),
+            "<https://example.com/post?a=1&amp;b=2|label>"
+        );
+        // Plain unescaped URLs keep unescaped `&` delimiters.
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "Check https://example.com/post?a=1&utm_source=twitter&b=2"
+            ),
+            "Check https://example.com/post?a=1&b=2"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "Check https://example.com/post?utm_source=twitter&id=42"
+            ),
+            "Check https://example.com/post?id=42"
         );
     }
 

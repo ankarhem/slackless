@@ -772,6 +772,16 @@ fn is_slack_file_id(s: &str) -> bool {
     is_upper_alnum_id(s, b"F")
 }
 
+/// Whether `url` uses an `http://` or `https://` scheme (case-insensitive, trimmed).
+pub fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !rest.is_empty()
+}
+
 /// Classify a URL or filename by media file extension (`F-COLLAB-141`).
 /// Returns `(CanvasMediaKind, canonical_mime)`.
 pub fn classify_media_url(url_or_name: &str) -> Option<(CanvasMediaKind, &'static str)> {
@@ -867,6 +877,9 @@ pub fn media_format_pill(mime: Option<&str>, url: &str) -> Option<String> {
 /// Parse a Slack profile URL (`https://<ws>.slack.com/team/U...` or `/team/U...`) into its `user_id`.
 pub fn parse_slack_profile_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
+    if !is_http_url(trimmed) && !(trimmed.starts_with('/') && !trimmed.starts_with("//")) {
+        return None;
+    }
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let clean = without_query.trim_end_matches('/');
@@ -884,12 +897,14 @@ pub fn parse_slack_profile_url(url: &str) -> Option<String> {
 /// Parse a Slack Canvas (`/docs/<T>/<F>`) or List (`/lists/<T>/<F>`) URL (`F-COLLAB-148`).
 pub fn parse_slack_doc_url(url: &str) -> Option<(CanvasEmbedKind, String)> {
     let trimmed = url.trim();
-    if trimmed.contains("://") {
+    if is_http_url(trimmed) {
         let parsed = url::Url::parse(trimmed).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
         if host != "slack.com" && !host.ends_with(".slack.com") {
             return None;
         }
+    } else if !(trimmed.starts_with('/') && !trimmed.starts_with("//")) {
+        return None;
     }
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
@@ -1503,7 +1518,8 @@ impl<'a> HtmlParser<'a> {
     /// Image block for an `<img>` with an `http(s)` source.
     fn image_block(&self, img: &Handle) -> Option<CanvasBlock> {
         let url = attr(img, "src")
-            .filter(|src| src.starts_with("https://") || src.starts_with("http://"))?;
+            .map(|src| src.trim().to_owned())
+            .filter(|src| is_http_url(src))?;
         let size =
             |name: &str| attr(img, name).and_then(|v| v.trim_end_matches("px").parse::<u32>().ok());
         Some(CanvasBlock::Image {
@@ -1549,9 +1565,20 @@ impl<'a> HtmlParser<'a> {
         let source = first_descendant(node, &["source"]);
         let link = first_descendant(node, &["a"]).or_else(|| first_descendant(node, &["lnk"]));
         let url = attr(node, "src")
-            .or_else(|| source.as_ref().and_then(|s| attr(s, "src")))
-            .or_else(|| link.as_ref().and_then(|l| attr(l, "href")))
-            .filter(|src| !src.is_empty())?;
+            .filter(|src| !src.trim().is_empty())
+            .or_else(|| {
+                source
+                    .as_ref()
+                    .and_then(|s| attr(s, "src"))
+                    .filter(|src| !src.trim().is_empty())
+            })
+            .or_else(|| {
+                link.as_ref()
+                    .and_then(|l| attr(l, "href"))
+                    .filter(|src| !src.trim().is_empty())
+            })
+            .map(|src| src.trim().to_owned())
+            .filter(|src| is_http_url(src))?;
         let title = attr(node, "title")
             .or_else(|| attr(node, "data-title"))
             .or_else(|| attr(node, "aria-label"))
@@ -1664,7 +1691,14 @@ impl<'a> HtmlParser<'a> {
         let link_text = link.map(|l| self.line_text(l, None)).unwrap_or_default();
         let url = attr_of(link, node, "href")
             .or_else(|| attr(node, "data-url"))
+            .map(|u| u.trim().to_owned())
             .unwrap_or_default();
+        if !url.is_empty()
+            && !is_http_url(&url)
+            && !(url.starts_with('/') && !url.starts_with("//"))
+        {
+            return None;
+        }
         let markers = marker_haystack(node);
         let doc_kind = attr(node, "data-doc-kind");
         let (kind, file_id) = match parse_slack_doc_url(&url) {
@@ -1706,6 +1740,8 @@ impl<'a> HtmlParser<'a> {
                 CanvasEmbedKind::List => "lists",
             };
             format!("https://slack.com/{segment}/T0/{file_id}")
+        } else if url.starts_with('/') {
+            format!("https://slack.com{url}")
         } else {
             url
         };
@@ -1726,10 +1762,15 @@ impl<'a> HtmlParser<'a> {
         let inner_text = self.line_text(node, None);
         let url = link
             .and_then(|l| attr(l, "href"))
-            .or_else(|| link.and_then(|l| attr(l, "src")))
-            .or_else(|| attr(node, "href"))
-            .or_else(|| attr(node, "data-url"))
-            .unwrap_or_default();
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                link.and_then(|l| attr(l, "src"))
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .or_else(|| attr(node, "href").filter(|u| !u.trim().is_empty()))
+            .or_else(|| attr(node, "data-url").filter(|u| !u.trim().is_empty()))
+            .map(|u| u.trim().to_owned())
+            .filter(|u| is_http_url(u))?;
         let duration = attr_of(link, node, "data-duration").filter(|d| !d.is_empty());
         let file_id = attr_of(link, node, "data-slack-file-id")
             .or_else(|| attr_of(link, node, "data-file-id"))
@@ -1765,7 +1806,9 @@ impl<'a> HtmlParser<'a> {
     /// Embed for a paragraph holding nothing but one link: a canvas/list, a profile or a media
     /// clip according to the href.
     fn link_embed(&self, link: &Handle) -> Option<CanvasBlock> {
-        let href = attr(link, "href")?;
+        let href = attr(link, "href")
+            .map(|u| u.trim().to_owned())
+            .filter(|u| is_http_url(u) || (u.starts_with('/') && !u.starts_with("//")))?;
         let label = self.line_text(link, None);
         let bare_label = label.trim_start_matches('@');
         if let Some((kind, file_id)) = parse_slack_doc_url(&href) {
@@ -1774,11 +1817,16 @@ impl<'a> HtmlParser<'a> {
             } else {
                 label
             };
+            let url = if href.starts_with('/') {
+                format!("https://slack.com{href}")
+            } else {
+                href
+            };
             return Some(CanvasBlock::DocEmbed {
                 kind,
                 file_id,
                 title,
-                url: href,
+                url,
             });
         }
         if let Some(user_id) = parse_slack_profile_url(&href) {
@@ -1790,6 +1838,9 @@ impl<'a> HtmlParser<'a> {
                 title: attr(link, "data-title").filter(|t| !t.is_empty()),
                 handle: attr(link, "data-handle").filter(|h| !h.is_empty()),
             });
+        }
+        if !is_http_url(&href) {
+            return None;
         }
         if let Some((kind, mime)) = classify_media_url(&href).or_else(|| classify_media_url(&label))
         {
@@ -2409,8 +2460,8 @@ fn parse_markdown_image_line(line: &str) -> Option<(String, String)> {
     let close_bracket = rest.find("](")?;
     let alt = &rest[..close_bracket];
     let after = &rest[close_bracket + 2..];
-    let url = after.strip_suffix(')')?;
-    if url.is_empty() || url.contains(')') {
+    let url = after.strip_suffix(')')?.trim();
+    if !is_http_url(url) || url.contains(')') || url.contains(char::is_whitespace) {
         return None;
     }
     Some((alt.to_owned(), url.to_owned()))
@@ -2421,11 +2472,11 @@ fn parse_markdown_link_line(line: &str) -> Option<(String, String)> {
     let close_bracket = rest.find("](")?;
     let label = &rest[..close_bracket];
     let after = &rest[close_bracket + 2..];
-    let url = after.strip_suffix(')')?;
-    if url.is_empty() || url.contains(')') || url.contains(char::is_whitespace) {
+    let url = after.strip_suffix(')')?.trim();
+    if !is_http_url(url) || url.contains(')') || url.contains(char::is_whitespace) {
         return None;
     }
-    Some((label.trim().to_owned(), url.trim().to_owned()))
+    Some((label.trim().to_owned(), url.to_owned()))
 }
 
 fn parse_standalone_user_mention(line: &str) -> Option<(String, Option<String>)> {
@@ -2455,13 +2506,14 @@ fn parse_markdown_embed_line(line: &str) -> Option<CanvasBlock> {
 
     let (label, url) = if let Some((l, u)) = parse_markdown_link_line(line) {
         (Some(l), u)
-    } else if (line.starts_with("https://") || line.starts_with("http://"))
-        && !line.contains(char::is_whitespace)
-    {
-        (None, line.to_owned())
+    } else if is_http_url(line) && !line.contains(char::is_whitespace) {
+        (None, line.trim().to_owned())
     } else {
         return None;
     };
+    if !is_http_url(&url) {
+        return None;
+    }
 
     if let Some((kind, file_id)) = parse_slack_doc_url(&url) {
         let title = label
@@ -3600,6 +3652,224 @@ unclosed_code();";
                     Some("Contact @U03CAROL for paging"),
                     Some("SRE")
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_url_schemes_across_html_and_markdown_parsers() {
+        for safe in [
+            "https://files.slack.com/demo.mp4",
+            "http://files.slack.com/demo.mp4",
+            "HTTPS://FILES.SLACK.COM/A.PNG",
+            "  HtTp://example.com/clip.mp3  ",
+        ] {
+            assert!(is_http_url(safe), "expected safe URL: {safe}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "http://",
+            "https://",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "  javascript:alert(1)",
+            "javascript:alert('https://example.com')",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml,<svg onload=alert(1)>",
+            "file:///etc/passwd",
+            "mailto:alice@example.com",
+            "//evil.example/x.png",
+            "/etc/passwd",
+        ] {
+            assert!(!is_http_url(bad), "expected rejected URL: {bad}");
+        }
+
+        // Direct Slack URL parsers reject unsafe schemes while preserving relative & Slack HTTPS.
+        assert_eq!(
+            parse_slack_doc_url("javascript:alert('/docs/T1/F01DOC')"),
+            None
+        );
+        assert_eq!(parse_slack_doc_url("file://slack.com/docs/T1/F01DOC"), None);
+        assert_eq!(parse_slack_doc_url("//slack.com/docs/T1/F01DOC"), None);
+        assert_eq!(
+            parse_slack_profile_url("javascript:alert('/team/U01ALICE')"),
+            None
+        );
+        assert_eq!(parse_slack_profile_url("file:///team/U01ALICE"), None);
+
+        // Malicious HTML inputs must NEVER produce Image, MediaEmbed, or DocEmbed blocks.
+        let unsafe_html = r#"
+            <video src="javascript:alert(1)">Bad video</video>
+            <video src="&#106;avascript:alert(1)">Encoded video</video>
+            <audio><source src="file:///etc/passwd"></audio>
+            <audio><a href="data:audio/mp3;base64,AAA">clip.mp3</a></audio>
+            <div class="embedded-file"><lnk href="javascript:alert(1)" data-filetype="mp4">demo.mp4</lnk></div>
+            <div class="media-embed" data-url="vbscript:msgbox(1)" data-mime="video/mp4">clip</div>
+            <p><a href="javascript:alert(1)">demo.mp4</a></p>
+            <p><a href="file:///etc/passwd/clip.mp4">clip.mp4</a></p>
+            <img src="javascript:alert(1)" alt="evil">
+            <img src="data:image/svg+xml,<svg onload=alert(1)>" alt="svg">
+            <div class="canvas_unfurl" data-doc-kind="canvas" data-slack-file-id="F01CAN" data-url="javascript:alert(1)">Evil Doc</div>
+            <div class="embedded-link"><a href="javascript:alert('/docs/T1/F01CAN')">Evil Link</a></div>
+            <div class="embedded-link"><a href="file://slack.com/docs/T1/F01CAN">File Link</a></div>
+        "#;
+        let html_blocks = parse_canvas_html(unsafe_html);
+        for block in &html_blocks {
+            assert!(
+                !matches!(
+                    block,
+                    CanvasBlock::Image { .. }
+                        | CanvasBlock::MediaEmbed { .. }
+                        | CanvasBlock::DocEmbed { .. }
+                ),
+                "unexpected embed/media/image block from unsafe HTML: {block:?}"
+            );
+        }
+        assert!(html_blocks.contains(&CanvasBlock::Paragraph("demo.mp4".into())));
+        assert!(html_blocks.contains(&CanvasBlock::Paragraph("clip.mp4".into())));
+
+        // Malicious Markdown inputs must stay plain paragraphs, never Image/MediaEmbed/DocEmbed.
+        let unsafe_md = "\
+![img](javascript:alert(1))
+
+![img](file:///etc/passwd)
+
+![img](data:text/html,<script>alert(1)</script>)
+
+[demo.mp4](javascript:alert(1))
+
+[clip](file:///etc/passwd/demo.mp4)
+
+[doc](vbscript:msgbox('/docs/T1/F01DOC'))
+
+file:///etc/passwd/demo.mp4";
+        let md_blocks = parse_canvas_markdown(unsafe_md);
+        assert_eq!(md_blocks.len(), 7);
+        for block in &md_blocks {
+            assert!(
+                matches!(block, CanvasBlock::Paragraph(_)),
+                "expected plain paragraph for unsafe markdown, got {block:?}"
+            );
+        }
+
+        // Legitimate http:// and https:// URLs (including mixed case / padded) parse cleanly.
+        let safe_html = r#"
+            <video src="https://files.slack.com/demo.mp4" title="Safe HTTPS"></video>
+            <audio src="HTTP://files.slack.com/voice.mp3" title="Safe HTTP"></audio>
+            <p><a href="http://files.slack.com/clip.webm">clip.webm</a></p>
+            <img src="  HTTPS://files.slack.com/pic.png  " alt="Pic">
+        "#;
+        assert_eq!(
+            parse_canvas_html(safe_html),
+            vec![
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "Safe HTTPS".into(),
+                    url: "https://files.slack.com/demo.mp4".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "Safe HTTP".into(),
+                    url: "HTTP://files.slack.com/voice.mp3".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("audio/mpeg".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "clip.webm".into(),
+                    url: "http://files.slack.com/clip.webm".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/webm".into()),
+                },
+                CanvasBlock::Image {
+                    url: "HTTPS://files.slack.com/pic.png".into(),
+                    alt: "Pic".into(),
+                    width: None,
+                    height: None,
+                },
+            ]
+        );
+
+        let safe_md = "\
+![Safe](http://files.slack.com/pic.png)
+
+[Clip](https://files.slack.com/demo.mp4)
+
+HTTP://files.slack.com/audio.mp3";
+        assert_eq!(
+            parse_canvas_markdown(safe_md),
+            vec![
+                CanvasBlock::Image {
+                    url: "http://files.slack.com/pic.png".into(),
+                    alt: "Safe".into(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Video,
+                    title: "Clip".into(),
+                    url: "https://files.slack.com/demo.mp4".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: CanvasMediaKind::Audio,
+                    title: "audio.mp3".into(),
+                    url: "HTTP://files.slack.com/audio.mp3".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("audio/mpeg".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn link_embed_supports_root_relative_slack_paths_and_rejects_unsafe_hrefs() {
+        let html = r#"
+            <p><a href="/lists/T1/F01LST">Sprint Tasks</a></p>
+            <p><a href="/docs/T1/F01DOC">Design Doc</a></p>
+            <p><a href="/team/U01ALICE">Alice</a></p>
+            <p><a href="/files/demo.mp4">demo.mp4</a></p>
+            <p><a href="//evil.com/lists/T1/F01LST">Bad</a></p>
+            <p><a href="javascript:alert(1)">XSS</a></p>
+            <p><a href="data:text/html,hi">Data</a></p>
+            <p><a href="file:///lists/T1/F01LST">Local</a></p>
+        "#;
+        assert_eq!(
+            parse_canvas_html(html),
+            vec![
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::List,
+                    file_id: "F01LST".into(),
+                    title: "Sprint Tasks".into(),
+                    url: "https://slack.com/lists/T1/F01LST".into(),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    file_id: "F01DOC".into(),
+                    title: "Design Doc".into(),
+                    url: "https://slack.com/docs/T1/F01DOC".into(),
+                },
+                CanvasBlock::ProfileCard {
+                    user_id: "U01ALICE".into(),
+                    display_name: Some("Alice".into()),
+                    title: None,
+                    handle: None,
+                },
+                CanvasBlock::Paragraph("demo.mp4".into()),
+                CanvasBlock::Paragraph("Bad".into()),
+                CanvasBlock::Paragraph("XSS".into()),
+                CanvasBlock::Paragraph("Data".into()),
+                CanvasBlock::Paragraph("Local".into()),
             ]
         );
     }

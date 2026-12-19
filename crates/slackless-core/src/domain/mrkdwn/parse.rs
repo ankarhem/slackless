@@ -44,7 +44,7 @@ pub enum Piece<'a> {
     Atom {
         atom: &'a Atom,
         text: &'a str,
-        style: Style,
+        attrs: Attrs,
     },
 }
 
@@ -202,7 +202,7 @@ impl ParsedDoc {
                             text_styles.push(attrs.style);
                         }
                     }
-                    Piece::Atom { style, .. } => atom_styles.push(style),
+                    Piece::Atom { attrs, .. } => atom_styles.push(attrs.style),
                 }
             }
         }
@@ -302,11 +302,11 @@ impl ParsedDoc {
             }
             if let Some(placed) = atoms.get(atom_ix).filter(|a| a.range.start <= at) {
                 let end = placed.range.end.min(range.end);
-                let style = run_attrs_at(&runs, at).style;
+                let attrs = run_attrs_at(&runs, at);
                 pieces.push(Piece::Atom {
                     atom: &placed.atom,
                     text: &text[at..end],
-                    style,
+                    attrs,
                 });
                 at = end;
                 atom_ix += 1;
@@ -830,5 +830,25 @@ mod tests {
             kinds("```\n*x*\n```"),
             [Some(Fence), Some(Code), Some(Fence)]
         );
+    }
+
+    #[test]
+    fn pieces_preserve_link_and_style_on_atoms() {
+        let mut doc = Doc::default();
+        doc.append("*[");
+        doc.append_atom(Atom::Emoji(Arc::from("rocket")), "🚀");
+        doc.append("](https://example.com)*");
+        let parsed = doc.parse();
+        let pieces = parsed.pieces(&doc, parsed.lines[0].content.clone());
+        assert_eq!(pieces.len(), 1);
+        match &pieces[0] {
+            Piece::Atom { atom, text, attrs } => {
+                assert_eq!(*atom, &Atom::Emoji(Arc::from("rocket")));
+                assert_eq!(*text, "🚀");
+                assert_eq!(attrs.style, Style::BOLD);
+                assert_eq!(attrs.link.as_deref(), Some("https://example.com"));
+            }
+            other => panic!("expected Piece::Atom, got {other:?}"),
+        }
     }
 }
