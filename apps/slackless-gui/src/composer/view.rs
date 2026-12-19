@@ -8,9 +8,9 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, ExternalPaths,
     Focusable as _, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, PaintQuad, ParentElement as _, Pixels, Point, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Window, canvas,
-    div, point, px, relative, rems,
+    MouseDownEvent, PaintQuad, ParentElement as _, Pixels, Point, Render, Resource, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, Window,
+    canvas, div, point, px, relative, rems,
 };
 
 use super::tokens::{self, Palette};
@@ -382,12 +382,21 @@ impl Composer {
     }
 }
 
+/// Evict a removed or replaced staged GIF preview from both GPUI's global asset map and all
+/// live [`crate::media::BoundedImageCache`] instances (including `default_image_cache`) so its
+/// multi-frame Metal textures release immediately.
+fn evict_staged_gif_asset(url: &str, window: &mut Window, cx: &mut App) {
+    crate::emoji::evict_gif_asset(url, window, cx);
+    let resource = Resource::Uri(url.to_owned().into());
+    crate::media::evict_resource_from_caches(&resource, cx);
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
         for stale in self.stale_gif_urls.drain(..) {
-            crate::emoji::evict_gif_asset(&stale, window, cx);
+            evict_staged_gif_asset(&stale, window, cx);
         }
         let had_pending_placeholder = self.pending_placeholder.is_some();
         if let Some(placeholder) = self.pending_placeholder.take() {
@@ -1068,4 +1077,75 @@ fn inline_code_inner_at_position(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::gpui::Entity;
+    use slackless_core::api::GifItem;
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn removing_staged_gif_evicts_resource_from_default_image_cache(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let default_cache = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.set_http_client(Arc::new(crate::media::OfflineHttp));
+            let cache = crate::media::BoundedImageCache::new(
+                crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            crate::media::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let preview_url = "https://media.example.invalid/staged-composer-preview.gif".to_owned();
+        let preview_res = Resource::Uri(preview_url.clone().into());
+        let gif = GifItem {
+            id: "gif-evict-test".into(),
+            title: "Party parrot".into(),
+            still_url: "https://media.example.invalid/staged-composer-still.gif".into(),
+            preview_url: preview_url.clone(),
+            url: "https://media.example.invalid/staged-composer-full.gif".into(),
+        };
+
+        struct Host(Entity<Composer>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let composer = Composer::new(
+                "Message #general".into(),
+                Arc::new(crate::fixtures::load()),
+                window,
+                cx,
+            );
+            Host(composer)
+        });
+
+        vcx.update(|window, cx| {
+            let composer = host.read(cx).0.clone();
+            composer.update(cx, |c, cx| c.stage_gif(gif, window, cx));
+            let _ = window.draw(cx);
+            assert!(
+                default_cache.read(cx).contains(&preview_res),
+                "staged GIF preview rendered via Picture must populate default_image_cache"
+            );
+
+            composer.update(cx, |c, cx| c.remove_gif(cx));
+            let _ = window.draw(cx);
+            assert!(
+                !default_cache.read(cx).contains(&preview_res),
+                "removing staged GIF must evict its Resource::Uri from default_image_cache"
+            );
+        });
+    }
 }

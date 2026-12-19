@@ -58,7 +58,7 @@ mod types;
 mod unread;
 
 use helpers::*;
-pub(crate) use helpers::{mentions_user, team_initials, tooltip_arrow};
+pub(crate) use helpers::{count_pill, mentions_user, team_initials, tooltip_arrow};
 pub(crate) use types::NavItem;
 use types::Unread;
 pub use types::{HomePage, HomePrefs, NavPrefs, SidebarEvent, WorkspaceBadge};
@@ -127,6 +127,9 @@ pub struct Sidebar {
     /// locally this session, seeded from the fixtures on first change (`None`: pristine).
     /// Live sections arrive via the store and never touch this.
     pub(super) local_sections: Option<Vec<ChannelSection>>,
+    /// Monotonic counter for locally created fixture section IDs (`LLOCAL1`, `LLOCAL2`, …)
+    /// so create -> create -> delete -> create never reuses or collides an ID.
+    pub(super) next_local_section_id: u64,
     /// Locally starred conversations when the workspace has no server `SectionKind::Stars` (`F-CORE-019`).
     pub(super) local_starred: HashSet<ChannelId>,
     /// Stars asked of Slack (`stars.add` / `stars.remove`): the person's last click, shown at
@@ -208,25 +211,44 @@ impl Sidebar {
                 .map(SharedString::from)
                 .collect();
             let subscriptions = vec![
-                cx.subscribe(&find, |this: &mut Sidebar, find, event: &InputEvent, cx| {
-                    if let InputEvent::Change = event {
-                        let next = find.read(cx).value().trim().to_lowercase();
-                        if this.find_query != next {
-                            this.find_query = next;
-                            cx.notify();
+                cx.subscribe(
+                    &find,
+                    |this: &mut Sidebar, find, event: &InputEvent, cx| match event {
+                        InputEvent::Change => {
+                            let next = find.read(cx).value().trim().to_lowercase();
+                            if this.find_query != next {
+                                this.find_query = next;
+                                cx.notify();
+                            }
                         }
-                    }
-                }),
+                        InputEvent::PressEnter {
+                            secondary: false, ..
+                        } => {
+                            if let Some(top) = this.top_find_match(false) {
+                                this.select_row(top, cx);
+                            }
+                        }
+                        _ => {}
+                    },
+                ),
                 cx.subscribe(
                     &dm_find,
-                    |this: &mut Sidebar, find, event: &InputEvent, cx| {
-                        if let InputEvent::Change = event {
+                    |this: &mut Sidebar, find, event: &InputEvent, cx| match event {
+                        InputEvent::Change => {
                             let next = find.read(cx).value().trim().to_lowercase();
                             if this.dm_find_query != next {
                                 this.dm_find_query = next;
                                 cx.notify();
                             }
                         }
+                        InputEvent::PressEnter {
+                            secondary: false, ..
+                        } => {
+                            if let Some(top) = this.top_find_match(true) {
+                                this.select_row(top, cx);
+                            }
+                        }
+                        _ => {}
                     },
                 ),
                 cx.subscribe_in(
@@ -286,6 +308,7 @@ impl Sidebar {
                 section_filters: HashMap::new(),
                 section_sorts: HashMap::new(),
                 local_sections: None,
+                next_local_section_id: 1,
                 local_starred: HashSet::new(),
                 pending_star: HashMap::new(),
                 notify_override: HashMap::new(),
@@ -331,12 +354,19 @@ impl Sidebar {
             self.local_starred.clear();
         }
         if fixtures.collapsed_sections != self.fixtures.collapsed_sections {
-            self.collapsed = fixtures
+            for added in fixtures
                 .collapsed_sections
-                .iter()
-                .cloned()
-                .map(SharedString::from)
-                .collect();
+                .difference(&self.fixtures.collapsed_sections)
+            {
+                self.collapsed.insert(SharedString::from(added.clone()));
+            }
+            for removed in self
+                .fixtures
+                .collapsed_sections
+                .difference(&fixtures.collapsed_sections)
+            {
+                self.collapsed.remove(removed.as_str());
+            }
         }
         // The snapshot read the store after every fresher read kept here.
         self.fresh_latest.clear();
@@ -347,6 +377,20 @@ impl Sidebar {
 
     pub(super) fn bump_unread_rev(&mut self) {
         self.unread_rev = self.unread_rev.wrapping_add(1);
+    }
+
+    /// Clear the Home or DM sidebar filter box and its cached query.
+    pub(super) fn clear_find(&mut self, is_dm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if is_dm {
+            self.dm_find_query.clear();
+            self.dm_find
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        } else {
+            self.find_query.clear();
+            self.find
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
     /// Update the configured VIP list driving the top-level VIPs sidebar section (`F-SHELL-058`).

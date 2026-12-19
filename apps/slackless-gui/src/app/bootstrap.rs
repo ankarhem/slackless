@@ -879,8 +879,40 @@ fn wire_feature_view_subscriptions(
                         return;
                     }
                     if this.fixtures.conversation(channel).is_some() {
+                        let thread_root = this
+                            .later
+                            .read(cx)
+                            .thread_root_for(*workspace, channel, ts)
+                            .or_else(|| {
+                                this.fixtures
+                                    .messages
+                                    .get(channel)
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|m| m.ts == *ts)
+                                    .and_then(|m| m.thread_ts.as_ref())
+                                    .filter(|root| !root.as_str().is_empty() && *root != ts)
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                this.fixtures
+                                    .threads
+                                    .iter()
+                                    .find(|((ch, _), replies)| {
+                                        ch == channel && replies.iter().any(|m| m.ts == *ts)
+                                    })
+                                    .map(|((_, root), _)| root.clone())
+                                    .filter(|root| !root.as_str().is_empty() && root != ts)
+                            });
                         this.select(channel.clone(), cx);
-                        this.messages.update(cx, |list, cx| list.reveal(ts, cx));
+                        if let Some(root) = thread_root {
+                            this.messages.update(cx, |list, cx| list.reveal(&root, cx));
+                            this.open_thread(channel.clone(), root, cx);
+                            this.thread
+                                .update(cx, |panel, cx| panel.reveal(ts.clone(), cx));
+                        } else {
+                            this.messages.update(cx, |list, cx| list.reveal(ts, cx));
+                        }
                     }
                 }
                 LaterEvent::Unsaved {
@@ -2998,6 +3030,110 @@ mod close_behavior_tests {
                 app.read(cx).activity_split,
                 ActivitySplit::Channel,
                 "activity_keys must ignore Escape from secondary windows"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn later_open_thread_reply_and_search_link_event_route_cleanly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let fx = fixtures::load();
+        let (thread_ch, thread_root, reply_ts) = fx
+            .threads
+            .iter()
+            .find_map(|((ch, root), replies)| {
+                replies
+                    .iter()
+                    .find(|m| m.ts != *root)
+                    .map(|m| (ch.clone(), root.clone(), m.ts.clone()))
+            })
+            .expect("fixture workspace must contain a thread reply");
+        let alt_ch = fx
+            .channels
+            .iter()
+            .find(|c| c.id != thread_ch)
+            .map(|c| c.id.clone())
+            .expect("fixture workspace must have at least two channels");
+        let peer_user = fx
+            .people()
+            .find(|u| u.id != fx.self_user)
+            .map(|u| u.id.clone())
+            .expect("fixture workspace must have a peer user");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. LaterEvent::Open on a saved thread reply opens the thread panel on (channel, root).
+        vcx.update(|_, cx| {
+            let later = app.read(cx).later.clone();
+            later.update(cx, |v, cx| {
+                v.set_thread_root(
+                    0,
+                    thread_ch.clone(),
+                    reply_ts.clone(),
+                    Some(thread_root.clone()),
+                );
+                cx.emit(LaterEvent::Open {
+                    workspace: 0,
+                    channel: thread_ch.clone(),
+                    ts: reply_ts.clone(),
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.channel, thread_ch);
+            assert_eq!(
+                a.thread.read(cx).open_thread(),
+                Some((thread_ch.clone(), thread_root.clone())),
+                "LaterEvent::Open on a saved thread reply must open its thread panel"
+            );
+        });
+
+        // 2. SearchLinkEvent routes Channel & Profile links into App::open_link.
+        vcx.update(|_, cx| {
+            let results = app.read(cx).results.clone();
+            results.update(cx, |_, cx| {
+                cx.emit(crate::search::SearchLinkEvent(LinkTarget::Channel(
+                    alt_ch.clone(),
+                )));
+                cx.emit(crate::search::SearchLinkEvent(LinkTarget::Profile(
+                    peer_user.clone(),
+                )));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(
+                a.channel, alt_ch,
+                "SearchLinkEvent(Channel) must select the mentioned channel"
+            );
+            assert!(
+                matches!(a.right_pane, RightPane::Profile { .. }),
+                "SearchLinkEvent(Profile) must open the profile right pane, got {:?}",
+                a.right_pane
             );
         });
     }

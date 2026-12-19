@@ -8,7 +8,7 @@ mod sample;
 pub use model::{BotProfileMap, EmojiImage, Fixtures, PresenceMap, WorkspaceData};
 pub use sample::{load, workspace};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
@@ -16,6 +16,26 @@ use slackless_core::api::ConversationCounts;
 use slackless_core::auth::Session;
 use slackless_core::store::{CustomEmoji, Store};
 use slackless_core::types::{ChannelId, Conversation, ConversationKind, Team};
+
+/// Per-section sidebar state, kept as JSON text in the `channel_sections` pref:
+/// `"c": "1"` marks a collapsed section.
+fn collapsed_sections_from_prefs(prefs: &Value) -> HashSet<String> {
+    prefs
+        .get("channel_sections")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|sections| {
+            let sections = sections.as_object()?;
+            Some(
+                sections
+                    .iter()
+                    .filter(|(_, state)| state.get("c").and_then(Value::as_str) == Some("1"))
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
 
 /// Slack's one-click reactions from the user's prefs: none when turned off, the three
 /// customized emoji when set, else Slack's defaults.
@@ -253,23 +273,7 @@ pub fn live(
     let frequent_emoji = crate::emoji::frequent_from_prefs(&prefs, |name| {
         custom_emoji.contains_key(name) || custom_emoji_aliases.contains_key(name)
     });
-    // Per-section sidebar state, kept as JSON text in the `channel_sections` pref:
-    // `"c": "1"` marks a collapsed section.
-    let collapsed_sections = prefs
-        .get("channel_sections")
-        .and_then(Value::as_str)
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|sections| {
-            let sections = sections.as_object()?;
-            Some(
-                sections
-                    .iter()
-                    .filter(|(_, state)| state.get("c").and_then(Value::as_str) == Some("1"))
-                    .map(|(id, _)| id.clone())
-                    .collect(),
-            )
-        })
-        .unwrap_or_default();
+    let collapsed_sections = collapsed_sections_from_prefs(&prefs);
     // Slack's name settings: the user's override (1 on, -1 off), 0 follows the team's.
     let name_setting = |user_override: &str, team_key: &str| match prefs
         .get(user_override)
@@ -356,6 +360,7 @@ pub fn placeholder(
             activity_settings: slackless_core::activity_settings(&prefs),
             quick_reactions: quick_reactions(&prefs),
             skin_tone: crate::emoji::skin_tone_from_prefs(&prefs),
+            collapsed_sections: collapsed_sections_from_prefs(&prefs),
             palette: crate::theme::palette_from_prefs(&prefs),
             ..Default::default()
         },
@@ -1018,5 +1023,30 @@ mod tests {
             .collect();
         assert_eq!(rail_ids, vec!["T0ACME", "T0SIDE"]);
         assert!(ws1.workspace_by_id(&TeamId::from("T0ACME")).is_some());
+    }
+
+    #[test]
+    fn placeholder_populates_collapsed_sections_from_stored_prefs() {
+        use slackless_core::types::TeamId;
+
+        let team = TeamId::from("T0PLACEHOLDER");
+        let session = Session::new(
+            "https://placeholder.slack.com/",
+            team.clone(),
+            "xoxc-test",
+            "xoxd-test",
+            "U0SELF",
+        );
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let prefs = serde_json::json!({
+            "channel_sections": r#"{"S_COLLAPSED":{"c":"1"},"S_OPEN":{"c":"0"}}"#,
+        });
+        store.replace_prefs(&team, &prefs).expect("replace prefs");
+
+        let ph = placeholder(&session, &store, &HashMap::new());
+        assert_eq!(
+            ph.collapsed_sections,
+            HashSet::from(["S_COLLAPSED".to_owned()])
+        );
     }
 }

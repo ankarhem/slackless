@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{Bounds, Context, Pixels, RenderImage, ScrollHandle, Task, Window};
+use gpui_kit::gpui::{App, Bounds, Context, Pixels, RenderImage, ScrollHandle, Task, Window};
 use slackless_core::huddle::{NativeVideoPlayer, PdfDoc, PdfPageText};
 
 use super::{ImageViewer, ViewerMedia};
@@ -128,6 +128,12 @@ pub(super) struct PdfPlayback {
     pub(super) rendering_thumbs: HashSet<u32>,
     /// In-flight per-page text extractions (`page_index`).
     pub(super) extracting_text: HashSet<u32>,
+    /// Failed full-page rasterizations (`(page_index, render_tier_w)`) so errors never spin-loop.
+    pub(super) failed_pages: HashSet<(u32, u32)>,
+    /// Failed minimap thumbnail rasterizations (`page_index`).
+    pub(super) failed_thumbs: HashSet<u32>,
+    /// Failed per-page text extractions (`page_index`).
+    pub(super) failed_texts: HashSet<u32>,
     /// Download or parse error message.
     pub(super) error: Option<String>,
     /// Scroll handle for the continuous multi-page vertical (and zoomed horizontal) stage.
@@ -209,21 +215,25 @@ impl PdfPlayback {
     }
 }
 
-/// Evict uniquely-owned PDF page and minimap-thumbnail textures from GPUI's window sprite atlas
-/// when tearing down a [`PdfPlayback`]. Textures still referenced elsewhere (such as
+/// Evict uniquely-owned PDF page and minimap-thumbnail textures from GPUI's sprite atlas across
+/// all windows when tearing down a [`PdfPlayback`]. Textures still referenced elsewhere (such as
 /// `PdfRenderCache`) are left resident for instant cache hits; returns the number of textures
-/// evicted from `window`.
-fn evict_pdf_playback_textures(pb: &mut PdfPlayback, window: &mut Window) -> usize {
+/// evicted.
+fn evict_pdf_playback_textures(
+    pb: &mut PdfPlayback,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) -> usize {
     let mut evicted = 0;
     for (_, (_, img)) in pb.pages.drain() {
         if Arc::strong_count(&img) == 1 {
-            crate::media::evict_pdf_image(img, Some(window));
+            crate::media::evict_pdf_image(img, window.as_deref_mut(), cx);
             evicted += 1;
         }
     }
     for (_, img) in pb.thumbs.drain() {
         if Arc::strong_count(&img) == 1 {
-            crate::media::evict_pdf_image(img, Some(window));
+            crate::media::evict_pdf_image(img, window.as_deref_mut(), cx);
             evicted += 1;
         }
     }
@@ -250,7 +260,7 @@ impl ImageViewer {
     /// Sync playback to the shown item: stop whatever played before, then open a PDF document
     /// or start the video.
     pub(super) fn sync_current_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_playback(Some(window));
+        self.stop_playback_in(Some(window), cx);
         match self.current().media.clone() {
             ViewerMedia::Image => {}
             ViewerMedia::Pdf(_) => self.open_pdf_document(window, cx),
@@ -266,21 +276,26 @@ impl ImageViewer {
     }
 
     /// Stop and drop any active PDF render tasks and page state immediately.
-    pub fn stop_pdf(&mut self, window: Option<&mut Window>) {
+    pub fn stop_pdf(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if matches!(self.playback, Some(Playback::Pdf(_))) {
-            self.stop_playback(window);
+            self.stop_playback_in(window, cx);
         }
     }
 
-    /// Drop the playback and its tasks; a load still in flight lands on a newer generation.
-    /// When `window` is provided, evicts any uniquely-owned PDF page/thumbnail textures from
-    /// GPUI's sprite atlas immediately so stepping away from a PDF never leaks GPU memory.
-    pub(super) fn stop_playback(&mut self, window: Option<&mut Window>) {
+    /// Drop the playback and its tasks without an `App` handle (used from `Drop` and `stop_video`);
+    /// a load still in flight lands on a newer generation.
+    pub(super) fn stop_playback(&mut self, _window: Option<&mut Window>) {
         self.media_gen = self.media_gen.wrapping_add(1);
-        if let Some(Playback::Pdf(mut pb)) = self.playback.take()
-            && let Some(window) = window
-        {
-            evict_pdf_playback_textures(&mut pb, window);
+        let _ = self.playback.take();
+    }
+
+    /// Drop the playback and its tasks, immediately evicting any uniquely-owned PDF page/thumbnail
+    /// textures from GPUI's sprite atlas across all windows so stepping away from a PDF never
+    /// leaks GPU memory.
+    pub(super) fn stop_playback_in(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.media_gen = self.media_gen.wrapping_add(1);
+        if let Some(Playback::Pdf(mut pb)) = self.playback.take() {
+            evict_pdf_playback_textures(&mut pb, window, cx);
         }
     }
 
@@ -299,7 +314,7 @@ impl ImageViewer {
         if !pdf_ids.is_empty() {
             crate::media::evict_viewer_pdf_pages(&pdf_ids, window, cx);
         }
-        self.stop_pdf(Some(window));
+        self.stop_pdf(Some(window), cx);
         self.image_cache
             .update(cx, |cache, cx| cache.clear(Some(window), cx));
     }
@@ -336,6 +351,9 @@ mod tests {
             rendering: HashSet::new(),
             rendering_thumbs: HashSet::new(),
             extracting_text: HashSet::new(),
+            failed_pages: HashSet::new(),
+            failed_thumbs: HashSet::new(),
+            failed_texts: HashSet::new(),
             error: None,
             scroll: ScrollHandle::new(),
             minimap_scroll: ScrollHandle::new(),
@@ -352,7 +370,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (_, vcx) = cx.add_window_view(|_, _| gpui::Empty);
-        vcx.update(|window, _| {
+        let deferred_weak = vcx.update(|window, cx| {
             let unique_page = dummy_texture();
             let unique_page_weak = Arc::downgrade(&unique_page);
             let shared_page = dummy_texture();
@@ -368,7 +386,7 @@ mod tests {
             pb.thumbs.insert(0, thumb0);
             pb.thumbs.insert(1, thumb1);
 
-            let evicted = evict_pdf_playback_textures(&mut pb, window);
+            let evicted = evict_pdf_playback_textures(&mut pb, Some(window), cx);
             assert_eq!(
                 evicted, 3,
                 "only the 1 uniquely-owned page and 2 minimap thumbs should be evicted"
@@ -382,6 +400,31 @@ mod tests {
                 Arc::strong_count(&shared_cache_hold),
                 1,
                 "shared texture held by PdfRenderCache must remain alive"
+            );
+
+            // Evicting with `window: None` while a window update is active queues the drop onto
+            // GPUI's `pending_image_drops` stack and releases it as soon as the window update exits.
+            let deferred_page = dummy_texture();
+            let deferred_weak = Arc::downgrade(&deferred_page);
+            pb.pages.insert(0, (1200, deferred_page));
+            assert_eq!(evict_pdf_playback_textures(&mut pb, None, cx), 1);
+            deferred_weak
+        });
+        assert!(
+            deferred_weak.upgrade().is_none(),
+            "queued pending_image_drops texture must be released once window update exits"
+        );
+
+        // Evicting with `window: None` outside an active window update drops immediately.
+        cx.update(|cx| {
+            let mut pb = empty_pdf_playback();
+            let headless_page = dummy_texture();
+            let headless_weak = Arc::downgrade(&headless_page);
+            pb.pages.insert(0, (1200, headless_page));
+            assert_eq!(evict_pdf_playback_textures(&mut pb, None, cx), 1);
+            assert!(
+                headless_weak.upgrade().is_none(),
+                "headless eviction with no borrowed window must release texture immediately"
             );
         });
     }

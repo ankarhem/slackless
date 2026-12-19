@@ -824,8 +824,12 @@ impl App {
         }
         recent.extend(self.recent.iter().cloned());
         let visits = self.ws.visits.clone();
-        self.switcher
-            .update(cx, |switcher, cx| switcher.set_frecency(recent, visits, cx));
+        let fixtures = self.fixtures.clone();
+        self.switcher.update(cx, |switcher, cx| {
+            switcher.set_fixtures(fixtures, cx);
+            switcher.reset_for_open(window, cx);
+            switcher.set_frecency(recent, visits, cx);
+        });
         let switcher = self.switcher.clone();
         let switcher_close = self.switcher.downgrade();
         let app_close = cx.weak_entity();
@@ -860,7 +864,7 @@ impl App {
                 app.read(cx).active_modal == Some((ActiveModal::Switcher, dialog_id))
             });
             if still_open {
-                switcher.update(cx, |switcher, cx| switcher.open(window, cx));
+                switcher.update(cx, |switcher, cx| switcher.focus_input(window, cx));
             }
         });
     }
@@ -1944,5 +1948,71 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[::gpui::test]
+    fn open_switcher_syncs_updated_fixture_counts(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mut fx = fixtures::load();
+        fx.counts.clear();
+        fx.notify_levels.clear();
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // Initially counts are empty -> row 0 (current channel) has no mention pill.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("switcher-mention-pill-0").is_none(),
+            "empty counts must render no mention pill on row 0"
+        );
+
+        // Close switcher, update `app.fixtures.counts` without calling `QuickSwitcher::set_fixtures`
+        // directly (matching live `CountsUpdated`), then reopen switcher: row 0 must render the
+        // updated mention pill.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_switcher(window, cx);
+                let ch = app.channel.clone();
+                let mut counts = HashMap::new();
+                counts.insert(
+                    ch.clone(),
+                    slackless_core::api::ConversationCounts {
+                        id: ch,
+                        has_unreads: true,
+                        mention_count: 3,
+                        ..Default::default()
+                    },
+                );
+                app.fixtures = Arc::new(app.fixtures.with_counts(counts));
+                app.open_switcher(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("switcher-mention-pill-0").is_some(),
+            "open_switcher must sync updated fixtures.counts into QuickSwitcher"
+        );
     }
 }

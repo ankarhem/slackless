@@ -109,10 +109,7 @@ impl Sidebar {
                 }
                 why.is_none()
             } else {
-                self.fixtures
-                    .conversation_label(conversation)
-                    .to_lowercase()
-                    .contains(&self.find_query)
+                self.matches_filter_query(conversation, &self.find_query)
             };
             if !listed {
                 continue;
@@ -141,6 +138,9 @@ impl Sidebar {
                     .into_any_element(),
                 kind,
             ));
+        }
+        if !self.find_query.is_empty() && row_children.is_empty() {
+            return Vec::new();
         }
         let header = self.section_header(
             key.clone(),
@@ -326,10 +326,7 @@ impl Sidebar {
             .hover(|row| row.bg(wash))
             .group(header_group.clone())
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&toggle) {
-                    this.collapsed.insert(toggle.clone());
-                }
-                cx.notify();
+                this.toggle_section_collapsed(toggle.clone(), cx);
             }))
             // A custom section (or one with an emoji) leads with its own glyph in the caret's
             // place; every other header shows the caret square itself.
@@ -476,7 +473,7 @@ impl Sidebar {
             }
         };
         let mut unreads_section_ids: HashSet<ChannelId> = HashSet::new();
-        let unread_all: Vec<&Conversation> = if self.home_prefs.unreads_section {
+        let mut unread_all: Vec<&Conversation> = if self.home_prefs.unreads_section {
             let rows: Vec<&Conversation> = self
                 .home_channels()
                 .chain(&self.fixtures.dms)
@@ -489,12 +486,13 @@ impl Sidebar {
         };
         let mut list = Vec::new();
         // Dedicated VIPs section at top of Home when VIP colleagues are configured (`F-SHELL-058`).
+        let mut vip_dm_ids: HashSet<ChannelId> = HashSet::new();
         if !self.vip_users.trim().is_empty() {
             let vip_settings = crate::preferences::Settings {
                 vip_users: self.vip_users.clone(),
                 ..Default::default()
             };
-            let vip_dms: Vec<&Conversation> = self
+            let mut vip_dms: Vec<&Conversation> = self
                 .fixtures
                 .dms
                 .iter()
@@ -510,9 +508,12 @@ impl Sidebar {
                 })
                 .collect();
             if !vip_dms.is_empty() {
+                vip_dm_ids.extend(vip_dms.iter().map(|c| c.id.clone()));
+                let vip_key: SharedString = "home-vip-section".into();
+                self.sort_section_rows(&vip_key, true, &mut vip_dms, watermark);
                 list.extend(
                     self.section(
-                        "home-vip-section".into(),
+                        vip_key,
                         (
                             "VIPs",
                             Some(
@@ -533,8 +534,10 @@ impl Sidebar {
             }
         }
         if !unread_all.is_empty() {
+            let unreads_key: SharedString = "home-unreads-section".into();
+            self.sort_section_rows(&unreads_key, false, &mut unread_all, watermark);
             list.extend(self.section(
-                "home-unreads-section".into(),
+                unreads_key,
                 ("Unreads", None),
                 &unread_all,
                 watermark,
@@ -550,19 +553,22 @@ impl Sidebar {
             .map(|s| s.id.as_str());
         let has_server_stars = stars_section_id.is_some();
         if !has_server_stars && !self.local_starred.is_empty() {
-            let starred_rows: Vec<&Conversation> = self
+            let mut starred_rows: Vec<&Conversation> = self
                 .home_channels()
                 .chain(&self.fixtures.dms)
                 .filter(|c| {
                     !unreads_section_ids.contains(&c.id)
+                        && !vip_dm_ids.contains(&c.id)
                         && self.local_starred.contains(&c.id)
                         && home_keep(c)
                 })
                 .collect();
             if !starred_rows.is_empty() {
+                let starred_key: SharedString = "local-starred".into();
+                self.sort_section_rows(&starred_key, false, &mut starred_rows, watermark);
                 list.extend(
                     self.section(
-                        "local-starred".into(),
+                        starred_key,
                         (
                             "Starred",
                             Some(
@@ -597,6 +603,7 @@ impl Sidebar {
                 .iter()
                 .filter(|c| {
                     !unreads_section_ids.contains(&c.id)
+                        && !vip_dm_ids.contains(&c.id)
                         && !self.local_starred.contains(&c.id)
                         && self.dm_open(c)
                         && home_keep(c)
@@ -653,143 +660,172 @@ impl Sidebar {
                 now_secs,
                 cx,
             ));
-            return list;
-        }
-        // Slack fills External connections itself, from the externally shared channels.
-        let connect = sections
-            .iter()
-            .any(|section| section.kind == SectionKind::SlackConnect);
-        let builtin = |kind: &SectionKind| {
-            matches!(kind, SectionKind::Channels | SectionKind::DirectMessages)
-        };
-        // A conversation shows in one section only: the highest ranked one listing it
-        // (Starred, then the user's own sections, then user-group sections, then the rest).
-        let rank = |kind: &SectionKind| match kind {
-            SectionKind::Stars => 0,
-            SectionKind::Standard => 1,
-            SectionKind::UserGroup => 2,
-            _ => 3,
-        };
-        let mut ranked: Vec<&ChannelSection> = sections
-            .iter()
-            .filter(|section| !builtin(&section.kind))
-            .collect();
-        ranked.sort_by_key(|section| rank(&section.kind));
-        let mut claimed: HashMap<&ChannelId, &str> = HashMap::new();
-        if let Some(stars_id) = stars_section_id {
-            for (id, &(starred, _)) in &self.pending_star {
-                if starred {
-                    claimed.insert(id, stars_id);
-                }
-            }
         } else {
-            for id in &self.local_starred {
-                claimed.entry(id).or_insert("local-starred");
-            }
-        }
-        for section in ranked {
-            for id in &section.channel_ids {
-                if section.kind == SectionKind::Stars
-                    && self
-                        .pending_star
-                        .get(id)
-                        .is_some_and(|&(starred, _)| !starred)
-                {
-                    continue;
+            // Slack fills External connections itself, from the externally shared channels.
+            let connect = sections
+                .iter()
+                .any(|section| section.kind == SectionKind::SlackConnect);
+            let builtin = |kind: &SectionKind| {
+                matches!(kind, SectionKind::Channels | SectionKind::DirectMessages)
+            };
+            // A conversation shows in one section only: the highest ranked one listing it
+            // (Starred, then the user's own sections, then user-group sections, then the rest).
+            let rank = |kind: &SectionKind| match kind {
+                SectionKind::Stars => 0,
+                SectionKind::Standard => 1,
+                SectionKind::UserGroup => 2,
+                _ => 3,
+            };
+            let mut ranked: Vec<&ChannelSection> = sections
+                .iter()
+                .filter(|section| !builtin(&section.kind))
+                .collect();
+            ranked.sort_by_key(|section| rank(&section.kind));
+            let mut claimed: HashMap<&ChannelId, &str> = HashMap::new();
+            if let Some(stars_id) = stars_section_id {
+                for (id, &(starred, _)) in &self.pending_star {
+                    if starred {
+                        claimed.insert(id, stars_id);
+                    }
                 }
-                claimed.entry(id).or_insert(section.id.as_str());
+            } else {
+                for id in &self.local_starred {
+                    claimed.entry(id).or_insert("local-starred");
+                }
             }
-        }
-        for section in sections {
-            let mut rows: Vec<&Conversation> = match section.kind {
-                SectionKind::Channels => self
-                    .home_channels()
-                    .filter(|c| {
-                        !claimed.contains_key(&c.id) && !(connect && c.is_external_connect())
-                    })
-                    .collect(),
-                SectionKind::SlackConnect => self
-                    .home_channels()
-                    .filter(|c| c.is_external_connect() && !claimed.contains_key(&c.id))
-                    .collect(),
-                SectionKind::DirectMessages => self
-                    .fixtures
-                    .dms
-                    .iter()
-                    .filter(|c| !claimed.contains_key(&c.id) && self.dm_open(c))
-                    .collect(),
-                SectionKind::Stars => {
-                    let mut ids: Vec<&ChannelId> = section
+            for section in ranked {
+                for id in &section.channel_ids {
+                    if section.kind == SectionKind::Stars
+                        && self
+                            .pending_star
+                            .get(id)
+                            .is_some_and(|&(starred, _)| !starred)
+                    {
+                        continue;
+                    }
+                    claimed.entry(id).or_insert(section.id.as_str());
+                }
+            }
+            for section in sections {
+                let mut rows: Vec<&Conversation> = match section.kind {
+                    SectionKind::Channels => self
+                        .home_channels()
+                        .filter(|c| {
+                            !claimed.contains_key(&c.id) && !(connect && c.is_external_connect())
+                        })
+                        .collect(),
+                    SectionKind::SlackConnect => self
+                        .home_channels()
+                        .filter(|c| c.is_external_connect() && !claimed.contains_key(&c.id))
+                        .collect(),
+                    SectionKind::DirectMessages => self
+                        .fixtures
+                        .dms
+                        .iter()
+                        .filter(|c| {
+                            !claimed.contains_key(&c.id)
+                                && !vip_dm_ids.contains(&c.id)
+                                && self.dm_open(c)
+                        })
+                        .collect(),
+                    SectionKind::Stars => {
+                        let mut ids: Vec<&ChannelId> = section
+                            .channel_ids
+                            .iter()
+                            .filter(|id| claimed.get(id) == Some(&section.id.as_str()))
+                            .collect();
+                        for (id, &(starred, _)) in &self.pending_star {
+                            if starred
+                                && claimed.get(id) == Some(&section.id.as_str())
+                                && !ids.contains(&id)
+                            {
+                                ids.push(id);
+                            }
+                        }
+                        ids.into_iter()
+                            .filter_map(|id| self.listed_conversation(id))
+                            .collect()
+                    }
+                    _ => section
                         .channel_ids
                         .iter()
                         .filter(|id| claimed.get(id) == Some(&section.id.as_str()))
-                        .collect();
-                    for (id, &(starred, _)) in &self.pending_star {
-                        if starred
-                            && claimed.get(id) == Some(&section.id.as_str())
-                            && !ids.contains(&id)
-                        {
-                            ids.push(id);
-                        }
-                    }
-                    ids.into_iter()
                         .filter_map(|id| self.listed_conversation(id))
-                        .collect()
+                        .collect(),
+                };
+                rows.retain(|c| {
+                    !unreads_section_ids.contains(&c.id)
+                        && !vip_dm_ids.contains(&c.id)
+                        && home_keep(c)
+                });
+                if rows.is_empty()
+                    && !builtin(&section.kind)
+                    && section.kind != SectionKind::Standard
+                {
+                    continue;
                 }
-                _ => section
-                    .channel_ids
-                    .iter()
-                    .filter(|id| claimed.get(id) == Some(&section.id.as_str()))
-                    .filter_map(|id| self.listed_conversation(id))
-                    .collect(),
-            };
-            rows.retain(|c| !unreads_section_ids.contains(&c.id) && home_keep(c));
-            if rows.is_empty() && !builtin(&section.kind) && section.kind != SectionKind::Standard {
-                continue;
-            }
-            let section_key: SharedString = section.id.clone().into();
-            let default_recent = section.kind == SectionKind::DirectMessages;
-            let (title, leading) = section_title(section, &self.fixtures);
-            if section.kind == SectionKind::Channels && self.home_prefs.separate_private {
-                let (mut private, mut public): (Vec<&Conversation>, Vec<&Conversation>) =
-                    rows.into_iter().partition(|c| c.is_private);
-                self.sort_section_rows(&section_key, default_recent, &mut public, watermark);
-                self.sort_section_rows(&"private-channels".into(), false, &mut private, watermark);
-                list.extend(self.section(
-                    section.id.clone().into(),
-                    (&title, leading),
-                    &public,
-                    watermark,
-                    Some(section),
-                    &mut seen_rows,
-                    now_secs,
-                    cx,
-                ));
-                if !private.is_empty() {
-                    list.extend(self.section(
-                        "private-channels".into(),
-                        ("Private channels", None),
-                        &private,
+                let section_key: SharedString = section.id.clone().into();
+                let default_recent = section.kind == SectionKind::DirectMessages;
+                let (title, leading) = section_title(section, &self.fixtures);
+                if section.kind == SectionKind::Channels && self.home_prefs.separate_private {
+                    let (mut private, mut public): (Vec<&Conversation>, Vec<&Conversation>) =
+                        rows.into_iter().partition(|c| c.is_private);
+                    self.sort_section_rows(&section_key, default_recent, &mut public, watermark);
+                    self.sort_section_rows(
+                        &"private-channels".into(),
+                        false,
+                        &mut private,
                         watermark,
-                        None,
+                    );
+                    list.extend(self.section(
+                        section.id.clone().into(),
+                        (&title, leading),
+                        &public,
+                        watermark,
+                        Some(section),
+                        &mut seen_rows,
+                        now_secs,
+                        cx,
+                    ));
+                    if !private.is_empty() {
+                        list.extend(self.section(
+                            "private-channels".into(),
+                            ("Private channels", None),
+                            &private,
+                            watermark,
+                            None,
+                            &mut seen_rows,
+                            now_secs,
+                            cx,
+                        ));
+                    }
+                } else {
+                    self.sort_section_rows(&section_key, default_recent, &mut rows, watermark);
+                    list.extend(self.section(
+                        section.id.clone().into(),
+                        (&title, leading),
+                        &rows,
+                        watermark,
+                        Some(section),
                         &mut seen_rows,
                         now_secs,
                         cx,
                     ));
                 }
-            } else {
-                self.sort_section_rows(&section_key, default_recent, &mut rows, watermark);
-                list.extend(self.section(
-                    section.id.clone().into(),
-                    (&title, leading),
-                    &rows,
-                    watermark,
-                    Some(section),
-                    &mut seen_rows,
-                    now_secs,
-                    cx,
-                ));
             }
+        }
+        if !self.find_query.is_empty() && list.is_empty() {
+            list.push((
+                div()
+                    .debug_selector(|| "sidebar-find-empty".to_owned())
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(cx.theme().sidebar_foreground.opacity(0.6))
+                    .child("No conversations match")
+                    .into_any_element(),
+                ListChild::Plain,
+            ));
         }
         list
     }
@@ -809,18 +845,20 @@ impl Sidebar {
         } else {
             self.section_sort(section_key, default_recent)
         };
-        // Slack lists your own DM last when names/ties decide order.
+        // Slack lists your own DM last when names/ties decide order, and partitions muted
+        // conversations without mentions to the bottom of every section.
         let own =
             |c: &Conversation| is_dm_section && c.user.as_ref() == Some(&self.fixtures.self_user);
+        let muted_bottom = |c: &Conversation| {
+            self.notify_level(&c.id) == Some(NotifyLevel::Muted)
+                && self.unread_in(c, watermark).mentions == 0
+        };
         match sort {
             SectionSort::Recency => {
                 rows.sort_by_cached_key(|c| {
-                    let latest = self
-                        .fixtures
-                        .counts
-                        .get(&c.id)
-                        .and_then(|n| n.latest.as_ref());
+                    let latest = self.effective_latest_ts(&c.id);
                     (
+                        muted_bottom(c),
                         std::cmp::Reverse(latest),
                         own(c),
                         alpha_key(&self.fixtures, c),
@@ -828,17 +866,16 @@ impl Sidebar {
                 });
             }
             SectionSort::Alpha => {
-                rows.sort_by_cached_key(|c| (own(c), alpha_key(&self.fixtures, c)));
+                rows.sort_by_cached_key(|c| {
+                    (muted_bottom(c), own(c), alpha_key(&self.fixtures, c))
+                });
             }
             SectionSort::Priority => {
                 rows.sort_by_cached_key(|c| {
                     let u = self.unread_in(c, watermark);
-                    let latest = self
-                        .fixtures
-                        .counts
-                        .get(&c.id)
-                        .and_then(|n| n.latest.as_ref());
+                    let latest = self.effective_latest_ts(&c.id);
                     (
+                        muted_bottom(c),
                         std::cmp::Reverse(u.mentions),
                         std::cmp::Reverse(u.count > 0),
                         std::cmp::Reverse(latest),
@@ -1013,9 +1050,13 @@ impl Sidebar {
         let label = self.fixtures.conversation_label(conversation);
         // Focus mode marks new activity with a subtle dot instead of bolding and counts.
         let focus = self.self_state.focused();
+        let muted_row =
+            self.notify_level(&conversation.id) == Some(NotifyLevel::Muted) && unread.mentions == 0;
         let emphasized = selected || (unread.count > 0 && !focus);
         let color = if selected {
             theme.sidebar_accent_foreground
+        } else if muted_row {
+            theme.sidebar_foreground.opacity(0.42)
         } else if emphasized {
             theme.sidebar_foreground
         } else {
@@ -1252,6 +1293,24 @@ impl Sidebar {
         } else if unread.mentions > 0 {
             row = row.child(count_pill(unread.mentions, true, cx));
         }
+        if muted_row {
+            let mute_color = if selected {
+                theme.sidebar_accent_foreground.opacity(0.7)
+            } else {
+                theme.sidebar_foreground.opacity(0.42)
+            };
+            let muted_sel = format!("sidebar-muted-{key}-{id}");
+            row = row.child(
+                div()
+                    .flex_none()
+                    .debug_selector(move || muted_sel.clone())
+                    .child(
+                        Icon::new(IconName::BellOff)
+                            .text_color(mute_color)
+                            .size(px(12.)),
+                    ),
+            );
+        }
         // Drag the row onto another section's header or rows to move it there, with
         // Slack's drag-layer preview; a row also takes drops for its own section.
         let drag = ChannelDrag {
@@ -1263,7 +1322,8 @@ impl Sidebar {
                 .filter(|section| {
                     matches!(section.kind, SectionKind::Standard | SectionKind::Stars)
                 })
-                .map(|section| section.id.clone()),
+                .map(|section| section.id.clone())
+                .or_else(|| (key.as_ref() == "local-starred").then(|| "local-starred".to_owned())),
             position: Point::default(),
         };
         let row = row.on_drag(drag, |drag: &ChannelDrag, position, _, cx| {

@@ -207,9 +207,7 @@ impl Sidebar {
     /// dropdown "Unreads & drafts" section (the root adds drafted conversations).
     pub fn unread_ids(&self) -> Vec<ChannelId> {
         let watermark = self.read_watermark();
-        self.fixtures
-            .channels
-            .iter()
+        self.home_channels()
             .chain(&self.fixtures.dms)
             .filter(|conversation| self.unread_in(conversation, watermark.as_ref()).count > 0)
             .map(|conversation| conversation.id.clone())
@@ -222,9 +220,7 @@ impl Sidebar {
     pub fn search_unread_counts(&self) -> (Vec<(ChannelId, u32)>, (bool, u32)) {
         let watermark = self.read_watermark();
         let mentions = self
-            .fixtures
-            .channels
-            .iter()
+            .home_channels()
             .chain(&self.fixtures.dms)
             .filter_map(|conversation| {
                 let mentions = self.unread_in(conversation, watermark.as_ref()).mentions;
@@ -232,5 +228,73 @@ impl Sidebar {
             })
             .collect();
         (mentions, self.threads_unread)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::gpui;
+    use slackless_core::api::ConversationCounts;
+
+    use super::*;
+
+    #[gpui::test]
+    fn unread_ids_and_search_unread_counts_include_session_joined_channels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.messages.clear();
+        fx.counts.clear();
+        let selected = fx.channels[0].id.clone();
+        let joined_id = ChannelId::from("C0JOINED_UNREAD");
+        fx.counts.insert(
+            joined_id.clone(),
+            ConversationCounts {
+                id: joined_id.clone(),
+                has_unreads: true,
+                mention_count: 2,
+                ..Default::default()
+            },
+        );
+        let fx = Arc::new(fx);
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let entity = Sidebar::new(fx, selected, window, cx);
+            *slot_in.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+        sidebar.update(vcx, |s, cx| {
+            assert!(!s.unread_ids().contains(&joined_id));
+            s.add_channel(
+                Conversation {
+                    id: joined_id.clone(),
+                    name: Some("freshly-joined".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(
+                s.unread_ids().contains(&joined_id),
+                "session-joined unread channel must appear in unread_ids()"
+            );
+            let (mentions, _) = s.search_unread_counts();
+            assert!(
+                mentions.contains(&(joined_id.clone(), 2)),
+                "session-joined channel mentions must appear in search_unread_counts()"
+            );
+        });
     }
 }

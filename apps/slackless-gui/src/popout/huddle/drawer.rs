@@ -291,16 +291,34 @@ impl PopoutWindow {
         let hover = pal.drawer_hover;
 
         let jump_for_links = on_jump.clone();
+        let huddle_channel = channel.clone();
+        let fixtures_for_links = Arc::clone(&self.fixtures);
         let links: LinkHandler = Rc::new(move |target, _, cx| match target {
             LinkTarget::Url(url) => cx.open_url(url.as_ref()),
             LinkTarget::Channel(ch) => jump_for_links(ch.clone(), None, false, cx),
             LinkTarget::Thread { channel, thread_ts } => {
                 jump_for_links(channel.clone(), Some(thread_ts.clone()), true, cx)
             }
-            LinkTarget::EditHistory { channel, ts } => {
-                jump_for_links(channel.clone(), Some(ts.clone()), false, cx)
+            LinkTarget::EditHistory {
+                channel: target_ch,
+                ts,
+            } => {
+                if let Some(ch) =
+                    crate::popout::resolve_edit_history_channel(target_ch, Some(&huddle_channel))
+                {
+                    jump_for_links(ch, Some(ts), false, cx);
+                }
             }
-            LinkTarget::Profile(_) => {}
+            LinkTarget::Profile(uid) => {
+                if let Some((target_ch, target_ts)) = crate::popout::resolve_profile_jump_target(
+                    &fixtures_for_links,
+                    &uid,
+                    Some(huddle_channel.clone()),
+                    None,
+                ) {
+                    jump_for_links(target_ch, target_ts, false, cx);
+                }
+            }
         });
 
         let view = cx.entity();
@@ -380,6 +398,7 @@ impl PopoutWindow {
             };
             let row_body = message_row_in_thread(
                 &self.fixtures,
+                Some(&channel),
                 msg,
                 Some(&handler),
                 Some(&links),
@@ -511,6 +530,7 @@ impl PopoutWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
                     .track_scroll(&self.huddle_thread_scroll)
                     .py_3()
                     .gap_1()

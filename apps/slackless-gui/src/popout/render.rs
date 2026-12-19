@@ -20,7 +20,7 @@ use slackless_core::{CollabCommand, WorkspaceCommand};
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin};
 use crate::messages::{
-    LinkHandler, message_row_in_thread, message_row_linked, reply_bar, same_group,
+    LinkHandler, message_row_in_thread_cached, message_row_linked_cached, reply_bar, same_group,
 };
 
 use super::{JumpHandler, PopoutKind, PopoutWindow};
@@ -282,21 +282,30 @@ impl PopoutWindow {
                 in_thread: !is_conversation
                     && matches!(&self.kind, PopoutKind::Thread { thread_ts, .. } if msg.ts != *thread_ts),
             };
+            let rc_msg = self.cached_message_rc(msg);
             let row_body = if is_conversation {
-                message_row_linked(
+                message_row_linked_cached(
                     &self.fixtures,
-                    msg,
+                    Some(&channel),
+                    &rc_msg,
+                    &self.body_cache,
                     Some(&handler),
                     Some(links),
                     grouped,
                     cx,
                 )
             } else {
-                message_row_in_thread(
+                message_row_in_thread_cached(
                     &self.fixtures,
-                    msg,
+                    Some(&channel),
+                    &rc_msg,
+                    &self.body_cache,
+                    None,
                     Some(&handler),
                     Some(links),
+                    None,
+                    None,
+                    None,
                     grouped,
                     cx,
                 )
@@ -401,6 +410,7 @@ impl PopoutWindow {
             .py_3()
             .gap_1()
             .overflow_y_scroll()
+            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
             .track_scroll(&self.scroll)
             .children(rows)
     }

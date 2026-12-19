@@ -545,6 +545,7 @@ impl PopoutWindow {
                 } else {
                     (send_leave)(HuddleCommand::Leave.into());
                 }
+                this.close_image_viewer(window, cx);
                 window.remove_window();
             }));
 

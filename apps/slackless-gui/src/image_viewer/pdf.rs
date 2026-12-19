@@ -414,6 +414,9 @@ impl ImageViewer {
                     rendering: HashSet::new(),
                     rendering_thumbs: HashSet::new(),
                     extracting_text: HashSet::new(),
+                    failed_pages: HashSet::new(),
+                    failed_thumbs: HashSet::new(),
+                    failed_texts: HashSet::new(),
                     error: Some("PDF preview requires a signed-in workspace.".to_owned()),
                     scroll: ScrollHandle::new(),
                     minimap_scroll: ScrollHandle::new(),
@@ -485,6 +488,9 @@ impl ImageViewer {
             rendering: HashSet::new(),
             rendering_thumbs: HashSet::new(),
             extracting_text: HashSet::new(),
+            failed_pages: HashSet::new(),
+            failed_thumbs: HashSet::new(),
+            failed_texts: HashSet::new(),
             error: None,
             scroll: ScrollHandle::new(),
             minimap_scroll: ScrollHandle::new(),
@@ -565,6 +571,10 @@ impl ImageViewer {
                 }
                 keep
             });
+            pb.render_tasks.retain(|&page_ix, _| {
+                let ix = page_ix as usize;
+                ix >= keep_start && ix <= keep_end
+            });
 
             // Prune far-away minimap thumbnails around the visible minimap band (or main document
             // band when the minimap rail is hidden) so long PDFs never leak thumbnail GPU textures.
@@ -599,18 +609,22 @@ impl ImageViewer {
                     let (start, end) = sel.ordered();
                     (start.page as usize, end.page as usize)
                 });
-            pb.page_texts.retain(|&ix, _| {
-                let ix = ix as usize;
+            let keep_text_page = |ix: usize| {
                 let in_window = ix >= text_keep_start && ix <= text_keep_end;
                 let in_selection = sel_range.is_some_and(|(lo, hi)| ix >= lo && ix <= hi);
                 in_window || in_selection
+            };
+            pb.page_texts.retain(|&ix, _| keep_text_page(ix as usize));
+            pb.page_bounds.retain(|&ix, _| keep_text_page(ix as usize));
+            pb.text_tasks.retain(|&page_ix, _| {
+                let keep = keep_text_page(page_ix as usize);
+                if !keep {
+                    pb.extracting_text.remove(&page_ix);
+                }
+                keep
             });
-            pb.page_bounds.retain(|&ix, _| {
-                let ix = ix as usize;
-                let in_window = ix >= text_keep_start && ix <= text_keep_end;
-                let in_selection = sel_range.is_some_and(|(lo, hi)| ix >= lo && ix <= hi);
-                in_window || in_selection
-            });
+            pb.extracting_text
+                .retain(|&page_ix| keep_text_page(page_ix as usize));
 
             let total = pb.page_count.unwrap_or(pb.page_dims.len() as u32);
             (doc, total, range, minimap_range, images_to_evict)
@@ -618,7 +632,7 @@ impl ImageViewer {
         for img in images_to_evict {
             // Only drop the Metal texture when nothing else (such as `PdfRenderCache`) holds it.
             if Arc::strong_count(&img) == 1 {
-                crate::media::evict_pdf_image(img, Some(window));
+                crate::media::evict_pdf_image(img, Some(window), cx);
             }
         }
 
@@ -629,7 +643,9 @@ impl ImageViewer {
         for ix_usize in prefetch_range {
             let page_ix = ix_usize as u32;
             let need_text = self.pdf_playback().is_some_and(|pb| {
-                !pb.page_texts.contains_key(&page_ix) && !pb.extracting_text.contains(&page_ix)
+                !pb.page_texts.contains_key(&page_ix)
+                    && !pb.extracting_text.contains(&page_ix)
+                    && !pb.failed_texts.contains(&page_ix)
             });
             if need_text {
                 text_to_spawn.push(page_ix);
@@ -651,14 +667,15 @@ impl ImageViewer {
                 if let Some((_, old_img)) = displaced
                     && Arc::strong_count(&old_img) == 1
                 {
-                    crate::media::evict_pdf_image(old_img, Some(window));
+                    crate::media::evict_pdf_image(old_img, Some(window), cx);
                 }
                 continue;
             }
-            let in_flight = self
-                .pdf_playback()
-                .is_some_and(|pb| pb.is_rendering_page_at_tier(page_ix, tier_w));
-            if !in_flight {
+            let in_flight_or_failed = self.pdf_playback().is_some_and(|pb| {
+                pb.is_rendering_page_at_tier(page_ix, tier_w)
+                    || pb.failed_pages.contains(&(page_ix, tier_w))
+            });
+            if !in_flight_or_failed {
                 to_spawn.push(page_ix);
             }
         }
@@ -675,8 +692,13 @@ impl ImageViewer {
                     if let Some(Playback::Pdf(pb)) = viewer.playback.as_mut() {
                         pb.extracting_text.remove(&page_ix);
                         pb.text_tasks.remove(&page_ix);
-                        if let Ok(page_text) = res {
-                            pb.page_texts.insert(page_ix, page_text);
+                        match res {
+                            Ok(page_text) => {
+                                pb.page_texts.insert(page_ix, page_text);
+                            }
+                            Err(_) => {
+                                pb.failed_texts.insert(page_ix);
+                            }
                         }
                     }
                     cx.notify();
@@ -703,27 +725,32 @@ impl ImageViewer {
                         if pb.is_rendering_page_at_tier(page_ix, tier_w) {
                             pb.render_tasks.remove(&page_ix);
                         }
-                        if let Ok(rendered) = res {
-                            crate::media::store_cached_pdf_page(
-                                fid,
-                                page_ix,
-                                tier_w,
-                                tier_h,
-                                page_count,
-                                rendered.clone(),
-                                Some(window),
-                                cx,
-                            );
-                            let keep_existing = pb
-                                .pages
-                                .get(&page_ix)
-                                .is_some_and(|&(existing_tier, _)| existing_tier > tier_w);
-                            if !keep_existing
-                                && let Some((_, old_img)) =
-                                    pb.pages.insert(page_ix, (tier_w, rendered.image))
-                                && Arc::strong_count(&old_img) == 1
-                            {
-                                crate::media::evict_pdf_image(old_img, Some(window));
+                        match res {
+                            Ok(rendered) => {
+                                crate::media::store_cached_pdf_page(
+                                    fid,
+                                    page_ix,
+                                    tier_w,
+                                    tier_h,
+                                    page_count,
+                                    rendered.clone(),
+                                    Some(window),
+                                    cx,
+                                );
+                                let keep_existing = pb
+                                    .pages
+                                    .get(&page_ix)
+                                    .is_some_and(|&(existing_tier, _)| existing_tier > tier_w);
+                                if !keep_existing
+                                    && let Some((_, old_img)) =
+                                        pb.pages.insert(page_ix, (tier_w, rendered.image))
+                                    && Arc::strong_count(&old_img) == 1
+                                {
+                                    crate::media::evict_pdf_image(old_img, Some(window), cx);
+                                }
+                            }
+                            Err(_) => {
+                                pb.failed_pages.insert((page_ix, tier_w));
                             }
                         }
                     }
@@ -740,10 +767,12 @@ impl ImageViewer {
             let mut thumbs_to_spawn: Vec<u32> = Vec::new();
             for ix_usize in thumb_range {
                 let page_ix = ix_usize as u32;
-                let have_or_inflight = self.pdf_playback().is_some_and(|pb| {
-                    pb.thumbs.contains_key(&page_ix) || pb.rendering_thumbs.contains(&page_ix)
+                let have_or_inflight_or_failed = self.pdf_playback().is_some_and(|pb| {
+                    pb.thumbs.contains_key(&page_ix)
+                        || pb.rendering_thumbs.contains(&page_ix)
+                        || pb.failed_thumbs.contains(&page_ix)
                 });
-                if !have_or_inflight {
+                if !have_or_inflight_or_failed {
                     thumbs_to_spawn.push(page_ix);
                 }
             }
@@ -765,11 +794,18 @@ impl ImageViewer {
                         if let Some(Playback::Pdf(pb)) = viewer.playback.as_mut() {
                             pb.rendering_thumbs.remove(&page_ix);
                             pb.thumb_tasks.remove(&page_ix);
-                            if let Ok(rendered) = res
-                                && let Some(old_thumb) = pb.thumbs.insert(page_ix, rendered.image)
-                                && Arc::strong_count(&old_thumb) == 1
-                            {
-                                crate::media::evict_pdf_image(old_thumb, Some(window));
+                            match res {
+                                Ok(rendered) => {
+                                    if let Some(old_thumb) =
+                                        pb.thumbs.insert(page_ix, rendered.image)
+                                        && Arc::strong_count(&old_thumb) == 1
+                                    {
+                                        crate::media::evict_pdf_image(old_thumb, Some(window), cx);
+                                    }
+                                }
+                                Err(_) => {
+                                    pb.failed_thumbs.insert(page_ix);
+                                }
                             }
                         }
                         cx.notify();
@@ -1400,6 +1436,140 @@ mod tests {
                 );
             });
 
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+        vcx.run_until_parked();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn pdf_failed_page_thumb_and_text_tasks_record_failure_and_never_spin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path = write_synthetic_pdf("fail-no-spin", 1);
+        let (iv, mut vcx) = mount_pdf_viewer("F_PDF_FAIL_SPIN", path.clone(), cx);
+        vcx.run_until_parked();
+
+        let tier_w = vcx.update(|window, cx| {
+            let tier_w = pdf_render_tier(ZOOM_STEPS[iv.read(cx).zoom_ix], window.scale_factor()).0;
+            // Append an out-of-range page entry so hayro returns `Err` for page 1's full render,
+            // minimap thumbnail, and text extraction.
+            iv.update(cx, |v, cx| {
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    pb.page_dims.push((612.0, 792.0));
+                    pb.page_count = Some(2);
+                    pb.cached_page_layout = None;
+                    pb.cached_minimap_layout = None;
+                }
+                v.jump_to_pdf_page(1, window, cx);
+            });
+            let _ = window.draw(cx);
+            tier_w
+        });
+
+        // Must settle cleanly instead of respawning failing tasks in an infinite loop.
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let pb = iv.read(cx).pdf_playback().expect("pdf playback");
+            assert!(
+                pb.failed_pages.contains(&(1, tier_w)),
+                "failed page render must be recorded in failed_pages"
+            );
+            assert!(
+                pb.failed_thumbs.contains(&1),
+                "failed minimap thumb must be recorded in failed_thumbs"
+            );
+            assert!(
+                pb.failed_texts.contains(&1),
+                "failed page text extraction must be recorded in failed_texts"
+            );
+            assert!(pb.render_tasks.is_empty());
+            assert!(pb.thumb_tasks.is_empty());
+            assert!(pb.text_tasks.is_empty());
+
+            // Calling ensure_visible_pdf_pages again must NOT respawn any failed task.
+            iv.update(cx, |v, cx| v.ensure_visible_pdf_pages(window, cx));
+            let pb = iv.read(cx).pdf_playback().expect("pdf playback");
+            assert!(
+                !pb.render_tasks.contains_key(&1),
+                "failed page must not respawn render_tasks"
+            );
+            assert!(
+                !pb.thumb_tasks.contains_key(&1),
+                "failed thumb must not respawn thumb_tasks"
+            );
+            assert!(
+                !pb.text_tasks.contains_key(&1) && !pb.extracting_text.contains(&1),
+                "failed text extraction must not respawn text_tasks"
+            );
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+        vcx.run_until_parked();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn pdf_jumping_far_away_prunes_offscreen_render_and_text_tasks(cx: &mut gpui::TestAppContext) {
+        let path = write_synthetic_pdf("prune-tasks-40", 40);
+        let (iv, mut vcx) = mount_pdf_viewer("F_PDF_PRUNE_TASKS", path.clone(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            // Seed pending tasks for far-away page 0, plus a selected page 1 text task.
+            iv.update(cx, |v, cx| {
+                let pending_render = cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                });
+                let pending_text_0 = cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                });
+                let pending_text_1 = cx.spawn(async move |_, _| {
+                    std::future::pending::<()>().await;
+                });
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    pb.render_tasks.insert(0, (1800, pending_render));
+                    pb.text_tasks.insert(0, pending_text_0);
+                    pb.extracting_text.insert(0);
+                    pb.text_tasks.insert(1, pending_text_1);
+                    pb.extracting_text.insert(1);
+                    pb.selection = Some(PdfTextSelection {
+                        anchor: PdfTextPos {
+                            page: 1,
+                            char_ix: 0,
+                        },
+                        focus: PdfTextPos {
+                            page: 1,
+                            char_ix: 3,
+                        },
+                        dragging: false,
+                        active: true,
+                    });
+                }
+
+                // Jump far away to page 35: page 0's out-of-window render & text tasks must be
+                // dropped/cancelled while selected page 1's text task is preserved.
+                v.jump_to_pdf_page(35, window, cx);
+                let pb = v.pdf_playback().expect("pdf playback");
+                assert!(
+                    !pb.render_tasks.contains_key(&0),
+                    "out-of-window render_tasks entry for page 0 must be pruned"
+                );
+                assert!(
+                    !pb.text_tasks.contains_key(&0),
+                    "out-of-window text_tasks entry for page 0 must be pruned"
+                );
+                assert!(
+                    !pb.extracting_text.contains(&0),
+                    "out-of-window extracting_text marker for page 0 must be pruned"
+                );
+                assert!(
+                    pb.text_tasks.contains_key(&1) && pb.extracting_text.contains(&1),
+                    "active selection page 1 text task must be preserved"
+                );
+            });
             iv.update(cx, |v, cx| v.evict_assets(window, cx));
         });
         vcx.run_until_parked();

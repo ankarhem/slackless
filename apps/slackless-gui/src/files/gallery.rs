@@ -182,9 +182,7 @@ impl RenderOnce for Gallery {
                             .child(Icon::new(IconName::Download).size(px(14.)).text_color(meta))
                             .child("Download all")
                             .on_click(move |_, window, cx| {
-                                for (url, name) in &downloads {
-                                    crate::media::download(url.clone(), name.clone(), window, cx);
-                                }
+                                crate::media::download_all(downloads.clone(), window, cx);
                             }),
                     )
             });

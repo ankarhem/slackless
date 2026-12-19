@@ -12,6 +12,21 @@ use super::{ImageViewer, ViewerVideo};
 
 /// Number of post-pause/seek ticks before the viewer's video timer idles at 0% CPU.
 const VIEWER_SETTLE_TICKS: u32 = 15;
+/// Default volume restored when unmuting a video whose volume was lowered to 0%.
+const UNMUTE_RESTORE_VOLUME: f32 = 0.5;
+
+/// Compute `(next_muted, restore_volume)` when toggling mute on a video whose current player
+/// state is `(muted, volume)`. Effectively muted videos (`muted || volume <= 0.001`) unmute and
+/// restore a sensible audible volume when `volume <= 0.001`.
+fn next_mute_transition(muted: bool, volume: f32) -> (bool, Option<f32>) {
+    let effective_volume = if volume.is_finite() { volume } else { 1.0 };
+    if muted || effective_volume <= 0.001 {
+        let restore = (effective_volume <= 0.001).then_some(UNMUTE_RESTORE_VOLUME);
+        (false, restore)
+    } else {
+        (true, None)
+    }
+}
 
 /// What the stage and the transport read off the player between ticks.
 pub(super) struct VideoState {
@@ -160,6 +175,9 @@ impl ImageViewer {
                 match open_res {
                     Ok(player) => {
                         if let Some(handoff) = carry {
+                            if handoff.muted {
+                                player.set_muted(true);
+                            }
                             if (handoff.rate - 1.0).abs() > 0.01 {
                                 player.set_rate(handoff.rate);
                             }
@@ -292,13 +310,18 @@ impl ImageViewer {
         cx.notify();
     }
 
-    /// Toggle mute/unmute on the viewer's currently open video.
+    /// Toggle mute/unmute on the viewer's currently open video. When unmuting at `0%` volume,
+    /// restores a sensible audible level so pressing `m` or clicking mute always restores sound.
     pub fn toggle_video_mute(&mut self, cx: &mut Context<Self>) {
         let Some(player) = self.video_playback().and_then(|pb| pb.player.as_ref()) else {
             return;
         };
-        let muted = !player.state().muted;
-        player.set_muted(muted);
+        let st = player.state();
+        let (next_muted, restore_volume) = next_mute_transition(st.muted, st.volume);
+        if let Some(vol) = restore_volume {
+            player.set_volume(vol);
+        }
+        player.set_muted(next_muted);
         cx.notify();
     }
 
@@ -440,5 +463,122 @@ mod tests {
                 "evict_assets must evict the video poster on viewer close"
             );
         });
+    }
+
+    #[test]
+    fn toggle_video_mute_transition_restores_audio_at_zero_volume() {
+        // Lowered to 0% without muted flag -> unmute and restore default volume.
+        assert_eq!(
+            next_mute_transition(false, 0.0),
+            (false, Some(UNMUTE_RESTORE_VOLUME))
+        );
+        assert_eq!(
+            next_mute_transition(false, 0.0005),
+            (false, Some(UNMUTE_RESTORE_VOLUME))
+        );
+        // Muted AND at 0% volume -> unmute and restore default volume.
+        assert_eq!(
+            next_mute_transition(true, 0.0),
+            (false, Some(UNMUTE_RESTORE_VOLUME))
+        );
+        // Muted with non-zero saved volume -> unmute while keeping existing volume.
+        assert_eq!(next_mute_transition(true, 0.7), (false, None));
+        // Audible -> mute without altering volume.
+        assert_eq!(next_mute_transition(false, 1.0), (true, None));
+        assert_eq!(next_mute_transition(false, f32::NAN), (true, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn toggle_video_mute_at_zero_volume_restores_native_player_volume(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::huddle::clips::mux_h264_mp4;
+        use slackless_core::huddle::video::H264VideoEncoder;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let w = 160usize;
+        let h = 96usize;
+        let mut enc = H264VideoEncoder::new_screen().expect("openh264 screen encoder");
+        let y_len = w * h;
+        let uv_len = (w / 2) * (h / 2);
+        let u_plane = vec![128u8; uv_len];
+        let v_plane = vec![128u8; uv_len];
+        let mut frames = Vec::new();
+        for f in 0..8u8 {
+            let pixels = vec![f.saturating_mul(20); y_len];
+            frames.push(
+                enc.encode_i420(&pixels, &u_plane, &v_plane, w, h)
+                    .expect("encode frame"),
+            );
+        }
+        let mp4 = mux_h264_mp4(w as u32, h as u32, 12, &frames).expect("mux mp4");
+        let path = std::env::temp_dir().join(format!(
+            "slackless-viewer-mute-test-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, &mp4).expect("write temp mp4");
+
+        let player = NativeVideoPlayer::open(&path).expect("open synthetic mp4");
+        player.set_volume(0.0);
+        player.set_muted(false);
+
+        let items = Rc::new(vec![ViewerImage {
+            source: crate::image_viewer::item::empty_placeholder_source(),
+            name: "clip.mp4".into(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Image,
+        }]);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let iv = host.read(cx).0.clone();
+            iv.update(cx, |v, cx| {
+                v.playback = Some(Playback::Video(VideoPlayback {
+                    loading: false,
+                    player: Some(player),
+                    last_frame: None,
+                    error: None,
+                    fallback_duration_secs: 1.0,
+                    _load_task: None,
+                    tick_task: None,
+                }));
+                v.toggle_video_mute(cx);
+                let st = v.video_state();
+                assert!(
+                    !st.muted,
+                    "unmuting at 0% volume must not leave player muted"
+                );
+                assert!(
+                    (st.volume - UNMUTE_RESTORE_VOLUME).abs() < 0.05,
+                    "unmuting at 0% volume must restore audible volume, got {}",
+                    st.volume
+                );
+                v.evict_assets(window, cx);
+            });
+        });
+        let _ = std::fs::remove_file(&path);
     }
 }

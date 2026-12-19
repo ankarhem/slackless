@@ -3291,8 +3291,10 @@ fn unreads_section_renders_unread_conversations_once_without_duplicate_unread_ma
             "each of the 3 unread conversations must emit ListChild::Unread exactly once"
         );
         // Starred section had only `ch_unread_plain` so it is omitted; VIPs had only `dm_unread` so it is omitted.
+        // Under default HomePrefs (`sort: 0` = Alpha), `"home-unreads-section"` sorts `D0ALICE` ("alice lind")
+        // ahead of `C0ENG` ("engineering") and `C0RANDOM` ("random").
         let heads = s.section_heads.borrow();
-        assert_eq!(heads.first(), Some(&ch_unread_custom));
+        assert_eq!(heads.first(), Some(&dm_unread));
         assert!(
             !heads.iter().skip(1).any(|id| {
                 *id == ch_unread_custom || *id == ch_unread_plain || *id == dm_unread
@@ -3429,5 +3431,911 @@ fn pending_star_optimistic_move_and_external_connect_section_routing(
         assert_eq!(rows_after[0], ch_to_star);
         assert!(rows_after[1..].contains(&ch_already_starred));
         assert_eq!(heads_after.last(), Some(&ch_connect_id));
+    });
+}
+
+#[gpui::test]
+fn workspace_header_handles_oob_active_workspace_with_one_or_zero_workspaces(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::types::{Team, TeamId};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    // 1-workspace fixtures rendered with out-of-bounds `active_workspace = 1`.
+    let mut fx_one = crate::fixtures::load();
+    let only_team = Team {
+        id: TeamId::from("T0ONLY"),
+        name: "Only Workspace".into(),
+        ..Default::default()
+    };
+    fx_one.teams = vec![only_team.clone()];
+    fx_one.set_rail_workspaces(vec![only_team]);
+    let ch0 = fx_one.channels[0].id.clone();
+
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = slot.clone();
+    let fx_one = Arc::new(fx_one);
+    let sel = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx_one, sel, window, cx);
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| s.set_workspace(1, cx));
+        let _ = window.draw(cx);
+    });
+
+    // 0-workspace fixtures (empty rail_workspaces and empty teams) with `active_workspace = 1`.
+    let mut fx_zero = crate::fixtures::load();
+    fx_zero.teams.clear();
+    fx_zero.set_rail_workspaces(Vec::new());
+    let fx_zero = Arc::new(fx_zero);
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.set_fixtures(fx_zero, cx);
+            s.set_workspace(1, cx);
+        });
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui::test]
+fn section_collapse_persists_in_section_prefs_and_merges_remote_deltas(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.collapsed_sections = HashSet::from(["S_REMOTE_OLD".to_owned()]);
+    let ch0 = fx.channels[0].id.clone();
+    let fx = Arc::new(fx);
+
+    let prefs_changed = Rc::new(RefCell::new(0usize));
+    let prefs_sub = prefs_changed.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let sel = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, sel, window, cx);
+        cx.subscribe(&entity, move |_, _, event: &SidebarEvent, _| {
+            if matches!(event, SidebarEvent::SectionPrefsChanged) {
+                *prefs_sub.borrow_mut() += 1;
+            }
+        })
+        .detach();
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.update(vcx, |s, cx| {
+        // Local toggle collapses "channels" and emits SectionPrefsChanged.
+        s.toggle_section_collapsed(SharedString::from("channels"), cx);
+        assert!(s.collapsed.contains("channels"));
+        assert!(s.collapsed.contains("S_REMOTE_OLD"));
+    });
+    vcx.run_until_parked();
+    assert_eq!(*prefs_changed.borrow(), 1);
+
+    sidebar.update(vcx, |s, cx| {
+        // Export -> legacy restore -> explicit clear -> restore round-trips collapsed sections.
+        let exported = s.export_section_prefs();
+        let exported_collapsed = exported
+            .collapsed
+            .as_ref()
+            .expect("export_section_prefs must populate Some(collapsed)");
+        assert!(exported_collapsed.contains("channels"));
+        assert!(exported_collapsed.contains("S_REMOTE_OLD"));
+
+        // Legacy pre-Wave-10 JSON without `"collapsed"` preserves existing collapsed sections.
+        let legacy: crate::bridge::SectionPrefs =
+            serde_json::from_str(r#"{"filters":{"channels":"Unreads"},"sorts":{}}"#)
+                .expect("legacy section prefs json");
+        assert_eq!(legacy.collapsed, None);
+        s.restore_section_prefs(legacy, cx);
+        assert!(
+            s.collapsed.contains("S_REMOTE_OLD"),
+            "legacy SectionPrefs without collapsed key must preserve Slack-synced collapsed_sections"
+        );
+        assert!(s.collapsed.contains("channels"));
+
+        // Explicit empty `Some(HashSet::new())` clears collapsed; restoring `exported` brings them back.
+        s.restore_section_prefs(
+            crate::bridge::SectionPrefs {
+                collapsed: Some(HashSet::new()),
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(s.collapsed.is_empty());
+        s.restore_section_prefs(exported, cx);
+        assert!(s.collapsed.contains("channels"));
+        assert!(s.collapsed.contains("S_REMOTE_OLD"));
+
+        // Remote snapshot removes S_REMOTE_OLD and adds S_REMOTE_NEW without wiping local "channels".
+        let mut next = crate::fixtures::load();
+        next.collapsed_sections = HashSet::from(["S_REMOTE_NEW".to_owned()]);
+        s.set_fixtures(Arc::new(next), cx);
+        assert!(
+            s.collapsed.contains("channels"),
+            "local collapse toggle must survive remote collapsed_sections delta"
+        );
+        assert!(
+            s.collapsed.contains("S_REMOTE_NEW"),
+            "remote addition must be merged into collapsed"
+        );
+        assert!(
+            !s.collapsed.contains("S_REMOTE_OLD"),
+            "remote removal must be removed from collapsed"
+        );
+    });
+}
+
+#[gpui::test]
+fn set_latest_bubbles_older_dm_first_in_recency_and_priority_and_revives_dormant(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::{ConversationProperties, Ts};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.latest.clear();
+    let selected = fx.channels[0].id.clone();
+    let older_dm = fx.dms[0].id.clone();
+    let newer_dm = fx.dms[1].id.clone();
+    fx.counts.insert(
+        older_dm.clone(),
+        ConversationCounts {
+            id: older_dm.clone(),
+            latest: Some(Ts::from("1700000100.000100")),
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        newer_dm.clone(),
+        ConversationCounts {
+            id: newer_dm.clone(),
+            latest: Some(Ts::from("1700000200.000100")),
+            ..Default::default()
+        },
+    );
+    let mut dormant_props = ConversationProperties::default();
+    dormant_props
+        .extra
+        .insert("is_dormant".to_owned(), serde_json::Value::Bool(true));
+    fx.dms[0].properties = Some(dormant_props);
+    let dms_snapshot = [fx.dms[0].clone(), fx.dms[1].clone()];
+
+    let fx = Arc::new(fx);
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = slot.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, selected, window, cx);
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.update(vcx, |s, cx| {
+        let key = SharedString::from("dms");
+        let mut rows: Vec<&Conversation> = dms_snapshot.iter().collect();
+        s.sort_section_rows(&key, true, &mut rows, None);
+        assert_eq!(rows[0].id, newer_dm);
+
+        // Fresh message on `older_dm` bubbles it ahead of `newer_dm` in Recency and Priority,
+        // and revives its dormant flag without waiting for a full snapshot refresh.
+        let now_secs = 1_750_000_000i64;
+        assert!(s.is_dormant_at(&dms_snapshot[0], now_secs));
+        let newest_msg = Message {
+            ts: Ts::from(format!("{}.000200", now_secs - 60)),
+            text: "just arrived".into(),
+            ..Default::default()
+        };
+        s.set_latest(older_dm.clone(), Some(newest_msg), cx);
+
+        let mut recency_rows: Vec<&Conversation> = dms_snapshot.iter().collect();
+        s.sort_section_rows(&key, true, &mut recency_rows, None);
+        assert_eq!(
+            recency_rows[0].id, older_dm,
+            "fresh_latest must bubble older DM first under Recency"
+        );
+
+        s.set_section_sort(key.clone(), SectionSort::Priority, cx);
+        let mut priority_rows: Vec<&Conversation> = dms_snapshot.iter().collect();
+        s.sort_section_rows(&key, true, &mut priority_rows, None);
+        assert_eq!(
+            priority_rows[0].id, older_dm,
+            "fresh_latest must bubble older DM first under Priority"
+        );
+        assert!(
+            !s.is_dormant_at(&dms_snapshot[0], now_secs),
+            "fresh_latest inside 30 days must revive dormant conversation"
+        );
+    });
+}
+
+#[gpui::test]
+fn sidebar_section_fixes_vip_dedup_optional_sorts_local_star_dnd_and_monotonic_ids(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::Ts;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.latest.clear();
+    fx.notify_levels.clear();
+    let ch0 = fx.channels[0].id.clone(); // general
+    let ch1 = fx.channels[1].id.clone(); // random
+    let ch2 = fx.channels[2].id.clone(); // engineering
+    let dm0 = fx.dms[0].id.clone(); // Alice
+    let dm1 = fx.dms[1].id.clone(); // Bob
+    let alice_handle = fx.dms[0]
+        .user
+        .as_ref()
+        .and_then(|u| fx.user(u))
+        .map(|u| u.name.clone())
+        .expect("alice handle");
+    let bob_handle = fx.dms[1]
+        .user
+        .as_ref()
+        .and_then(|u| fx.user(u))
+        .map(|u| u.name.clone())
+        .expect("bob handle");
+    // Give Bob a newer timestamp than Alice so Recency puts Bob first in VIPs.
+    fx.counts.insert(
+        dm0.clone(),
+        ConversationCounts {
+            id: dm0.clone(),
+            latest: Some(Ts::from("1700000100.000100")),
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        dm1.clone(),
+        ConversationCounts {
+            id: dm1.clone(),
+            latest: Some(Ts::from("1700000200.000100")),
+            ..Default::default()
+        },
+    );
+    // Mark `ch1` ("random") and `ch2` ("engineering") unread so Alpha sorts engineering < random.
+    fx.counts.insert(
+        ch1.clone(),
+        ConversationCounts {
+            id: ch1.clone(),
+            has_unreads: true,
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        ch2.clone(),
+        ConversationCounts {
+            id: ch2.clone(),
+            has_unreads: true,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = slot.clone();
+    let sel = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, sel, window, cx);
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+    // 1. drop_target / drop_accepts accept drops into "local-starred".
+    let local_star_key = SharedString::from("local-starred");
+    assert_eq!(
+        drop_target(None, &local_star_key),
+        Some(Some("local-starred".to_owned()))
+    );
+    assert!(accepts_dms(None, &local_star_key));
+
+    sidebar.update(vcx, |s, cx| {
+        // 2. VIP DMs are sorted by Recency (Bob before Alice) and deduplicated out of "dms":
+        //    enabling VIPs adds only the VIPs section header (+1 child), never duplicate DM rows.
+        let baseline_children = s.section_list(None, cx).len();
+        s.set_vip_users(format!("{alice_handle}, {bob_handle}"), cx);
+        let vip_children = s.section_list(None, cx).len();
+        assert_eq!(
+            vip_children,
+            baseline_children + 1,
+            "VIP DMs must be excluded from Direct messages bucket instead of rendering twice"
+        );
+        let rows: Vec<ChannelId> = s.rows.borrow().iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(rows[0], dm1, "VIP section must sort by Recency (Bob first)");
+        assert_eq!(rows[1], dm0);
+
+        // 3. Unreads section sorts rows (Alpha: engineering before random).
+        s.set_vip_users(String::new(), cx);
+        s.set_home_prefs(
+            HomePrefs {
+                unreads_section: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let _ = s.section_list(None, cx);
+        let rows: Vec<ChannelId> = s.rows.borrow().iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(
+            rows[0], ch2,
+            "Unreads section must sort Alpha (#engineering first)"
+        );
+        assert_eq!(rows[1], ch1);
+
+        // 4. Local-starred sorts rows and supports drag-and-drop into/out of "local-starred".
+        s.set_home_prefs(HomePrefs::default(), cx);
+        s.move_channel(ch1.clone(), None, Some("local-starred".to_owned()), cx);
+        s.move_channel(ch2.clone(), None, Some("local-starred".to_owned()), cx);
+        assert!(s.local_starred.contains(&ch1));
+        assert!(s.local_starred.contains(&ch2));
+        let _ = s.section_list(None, cx);
+        let rows: Vec<ChannelId> = s.rows.borrow().iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(
+            rows[0], ch2,
+            "local-starred must sort Alpha (#engineering before #random)"
+        );
+        assert_eq!(rows[1], ch1);
+        // Dragging out of local-starred onto default bucket unstars it.
+        s.move_channel(ch2.clone(), Some("local-starred".to_owned()), None, cx);
+        assert!(!s.local_starred.contains(&ch2));
+
+        // 5. Monotonic local section IDs: create -> create -> delete -> create never collides.
+        s.add_section("First".into(), cx);
+        s.add_section("Second".into(), cx);
+        let id1 = s.section_set()[0].id.clone();
+        let id2 = s.section_set()[1].id.clone();
+        assert_ne!(id1, id2);
+        s.delete_section_local(&id1, cx);
+        s.add_section("Third".into(), cx);
+        let ids: Vec<String> = s.section_set().iter().map(|sec| sec.id.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(
+            ids[0], ids[1],
+            "monotonic local section IDs must never collide after delete: {ids:?}"
+        );
+        assert_ne!(ids[1], id1, "deleted local section ID must not be reused");
+    });
+}
+
+#[gpui::test]
+fn dms_tab_populates_rows_for_stepping_focus_dot_and_collapsed_chevron(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::assets::IconName;
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::Ts;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.latest.clear();
+    let ch0 = fx.channels[0].id.clone();
+    let dm_old = fx.dms[0].id.clone();
+    let dm_new = fx.dms[1].id.clone();
+    fx.latest.insert(
+        dm_old.clone(),
+        Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "older".into(),
+            ..Default::default()
+        },
+    );
+    fx.latest.insert(
+        dm_new.clone(),
+        Message {
+            ts: Ts::from("1700000500.000100"),
+            text: "newer".into(),
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        dm_new.clone(),
+        ConversationCounts {
+            id: dm_new.clone(),
+            has_unreads: true,
+            dm_count: 3,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(340.), gpui::px(900.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, ch0, window, cx);
+            *slot_in.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Switch to DMs tab and draw: `rows` & `section_heads` populate in recency order.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| s.show_nav(NavItem::Dms, cx));
+        let _ = window.draw(cx);
+    });
+    sidebar.read_with(&vcx, |s, _| {
+        assert_eq!(s.section_heads.borrow().first(), Some(&dm_new));
+        assert_eq!(
+            s.step(&dm_new, true, false),
+            Some(dm_old.clone()),
+            "step() on DMs tab must walk DMs in recency order"
+        );
+        assert!(matches!(s.dm_header_chevron(), IconName::ChevronDown));
+    });
+    let dm_pill_sel: &'static str = Box::leak(format!("dm-count-pill-{dm_new}").into_boxed_str());
+    let dm_dot_sel: &'static str = Box::leak(format!("dm-focus-dot-{dm_new}").into_boxed_str());
+    assert!(
+        vcx.debug_bounds(dm_pill_sel).is_some(),
+        "normal mode DM row must render count_pill"
+    );
+    assert!(vcx.debug_bounds(dm_dot_sel).is_none());
+
+    // 2. Focus Mode swaps count_pill for subtle focus_dot in dm_row().
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.self_state.focus_until = Some(i64::MAX);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds(dm_dot_sel).is_some(),
+        "Focus Mode DM row must render focus_dot"
+    );
+    assert!(
+        vcx.debug_bounds(dm_pill_sel).is_none(),
+        "Focus Mode DM row must hide bright count_pill"
+    );
+
+    // 3. Collapsing DM list flips header chevron to ChevronRight.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.toggle_section_collapsed(SharedString::from("dm-list"), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    sidebar.read_with(&vcx, |s, _| {
+        assert!(matches!(s.dm_header_chevron(), IconName::ChevronRight));
+    });
+}
+
+#[gpui::test]
+fn muted_channels_sort_to_bottom_and_filter_box_handles_at_handle_escape_enter_and_empty_state(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::Modifiers;
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::Ts;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.notify_levels.clear();
+    let ch_general = fx.channels[0].id.clone(); // general
+    let ch_eng = fx.channels[2].id.clone(); // engineering (would be first alphabetically!)
+    let ch_design = fx.channels[3].id.clone(); // design (muted WITH mention -> stays un-demoted)
+    let dm_alice = fx.dms[0].id.clone();
+    let alice_handle = fx.dms[0]
+        .user
+        .as_ref()
+        .and_then(|u| fx.user(u))
+        .map(|u| u.name.clone())
+        .expect("alice handle");
+
+    fx.notify_levels.insert(ch_eng.clone(), NotifyLevel::Muted);
+    fx.notify_levels
+        .insert(ch_design.clone(), NotifyLevel::Muted);
+    fx.counts.insert(
+        ch_eng.clone(),
+        ConversationCounts {
+            id: ch_eng.clone(),
+            has_unreads: true,
+            mention_count: 0,
+            latest: Some(Ts::from("1700009999.000100")),
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        ch_design.clone(),
+        ConversationCounts {
+            id: ch_design.clone(),
+            has_unreads: true,
+            mention_count: 2,
+            latest: Some(Ts::from("1700000500.000100")),
+            ..Default::default()
+        },
+    );
+    let chs_snapshot = [
+        fx.channels[0].clone(),
+        fx.channels[1].clone(),
+        fx.channels[2].clone(),
+        fx.channels[3].clone(),
+    ];
+    let fx = Arc::new(fx);
+
+    let selected_events = Rc::new(RefCell::new(Vec::<ChannelId>::new()));
+    let sel_sub = selected_events.clone();
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let sel = ch_general.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(340.), gpui::px(900.)),
+        move |window, cx| {
+            let entity = Sidebar::new(fx, sel, window, cx);
+            cx.subscribe(&entity, move |_, _, event: &SidebarEvent, _| {
+                if let SidebarEvent::SelectConversation(id) = event {
+                    sel_sub.borrow_mut().push(id.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        },
+    );
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Muted without mentions sorts to bottom in Alpha, Recency, and Priority;
+    //    muted with mentions stays un-demoted.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.home_prefs.show_muted = true;
+            let key = SharedString::from("channels");
+            for sort in [
+                SectionSort::Alpha,
+                SectionSort::Recency,
+                SectionSort::Priority,
+            ] {
+                s.set_section_sort(key.clone(), sort, cx);
+                let mut rows: Vec<&Conversation> = chs_snapshot.iter().collect();
+                s.sort_section_rows(&key, false, &mut rows, None);
+                assert_eq!(
+                    rows.last().map(|c| &c.id),
+                    Some(&ch_eng),
+                    "muted channel without mentions must sort last under {sort:?}"
+                );
+                assert_ne!(
+                    rows.last().map(|c| &c.id),
+                    Some(&ch_design),
+                    "muted channel WITH mentions must not be demoted under {sort:?}"
+                );
+            }
+            s.set_section_sort(key, SectionSort::Alpha, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let muted_sel: &'static str =
+        Box::leak(format!("sidebar-muted-channels-{ch_eng}").into_boxed_str());
+    assert!(
+        vcx.debug_bounds(muted_sel).is_some(),
+        "muted channel row must render BellOff trailing icon"
+    );
+
+    // 2. `@handle` matches DM by user handle, hides 0-match Channels section, shows clear button,
+    //    and Enter opens the top matching DM.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.find.update(cx, |input, cx| {
+                input.set_value(format!("@{alice_handle}"), window, cx);
+            });
+            s.find_query = format!("@{alice_handle}");
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("section-channels").is_none(),
+        "0-match Channels section must be hidden while filtering"
+    );
+    assert!(
+        vcx.debug_bounds("sidebar-find-clear").is_some(),
+        "clear X button must appear when filter is non-empty"
+    );
+    sidebar.read_with(&vcx, |s, _| {
+        assert_eq!(
+            s.top_find_match(false),
+            Some(dm_alice.clone()),
+            "@handle query must resolve matching DM as top find match"
+        );
+        assert!(
+            s.rows.borrow().iter().all(|(id, _)| *id == dm_alice),
+            "@handle query must only list matching DM"
+        );
+    });
+    // Pressing Enter inside the find input opens the top match.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| s.focus_find(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        selected_events.borrow().last(),
+        Some(&dm_alice),
+        "PressEnter in find box must open the top matching conversation"
+    );
+
+    // 3. Escape clears the non-empty filter box.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        sidebar.read_with(&vcx, |s, _| s.find_query.is_empty()),
+        "Escape in sidebar find box must clear query"
+    );
+
+    // 4. Non-empty query with 0 matches renders "No conversations match" empty state,
+    //    and clicking clear X resets it.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.find.update(cx, |input, cx| {
+                input.set_value("zzzz-no-match", window, cx);
+            });
+            s.find_query = "zzzz-no-match".into();
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("sidebar-find-empty").is_some(),
+        "0-match filter query must show 'No conversations match' empty state"
+    );
+    let clear_pt = vcx
+        .debug_bounds("sidebar-find-clear")
+        .expect("sidebar-find-clear button")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(sidebar.read_with(&vcx, |s, _| s.find_query.is_empty()));
+    assert!(vcx.debug_bounds("sidebar-find-empty").is_none());
+}
+
+#[gpui::test]
+fn starred_and_custom_section_vip_dm_renders_only_in_vip_section(cx: &mut gpui::TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let make_fx = || {
+        let mut f = crate::fixtures::load();
+        f.sections.clear();
+        f.collapsed_sections.clear();
+        f.notify_levels.clear();
+        f
+    };
+    let fx = make_fx();
+    let sel = fx.channels[0].id.clone();
+    let ch1 = fx.channels[1].id.clone();
+    let (vip_dm, vip_handle) = fx
+        .dms
+        .iter()
+        .find_map(|dm| {
+            let uid = dm.user.as_ref()?;
+            let user = fx.user(uid)?;
+            if !user.is_bot {
+                Some((dm.id.clone(), user.name.clone()))
+            } else {
+                None
+            }
+        })
+        .expect("human 1:1 DM in fixtures");
+    let fx_local = Arc::new(fx);
+
+    let slot = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx_local, sel, window, cx);
+        *slot_in.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = slot.borrow_mut().take().expect("mounted Sidebar");
+
+    // 1. No server sections: locally starring the VIP DM alone hides `local-starred` and renders
+    //    the DM only under `home-vip-section`.
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.active_only = false;
+            s.local_starred.insert(vip_dm.clone());
+            let before_len = s.section_list(None, cx).len();
+            s.set_vip_users(vip_handle.clone(), cx);
+            let after_len = s.section_list(None, cx).len();
+            assert_eq!(
+                after_len, before_len,
+                "moving sole local-starred VIP DM to home-vip-section must not add duplicate rows"
+            );
+            assert_eq!(
+                s.rows.borrow().first().map(|(id, _)| id),
+                Some(&vip_dm),
+                "VIP DM must render first in home-vip-section"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("section-home-vip-section").is_some(),
+        "home-vip-section must render for starred VIP DM"
+    );
+    assert!(
+        vcx.debug_bounds("section-local-starred").is_none(),
+        "local-starred must not render when its only item is already in home-vip-section"
+    );
+
+    // 2. When local-starred also contains a regular channel, local-starred renders only that
+    //    channel and does not duplicate the VIP DM.
+    sidebar.update(vcx, |s, cx| {
+        s.set_vip_users(String::new(), cx);
+        s.local_starred.insert(ch1.clone());
+        let without_vip_len = s.section_list(None, cx).len();
+        s.set_vip_users(vip_handle.clone(), cx);
+        let with_vip_len = s.section_list(None, cx).len();
+        assert_eq!(
+            with_vip_len,
+            without_vip_len + 1,
+            "enabling VIP must only add the VIP section header (+1), never duplicate the VIP DM in local-starred"
+        );
+    });
+
+    // 3. Server Stars section containing ONLY the VIP DM: VIP DM appears only in
+    //    `home-vip-section` and server Stars collapses away rather than duplicating it.
+    let mut fx_server = make_fx();
+    fx_server.sections = vec![
+        ChannelSection {
+            id: "S_STARS".into(),
+            name: "Starred".into(),
+            kind: SectionKind::Stars,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![vip_dm.clone()],
+        },
+        ChannelSection {
+            id: "S_CH".into(),
+            name: "Channels".into(),
+            kind: SectionKind::Channels,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: "S_DM".into(),
+            name: "Direct messages".into(),
+            kind: SectionKind::DirectMessages,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+    ];
+    let fx_server = Arc::new(fx_server);
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.set_vip_users(String::new(), cx);
+            s.set_fixtures(fx_server, cx);
+            let baseline_len = s.section_list(None, cx).len();
+            s.set_vip_users(vip_handle.clone(), cx);
+            let vip_len = s.section_list(None, cx).len();
+            assert_eq!(
+                vip_len, baseline_len,
+                "server Stars section with only the VIP DM must collapse away when moved to home-vip-section"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("section-home-vip-section").is_some(),
+        "home-vip-section must render with server sections"
+    );
+    assert!(
+        vcx.debug_bounds("section-S_STARS").is_none(),
+        "server Stars section must not duplicate the VIP DM"
+    );
+
+    // 4. Custom Standard section claiming the VIP DM: enabling VIPs moves the DM out of the
+    //    custom section into `home-vip-section` (only +1 for the VIP header, never +2).
+    let mut fx_custom = make_fx();
+    fx_custom.sections = vec![
+        ChannelSection {
+            id: "S_STARS".into(),
+            name: "Starred".into(),
+            kind: SectionKind::Stars,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![ch1],
+        },
+        ChannelSection {
+            id: "S_CUSTOM".into(),
+            name: "Custom".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![vip_dm],
+        },
+        ChannelSection {
+            id: "S_CH".into(),
+            name: "Channels".into(),
+            kind: SectionKind::Channels,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: "S_DM".into(),
+            name: "Direct messages".into(),
+            kind: SectionKind::DirectMessages,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+    ];
+    let fx_custom = Arc::new(fx_custom);
+    sidebar.update(vcx, |s, cx| {
+        s.set_vip_users(String::new(), cx);
+        s.set_fixtures(fx_custom, cx);
+        let baseline_len = s.section_list(None, cx).len();
+        s.set_vip_users(vip_handle, cx);
+        let vip_len = s.section_list(None, cx).len();
+        assert_eq!(
+            vip_len,
+            baseline_len + 1,
+            "custom Standard section must not duplicate a VIP DM already in home-vip-section"
+        );
     });
 }

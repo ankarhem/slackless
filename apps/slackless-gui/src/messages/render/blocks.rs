@@ -175,6 +175,7 @@ fn edited_badge(
             .cursor_pointer()
             .hover(|el| el.underline())
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 route_link(
                     Some(&links),
                     LinkTarget::EditHistory {
@@ -193,11 +194,19 @@ fn edited_badge(
 
 /// Wrap `links` so placeholder `LinkTarget::EditHistory` activations from cached `BodyModel`
 /// paragraphs or standalone `(edited)` badges are stamped with this message's `(channel, ts)`.
-fn message_links(kcx: &KitCx, message: &Message) -> Option<LinkHandler> {
+/// Falls back to `fallback_channel` whenever `message.channel` is absent or empty.
+fn message_links(
+    kcx: &KitCx,
+    message: &Message,
+    fallback_channel: Option<&ChannelId>,
+) -> Option<LinkHandler> {
     let inner = kcx.links.as_ref()?.clone();
     let ch = message
         .channel
-        .clone()
+        .as_ref()
+        .filter(|c| !c.as_str().is_empty())
+        .or_else(|| fallback_channel.filter(|c| !c.as_str().is_empty()))
+        .cloned()
         .unwrap_or_else(|| ChannelId::from(""));
     let ts = message.ts.clone();
     Some(Rc::new(
@@ -224,6 +233,7 @@ fn message_links(kcx: &KitCx, message: &Message) -> Option<LinkHandler> {
 /// frame renders without parsing the message again.
 pub(in crate::messages) fn message_body_cached(
     message: &Rc<Message>,
+    channel: Option<&ChannelId>,
     cache: &RefCell<BodyCache>,
     fixtures: &Arc<Fixtures>,
     kcx: &KitCx,
@@ -234,11 +244,16 @@ pub(in crate::messages) fn message_body_cached(
         cache
             .borrow_mut()
             .get_or_insert(message, fixtures, prefs.emoji_text_mode, prefs.clock_24h);
-    render_body(message, &model, kcx, cx)
+    render_body(message, channel, &model, kcx, cx)
 }
 
 /// The body of `message` outside the transcript (cards, pop-outs): modeled for this render.
-pub(in crate::messages) fn message_body(message: &Message, kcx: &KitCx, cx: &App) -> Div {
+pub(in crate::messages) fn message_body(
+    message: &Message,
+    channel: Option<&ChannelId>,
+    kcx: &KitCx,
+    cx: &App,
+) -> Div {
     let prefs = display_prefs(cx);
     let model = BodyModel::new_with_clock(
         message,
@@ -249,10 +264,16 @@ pub(in crate::messages) fn message_body(message: &Message, kcx: &KitCx, cx: &App
         },
         prefs.clock_24h,
     );
-    render_body(message, &model, kcx, cx)
+    render_body(message, channel, &model, kcx, cx)
 }
 
-fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> Div {
+fn render_body(
+    message: &Message,
+    channel: Option<&ChannelId>,
+    model: &BodyModel,
+    kcx: &KitCx,
+    cx: &App,
+) -> Div {
     let has_kit = message
         .blocks
         .iter()
@@ -269,7 +290,7 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
     {
         return column.child(card);
     }
-    let body_links = message_links(kcx, message);
+    let body_links = message_links(kcx, message, channel);
     // Jumbomoji: when enabled (and not in plain-text emoji mode) and the message is 1..=5 emoji only, render them large (32px).
     let display = display_prefs(cx);
     if display.jumbomoji
@@ -480,8 +501,9 @@ mod tests {
 
         let recorded = cx.update(|cx| {
             let kcx = KitCx::new(&fixtures, None, &ts);
-            let (_, orders) =
-                super::super::inline::record_paragraph_orders(|| message_body(&message, &kcx, cx));
+            let (_, orders) = super::super::inline::record_paragraph_orders(|| {
+                message_body(&message, None, &kcx, cx)
+            });
             orders
         });
 
@@ -509,5 +531,94 @@ mod tests {
                 pair[1].1,
             );
         }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn message_links_uses_fallback_channel_when_message_channel_missing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ts = Ts::from("1700000123.000400");
+        let fallback_ch = ChannelId::from("C0FALLBACK");
+        let own_ch = ChannelId::from("C0OWN");
+
+        let captured: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let cap_in = Rc::clone(&captured);
+        let handler: LinkHandler = Rc::new(move |target, _, _| {
+            cap_in.borrow_mut().push(target);
+        });
+
+        struct Dummy;
+        impl gpui::Render for Dummy {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+            }
+        }
+
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Dummy);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let kcx = KitCx::new(&fixtures, None, &ts).with_links(handler);
+            let placeholder = LinkTarget::EditHistory {
+                channel: ChannelId::from(""),
+                ts: Ts::from(""),
+            };
+
+            // 1. `message.channel == None` falls back to `fallback_channel`.
+            let msg_none = Message {
+                ts: ts.clone(),
+                channel: None,
+                ..Default::default()
+            };
+            let wrapped = message_links(&kcx, &msg_none, Some(&fallback_ch))
+                .expect("message_links returns handler");
+            wrapped(placeholder.clone(), window, cx);
+
+            // 2. `message.channel == Some("")` also falls back to `fallback_channel`.
+            let msg_empty = Message {
+                ts: ts.clone(),
+                channel: Some(ChannelId::from("")),
+                ..Default::default()
+            };
+            let wrapped_empty = message_links(&kcx, &msg_empty, Some(&fallback_ch))
+                .expect("message_links returns handler");
+            wrapped_empty(placeholder.clone(), window, cx);
+
+            // 3. Non-empty `message.channel` takes precedence over `fallback_channel`.
+            let msg_own = Message {
+                ts: ts.clone(),
+                channel: Some(own_ch.clone()),
+                ..Default::default()
+            };
+            let wrapped_own = message_links(&kcx, &msg_own, Some(&fallback_ch))
+                .expect("message_links returns handler");
+            wrapped_own(placeholder, window, cx);
+        });
+
+        assert_eq!(
+            captured.borrow().as_slice(),
+            &[
+                LinkTarget::EditHistory {
+                    channel: fallback_ch.clone(),
+                    ts: ts.clone(),
+                },
+                LinkTarget::EditHistory {
+                    channel: fallback_ch,
+                    ts: ts.clone(),
+                },
+                LinkTarget::EditHistory {
+                    channel: own_ch,
+                    ts,
+                },
+            ]
+        );
     }
 }

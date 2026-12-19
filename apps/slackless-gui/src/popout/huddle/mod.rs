@@ -767,6 +767,7 @@ impl PopoutWindow {
             .size_full()
             .bg(pal.stage_solid)
             .text_color(pal.drawer_fg)
+            .capture_key_down(cx.listener(Self::capture_image_viewer_key_down))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::gpui::KeyDownEvent, window, cx| {
                     this.handle_huddle_key_down(event, window, cx);

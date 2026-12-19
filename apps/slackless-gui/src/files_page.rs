@@ -26,8 +26,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use slackless_core::api::{DeletedFile, FileCollection, FilesFilter};
 use slackless_core::types::{File, UserId};
@@ -848,9 +848,15 @@ impl Render for FilesPage {
                                 pill.child(
                                     div()
                                         .id(("files-collection-del", ix))
+                                        .debug_selector(move || {
+                                            format!("files-collection-del-{ix}")
+                                        })
                                         .pl_1()
                                         .cursor_pointer()
                                         .child("\u{2715}")
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.active_collection = None;
@@ -1531,12 +1537,7 @@ fn file_row(
                 });
             });
     }
-    let link = file
-        .permalink
-        .clone()
-        .or_else(|| file.url_private_download.clone())
-        .or_else(|| file.url_private.clone());
-    match link {
+    match safe_file_external_url(file) {
         Some(link) => {
             let hover = theme.accent;
             row.cursor_pointer()
@@ -1545,6 +1546,20 @@ fn file_row(
         }
         None => row,
     }
+}
+
+/// First external URL on `file` allowed by the default protocol allowlist, rejecting unsafe
+/// schemes such as `file:`, `smb:`, or `javascript:` before calling `cx.open_url`.
+fn safe_file_external_url(file: &File) -> Option<String> {
+    [
+        file.permalink.as_deref(),
+        file.url_private_download.as_deref(),
+        file.url_private.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|url| crate::zoom::is_protocol_allowed(url, crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST))
+    .map(str::to_owned)
 }
 
 /// The name Slack shows for a file: its title (a canvas's name, an upload's title), else its
@@ -2325,6 +2340,119 @@ mod tests {
                 assert!(p.saved_files.contains("F0KEEP"));
                 assert_eq!(p.collections[0].file_ids, vec!["F0KEEP".to_owned()]);
             });
+        });
+    }
+
+    #[test]
+    fn safe_file_external_url_rejects_dangerous_schemes_and_allows_https() {
+        let mut bad_file = file("F_BAD1", "secret.txt", "text", ME);
+        bad_file.permalink = Some("file:///etc/passwd".into());
+        bad_file.url_private_download = Some("smb://attacker.invalid/share/payload".into());
+        bad_file.url_private = Some("javascript:alert(1)".into());
+        assert_eq!(
+            safe_file_external_url(&bad_file),
+            None,
+            "file:, smb:, and javascript: URLs must all be rejected"
+        );
+
+        let mut mixed = file("F_MIXED", "spec.txt", "text", ME);
+        mixed.permalink = Some("javascript:void(0)".into());
+        mixed.url_private_download = Some("file:///Users/victim/.ssh/id_rsa".into());
+        mixed.url_private = Some("https://files.slack.com/files-pri/T1-F_MIXED/spec.txt".into());
+        assert_eq!(
+            safe_file_external_url(&mixed).as_deref(),
+            Some("https://files.slack.com/files-pri/T1-F_MIXED/spec.txt"),
+            "must skip disallowed schemes and select the first safe https URL"
+        );
+
+        let mut ok = file("F_OK", "notes.md", "text", ME);
+        ok.permalink = Some("https://acme.slack.com/files/U0ME/F_OK/notes.md".into());
+        assert_eq!(
+            safe_file_external_url(&ok).as_deref(),
+            Some("https://acme.slack.com/files/U0ME/F_OK/notes.md")
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn collection_delete_click_does_not_propagate_to_parent_collection_pill(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+
+        let deleted_cols = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let load_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let deleted_sub = deleted_cols.clone();
+        let load_sub = load_count.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = FilesPage::new(fx, window, cx);
+            cx.subscribe(&page, move |_, _, event, _| match event {
+                FilesPageEvent::DeleteCollection { collection_id } => {
+                    deleted_sub.borrow_mut().push(collection_id.clone());
+                }
+                FilesPageEvent::Load(_) => {
+                    load_sub.set(load_sub.get() + 1);
+                }
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(page.clone());
+            gpui_kit::component::Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("FilesPage mounted");
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                for rows in &mut p.rows {
+                    rows.fresh = true;
+                }
+                p.set_extras(
+                    None,
+                    Some(vec![FileCollection {
+                        id: "COL_DEL".into(),
+                        name: "Specs".into(),
+                        file_ids: vec!["F1".into()],
+                        ..Default::default()
+                    }]),
+                    None,
+                    cx,
+                );
+                p.active_collection = Some("COL_DEL".into());
+                p.refilter();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        load_count.set(0);
+
+        let del_bounds = vcx
+            .debug_bounds("files-collection-del-0")
+            .expect("delete icon bounds");
+        vcx.simulate_click(del_bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            deleted_cols.borrow().as_slice(),
+            ["COL_DEL"],
+            "clicking delete icon must emit DeleteCollection"
+        );
+        assert_eq!(
+            load_count.get(),
+            0,
+            "clicking delete icon must not trigger parent collection pill click"
+        );
+        vcx.update(|_, cx| {
+            assert!(
+                page.read(cx).active_collection.is_none(),
+                "active_collection must stay cleared rather than being re-toggled by parent click"
+            );
         });
     }
 }

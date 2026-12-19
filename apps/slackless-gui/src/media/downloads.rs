@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::gpui::{App, AsyncWindowContext, Global, Window};
+use gpui_kit::gpui::{App, AsyncApp, AsyncWindowContext, Global, PathPromptOptions, Window};
 use slackless_core::Fetcher;
 use slackless_platform::ShellOpener as _;
 
@@ -174,6 +174,30 @@ pub fn clear_finished_downloads(cx: &mut App) {
         .retain(|item| matches!(item.status, DownloadStatus::InProgress));
 }
 
+/// Sanitize a remote or user-supplied filename into a single safe basename with no path
+/// separators (`/` or `\`), parent-directory traversal (`..`), or NUL bytes. Falls back to
+/// `"download"` when empty or unsafe.
+pub(crate) fn sanitize_download_name(name: &str) -> String {
+    let cleaned = name.replace('\0', "");
+    let candidate = cleaned
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if candidate.is_empty()
+        || candidate == "."
+        || candidate == ".."
+        || candidate.trim_matches('.').is_empty()
+    {
+        return "download".to_owned();
+    }
+    Path::new(candidate)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty() && s != "." && s != ".." && !s.trim_matches('.').is_empty())
+        .unwrap_or_else(|| "download".to_owned())
+}
+
 /// Reveal `path` in Finder (macOS) or the OS file manager.
 pub fn reveal_in_finder(path: &Path) {
     if let Err(err) = slackless_platform::current().reveal_in_file_manager(path) {
@@ -285,7 +309,11 @@ async fn execute_download<F>(
             (res, success_msg)
         })
         .await;
-    cx.update(|window, cx| {
+    let mut saved = Some(saved);
+    let updated = cx.update(|window, cx| {
+        let Some(saved) = saved.take() else {
+            return;
+        };
         let reg = cx.default_global::<DownloadRegistry>();
         match saved {
             (Ok((path, len)), Some((title, message))) => {
@@ -310,8 +338,44 @@ async fn execute_download<F>(
             }
         }
         window.refresh();
-    })
-    .ok();
+    });
+    if updated.is_err()
+        && let Some((res, _)) = saved.take()
+    {
+        // Originating window closed while the download was in flight: still transition the
+        // `DownloadRecord` out of `InProgress` and refresh remaining windows.
+        AsyncApp::update(cx, |cx| {
+            if let Some(id) = id {
+                let reg = cx.default_global::<DownloadRegistry>();
+                match res {
+                    Ok((path, len)) => reg.complete(id, path, len),
+                    Err(e) => reg.fail(id, e),
+                }
+            }
+            cx.refresh_windows();
+        });
+    }
+}
+
+fn start_download_to_dir(
+    fetcher: Fetcher,
+    url: String,
+    name: String,
+    dir: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let id = cx
+        .default_global::<DownloadRegistry>()
+        .register(name.clone(), url.clone());
+    window.refresh();
+    let destination = DownloadDestination::DefaultFolder { dir, name };
+    window
+        .spawn(cx, async move |cx| {
+            let write = move |path| fetcher.download_to_path(url, path);
+            execute_download(write, Some(id), destination, cx).await;
+        })
+        .detach();
 }
 
 /// Download `url` into ~/Downloads as `name` (`name (1).png` when that is taken), track it in
@@ -333,18 +397,67 @@ pub fn download(url: String, name: String, window: &mut Window, cx: &mut App) {
         );
         return;
     };
-    let id = cx
-        .default_global::<DownloadRegistry>()
-        .register(name.clone(), url.clone());
-    window.refresh();
     let dir = effective_download_dir(cx);
-    let destination = DownloadDestination::DefaultFolder { dir, name };
-    window
-        .spawn(cx, async move |cx| {
-            let write = move |path| fetcher.download_to_path(url, path);
-            execute_download(write, Some(id), destination, cx).await;
-        })
-        .detach();
+    start_download_to_dir(fetcher, url, name, dir, window, cx);
+}
+
+/// Download a batch of `(url, name)` files (e.g. a gallery's "Download all"). When
+/// `ask_each_time` is enabled and multiple files are queued, prompts ONCE for a target folder
+/// instead of spawning N simultaneous Save As dialogs.
+pub fn download_all(items: Vec<(String, String)>, window: &mut Window, cx: &mut App) {
+    if items.len() <= 1 {
+        if let Some((url, name)) = items.into_iter().next() {
+            download(url, name, window, cx);
+        }
+        return;
+    }
+    let Some(fetcher) = active_fetcher(cx) else {
+        crate::actions::notify(
+            "Download",
+            "Downloads need a signed-in workspace.",
+            window,
+            cx,
+        );
+        return;
+    };
+    let ask_each_time = cx
+        .try_global::<DownloadRegistry>()
+        .is_some_and(|reg| reg.ask_each_time);
+    if ask_each_time {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose folder for downloads".into()),
+        });
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    return;
+                };
+                let Some(dir) = paths.into_iter().next() else {
+                    return;
+                };
+                let _ = cx.update(|window, cx| {
+                    for (url, name) in items {
+                        start_download_to_dir(
+                            fetcher.clone(),
+                            url,
+                            name,
+                            Some(dir.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        return;
+    }
+    let dir = effective_download_dir(cx);
+    for (url, name) in items {
+        start_download_to_dir(fetcher.clone(), url, name, dir.clone(), window, cx);
+    }
 }
 
 /// Prompt for a destination path ("Save as…"), then download `url` directly to that path.
@@ -359,25 +472,33 @@ pub fn download_as(url: String, name: String, window: &mut Window, cx: &mut App)
         return;
     };
     let start_dir = effective_download_dir(cx).unwrap_or_else(|| PathBuf::from("."));
-    let rx = cx.prompt_for_new_path(&start_dir, Some(&name));
+    let safe_name = sanitize_download_name(&name);
+    let rx = cx.prompt_for_new_path(&start_dir, Some(&safe_name));
     window
         .spawn(cx, async move |cx| {
             let Ok(Ok(Some(dest))) = rx.await else {
                 return;
             };
-            let id = cx
-                .update(|window, cx| {
-                    let disp = dest
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| name.clone());
+            let disp = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| safe_name.clone());
+            let id = match cx.update(|window, cx| {
+                let id = cx
+                    .default_global::<DownloadRegistry>()
+                    .register(disp.clone(), url.clone());
+                window.refresh();
+                id
+            }) {
+                Ok(id) => Some(id),
+                Err(_) => Some(AsyncApp::update(cx, |cx| {
                     let id = cx
                         .default_global::<DownloadRegistry>()
                         .register(disp, url.clone());
-                    window.refresh();
+                    cx.refresh_windows();
                     id
-                })
-                .ok();
+                })),
+            };
             let write = move |path| fetcher.download_to_path(url, path);
             execute_download(write, id, DownloadDestination::ExplicitPath(dest), cx).await;
         })
@@ -411,10 +532,7 @@ fn reserve_download(dir: Option<PathBuf>, name: &str) -> Result<PathBuf, String>
     };
     let _ = std::fs::create_dir_all(&dir);
     // A name from Slack never reaches outside the folder.
-    let name = Path::new(name)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
+    let name = sanitize_download_name(name);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), format!(".{ext}")),
         _ => (name.clone(), String::new()),
@@ -702,5 +820,149 @@ mod tests {
             }));
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_download_name_strips_traversal_separators_and_nul() {
+        assert_eq!(sanitize_download_name("../../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_download_name("../../secret/report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_download_name(r"..\..\Windows\System32\cmd.exe"),
+            "cmd.exe"
+        );
+        assert_eq!(sanitize_download_name(".."), "download");
+        assert_eq!(sanitize_download_name("."), "download");
+        assert_eq!(sanitize_download_name("..."), "download");
+        assert_eq!(sanitize_download_name("foo/.."), "download");
+        assert_eq!(sanitize_download_name("///"), "download");
+        assert_eq!(sanitize_download_name("   "), "download");
+        assert_eq!(sanitize_download_name("evil\0name.txt"), "evilname.txt");
+        assert_eq!(
+            sanitize_download_name("normal-report.v2.pdf"),
+            "normal-report.v2.pdf"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_window_download_completes_and_fails_without_sticking_in_progress(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-dl-closed-win-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dl dir");
+
+        let _main_win = cx.add_window(|_, _| gpui::Empty);
+        let popout_win = cx.add_window(|_, _| gpui::Empty);
+
+        let (ok_id, fail_id) = {
+            let mut vcx = gpui::VisualTestContext::from_window(popout_win.into(), cx);
+            let ids = vcx.update(|window, cx| {
+                let (ok_id, fail_id) = {
+                    let reg = cx.default_global::<DownloadRegistry>();
+                    (
+                        reg.register("popout-ok.txt".into(), "https://ex/ok".into()),
+                        reg.register("popout-fail.txt".into(), "https://ex/fail".into()),
+                    )
+                };
+                let ok_dir = dir.clone();
+                let fail_dir = dir.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        execute_download(
+                            |path| async move {
+                                std::fs::write(&path, b"payload").map_err(|e| e.to_string())?;
+                                Ok(7)
+                            },
+                            Some(ok_id),
+                            DownloadDestination::DefaultFolder {
+                                dir: Some(ok_dir),
+                                name: "popout-ok.txt".into(),
+                            },
+                            cx,
+                        )
+                        .await;
+                        execute_download(
+                            |_| async { Err("connection dropped".to_owned()) },
+                            Some(fail_id),
+                            DownloadDestination::DefaultFolder {
+                                dir: Some(fail_dir),
+                                name: "popout-fail.txt".into(),
+                            },
+                            cx,
+                        )
+                        .await;
+                    })
+                    .detach();
+                // Close the originating pop-out window immediately while downloads are in flight.
+                window.remove_window();
+                (ok_id, fail_id)
+            });
+            vcx.run_until_parked();
+            ids
+        };
+
+        cx.update(|cx| {
+            let list = downloads(cx);
+            assert!(
+                list.iter().any(|r| {
+                    r.id == ok_id
+                        && matches!(r.status, DownloadStatus::Completed(_))
+                        && r.bytes == Some(7)
+                }),
+                "closed-window download must transition to Completed via AsyncApp fallback"
+            );
+            assert!(
+                list.iter().any(|r| {
+                    r.id == fail_id
+                        && matches!(&r.status, DownloadStatus::Failed(e) if e == "connection dropped")
+                }),
+                "closed-window failed download must transition to Failed via AsyncApp fallback"
+            );
+        });
+        assert_eq!(
+            std::fs::read(dir.join("popout-ok.txt")).expect("read saved file"),
+            b"payload"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn download_all_notifies_once_when_offline(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            gpui_kit::base::Root::new(cx.new(|_| gpui::Empty), window, cx)
+        });
+        vcx.update(|window, cx| {
+            disable_downloads(cx);
+            set_ask_download_location(true, cx);
+            let before = window.notifications(cx).len();
+            download_all(
+                vec![
+                    ("https://ex/1.png".into(), "1.png".into()),
+                    ("https://ex/2.png".into(), "2.png".into()),
+                    ("https://ex/3.png".into(), "3.png".into()),
+                ],
+                window,
+                cx,
+            );
+            assert_eq!(
+                window.notifications(cx).len(),
+                before + 1,
+                "offline batch download must emit a single notification instead of N"
+            );
+            set_ask_download_location(false, cx);
+        });
     }
 }

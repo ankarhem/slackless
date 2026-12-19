@@ -155,7 +155,7 @@ pub(in crate::app) struct AppModalStack {
     fixtures: Arc<Fixtures>,
     app: WeakEntity<App>,
     pub(in crate::app) frames: Vec<ModalFrame>,
-    dialog_open: bool,
+    dialog_id: Option<DialogId>,
     kit_subs: Vec<Subscription>,
 }
 
@@ -169,7 +169,7 @@ impl AppModalStack {
             fixtures,
             app,
             frames: Vec::new(),
-            dialog_open: false,
+            dialog_id: None,
             kit_subs: Vec::new(),
         })
     }
@@ -203,27 +203,43 @@ impl AppModalStack {
     }
 
     fn ensure_dialog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open {
+        if self.dialog_id.is_some() {
             return;
         }
-        self.dialog_open = true;
         let stack = cx.entity();
         let stack_on_close = stack.downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let id_cell = Rc::new(Cell::new(None::<DialogId>));
+        let id_close = id_cell.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let stack_close = stack_on_close.clone();
+            let id_close = id_close.clone();
             dialog
                 .w(px(560.))
                 .close_button(false)
                 .overlay_closable(true)
                 .on_close(move |_, _, cx| {
-                    let _ = stack_close.update(cx, |s, cx| s.on_dialog_dismissed(cx));
+                    let _ =
+                        stack_close.update(cx, |s, cx| s.on_dialog_dismissed(id_close.get(), cx));
                 })
                 .child(stack.clone())
         });
+        id_cell.set(Some(dialog_id));
+        self.dialog_id = Some(dialog_id);
     }
 
-    fn on_dialog_dismissed(&mut self, cx: &mut Context<Self>) {
-        self.dialog_open = false;
+    fn close_own_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.dialog_id.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+    }
+
+    fn on_dialog_dismissed(&mut self, closed_id: Option<DialogId>, cx: &mut Context<Self>) {
+        if let Some(closed) = closed_id
+            && self.dialog_id.is_some_and(|active| active != closed)
+        {
+            return;
+        }
+        self.dialog_id = None;
         let frames = std::mem::take(&mut self.frames);
         self.kit_subs.clear();
         for frame in frames.into_iter().rev() {
@@ -357,10 +373,7 @@ impl AppModalStack {
                 self.send_close(&frame, cx);
             }
         }
-        if self.dialog_open {
-            self.dialog_open = false;
-            window.close_dialog(cx);
-        }
+        self.close_own_dialog(window, cx);
         cx.notify();
     }
 
@@ -379,20 +392,14 @@ impl AppModalStack {
         {
             self.frames.clear();
             self.kit_subs.clear();
-            if self.dialog_open {
-                self.dialog_open = false;
-                window.close_dialog(cx);
-            }
+            self.close_own_dialog(window, cx);
             cx.notify();
             return;
         }
         self.frames.retain(|f| f.view_id != view_id);
         if self.frames.is_empty() {
             self.kit_subs.clear();
-            if self.dialog_open {
-                self.dialog_open = false;
-                window.close_dialog(cx);
-            }
+            self.close_own_dialog(window, cx);
         } else {
             self.observe_kits(cx);
         }
@@ -412,10 +419,7 @@ impl AppModalStack {
             Ok(ViewSubmitResponse::Clear) => {
                 self.frames.clear();
                 self.kit_subs.clear();
-                if self.dialog_open {
-                    self.dialog_open = false;
-                    window.close_dialog(cx);
-                }
+                self.close_own_dialog(window, cx);
                 cx.notify();
             }
             Ok(ViewSubmitResponse::Close) => {
@@ -432,10 +436,7 @@ impl AppModalStack {
                 }
                 if self.frames.is_empty() {
                     self.kit_subs.clear();
-                    if self.dialog_open {
-                        self.dialog_open = false;
-                        window.close_dialog(cx);
-                    }
+                    self.close_own_dialog(window, cx);
                 } else {
                     if let Some(top) = self.frames.last_mut() {
                         top.submitting = false;
@@ -802,5 +803,73 @@ impl Render for AppModalStack {
                 )
             })
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::base::Root;
+
+    use super::*;
+
+    #[gpui_kit::gpui::test]
+    fn app_modal_stack_closes_only_its_own_dialog_id_leaving_stacked_dialog_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<Entity<AppModalStack>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let stack = AppModalStack::new(fixtures, WeakEntity::new_invalid(), cx);
+            *slot_in.borrow_mut() = Some(stack);
+            let host = cx.new(|_| gpui::Empty);
+            Root::new(host, window, cx)
+        });
+        let stack = slot.borrow_mut().take().expect("AppModalStack");
+
+        vcx.update(|window, cx| {
+            // Open dialog A via AppModalStack.
+            stack.update(cx, |s, cx| {
+                s.open_view(
+                    serde_json::json!({
+                        "id": "V_MODAL_A",
+                        "title": { "type": "plain_text", "text": "Modal A" },
+                        "blocks": []
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(s.dialog_id.is_some());
+            });
+            let _ = window.draw(cx);
+
+            // Stack unrelated dialog B on top of dialog A.
+            let dialog_b = window.open_dialog(cx, |dialog, _, _| dialog.title("Dialog B"));
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+
+            // Closing dialog A by its DialogId must leave dialog B open.
+            stack.update(cx, |s, cx| s.dismiss_all(window, cx));
+            assert!(
+                stack.read(cx).dialog_id.is_none(),
+                "dismiss_all must clear stored dialog_id"
+            );
+            assert!(
+                window.has_active_dialog(cx),
+                "closing AppModalStack by DialogId must leave stacked dialog B open"
+            );
+
+            // Closing dialog B now leaves no active dialogs.
+            window.close_dialog_by_id(dialog_b, cx);
+            assert!(!window.has_active_dialog(cx));
+        });
     }
 }

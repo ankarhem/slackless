@@ -9,9 +9,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, ClipboardItem, FontWeight, Global, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, App, AsyncApp, AsyncWindowContext, ClipboardItem, EntityId, FontWeight, Global,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{File, FileId};
 
@@ -45,6 +45,7 @@ pub(super) struct SnippetCardState {
 /// [`crate::messages::MessageList`] rows scroll out of view and back in.
 #[derive(Default)]
 pub(super) struct SnippetStore {
+    pub(super) generation: u64,
     pub(super) entries: HashMap<FileId, SnippetCardState>,
     clock: u64,
 }
@@ -74,6 +75,7 @@ impl SnippetStore {
     }
 
     pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.clock = 0;
     }
@@ -107,12 +109,14 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Clear cached snippet state and pre-split snippet layouts (e.g. on workspace switch).
+/// Clear cached snippet state, pre-split snippet layouts, and clip transcripts (e.g. on
+/// workspace switch), bumping generations so any in-flight fetches are discarded cleanly.
 #[allow(dead_code)]
 pub(crate) fn clear_snippet_store(cx: &mut App) {
     if cx.has_global::<SnippetStore>() {
         cx.global_mut::<SnippetStore>().clear();
     }
+    super::media_cards::clear_clip_transcript_store(cx);
     SNIPPET_LAYOUT_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
@@ -235,29 +239,40 @@ fn prepare_snippet(
     })
 }
 
-/// Claim an exclusive full-snippet fetch for Copy; returns `false` if a copy or expand fetch
-/// is already in flight for `file_id`.
-fn begin_copy_fetch(store: &mut SnippetStore, file_id: FileId) -> bool {
+/// Claim an exclusive full-snippet fetch for Copy; returns `None` if a copy or expand fetch
+/// is already in flight for `file_id`, otherwise `Some(generation)` to guard completion against
+/// workspace switches.
+fn begin_copy_fetch(store: &mut SnippetStore, file_id: FileId) -> Option<u64> {
+    let gen_id = store.generation;
     let entry = store.entry_mut(file_id);
     if entry.copying || entry.loading {
-        return false;
+        return None;
     }
     entry.copying = true;
     entry.copied = false;
     entry.error = None;
-    true
+    Some(gen_id)
 }
 
-/// Complete a live full-snippet Copy fetch: writes the fetched full content to the clipboard on
-/// success, or surfaces a clear error notification without silently copying truncated preview
-/// text on failure.
+/// Complete a live full-snippet Copy fetch if `SnippetStore` is still on `gen_id`: writes the
+/// fetched full content to the clipboard on success, or records a clear error without silently
+/// copying truncated preview text on failure. When `window` is `None` (the originating pop-out
+/// closed mid-fetch), still clears `entry.copying = false` and refreshes remaining windows.
 fn finish_copy_fetch(
     file_id: FileId,
+    gen_id: u64,
     res: Result<Vec<u8>, String>,
-    owner_view: gpui_kit::gpui::EntityId,
-    window: &mut Window,
+    owner_view: EntityId,
+    window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    let same_gen = cx
+        .try_global::<SnippetStore>()
+        .is_some_and(|store| store.generation == gen_id);
+    if !same_gen {
+        return;
+    }
+    let has_window = window.is_some();
     match res {
         Ok(bytes) => {
             let decoded = String::from_utf8_lossy(&bytes).into_owned();
@@ -275,15 +290,75 @@ fn finish_copy_fetch(
             entry.copying = false;
             entry.copied = false;
             entry.error = Some(format!("Could not copy full snippet ({err})."));
-            crate::actions::notify(
-                "Could not copy snippet",
-                format!("Could not load full snippet ({err})."),
-                window,
-                cx,
-            );
+            if let Some(window) = window {
+                crate::actions::notify(
+                    "Could not copy snippet",
+                    format!("Could not load full snippet ({err})."),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+    if has_window {
+        cx.notify(owner_view);
+    } else {
+        cx.refresh_windows();
+    }
+}
+
+/// Complete a live full-snippet expand fetch if `SnippetStore` is still on `gen_id`.
+fn finish_expand_fetch(
+    file_id: FileId,
+    gen_id: u64,
+    res: Result<Vec<u8>, String>,
+    owner_view: EntityId,
+    cx: &mut App,
+) {
+    let same_gen = cx
+        .try_global::<SnippetStore>()
+        .is_some_and(|store| store.generation == gen_id);
+    if !same_gen {
+        return;
+    }
+    let entry = cx.default_global::<SnippetStore>().entry_mut(file_id);
+    entry.loading = false;
+    match res {
+        Ok(bytes) => {
+            let decoded = String::from_utf8_lossy(&bytes);
+            entry.full_text = Some(Arc::from(decoded.as_ref()));
+            entry.error = None;
+        }
+        Err(err) => {
+            entry.error = Some(format!("Could not load full snippet ({err})."));
         }
     }
     cx.notify(owner_view);
+}
+
+/// Await a copy fetch inside a window task, falling back to [`AsyncApp::update`] if the
+/// originating window closes mid-fetch so `entry.copying` can never stay permanently locked.
+async fn run_copy_fetch_task(
+    fid: FileId,
+    gen_id: u64,
+    fut: impl std::future::Future<Output = Result<Vec<u8>, String>>,
+    owner_view: EntityId,
+    cx: &mut AsyncWindowContext,
+) {
+    let res = fut.await;
+    let mut pending = Some((fid, res));
+    let updated = cx.update(|window, cx| {
+        if let Some((fid, res)) = pending.take() {
+            finish_copy_fetch(fid, gen_id, res, owner_view, Some(window), cx);
+        }
+    });
+    if updated.is_err()
+        && let Some((fid, res)) = pending.take()
+    {
+        AsyncApp::update(cx, |cx| {
+            finish_copy_fetch(fid, gen_id, res, owner_view, None, cx);
+        });
+    }
 }
 
 /// Slack's collapsible line-numbered code snippet card (`Chalk_Custom.terminal`, etc.):
@@ -429,16 +504,15 @@ impl RenderOnce for SnippetCard {
                         .and_then(|url| crate::media::fetch(url, cx))
                 {
                     let fid = copy_file_id.clone();
-                    if !begin_copy_fetch(cx.default_global::<SnippetStore>(), fid.clone()) {
+                    let Some(gen_id) =
+                        begin_copy_fetch(cx.default_global::<SnippetStore>(), fid.clone())
+                    else {
                         return;
-                    }
+                    };
                     cx.notify(owner_view);
                     window
                         .spawn(cx, async move |cx| {
-                            let res = fut.await;
-                            let _ = cx.update(|window, cx| {
-                                finish_copy_fetch(fid, res, owner_view, window, cx);
-                            });
+                            run_copy_fetch_task(fid, gen_id, fut, owner_view, cx).await;
                         })
                         .detach();
                     return;
@@ -677,33 +751,18 @@ impl RenderOnce for SnippetCard {
                                     .clone()
                                     .and_then(|url| crate::media::fetch(url, cx))
                                 {
-                                    cx.default_global::<SnippetStore>()
-                                        .entry_mut(toggle_file_id.clone())
-                                        .loading = true;
+                                    let gen_id = {
+                                        let store = cx.default_global::<SnippetStore>();
+                                        let gen_id = store.generation;
+                                        store.entry_mut(toggle_file_id.clone()).loading = true;
+                                        gen_id
+                                    };
                                     cx.notify(owner_view);
                                     let fid = toggle_file_id.clone();
                                     cx.spawn(async move |cx| {
                                         let res = fut.await;
                                         cx.update(|cx| {
-                                            let entry = cx
-                                                .default_global::<SnippetStore>()
-                                                .entry_mut(fid);
-                                            entry.loading = false;
-                                            match res {
-                                                Ok(bytes) => {
-                                                    let decoded =
-                                                        String::from_utf8_lossy(&bytes);
-                                                    entry.full_text =
-                                                        Some(Arc::from(decoded.as_ref()));
-                                                    entry.error = None;
-                                                }
-                                                Err(err) => {
-                                                    entry.error = Some(format!(
-                                                        "Could not load full snippet ({err})."
-                                                    ));
-                                                }
-                                            }
-                                            cx.notify(owner_view);
+                                            finish_expand_fetch(fid, gen_id, res, owner_view, cx);
                                         });
                                     })
                                     .detach();
@@ -811,16 +870,17 @@ mod tests {
         let mut store = SnippetStore::default();
         let fid = FileId::from("F_GUARD");
 
-        assert!(begin_copy_fetch(&mut store, fid.clone()));
+        assert_eq!(begin_copy_fetch(&mut store, fid.clone()), Some(0));
         assert!(store.entries[&fid].copying);
         // Second concurrent copy click must be suppressed while copying.
-        assert!(!begin_copy_fetch(&mut store, fid.clone()));
+        assert_eq!(begin_copy_fetch(&mut store, fid.clone()), None);
 
         // Reset copying and simulate an in-flight expand fetch (`loading == true`).
         store.entry_mut(fid.clone()).copying = false;
         store.entry_mut(fid.clone()).loading = true;
-        assert!(
-            !begin_copy_fetch(&mut store, fid),
+        assert_eq!(
+            begin_copy_fetch(&mut store, fid),
+            None,
             "copy fetch must not start concurrently while expand fetch is loading"
         );
     }
@@ -856,17 +916,16 @@ mod tests {
         vcx.update(|window, cx| {
             let fid = FileId::from("F_COPY_ERR");
             cx.write_to_clipboard(ClipboardItem::new_string("sentinel-clipboard".to_owned()));
-            assert!(begin_copy_fetch(
-                cx.default_global::<SnippetStore>(),
-                fid.clone()
-            ));
+            let gen_id = begin_copy_fetch(cx.default_global::<SnippetStore>(), fid.clone())
+                .expect("claim copy fetch");
             let notifs_before = window.notifications(cx).len();
 
             finish_copy_fetch(
                 fid.clone(),
+                gen_id,
                 Err("503 Service Unavailable".into()),
                 owner_view,
-                window,
+                Some(window),
                 cx,
             );
 
@@ -892,15 +951,14 @@ mod tests {
             );
 
             // A subsequent successful fetch copies full text and marks copied.
-            assert!(begin_copy_fetch(
-                cx.default_global::<SnippetStore>(),
-                fid.clone()
-            ));
+            let gen_id2 = begin_copy_fetch(cx.default_global::<SnippetStore>(), fid.clone())
+                .expect("claim retry copy fetch");
             finish_copy_fetch(
                 fid.clone(),
+                gen_id2,
                 Ok(b"fn full_snippet() {}\n".to_vec()),
                 owner_view,
-                window,
+                Some(window),
                 cx,
             );
             let clip_ok = cx
@@ -913,6 +971,139 @@ mod tests {
             assert!(st_ok.copied);
             assert!(st_ok.error.is_none());
             assert_eq!(st_ok.full_text.as_deref(), Some("fn full_snippet() {}\n"));
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn workspace_switch_invalidates_stale_snippet_copy_expand_and_clip_transcripts(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ::gpui::AppContext as _;
+
+        let (_root, vcx) = cx.add_window_view(|_, _| ::gpui::Empty);
+        vcx.update(|window, cx| {
+            let owner_view = cx.new(|_| ::gpui::Empty).entity_id();
+            let fid_copy = FileId::from("F_WS_COPY");
+            let fid_expand = FileId::from("F_WS_EXPAND");
+            let fid_clip = FileId::from("F_WS_CLIP");
+
+            cx.write_to_clipboard(ClipboardItem::new_string("keep-me".to_owned()));
+            let gen_copy = begin_copy_fetch(cx.default_global::<SnippetStore>(), fid_copy.clone())
+                .expect("start copy fetch");
+            let gen_expand = {
+                let store = cx.default_global::<SnippetStore>();
+                store.entry_mut(fid_expand.clone()).loading = true;
+                store.generation
+            };
+            super::super::media_cards::set_clip_transcript_expanded(fid_clip.clone(), true, cx);
+            assert!(super::super::media_cards::is_clip_transcript_expanded_for_test(&fid_clip, cx));
+
+            // Workspace switch calls `clear_snippet_store`, which must clear BOTH SnippetStore
+            // and ClipTranscriptStore and bump generations.
+            clear_snippet_store(cx);
+            assert!(cx.global::<SnippetStore>().entries.is_empty());
+            assert!(
+                !super::super::media_cards::is_clip_transcript_expanded_for_test(&fid_clip, cx),
+                "clear_snippet_store must also clear ClipTranscriptStore"
+            );
+
+            // Stale copy and expand completions from the outgoing workspace must be discarded
+            // without touching the clipboard or repopulating SnippetStore.
+            finish_copy_fetch(
+                fid_copy.clone(),
+                gen_copy,
+                Ok(b"secret workspace A snippet".to_vec()),
+                owner_view,
+                Some(window),
+                cx,
+            );
+            finish_expand_fetch(
+                fid_expand.clone(),
+                gen_expand,
+                Ok(b"secret workspace A expand".to_vec()),
+                owner_view,
+                cx,
+            );
+
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert_eq!(
+                clip, "keep-me",
+                "stale copy completion after workspace switch must never overwrite clipboard"
+            );
+            assert!(
+                cx.global::<SnippetStore>().entries.is_empty(),
+                "stale copy/expand completions must not repopulate SnippetStore"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn closed_window_copy_fetch_resets_copying_via_async_app_fallback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ::gpui::AppContext as _;
+
+        let _main_win = cx.add_window(|_, _| ::gpui::Empty);
+        let popout_win = cx.add_window(|_, _| ::gpui::Empty);
+        let fid_err = FileId::from("F_CLOSED_ERR");
+        let fid_ok = FileId::from("F_CLOSED_OK");
+
+        {
+            let mut vcx = gpui_kit::VisualTestContext::from_window(popout_win.into(), cx);
+            vcx.update(|window, cx| {
+                let owner_view = cx.new(|_| ::gpui::Empty).entity_id();
+                let gen_err =
+                    begin_copy_fetch(cx.default_global::<SnippetStore>(), fid_err.clone())
+                        .expect("start err copy");
+                let gen_ok = begin_copy_fetch(cx.default_global::<SnippetStore>(), fid_ok.clone())
+                    .expect("start ok copy");
+                let f1 = fid_err.clone();
+                let f2 = fid_ok.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        run_copy_fetch_task(
+                            f1,
+                            gen_err,
+                            async { Err("network reset".to_owned()) },
+                            owner_view,
+                            cx,
+                        )
+                        .await;
+                        run_copy_fetch_task(
+                            f2,
+                            gen_ok,
+                            async { Ok(b"copied after close".to_vec()) },
+                            owner_view,
+                            cx,
+                        )
+                        .await;
+                    })
+                    .detach();
+                // Close the pop-out window mid-copy before the fetches resolve.
+                window.remove_window();
+            });
+            vcx.run_until_parked();
+        }
+
+        cx.update(|cx| {
+            let store = cx.global::<SnippetStore>();
+            let err_state = store.entries.get(&fid_err).expect("err entry present");
+            assert!(
+                !err_state.copying,
+                "closing pop-out window mid-copy must reset copying = false on failure"
+            );
+            assert!(err_state.error.is_some());
+
+            let ok_state = store.entries.get(&fid_ok).expect("ok entry present");
+            assert!(
+                !ok_state.copying,
+                "closing pop-out window mid-copy must reset copying = false on success"
+            );
+            assert!(ok_state.copied);
+            assert_eq!(ok_state.full_text.as_deref(), Some("copied after close"));
         });
     }
 }

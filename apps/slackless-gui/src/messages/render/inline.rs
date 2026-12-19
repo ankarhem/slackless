@@ -291,6 +291,7 @@ pub(in crate::messages) fn text_element(
     let routed = routed.clone();
     InteractiveText::new(id, styled)
         .on_click(ranges, move |ix, window, cx| {
+            cx.stop_propagation();
             route_link(routed.as_ref(), targets[ix].clone(), window, cx)
         })
         .tooltip(move |ix, window, cx| {
@@ -326,9 +327,12 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                 if let [piece] = pieces.as_slice()
                     && single
                 {
+                    let key = theme.key.clone();
+                    let p = theme.paragraphs.get();
                     return div()
                         .w_full()
                         .min_w_0()
+                        .debug_selector(move || format!("msg-para-{key}-{p}"))
                         .child(text_element(piece, n, theme, &routed));
                 }
                 if *lead {
@@ -419,6 +423,7 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                             );
                         })
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             crate::hover_card::link_dismiss(window, cx);
                             route_link(routed.as_ref(), target.clone(), window, cx)
                         })

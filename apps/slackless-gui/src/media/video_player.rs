@@ -95,6 +95,15 @@ pub struct PipVideoSnapshot {
 pub(crate) struct InlineVideoHandoff {
     pub position_secs: f64,
     pub rate: f32,
+    pub muted: bool,
+}
+
+impl InlineVideoHandoff {
+    fn has_carryover(&self) -> bool {
+        (self.position_secs.is_finite() && self.position_secs > 0.05)
+            || (self.rate - 1.0).abs() > 0.01
+            || self.muted
+    }
 }
 
 struct ActiveInlineVideo {
@@ -168,6 +177,7 @@ impl InlineVideoManager {
         let handoff = active_resume_handoff(&active).unwrap_or(InlineVideoHandoff {
             position_secs: 0.0,
             rate: 1.0,
+            muted: false,
         });
         Some((active.file_id, handoff))
     }
@@ -199,9 +209,7 @@ impl InlineVideoManager {
     }
 
     fn stash_handoff(&mut self, file_id: String, handoff: InlineVideoHandoff) {
-        if (handoff.position_secs.is_finite() && handoff.position_secs > 0.05)
-            || (handoff.rate - 1.0).abs() > 0.01
-        {
+        if handoff.has_carryover() {
             self.pending_handoff = Some((file_id, handoff));
         } else {
             self.pending_handoff = None;
@@ -236,14 +244,12 @@ fn active_resume_handoff(active: &ActiveInlineVideo) -> Option<InlineVideoHandof
     } else {
         1.0
     };
-    if pos > 0.05 || (rate - 1.0).abs() > 0.01 {
-        Some(InlineVideoHandoff {
-            position_secs: pos,
-            rate,
-        })
-    } else {
-        None
-    }
+    let handoff = InlineVideoHandoff {
+        position_secs: pos,
+        rate,
+        muted: st.muted,
+    };
+    handoff.has_carryover().then_some(handoff)
 }
 
 #[cfg(target_os = "macos")]
@@ -894,9 +900,7 @@ pub(crate) fn take_inline_handoff_for_viewer(
     let had_active = stopped.is_some();
     let carry = stashed.or_else(|| {
         stopped
-            .filter(|(id, h)| {
-                id == file_id && (h.position_secs > 0.05 || (h.rate - 1.0).abs() > 0.01)
-            })
+            .filter(|(id, h)| id == file_id && h.has_carryover())
             .map(|(_, h)| h)
     });
     if had_active || stopped_audio {
@@ -1195,17 +1199,18 @@ pub fn render_video_surface(
 
 type SeekCallback = Rc<dyn Fn(f64, &mut Window, &mut App)>;
 
-/// Per-scrubber drag state persisted across re-renders so the 50ms drag-seek throttle survives
+/// Active scrubber drag state persisted across re-renders so the 50ms drag-seek throttle survives
 /// asynchronous `AVPlayer::seek` redraws and stray left-button drags never accidentally seek.
-#[derive(Clone, Copy, Debug, Default)]
-struct ScrubDragEntry {
-    dragging: bool,
+/// Only one pointer drag can occur at a time, so a single `Option` slot guarantees O(1) memory.
+#[derive(Clone, Debug)]
+struct ActiveScrubDrag {
+    id: SharedString,
     last_dispatched_secs: Option<f64>,
 }
 
 #[derive(Default)]
 struct ScrubDragState {
-    bars: HashMap<SharedString, ScrubDragEntry>,
+    active: Option<ActiveScrubDrag>,
 }
 
 impl Global for ScrubDragState {}
@@ -1252,44 +1257,38 @@ pub fn video_scrub_bar(
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             let secs = seek_at(ev.position.x, bounds_down.get(), duration_secs);
-            let state = cx.default_global::<ScrubDragState>();
-            if state.bars.len() > 64 && !state.bars.contains_key(&id_down) {
-                state.bars.retain(|_, entry| entry.dragging);
-            }
-            state.bars.insert(
-                id_down.clone(),
-                ScrubDragEntry {
-                    dragging: true,
-                    last_dispatched_secs: secs,
-                },
-            );
+            cx.default_global::<ScrubDragState>().active = Some(ActiveScrubDrag {
+                id: id_down.clone(),
+                last_dispatched_secs: secs,
+            });
             if let Some(secs) = secs {
                 on_seek(secs, window, cx);
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
             let next_secs = {
-                let Some(entry) = cx
+                let Some(last_dispatched_secs) = cx
                     .try_global::<ScrubDragState>()
-                    .and_then(|state| state.bars.get(&id_move).copied())
+                    .and_then(|state| state.active.as_ref())
+                    .filter(|drag| drag.id == id_move)
+                    .map(|drag| drag.last_dispatched_secs)
                 else {
                     return;
                 };
-                if !entry.dragging {
-                    return;
-                }
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    cx.global_mut::<ScrubDragState>().bars.remove(&id_move);
+                    cx.global_mut::<ScrubDragState>().active = None;
                     return;
                 }
                 let Some(secs) = seek_at(ev.position.x, bounds_move.get(), duration_secs) else {
                     return;
                 };
-                if !should_dispatch_scrub_seek(entry.last_dispatched_secs, secs) {
+                if !should_dispatch_scrub_seek(last_dispatched_secs, secs) {
                     return;
                 }
-                if let Some(slot) = cx.global_mut::<ScrubDragState>().bars.get_mut(&id_move) {
-                    slot.last_dispatched_secs = Some(secs);
+                if let Some(drag) = cx.global_mut::<ScrubDragState>().active.as_mut()
+                    && drag.id == id_move
+                {
+                    drag.last_dispatched_secs = Some(secs);
                 }
                 secs
             };
@@ -1298,12 +1297,22 @@ pub fn video_scrub_bar(
         .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
             cx.stop_propagation();
             if cx.has_global::<ScrubDragState>() {
-                cx.global_mut::<ScrubDragState>().bars.remove(&id_up);
+                let state = cx.global_mut::<ScrubDragState>();
+                if state.active.as_ref().is_some_and(|drag| drag.id == id_up) {
+                    state.active = None;
+                }
             }
         })
         .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
             if cx.has_global::<ScrubDragState>() {
-                cx.global_mut::<ScrubDragState>().bars.remove(&id_up_out);
+                let state = cx.global_mut::<ScrubDragState>();
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|drag| drag.id == id_up_out)
+                {
+                    state.active = None;
+                }
             }
         })
         .child(
@@ -1511,6 +1520,7 @@ mod tests {
             InlineVideoHandoff {
                 position_secs: 12.5,
                 rate: 1.5,
+                muted: false,
             },
         );
         assert_eq!(mgr.take_handoff("F_OTHER"), None);
@@ -1519,19 +1529,40 @@ mod tests {
             Some(InlineVideoHandoff {
                 position_secs: 12.5,
                 rate: 1.5,
+                muted: false,
             })
         );
         assert_eq!(mgr.take_handoff("F_VID_2"), None);
 
-        // Near-zero timestamps at default 1.0x speed are ignored for handoff.
+        // Near-zero timestamps at default 1.0x speed and unmuted are ignored for handoff.
         mgr.stash_handoff(
             "F_VID_2".into(),
             InlineVideoHandoff {
                 position_secs: 0.01,
                 rate: 1.0,
+                muted: false,
             },
         );
         assert_eq!(mgr.take_handoff("F_VID_2"), None);
+
+        // Muted inline playback MUST still be preserved in handoff even at position 0.0 and 1.0x.
+        mgr.stash_handoff(
+            "F_VID_MUTED".into(),
+            InlineVideoHandoff {
+                position_secs: 0.0,
+                rate: 1.0,
+                muted: true,
+            },
+        );
+        assert_eq!(
+            mgr.take_handoff("F_VID_MUTED"),
+            Some(InlineVideoHandoff {
+                position_secs: 0.0,
+                rate: 1.0,
+                muted: true,
+            })
+        );
+        assert_eq!(mgr.take_handoff("F_VID_MUTED"), None);
 
         // Rate formatting & HLS URL detection helpers.
         assert_eq!(format_playback_rate(1.0), "1x");
@@ -2413,6 +2444,37 @@ mod tests {
             assert!(
                 active_pip_video(false, main_id, cx).is_none(),
                 "main window must still see None after owner window engaged PiP"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn take_inline_handoff_for_viewer_preserves_muted_at_zero_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, vcx) = cx.add_window_view(|_, _| gpui::Empty);
+        vcx.update(|window, cx| {
+            cx.default_global::<InlineVideoManager>().stash_handoff(
+                "F_MUTED_EXPAND".into(),
+                InlineVideoHandoff {
+                    position_secs: 0.0,
+                    rate: 1.0,
+                    muted: true,
+                },
+            );
+            let handoff = take_inline_handoff_for_viewer("F_MUTED_EXPAND", window, cx);
+            assert_eq!(
+                handoff,
+                Some(InlineVideoHandoff {
+                    position_secs: 0.0,
+                    rate: 1.0,
+                    muted: true,
+                })
+            );
+            assert_eq!(
+                take_inline_handoff_for_viewer("F_MUTED_EXPAND", window, cx),
+                None,
+                "handoff must be consumed one-shot"
             );
         });
     }

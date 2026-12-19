@@ -50,6 +50,7 @@ pub(crate) struct ClipTranscriptStatus {
 
 #[derive(Default)]
 struct ClipTranscriptStore {
+    generation: u64,
     entries: HashMap<FileId, ClipTranscriptState>,
     clock: u64,
 }
@@ -76,6 +77,20 @@ impl ClipTranscriptStore {
         let entry = self.entries.entry(file_id).or_default();
         entry.last_used = tick;
         entry
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+        self.clock = 0;
+    }
+}
+
+/// Clear cached clip transcripts and bump generation so in-flight VTT fetches from the outgoing
+/// workspace are discarded on completion.
+pub(super) fn clear_clip_transcript_store(cx: &mut App) {
+    if cx.has_global::<ClipTranscriptStore>() {
+        cx.global_mut::<ClipTranscriptStore>().clear();
     }
 }
 
@@ -106,6 +121,41 @@ pub(crate) fn clip_transcript_status(file_id: &FileId, cx: &App) -> ClipTranscri
         .unwrap_or_default()
 }
 
+/// Apply a completed VTT transcript fetch if `ClipTranscriptStore` is still on `gen_id`.
+/// Returns `false` and discards the payload if a workspace switch occurred while in flight.
+fn finish_clip_vtt_fetch(
+    file_id: FileId,
+    gen_id: u64,
+    res: Result<Vec<u8>, String>,
+    cx: &mut App,
+) -> bool {
+    let store = cx.default_global::<ClipTranscriptStore>();
+    if store.generation != gen_id {
+        return false;
+    }
+    let entry = store.entry_mut(file_id);
+    entry.loading = false;
+    match res {
+        Ok(bytes) => {
+            let raw = String::from_utf8_lossy(&bytes);
+            let cues = parse_webvtt_cues(&raw);
+            let parsed = if !cues.is_empty() {
+                TranscriptCue::plain_text(&cues)
+            } else {
+                parse_webvtt(&raw)
+            };
+            entry.cues = cues;
+            entry.text = Some(if parsed.is_empty() {
+                raw.trim().to_owned()
+            } else {
+                parsed
+            });
+        }
+        Err(err) => entry.error = Some(err),
+    }
+    true
+}
+
 /// Lazily fetch and cache a Slack clip's WebVTT transcript if not already loaded or in flight.
 pub(crate) fn fetch_clip_vtt_if_needed(
     file_id: FileId,
@@ -113,26 +163,28 @@ pub(crate) fn fetch_clip_vtt_if_needed(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let should_fetch = {
+    let Some(gen_id) = ({
         let store = cx.default_global::<ClipTranscriptStore>();
+        let gen_id = store.generation;
         let entry = store.entry_mut(file_id.clone());
         if entry.text.is_none() && entry.cues.is_empty() && !entry.loading {
             entry.loading = true;
             entry.error = None;
-            true
+            Some(gen_id)
         } else {
-            false
+            None
         }
-    };
-    if !should_fetch {
+    }) else {
         return;
-    }
+    };
     window.refresh();
     let Some(fut) = crate::media::fetch(vtt_url, cx) else {
         let store = cx.default_global::<ClipTranscriptStore>();
-        let entry = store.entry_mut(file_id);
-        entry.loading = false;
-        entry.error = Some("Transcript requires a signed-in workspace.".to_owned());
+        if store.generation == gen_id {
+            let entry = store.entry_mut(file_id);
+            entry.loading = false;
+            entry.error = Some("Transcript requires a signed-in workspace.".to_owned());
+        }
         window.refresh();
         return;
     };
@@ -140,28 +192,9 @@ pub(crate) fn fetch_clip_vtt_if_needed(
     cx.spawn(async move |cx| {
         let res = fut.await;
         cx.update(|cx| {
-            let store = cx.default_global::<ClipTranscriptStore>();
-            let entry = store.entry_mut(file_id);
-            entry.loading = false;
-            match res {
-                Ok(bytes) => {
-                    let raw = String::from_utf8_lossy(&bytes);
-                    let cues = parse_webvtt_cues(&raw);
-                    let parsed = if !cues.is_empty() {
-                        TranscriptCue::plain_text(&cues)
-                    } else {
-                        parse_webvtt(&raw)
-                    };
-                    entry.cues = cues;
-                    entry.text = Some(if parsed.is_empty() {
-                        raw.trim().to_owned()
-                    } else {
-                        parsed
-                    });
-                }
-                Err(err) => entry.error = Some(err),
+            if finish_clip_vtt_fetch(file_id, gen_id, res, cx) {
+                let _ = win.update(cx, |_, window, _| window.refresh());
             }
-            let _ = win.update(cx, |_, window, _| window.refresh());
         });
     })
     .detach();
@@ -1400,5 +1433,58 @@ mod tests {
             "rotated video must adopt portrait poster orientation instead of landscape metadata, got {:?}",
             bounds.size
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn clip_transcript_store_discards_stale_vtt_completion_after_workspace_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let fid = FileId::from("F_CLIP_STALE");
+            let gen_before = {
+                let store = cx.default_global::<ClipTranscriptStore>();
+                store.entry_mut(fid.clone()).loading = true;
+                store.generation
+            };
+
+            // Workspace switch clears ClipTranscriptStore and bumps generation.
+            clear_clip_transcript_store(cx);
+            assert!(
+                cx.global::<ClipTranscriptStore>().entries.is_empty(),
+                "clear_clip_transcript_store must drop entries on workspace switch"
+            );
+            assert_ne!(cx.global::<ClipTranscriptStore>().generation, gen_before);
+
+            // Stale VTT completion from outgoing workspace must be discarded cleanly.
+            let applied = finish_clip_vtt_fetch(
+                fid.clone(),
+                gen_before,
+                Ok(b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSecret workspace A audio\n".to_vec()),
+                cx,
+            );
+            assert!(
+                !applied,
+                "stale VTT completion must be rejected on generation mismatch"
+            );
+            assert!(
+                !cx.global::<ClipTranscriptStore>()
+                    .entries
+                    .contains_key(&fid),
+                "stale VTT completion must not repopulate ClipTranscriptStore"
+            );
+
+            // A completion matching the current generation is accepted normally.
+            let gen_now = cx.global::<ClipTranscriptStore>().generation;
+            let applied_now = finish_clip_vtt_fetch(
+                fid.clone(),
+                gen_now,
+                Ok(b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWorkspace B transcript\n".to_vec()),
+                cx,
+            );
+            assert!(applied_now);
+            let status = clip_transcript_status(&fid, cx);
+            assert!(!status.loading);
+            assert_eq!(status.text.as_deref(), Some("Workspace B transcript"));
+        });
     }
 }

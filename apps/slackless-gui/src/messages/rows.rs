@@ -316,6 +316,7 @@ pub(super) fn transcript_row(
                 .when(deleted_ghost, |el| el.opacity(0.65))
                 .child(message_body_cached(
                     message,
+                    Some(&store.channel),
                     &store.bodies,
                     &store.fixtures,
                     &kcx,
@@ -704,7 +705,7 @@ pub fn message_row(
     handler: Option<&actions::ActionHandler>,
     cx: &App,
 ) -> Div {
-    message_row_linked(fixtures, message, handler, None, None, cx)
+    message_row_linked(fixtures, None, message, handler, None, None, cx)
 }
 
 /// [`message_row`] with its text selectable and links routed through `links` (the thread
@@ -714,6 +715,7 @@ pub fn message_row(
 /// name, its time showing in the gutter on hover, as in Slack.
 pub fn message_row_linked(
     fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
     message: &Message,
     handler: Option<&actions::ActionHandler>,
     links: Option<&LinkHandler>,
@@ -723,7 +725,7 @@ pub fn message_row_linked(
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
-            channel: None,
+            channel,
             message,
             cached: None,
             kit: None,
@@ -743,6 +745,7 @@ pub fn message_row_linked(
 /// image height breakpoint: 154px landscape, 276px portrait, 206px square).
 pub fn message_row_in_thread(
     fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
     message: &Message,
     handler: Option<&actions::ActionHandler>,
     links: Option<&LinkHandler>,
@@ -752,7 +755,7 @@ pub fn message_row_in_thread(
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
-            channel: None,
+            channel,
             message,
             cached: None,
             kit: None,
@@ -905,8 +908,10 @@ fn message_row_for_surface(spec: RowSurfaceSpec<'_>, cx: &App) -> Div {
         kcx = kcx.with_call_refresh(on_call_refresh);
     }
     let rendered_body = match cached {
-        Some((rc_message, bodies)) => message_body_cached(rc_message, bodies, fixtures, &kcx, cx),
-        None => message_body(message, &kcx, cx),
+        Some((rc_message, bodies)) => {
+            message_body_cached(rc_message, channel, bodies, fixtures, &kcx, cx)
+        }
+        None => message_body(message, channel, &kcx, cx),
     };
     let mut body = v_flex()
         .flex_1()
@@ -1009,12 +1014,15 @@ pub(super) fn profile_link(
     };
     let (user, handler) = (user.clone(), handler.clone());
     let (hover_user, hover_key) = (user.clone(), SharedString::from(format!("name-{id}")));
+    let selector_id = id.clone();
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || selector_id.clone())
         .cursor_pointer()
         .hover(|link| link.underline())
         .child(element)
         .on_click(move |_, window, cx| {
+            cx.stop_propagation();
             handler(MessageAction::OpenProfile(user.clone()), window, cx)
         })
         .on_hover(move |inside: &bool, window, cx| {
@@ -1478,6 +1486,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().child(message_row_in_thread(
                     &self.fixtures,
+                    None,
                     &self.message,
                     None,
                     None,

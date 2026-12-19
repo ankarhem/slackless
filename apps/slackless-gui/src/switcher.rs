@@ -61,6 +61,18 @@ enum Target {
     RemoteUser(Box<User>),
 }
 
+impl Target {
+    fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Channel(a), Self::Channel(b)) => a == b,
+            (Self::RemoteChannel(a), Self::RemoteChannel(b)) => a.id == b.id,
+            (Self::User(a), Self::User(b)) => a == b,
+            (Self::RemoteUser(a), Self::RemoteUser(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+}
+
 /// What a [`Candidate`] opens, by id or position, so listing every candidate copies no
 /// conversation or person.
 enum Pick {
@@ -270,22 +282,40 @@ impl QuickSwitcher {
         cx.notify();
     }
 
-    /// Receive remote Edge API results for `query`.
+    /// Receive remote Edge API results for `query`, anchoring `selected` on the previously
+    /// highlighted [`Target`] so async insertions never silently jump the selection.
     pub fn set_remote_results(
         &mut self,
         query: &str,
         results: EdgeSearchResults,
         cx: &mut Context<Self>,
     ) {
-        let (_, current_needle) = parse_query(&self.query);
+        let current_needle = parse_query(&self.query).1.to_owned();
         let incoming = query.trim().to_lowercase();
         if incoming != current_needle && incoming != self.query {
             return;
         }
-        self.remote_query = current_needle.to_owned();
+        let prev_rows = self.matches();
+        let anchored = prev_rows
+            .get(self.clamped_selected(prev_rows.len()))
+            .map(|(target, _)| target.clone());
+        self.remote_query = current_needle;
         self.remote_channels = results.channels;
         self.remote_users = results.users;
         self.rows = None;
+        if let Some(prev) = anchored {
+            let refreshed = self.matches();
+            if let Some(new_ix) = refreshed
+                .iter()
+                .position(|(target, _)| target.same_identity(&prev))
+            {
+                self.selected = new_ix;
+                self.scroll
+                    .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            } else {
+                self.selected = self.clamped_selected(refreshed.len());
+            }
+        }
         cx.notify();
     }
 
@@ -303,20 +333,33 @@ impl QuickSwitcher {
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    /// Clear the filter and focus the field; call when the dialog opens.
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Synchronously clear any previous filter query, remote results, and pending timers so
+    /// frame 0 of a reopened dialog never flashes stale rows.
+    pub fn reset_for_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_query(String::new());
         self.remote_query.clear();
         self.remote_channels.clear();
         self.remote_users.clear();
         self.cancel_pending();
         self.last_prefetched = None;
-        self.input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-            state.focus_handle(cx).focus(window, cx);
-        });
+        self.input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Focus the filter input and schedule speculative prefetch for the top match once mounted.
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |state, cx| state.focus_handle(cx).focus(window, cx));
         self.schedule_selected_prefetch(cx);
         cx.notify();
+    }
+
+    /// Clear the filter and focus the field; call when the dialog opens.
+    #[cfg(test)]
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_for_open(window, cx);
+        self.focus_input(window, cx);
     }
 
     /// Debounce speculative history prefetch (60ms) for the currently highlighted channel row.
@@ -445,7 +488,7 @@ impl QuickSwitcher {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     }
-                    .or_else(|| c.remote.then_some(3))
+                    .or_else(|| c.remote.then_some(6))
                 }?;
                 let frecency = match &c.pick {
                     Pick::Conversation(id) => u32::MAX - self.frecency_score(id),
@@ -730,11 +773,30 @@ fn mpim_match_tier(query: &str, key: &str) -> Option<u8> {
             return Some(if key.starts_with(query) { 1 } else { 2 });
         }
     }
-    match_tier(query, key).map(|t| if t <= 2 { 3 } else { 4 })
+    match_tier(query, key).map(|t| if t <= 2 { 3 } else { t.saturating_add(1) })
 }
 
-/// How well lowercased `key` matches `query`: exact, prefix, word prefix, substring; an empty
-/// query matches everything.
+/// Whether every non-whitespace character of `query` appears in `key` in order.
+fn is_ordered_subsequence(query: &str, key: &str) -> bool {
+    let mut needle = query.chars().filter(|c| !c.is_whitespace());
+    let Some(mut want) = needle.next() else {
+        return false;
+    };
+    for ch in key.chars() {
+        if ch == want {
+            match needle.next() {
+                Some(next) => want = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// How well lowercased `key` matches `query`:
+/// 0 = empty/exact, 1 = prefix, 2 = word prefix, 3 = substring,
+/// 4 = multi-token AND (all whitespace-separated tokens match),
+/// 5 = ordered subsequence fuzzy match (e.g. `"jd"` -> `"jane doe"`).
 fn match_tier(query: &str, key: &str) -> Option<u8> {
     if query.is_empty() || key == query {
         Some(0)
@@ -748,11 +810,36 @@ fn match_tier(query: &str, key: &str) -> Option<u8> {
     } else if key.contains(query) {
         Some(3)
     } else {
-        None
+        let mut tokens = query.split_whitespace();
+        if let (Some(first), Some(second)) = (tokens.next(), tokens.next())
+            && key.contains(first)
+            && key.contains(second)
+            && tokens.all(|tok| key.contains(tok))
+        {
+            Some(4)
+        } else if is_ordered_subsequence(query, key) {
+            Some(5)
+        } else {
+            None
+        }
     }
 }
 
 impl QuickSwitcher {
+    /// Unread & mention badge state for a joined channel/DM row from `fixtures.counts`,
+    /// suppressing plain unread bolding on muted conversations unless they mention the user.
+    fn channel_unread_state(&self, channel: &ChannelId) -> (bool, u32) {
+        let Some(counts) = self.fixtures.counts.get(channel) else {
+            return (false, 0);
+        };
+        let mentions = counts.effective_mentions();
+        let muted =
+            self.fixtures.notify_levels.get(channel) == Some(&slackless_core::NotifyLevel::Muted);
+        if muted && mentions == 0 {
+            return (false, 0);
+        }
+        (counts.is_unread(), mentions)
+    }
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         let (muted, hover, active, active_fg, popover) = (
@@ -853,6 +940,10 @@ impl QuickSwitcher {
                     Target::Channel(ch) => Some(ch.clone()),
                     _ => None,
                 };
+                let (unread, mentions) = match target {
+                    Target::Channel(ch) => self.channel_unread_state(ch),
+                    _ => (false, 0),
+                };
                 div()
                     .h(px(ROW_HEIGHT))
                     .w_full()
@@ -880,7 +971,11 @@ impl QuickSwitcher {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(if unread {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .child(label.trim_start_matches("# ").to_owned()),
                             )
                             .child(
@@ -889,6 +984,13 @@ impl QuickSwitcher {
                                     .text_color(if on { active_fg } else { muted })
                                     .child(kind),
                             )
+                            .when(mentions > 0, |row| {
+                                row.child(
+                                    crate::sidebar::count_pill(mentions, true, cx).debug_selector(
+                                        move || format!("switcher-mention-pill-{ix}"),
+                                    ),
+                                )
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cancel_pending();
                                 match &target_clone {
@@ -2050,5 +2152,199 @@ mod tests {
             "cancelled workspace A timers must not fire after workspace switch, got {:?}",
             events.borrow()
         );
+    }
+
+    #[gpui::test]
+    fn quick_switcher_reset_for_open_unread_badges_fuzzy_tiers_and_remote_anchor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::NotifyLevel;
+        use slackless_core::api::ConversationCounts;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        fixtures.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_ENG_TEAM"),
+                name: Some("engineering-team".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_ALPHA"),
+                name: Some("alpha-ops".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_MUTED"),
+                name: Some("muted-feed".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ];
+        fixtures.dms.clear();
+        fixtures.directory.clear();
+        fixtures.users_mut().clear();
+        fixtures.users_mut().push(User {
+            id: UserId::from("U_JANE"),
+            name: "jdoe".into(),
+            real_name: Some("Jane Doe".into()),
+            profile: slackless_core::types::Profile {
+                display_name: Some("Jane Doe".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        fixtures.counts.clear();
+        fixtures.counts.insert(
+            ChannelId::from("C_ENG_TEAM"),
+            ConversationCounts {
+                id: ChannelId::from("C_ENG_TEAM"),
+                has_unreads: true,
+                mention_count: 3,
+                ..Default::default()
+            },
+        );
+        fixtures.counts.insert(
+            ChannelId::from("C_ALPHA"),
+            ConversationCounts {
+                id: ChannelId::from("C_ALPHA"),
+                has_unreads: true,
+                mention_count: 0,
+                ..Default::default()
+            },
+        );
+        fixtures.counts.insert(
+            ChannelId::from("C_MUTED"),
+            ConversationCounts {
+                id: ChannelId::from("C_MUTED"),
+                has_unreads: true,
+                mention_count: 0,
+                ..Default::default()
+            },
+        );
+        fixtures.notify_levels.clear();
+        fixtures
+            .notify_levels
+            .insert(ChannelId::from("C_MUTED"), NotifyLevel::Muted);
+
+        let fixtures = Arc::new(fixtures);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(600.), gpui::px(500.)),
+            move |window, cx| {
+                let sw = QuickSwitcher::new(fixtures, window, cx);
+                *slot_in.borrow_mut() = Some(sw.clone());
+                gpui_kit::component::Root::new(sw, window, cx)
+            },
+        );
+        let sw = slot.borrow_mut().take().expect("QuickSwitcher");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Multi-token AND ("eng team" -> #engineering-team) and ordered subsequence ("jd" -> "Jane Doe").
+        assert_eq!(match_tier("eng team", "engineering-team"), Some(4));
+        assert_eq!(match_tier("jd", "jane doe"), Some(5));
+        assert_eq!(match_tier("zx", "jane doe"), None);
+
+        sw.update(&mut vcx, |s, _| {
+            s.set_query("eng team".into());
+            let m = s.matches();
+            assert!(
+                matches!(m.first(), Some((Target::Channel(id), _)) if id.as_str() == "C_ENG_TEAM"),
+                "multi-token AND query 'eng team' must match #engineering-team"
+            );
+
+            s.set_query("jd".into());
+            let m = s.matches();
+            assert!(
+                m.iter()
+                    .any(|(t, _)| matches!(t, Target::User(u) if u.as_str() == "U_JANE")),
+                "ordered subsequence 'jd' must match Jane Doe"
+            );
+
+            // 2. Unread / mention state respects muted channels.
+            assert_eq!(
+                s.channel_unread_state(&ChannelId::from("C_ENG_TEAM")),
+                (true, 3)
+            );
+            assert_eq!(
+                s.channel_unread_state(&ChannelId::from("C_ALPHA")),
+                (true, 0)
+            );
+            assert_eq!(
+                s.channel_unread_state(&ChannelId::from("C_MUTED")),
+                (false, 0),
+                "muted channel without mentions must not bold or badge"
+            );
+        });
+
+        // 3. Synchronous `reset_for_open` clears stale query/rows before `set_frecency` & frame 0 draw.
+        vcx.update(|window, cx| {
+            sw.update(cx, |s, cx| {
+                s.set_query("stale-query".into());
+                s.reset_for_open(window, cx);
+                assert!(s.query.is_empty());
+                assert!(s.input.read(cx).value().is_empty());
+                s.set_frecency(vec![ChannelId::from("C_ENG_TEAM")], HashMap::new(), cx);
+                assert!(
+                    matches!(s.matches().first(), Some((Target::Channel(id), _)) if id.as_str() == "C_ENG_TEAM"),
+                    "frecency must rank immediately on fresh empty query after reset_for_open"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("switcher-mention-pill-0").is_some(),
+            "unread channel with mentions must render mention count pill"
+        );
+
+        // 4. `set_remote_results` anchors `selected` on the previously highlighted Target identity.
+        sw.update(&mut vcx, |s, cx| {
+            s.set_query("eng".into());
+            // Before remote results, row 0 is C_ENG_TEAM ("engineering-team", tier 1).
+            let before = s.matches();
+            assert!(
+                matches!(before.first(), Some((Target::Channel(id), _)) if id.as_str() == "C_ENG_TEAM")
+            );
+            assert_eq!(s.selected, 0);
+
+            // Remote returns an exact-match channel "eng" (tier 0) which inserts ABOVE C_ENG_TEAM.
+            s.set_remote_results(
+                "eng",
+                EdgeSearchResults {
+                    channels: vec![Conversation {
+                        id: ChannelId::from("C_REMOTE_EXACT"),
+                        name: Some("eng".into()),
+                        is_channel: true,
+                        ..Default::default()
+                    }],
+                    users: Vec::new(),
+                },
+                cx,
+            );
+            let after = s.matches();
+            assert!(
+                matches!(after.first(), Some((Target::RemoteChannel(c), _)) if c.id.as_str() == "C_REMOTE_EXACT"),
+                "exact remote match must rank at index 0"
+            );
+            assert_eq!(
+                s.selected, 1,
+                "selection must stay anchored on C_ENG_TEAM after higher-ranked remote insertion"
+            );
+            assert!(
+                matches!(after.get(s.selected), Some((Target::Channel(id), _)) if id.as_str() == "C_ENG_TEAM")
+            );
+        });
     }
 }

@@ -264,6 +264,8 @@ struct PersistedLaterTodos {
     personal: Vec<PersistedTodoItem>,
     #[serde(default)]
     todo_keys: Vec<(String, String)>,
+    #[serde(default)]
+    thread_roots: Vec<(String, String, String)>,
 }
 
 /// One saved message, saved file, or standalone personal to-do (`F-CORE-161`..`166`).
@@ -363,6 +365,9 @@ pub struct LaterView {
     seeded: HashSet<usize>,
     /// Persisted `(channel, ts)` keys of saved items moved to To-dos, retained across `replace_live`.
     persisted_todo_keys: HashMap<usize, HashSet<(ChannelId, Ts)>>,
+    /// Parent thread root (`thread_ts != ts`) remembered for saved thread replies so opening them
+    /// navigates straight into their thread panel instead of only revealing in the main transcript.
+    thread_roots: HashMap<(usize, ChannelId, Ts), Ts>,
     /// Workspaces whose local persisted to-dos have already been hydrated from SQLite.
     hydrated_todos: HashSet<usize>,
 }
@@ -381,8 +386,33 @@ impl LaterView {
             items: Vec::new(),
             seeded: HashSet::new(),
             persisted_todo_keys: HashMap::new(),
+            thread_roots: HashMap::new(),
             hydrated_todos: HashSet::new(),
         })
+    }
+
+    /// Remember (or clear) the parent thread root `thread_ts` for a saved thread reply so
+    /// opening it later opens the thread panel on `(channel, thread_ts)` and reveals `ts`.
+    pub fn set_thread_root(
+        &mut self,
+        workspace: usize,
+        channel: ChannelId,
+        ts: Ts,
+        thread_ts: Option<Ts>,
+    ) {
+        let key = (workspace, channel, ts.clone());
+        if let Some(root) = thread_ts.filter(|root| !root.as_str().is_empty() && *root != ts) {
+            self.thread_roots.insert(key, root);
+        } else {
+            self.thread_roots.remove(&key);
+        }
+    }
+
+    /// Look up the remembered parent thread root for a saved thread reply `(workspace, channel, ts)`.
+    pub fn thread_root_for(&self, workspace: usize, channel: &ChannelId, ts: &Ts) -> Option<Ts> {
+        self.thread_roots
+            .get(&(workspace, channel.clone(), ts.clone()))
+            .cloned()
     }
 
     /// Create a standalone personal to-do item in the current workspace (`F-CORE-162`).
@@ -491,9 +521,23 @@ impl LaterView {
         }
         let mut todo_keys: Vec<(String, String)> = keys.into_iter().collect();
         todo_keys.sort();
+        let mut thread_roots: Vec<(String, String, String)> = self
+            .thread_roots
+            .iter()
+            .filter(|((ws, _, _), _)| *ws == workspace)
+            .map(|((_, ch, ts), root)| {
+                (
+                    ch.as_str().to_owned(),
+                    ts.as_str().to_owned(),
+                    root.as_str().to_owned(),
+                )
+            })
+            .collect();
+        thread_roots.sort();
         let payload = PersistedLaterTodos {
             personal,
             todo_keys,
+            thread_roots,
         };
         serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -521,6 +565,19 @@ impl LaterView {
             .entry(workspace)
             .or_default()
             .extend(keys);
+        for (ch, ts, root) in payload.thread_roots {
+            if ch.is_empty()
+                || ch == PERSONAL_TODO_CHANNEL
+                || ts.is_empty()
+                || root.is_empty()
+                || root == ts
+            {
+                continue;
+            }
+            self.thread_roots
+                .entry((workspace, ChannelId::from(ch), Ts::from(ts)))
+                .or_insert_with(|| Ts::from(root));
+        }
         let existing_personal_ts: HashSet<Ts> = self
             .items
             .iter()
@@ -605,6 +662,13 @@ impl LaterView {
             }
         }
         // Keep other workspaces' items and this workspace's local personal to-dos (`TODO`).
+        let incoming_keys: HashSet<(ChannelId, Ts)> = incoming
+            .iter()
+            .map(|item| (item.channel.clone(), item.ts.clone()))
+            .collect();
+        self.thread_roots.retain(|(ws, ch, ts), _| {
+            *ws != workspace || incoming_keys.contains(&(ch.clone(), ts.clone()))
+        });
         self.items
             .retain(|item| item.workspace != workspace || item.is_personal_todo());
         self.items.extend(incoming);
@@ -656,6 +720,12 @@ impl LaterView {
                 is_todo: false,
                 file: None,
             });
+            self.set_thread_root(
+                workspace,
+                conversation.id.clone(),
+                message.ts.clone(),
+                message.thread_ts.clone(),
+            );
         }
         cx.emit(LaterEvent::Changed);
         cx.notify();
@@ -678,6 +748,8 @@ impl LaterView {
                 if let Some(ix) = existing {
                     self.items.remove(ix);
                 }
+                self.thread_roots
+                    .remove(&(workspace, request.channel.clone(), request.ts.clone()));
                 if let Some(set) = self.persisted_todo_keys.get_mut(&workspace) {
                     set.remove(&(request.channel, request.ts));
                 }
@@ -927,6 +999,8 @@ impl LaterView {
             return;
         };
         let item = self.items.remove(ix);
+        self.thread_roots
+            .remove(&(item.workspace, item.channel.clone(), item.ts.clone()));
         if let Some(set) = self.persisted_todo_keys.get_mut(&item.workspace) {
             set.remove(&(item.channel.clone(), item.ts.clone()));
         }
@@ -969,6 +1043,9 @@ impl LaterView {
         });
         if !removed_any {
             return;
+        }
+        for (ch, ts) in &removed_remote {
+            self.thread_roots.remove(&(ws, ch.clone(), ts.clone()));
         }
         if let Some(set) = self.persisted_todo_keys.get_mut(&ws) {
             for pair in &removed_remote {
@@ -2723,5 +2800,164 @@ mod tests {
             1,
             "firing a due personal to-do must emit LaterEvent::Changed so fired=true persists"
         );
+    }
+
+    #[gpui::test]
+    fn later_view_preserves_and_prunes_thread_roots_for_saved_replies(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(LaterView::new);
+        let ch = ChannelId::from("C0ENG");
+        let root = Ts::from("1700050000.000100");
+        let reply = Ts::from("1700050001.000200");
+
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: reply.clone(),
+                        author: "Alice".into(),
+                        text: "Reply body".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                // Recording a reply root stores it; self-root (root == ts) is ignored.
+                v.set_thread_root(0, ch.clone(), reply.clone(), Some(root.clone()));
+                v.set_thread_root(0, ch.clone(), root.clone(), Some(root.clone()));
+                assert_eq!(v.thread_root_for(0, &ch, &reply), Some(root.clone()));
+                assert_eq!(v.thread_root_for(0, &ch, &root), None);
+
+                // `replace_live` keeps the remembered thread root when the item remains saved.
+                v.replace_live(
+                    0,
+                    vec![LaterItem {
+                        workspace: 0,
+                        channel: ch.clone(),
+                        ts: reply.clone(),
+                        label: "# eng".into(),
+                        author: "Alice".into(),
+                        text: "Reply body".into(),
+                        state: LaterState::InProgress,
+                        due: None,
+                        fired: false,
+                        is_todo: false,
+                        file: None,
+                    }],
+                    cx,
+                );
+                assert_eq!(
+                    v.thread_root_for(0, &ch, &reply),
+                    Some(root.clone()),
+                    "replace_live must preserve thread_root for surviving saved replies"
+                );
+
+                // Unsaving prunes the remembered thread root.
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: reply.clone(),
+                        author: String::new(),
+                        text: String::new(),
+                        saved: false,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                assert_eq!(
+                    v.thread_root_for(0, &ch, &reply),
+                    None,
+                    "unsaving must prune remembered thread_root"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn later_view_exports_and_imports_thread_roots_across_restarts(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(LaterView::new);
+        let ch = ChannelId::from("C0ENG");
+        let root = Ts::from("1700060000.000100");
+        let reply = Ts::from("1700060001.000200");
+
+        let exported = cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: reply.clone(),
+                        author: "Alice".into(),
+                        text: "Reply body".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                v.set_thread_root(0, ch.clone(), reply.clone(), Some(root.clone()));
+                // Other workspace roots must not leak into workspace 0's export.
+                v.set_thread_root(
+                    1,
+                    ch.clone(),
+                    reply.clone(),
+                    Some(Ts::from("1700060099.000100")),
+                );
+                v.export_local_todos(0)
+            })
+        });
+
+        let fresh = cx.update(LaterView::new);
+        cx.update(|cx| {
+            fresh.update(cx, |v, cx| {
+                v.import_local_todos(0, &exported, cx);
+                assert_eq!(
+                    v.thread_root_for(0, &ch, &reply),
+                    Some(root.clone()),
+                    "thread_roots must survive export/import round-trip"
+                );
+                assert_eq!(
+                    v.thread_root_for(1, &ch, &reply),
+                    None,
+                    "workspace 0 export must not leak workspace 1 thread_roots"
+                );
+
+                // Surviving live item preserves the imported thread root across replace_live.
+                v.replace_live(
+                    0,
+                    vec![LaterItem {
+                        workspace: 0,
+                        channel: ch.clone(),
+                        ts: reply.clone(),
+                        label: "# eng".into(),
+                        author: "Alice".into(),
+                        text: "Reply body".into(),
+                        state: LaterState::InProgress,
+                        due: None,
+                        fired: false,
+                        is_todo: false,
+                        file: None,
+                    }],
+                    cx,
+                );
+                assert_eq!(
+                    v.thread_root_for(0, &ch, &reply),
+                    Some(root.clone()),
+                    "imported thread_root must survive replace_live"
+                );
+
+                // Legacy JSON without `thread_roots` imports cleanly via `#[serde(default)]`.
+                v.import_local_todos(0, r#"{"personal":[],"todo_keys":[]}"#, cx);
+                assert_eq!(v.thread_root_for(0, &ch, &reply), Some(root));
+            });
+        });
     }
 }

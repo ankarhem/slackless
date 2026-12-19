@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::gpui::{App, BackgroundExecutor, EntityId, Global, RenderImage, Window};
+use gpui_kit::gpui::{
+    AnyWindowHandle, App, BackgroundExecutor, EntityId, Global, RenderImage, Window,
+};
 use slackless_core::huddle::{PdfDoc, PdfPageText, RenderedPdfBgra};
 
 use super::audio_player::fetch_cached_media;
@@ -165,11 +167,27 @@ impl PdfRenderCache {
     }
 }
 
-/// Drop a decoded PDF page texture from GPUI's window sprite atlas so evicted pages never leak GPU
-/// memory.
-pub(crate) fn evict_pdf_image(image: Arc<RenderImage>, window: Option<&mut Window>) {
-    if let Some(window) = window {
-        let _ = window.drop_image(image);
+/// Drop a decoded PDF page texture from GPUI's sprite atlas across all open windows so evicted
+/// pages never leak Metal/GPU memory (even in multi-window setups or when `window` is `None`).
+pub(crate) fn evict_pdf_image(image: Arc<RenderImage>, window: Option<&mut Window>, cx: &mut App) {
+    cx.drop_image(image, window);
+}
+
+/// Drop displaced PDF textures from the originating window (and all sibling windows), falling back
+/// to an app-wide `cx.drop_image(..., None)` drop if `win` has already closed.
+fn evict_pdf_pages_for_window(evicted: Vec<CachedPdfPage>, win: AnyWindowHandle, cx: &mut App) {
+    if evicted.is_empty() {
+        return;
+    }
+    let updated = win.update(cx, |_, window, cx| {
+        for old in &evicted {
+            evict_pdf_image(old.image.clone(), Some(window), cx);
+        }
+    });
+    if updated.is_err() {
+        for old in evicted {
+            evict_pdf_image(old.image, None, cx);
+        }
     }
 }
 
@@ -183,7 +201,7 @@ pub fn evict_viewer_pdf_pages(file_ids: &[String], window: &mut Window, cx: &mut
         Vec::new()
     };
     for page in evicted {
-        evict_pdf_image(page.image, Some(window));
+        evict_pdf_image(page.image, Some(window), cx);
     }
 }
 
@@ -208,7 +226,7 @@ pub fn clear_pdf_cache(window: &mut Window, cx: &mut App) {
         Vec::new()
     };
     for page in evicted {
-        evict_pdf_image(page.image, Some(window));
+        evict_pdf_image(page.image, Some(window), cx);
     }
 }
 
@@ -280,10 +298,9 @@ pub fn store_cached_pdf_page(
             page,
         )
     };
-    if let Some(window) = window {
-        for old in evicted {
-            evict_pdf_image(old.image, Some(window));
-        }
+    let mut window = window;
+    for old in evicted {
+        evict_pdf_image(old.image, window.as_deref_mut(), cx);
     }
 }
 
@@ -381,13 +398,7 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
                 };
                 (evicted, waiters)
             };
-            if !evicted.is_empty() {
-                let _ = win.update(cx, |_, window, _| {
-                    for old in &evicted {
-                        evict_pdf_image(old.image.clone(), Some(window));
-                    }
-                });
-            }
+            evict_pdf_pages_for_window(evicted, win, cx);
             for view_id in waiters {
                 cx.notify(view_id);
             }
@@ -724,5 +735,67 @@ mod tests {
                 "clear_pdf_cache must clear thumb_waiters"
             );
         });
+    }
+
+    #[gpui::test]
+    fn evict_pdf_image_drops_with_none_window_and_closed_originating_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let win1 = cx.add_window(|_, _| gpui::Empty);
+        let win2 = cx.add_window(|_, _| gpui::Empty);
+        let win1_handle: AnyWindowHandle = win1.into();
+        let _win2_handle: AnyWindowHandle = win2.into();
+
+        // 1. Evicting via `store_cached_pdf_page(..., window: None, cx)` drops displaced textures
+        //    across all open windows instead of skipping eviction when `window` is `None`.
+        let oldest_weak = cx.update(|cx| {
+            let oldest = dummy_render_image(4, 4);
+            let oldest_weak = Arc::downgrade(&oldest);
+            store_cached_pdf_page(
+                "F_NONE_0".into(),
+                0,
+                1000,
+                1000,
+                1,
+                CachedPdfPage::new(oldest, 1000, 1000),
+                None,
+                cx,
+            );
+            for i in 1..=MAX_CACHED_PDF_PAGES {
+                store_cached_pdf_page(
+                    format!("F_NONE_{i}"),
+                    0,
+                    1000,
+                    1000,
+                    1,
+                    CachedPdfPage::new(dummy_render_image(4, 4), 1000, 1000),
+                    None,
+                    cx,
+                );
+            }
+            assert!(
+                cached_pdf_page("F_NONE_0", 0, 1000, 1000, cx).is_none(),
+                "oldest entry must be evicted from LRU"
+            );
+            oldest_weak
+        });
+        assert!(
+            oldest_weak.upgrade().is_none(),
+            "displaced PDF texture must be dropped even when window is None"
+        );
+
+        // 2. When the originating window has already closed, `evict_pdf_pages_for_window` falls
+        //    back to `evict_pdf_image(..., None, cx)` and still releases the evicted textures.
+        let closed_weak = cx.update(|cx| {
+            let _ = win1_handle.update(cx, |_, window, _| window.remove_window());
+            let img = dummy_render_image(4, 4);
+            let weak = Arc::downgrade(&img);
+            evict_pdf_pages_for_window(vec![CachedPdfPage::new(img, 100, 100)], win1_handle, cx);
+            weak
+        });
+        assert!(
+            closed_weak.upgrade().is_none(),
+            "closed originating window fallback must still drop evicted PDF textures"
+        );
     }
 }

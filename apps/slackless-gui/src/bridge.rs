@@ -12,7 +12,7 @@
 //! the views apply their changes locally, so the app renders without Slack credentials or a
 //! network connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,13 +61,15 @@ pub struct SavedDraft {
     pub at: u64,
 }
 
-/// Persisted per-section sidebar filter and sort preferences for one workspace.
+/// Persisted per-section sidebar filter, sort, and collapse preferences for one workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SectionPrefs {
     #[serde(default)]
     pub filters: HashMap<String, crate::sidebar_menu::SectionFilter>,
     #[serde(default)]
     pub sorts: HashMap<String, crate::sidebar_menu::SectionSort>,
+    #[serde(default)]
+    pub collapsed: Option<HashSet<String>>,
 }
 
 /// Newest messages of a conversation the message list loads on scroll-back / live refresh
@@ -1350,12 +1352,25 @@ mod tests {
             .filters
             .insert("channels".into(), SectionFilter::Unreads);
         prefs.sorts.insert("channels".into(), SectionSort::Priority);
-        let encoded = serde_json::to_string(&prefs).unwrap();
-        let decoded: SectionPrefs = serde_json::from_str(&encoded).unwrap();
+        prefs.collapsed = Some(HashSet::from(["channels".into()]));
+        let encoded = serde_json::to_string(&prefs).expect("encode section prefs");
+        let decoded: SectionPrefs = serde_json::from_str(&encoded).expect("decode section prefs");
         assert_eq!(decoded, prefs);
 
-        let empty: SectionPrefs = serde_json::from_str("{}").unwrap();
+        let empty: SectionPrefs = serde_json::from_str("{}").expect("decode empty section prefs");
         assert_eq!(empty, SectionPrefs::default());
+        assert_eq!(empty.collapsed, None);
+
+        // Legacy pre-Wave-10 payload without `"collapsed"` deserializes `collapsed: None` so
+        // restore preserves Slack-synced `fixtures.collapsed_sections`.
+        let legacy: SectionPrefs =
+            serde_json::from_str(r#"{"filters":{"channels":"Unreads"},"sorts":{}}"#)
+                .expect("decode legacy section prefs");
+        assert_eq!(legacy.collapsed, None);
+        assert_eq!(
+            legacy.filters.get("channels"),
+            Some(&SectionFilter::Unreads)
+        );
     }
 
     #[test]

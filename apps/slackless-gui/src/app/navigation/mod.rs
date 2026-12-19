@@ -1081,13 +1081,15 @@ impl App {
             return;
         }
         // Stop any active inline video / PiP dock, inline audio, full-screen viewer, PDF render
-        // cache, pending media transcriptions, or open app modal / workflow details dialog from
-        // the outgoing workspace before swapping bridges, auth cookies, and fixtures.
+        // cache, snippet/clip transcript store, pending media transcriptions, or open app modal /
+        // workflow details dialog from the outgoing workspace before swapping bridges, auth
+        // cookies, and fixtures.
         crate::media::stop_active_inline_video(window, cx);
         crate::media::stop_audio(window, cx);
         crate::media::reset_transcriptions_for_workspace_switch(cx);
         self.close_image_viewer(window, cx);
         crate::media::clear_pdf_cache(window, cx);
+        crate::files::clear_snippet_store(cx);
         window.close_dialog(cx);
         self.switcher.update(cx, |s, _| s.cancel_pending());
         self.modal_stack

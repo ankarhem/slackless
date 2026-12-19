@@ -13,15 +13,19 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, Div, FontWeight, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 use slackless_core::types::{ChannelId, Message};
 
-use crate::actions::{ActionHandler, MessageAction};
+use crate::actions::{
+    ActionHandler, ActionSet, HoverOverlay, MenuOrigin, MessageAction, actions_menu, hover_toolbar,
+};
 use crate::fixtures::Fixtures;
 use crate::messages::{LinkHandler, LinkTarget, message_row_in_thread};
 use crate::tab_views::{Loaded, state_line};
@@ -156,6 +160,59 @@ pub fn pins_panel(
                     action_cb(unpin_msg.clone(), MessageAction::TogglePin, window, cx);
                 })
         });
+        let row_body = message_row_in_thread(
+            fixtures,
+            Some(channel),
+            message,
+            handler.as_ref(),
+            on_link.as_ref(),
+            None,
+            cx,
+        );
+        let body_el: AnyElement = if let Some(handler) = handler {
+            let row_key = format!("pin-row-{ts_str}");
+            let overlay_key = row_key.clone();
+            let set = ActionSet {
+                own: message.user.as_ref() == Some(&fixtures.self_user),
+                reply: !message.is_thread_reply(),
+                saved: false,
+                pinned: true,
+                in_thread: message.is_thread_reply(),
+            };
+            let hover_fixtures = Arc::clone(fixtures);
+            let quick = crate::preferences::active_quick_reactions(&fixtures.quick_reactions, cx);
+            let menu_handler = handler.clone();
+            HoverOverlay::new(SharedString::from(row_key), move |hover, _, cx| {
+                let revealed = hover.revealed(cx);
+                v_flex()
+                    .id(SharedString::from(overlay_key.clone()))
+                    .debug_selector(|| overlay_key.clone())
+                    .relative()
+                    .child(row_body)
+                    .when(revealed, |el| {
+                        el.child(
+                            hover_toolbar(
+                                &overlay_key,
+                                &quick,
+                                &hover_fixtures,
+                                set,
+                                &handler,
+                                &hover,
+                                cx,
+                            )
+                            .top(px(3.)),
+                        )
+                    })
+                    .on_hover(hover.host_on_hover())
+                    .context_menu(move |menu, window, cx| {
+                        actions_menu(menu, set, &menu_handler, MenuOrigin::Context, window, cx)
+                    })
+                    .into_any_element()
+            })
+            .into_any_element()
+        } else {
+            row_body.into_any_element()
+        };
         let card_selector = format!("pin-card-{ts_str}");
         v_flex()
             .debug_selector(move || card_selector.clone())
@@ -190,14 +247,7 @@ pub fn pins_panel(
                         )
                     }),
             )
-            .child(message_row_in_thread(
-                fixtures,
-                message,
-                handler.as_ref(),
-                on_link.as_ref(),
-                None,
-                cx,
-            ))
+            .child(body_el)
     };
     let body = match pins {
         None => state_line("Loading pinned messages…", muted),
@@ -664,6 +714,113 @@ mod tests {
         assert!(
             !fired[0].0.pinned_to.contains(&colliding_public_ch),
             "Unpin must not guess colliding public channel {colliding_public_ch}"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_propagates_channel_to_edited_badge_and_shows_hover_toolbar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let pin_ch = ChannelId::from("C0OPS");
+        // Message with `channel: None` and an `edited` marker (standalone jumbomoji badge or inline badge).
+        let msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000500.000100",
+              "user": "U0ALICE",
+              "text": ":rocket:",
+              "edited": { "user": "U0ALICE", "ts": "1700000501.000100" }
+            }"#,
+        )
+        .expect("parse edited pinned message");
+
+        let links: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let links_in = Rc::clone(&links);
+        let on_link: LinkHandler = Rc::new(move |target, _, _| {
+            links_in.borrow_mut().push(target);
+        });
+        let actions: Rc<RefCell<Vec<MessageAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_in = Rc::clone(&actions);
+        let on_action: PinActionHandler = Rc::new(move |_, act, _, _| {
+            actions_in.borrow_mut().push(act);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            channel: ChannelId,
+            pins: Loaded<Message>,
+            on_action: PinActionHandler,
+            on_link: LinkHandler,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                pins_panel(
+                    &self.fixtures,
+                    &self.channel,
+                    Some(&self.pins),
+                    "#ops",
+                    |_, _| {},
+                    Some(Rc::clone(&self.on_action)),
+                    Some(Rc::clone(&self.on_link)),
+                    cx,
+                )
+            }
+        }
+
+        let fx_in = fixtures.clone();
+        let ch_in = pin_ch.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures: fx_in,
+                channel: ch_in,
+                pins: Ok(vec![msg]),
+                on_action,
+                on_link,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // 1. Clicking `(edited)` badge must stamp `C0OPS`, never empty `ChannelId("")`.
+        let edited_bounds = vcx
+            .debug_bounds("msg-1700000500.000100-edited-jumbo")
+            .expect("edited badge rendered on pinned jumbomoji message");
+        vcx.simulate_click(edited_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            links.borrow().as_slice(),
+            &[LinkTarget::EditHistory {
+                channel: pin_ch,
+                ts: slackless_core::types::Ts::from("1700000500.000100"),
+            }],
+            "Pins panel must propagate its ChannelId to (edited) LinkTarget::EditHistory"
+        );
+
+        // 2. Hovering the pinned message row reveals the HoverOverlay toolbar and dispatches quick reaction.
+        let row_bounds = vcx
+            .debug_bounds("pin-row-1700000500.000100")
+            .expect("pin-row rendered");
+        vcx.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
+        vcx.run_until_parked();
+        let quick_bounds = vcx
+            .debug_bounds("pin-row-1700000500.000100-quick-white_check_mark")
+            .expect("hover toolbar quick reaction button rendered on pin row hover");
+        vcx.simulate_click(quick_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            matches!(
+                actions.borrow().as_slice(),
+                [MessageAction::React(name)] if name == "white_check_mark"
+            ),
+            "clicking hover toolbar quick reaction on pin row must emit MessageAction::React (count={})",
+            actions.borrow().len()
         );
     }
 }

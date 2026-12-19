@@ -264,6 +264,13 @@ pub(super) fn subscribe_workspace(
         cx.subscribe_in(
             &views.results,
             window,
+            |this: &mut App, _, event: &crate::search::SearchLinkEvent, window, cx| {
+                this.open_link(event.0.clone(), window, cx);
+            },
+        ),
+        cx.subscribe_in(
+            &views.results,
+            window,
             |this: &mut App, _, event: &SearchEvent, window, cx| match event {
                 SearchEvent::Close => {
                     if this.page == MainPage::Search {
@@ -456,7 +463,32 @@ pub(super) fn subscribe_workspace(
                 MessageListEvent::OpenThread { channel, thread_ts } => {
                     this.open_thread(channel.clone(), thread_ts.clone(), cx);
                 }
-                MessageListEvent::Later(request) => this.save_for_later(request, cx),
+                MessageListEvent::Later(request) => {
+                    if request.saved {
+                        let root = this
+                            .messages
+                            .read(cx)
+                            .message_by_ts(&request.channel, &request.ts, cx)
+                            .and_then(|m| m.thread_ts)
+                            .or_else(|| {
+                                this.fixtures
+                                    .messages
+                                    .get(&request.channel)
+                                    .and_then(|list| list.iter().find(|m| m.ts == request.ts))
+                                    .and_then(|m| m.thread_ts.clone())
+                            });
+                        let ws = this.workspace;
+                        this.later.update(cx, |later, _| {
+                            later.set_thread_root(
+                                ws,
+                                request.channel.clone(),
+                                request.ts.clone(),
+                                root,
+                            );
+                        });
+                    }
+                    this.save_for_later(request, cx);
+                }
                 MessageListEvent::Changed { channel, change } => {
                     this.post_change(channel, change);
                     if let MessageChange::MarkUnread { ts } = change {
@@ -752,7 +784,32 @@ pub(super) fn subscribe_workspace(
                 ThreadPanelEvent::PopOut { channel, thread_ts } => {
                     this.pop_out_thread(channel.clone(), thread_ts.clone(), window, cx);
                 }
-                ThreadPanelEvent::Later(request) => this.save_for_later(request, cx),
+                ThreadPanelEvent::Later(request) => {
+                    if request.saved {
+                        let root = this
+                            .thread
+                            .read(cx)
+                            .open_thread()
+                            .filter(|(ch, _)| *ch == request.channel)
+                            .map(|(_, root_ts)| root_ts)
+                            .or_else(|| {
+                                this.messages
+                                    .read(cx)
+                                    .message_by_ts(&request.channel, &request.ts, cx)
+                                    .and_then(|m| m.thread_ts)
+                            });
+                        let ws = this.workspace;
+                        this.later.update(cx, |later, _| {
+                            later.set_thread_root(
+                                ws,
+                                request.channel.clone(),
+                                request.ts.clone(),
+                                root,
+                            );
+                        });
+                    }
+                    this.save_for_later(request, cx);
+                }
                 ThreadPanelEvent::Changed { channel, change } => this.post_change(channel, change),
                 ThreadPanelEvent::SetSubscribed {
                     channel,

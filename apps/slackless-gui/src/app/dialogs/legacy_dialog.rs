@@ -69,6 +69,7 @@ struct LegacyDialogView {
     team: Option<slackless_core::types::TeamId>,
     fixtures: Arc<Fixtures>,
     dialog_id: String,
+    window_dialog_id: Option<DialogId>,
     dialog: LegacyDialog,
     /// Single-line / multi-line text inputs keyed by element `name`.
     text_inputs: HashMap<String, LegacyFieldState>,
@@ -196,6 +197,7 @@ impl LegacyDialogView {
             team: None,
             fixtures,
             dialog_id,
+            window_dialog_id: None,
             dialog,
             text_inputs,
             select_values,
@@ -233,6 +235,12 @@ impl LegacyDialogView {
         cx.notify();
     }
 
+    fn close_own_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.window_dialog_id.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+    }
+
     fn apply_submit_result(
         &mut self,
         dialog_id: &str,
@@ -247,7 +255,7 @@ impl LegacyDialogView {
         match outcome {
             Ok(DialogSubmitResponse::Accepted) => {
                 self.completed = true;
-                window.close_dialog(cx);
+                self.close_own_dialog(window, cx);
             }
             Ok(DialogSubmitResponse::ValidationErrors {
                 error_message,
@@ -369,7 +377,7 @@ impl LegacyDialogView {
                 if is_sample {
                     self.completed = true;
                     self.submitting = false;
-                    window.close_dialog(cx);
+                    self.close_own_dialog(window, cx);
                     notify("Dialog submitted", self.dialog.title.clone(), window, cx);
                 } else {
                     self.send(
@@ -708,7 +716,7 @@ impl Render for LegacyDialogView {
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.notify_cancel_if_needed(cx);
-                            window.close_dialog(cx);
+                            this.close_own_dialog(window, cx);
                         })),
                     )
                     .child(
@@ -791,19 +799,24 @@ impl App {
         active.retain(|_, w| w.upgrade().is_some());
         active.insert(id_key, view.downgrade());
         cx.set_global(ActiveLegacyDialogs(active));
-        window.open_dialog(cx, move |dlg, _, _| {
+        let dialog_view = view.clone();
+        let gpui_dialog_id = window.open_dialog(cx, move |dlg, _, _| {
             let weak_close = weak_close.clone();
             let id_close = id_close.clone();
             dlg.title(title.clone())
                 .w(px(480.))
                 .on_close(move |_, _, cx| {
-                    let _ = weak_close.update(cx, |view, cx| view.notify_cancel_if_needed(cx));
+                    let _ = weak_close.update(cx, |view, cx| {
+                        view.window_dialog_id = None;
+                        view.notify_cancel_if_needed(cx);
+                    });
                     if cx.has_global::<ActiveLegacyDialogs>() {
                         cx.global_mut::<ActiveLegacyDialogs>().0.remove(&id_close);
                     }
                 })
-                .child(view.clone())
+                .child(dialog_view.clone())
         });
+        view.update(cx, |view, _| view.window_dialog_id = Some(gpui_dialog_id));
     }
 
     /// Route a `dialog.submit` result to the matching open legacy dialog.
@@ -1361,6 +1374,78 @@ mod tests {
                 v.submit_error.is_some(),
                 "failed send() must report an error in submit_error"
             );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn legacy_dialog_closes_only_its_own_dialog_id_leaving_stacked_dialog_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let dialog = LegacyDialog {
+            title: "Dialog A".into(),
+            elements: Vec::new(),
+            ..Default::default()
+        };
+        let slot: Rc<RefCell<Option<Entity<LegacyDialogView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                LegacyDialogView::new(
+                    WeakEntity::new_invalid(),
+                    fx,
+                    "D_STACK_A".into(),
+                    dialog,
+                    window,
+                    cx,
+                )
+            });
+            *slot_in.borrow_mut() = Some(view);
+            let host = cx.new(|_| gpui::Empty);
+            Root::new(host, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("LegacyDialogView");
+
+        vcx.update(|window, cx| {
+            // Open dialog A and store its returned DialogId on LegacyDialogView.
+            let view_in_dialog = view.clone();
+            let dialog_a = window.open_dialog(cx, move |dlg, _, _| {
+                dlg.title("Dialog A")
+                    .w(px(480.))
+                    .child(view_in_dialog.clone())
+            });
+            view.update(cx, |v, _| v.window_dialog_id = Some(dialog_a));
+            let _ = window.draw(cx);
+
+            // Stack unrelated dialog B on top of dialog A.
+            let dialog_b = window.open_dialog(cx, |dlg, _, _| dlg.title("Dialog B"));
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+
+            // Closing dialog A via Accepted submit result closes only dialog A, leaving B open.
+            view.update(cx, |v, cx| {
+                v.apply_submit_result("D_STACK_A", Ok(DialogSubmitResponse::Accepted), window, cx);
+                assert!(v.completed);
+                assert!(v.window_dialog_id.is_none());
+            });
+            assert!(
+                window.has_active_dialog(cx),
+                "closing LegacyDialogView by DialogId must leave stacked dialog B open"
+            );
+
+            // Closing dialog B now leaves no active dialogs.
+            window.close_dialog_by_id(dialog_b, cx);
+            assert!(!window.has_active_dialog(cx));
         });
     }
 }

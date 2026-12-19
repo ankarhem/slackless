@@ -20,15 +20,15 @@ pub use audio_player::{
     stop_audio, stop_inline_audio_for_window, toggle_audio, toggle_audio_mute,
 };
 pub use cache::{BoundedImageCache, DEFAULT_MEDIA_IMAGE_CACHE_BYTES, TRANSIENT_IMAGE_CACHE_BYTES};
-pub(crate) use cache::{default_image_cache, set_default_image_cache};
+pub(crate) use cache::{default_image_cache, evict_resource_from_caches, set_default_image_cache};
 pub use clipboard::image_context_menu;
 pub(crate) use downloads::active_fetcher;
 #[cfg(test)]
 pub(crate) use downloads::seed_downloads_for_test;
 pub use downloads::{
-    DownloadStatus, clear_finished_downloads, disable_downloads, download, download_as, downloads,
-    enable_downloads, fetch, open_local_file, reveal_in_finder, save_download,
-    set_ask_download_location, set_download_dir,
+    DownloadStatus, clear_finished_downloads, disable_downloads, download, download_all,
+    download_as, downloads, enable_downloads, fetch, open_local_file, reveal_in_finder,
+    save_download, set_ask_download_location, set_download_dir,
 };
 pub use http::{CoreHttp, OfflineHttp, install_image_retry_watcher, retry_failed_images};
 pub use pdf::{

@@ -2,15 +2,15 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Escape as InputEscape, Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    deferred, div, img, px, transparent_black,
+    KeyDownEvent, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, deferred, div, img, px, transparent_black,
 };
 use slackless_core::types::{Conversation, Team};
 
@@ -542,7 +542,13 @@ impl Sidebar {
 
     pub(super) fn workspace_header(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let team = &self.fixtures.rail_workspaces()[self.active_workspace];
+        let team_name = self
+            .fixtures
+            .rail_workspaces()
+            .get(self.active_workspace)
+            .or_else(|| self.fixtures.own_team())
+            .map(|team| team.name.clone())
+            .unwrap_or_else(|| "Workspace".to_owned());
         let dim = theme.sidebar_foreground.opacity(0.6);
         let hover = theme.sidebar_foreground.opacity(0.08);
         // Slack's "Norce ⌄": the chevron rides right after the name, the icons sit right.
@@ -563,7 +569,7 @@ impl Sidebar {
                             .truncate()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .child(team.name.clone()),
+                            .child(team_name),
                     )
                     .child(
                         Icon::new(IconName::ChevronDown)
@@ -609,12 +615,14 @@ impl Sidebar {
 
     /// One of the sidebar's slim find fields: the Home list's "Find a conversation…" or the
     /// DM list's "Find a DM…". Slack's field is a slim 28px box led by its text-search glyph.
-    pub(super) fn find_field(&self, field: &Entity<InputState>, cx: &Context<Self>) -> Div {
+    pub(super) fn find_field(&self, field: &Entity<InputState>, cx: &mut Context<Self>) -> Div {
         let fg = cx.theme().sidebar_foreground;
         let border = fg.opacity(0.22);
         let dim = fg.opacity(0.65);
+        let clear_hover = fg.opacity(0.12);
         let empty = field.read(cx).value().is_empty();
-        let placeholder = if *field == self.dm_find {
+        let is_dm = *field == self.dm_find;
+        let placeholder = if is_dm {
             "Find a DM"
         } else {
             "Find a conversation\u{2026}"
@@ -633,6 +641,31 @@ impl Sidebar {
             .border_1()
             .border_color(border)
             .text_color(fg)
+            .capture_action(cx.listener(move |this, _: &InputEscape, window, cx| {
+                let has_query = if is_dm {
+                    !this.dm_find.read(cx).value().is_empty()
+                } else {
+                    !this.find.read(cx).value().is_empty()
+                };
+                if has_query {
+                    this.clear_find(is_dm, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() || event.keystroke.key != "escape" {
+                    return;
+                }
+                let has_query = if is_dm {
+                    !this.dm_find.read(cx).value().is_empty()
+                } else {
+                    !this.find.read(cx).value().is_empty()
+                };
+                if has_query {
+                    this.clear_find(is_dm, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 Icon::new(IconName::TextSearch)
                     .text_color(dim)
@@ -658,6 +691,30 @@ impl Sidebar {
                     })
                     .child(Input::new(field).appearance(false).bordered(false)),
             )
+            .when(!empty, |row| {
+                let clear_id = if is_dm {
+                    "dm-find-clear"
+                } else {
+                    "sidebar-find-clear"
+                };
+                row.child(
+                    div()
+                        .id(clear_id)
+                        .debug_selector(move || clear_id.to_owned())
+                        .flex_none()
+                        .size(px(18.))
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|el| el.bg(clear_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_find(is_dm, window, cx);
+                        }))
+                        .child(Icon::new(IconName::X).text_color(dim).size(px(12.))),
+                )
+            })
     }
 
     /// One rail destination: icon over its label, Slack-rail style, with an optional

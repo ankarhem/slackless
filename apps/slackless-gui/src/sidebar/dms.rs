@@ -14,7 +14,7 @@ use gpui_kit::gpui::{
 };
 use slackless_core::types::{Conversation, Message, Ts};
 
-use super::{Sidebar, SidebarEvent, count_pill};
+use super::{Sidebar, SidebarEvent, count_pill, focus_dot};
 use crate::avatars::conversation_avatar;
 use crate::fixtures::Fixtures;
 use crate::messages::{Preview, list_stamp, memoized_preview, render_preview};
@@ -39,21 +39,30 @@ impl Sidebar {
                 })
             })
             .map(|dm| (dm, self.dm_latest(dm)))
-            .filter(|&(dm, _)| {
-                query.is_empty()
-                    || self
-                        .fixtures
-                        .conversation_label(dm)
-                        .to_lowercase()
-                        .contains(query)
-            })
+            .filter(|&(dm, _)| self.matches_filter_query(dm, query))
             .filter(|&(dm, _)| !self.dm_unreads_only || self.unread_in(dm, watermark).count > 0)
             .collect();
         dms.sort_by(|a, b| {
             b.1.map(|message| &message.ts)
                 .cmp(&a.1.map(|message| &message.ts))
         });
+        let collapsed = SharedString::from("dm-list");
+        let is_collapsed = self.collapsed.contains(&collapsed);
+        self.rows.borrow_mut().clear();
+        self.section_heads.borrow_mut().clear();
+        if !is_collapsed {
+            let mut nav_rows = self.rows.borrow_mut();
+            let mut heads = self.section_heads.borrow_mut();
+            for (index, &(dm, _)) in dms.iter().enumerate() {
+                let unread = self.unread_in(dm, watermark).count > 0;
+                if index == 0 {
+                    heads.push(dm.id.clone());
+                }
+                nav_rows.push((dm.id.clone(), unread));
+            }
+        }
         let border = cx.theme().sidebar_border;
+        let dim = cx.theme().sidebar_foreground.opacity(0.6);
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, (dm, last)) in dms.into_iter().enumerate() {
             // Slack separates the rows with hairlines, not gaps.
@@ -62,10 +71,21 @@ impl Sidebar {
             }
             rows.push(self.dm_row(dm, last, watermark, cx).into_any_element());
         }
-        let collapsed = SharedString::from("dm-list");
+        if !query.is_empty() && rows.is_empty() {
+            rows.push(
+                div()
+                    .debug_selector(|| "dm-find-empty".to_owned())
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(dim)
+                    .child("No conversations match")
+                    .into_any_element(),
+            );
+        }
         v_flex()
             .child(self.dm_header(cx))
-            .when(!self.collapsed.contains(&collapsed), |list| {
+            .when(!is_collapsed, |list| {
                 list.child(self.find_field(&self.dm_find, cx))
                     .child(v_flex().pt_1().pb_2().children(rows))
             })
@@ -84,6 +104,15 @@ impl Sidebar {
             .or_else(|| self.fixtures.latest.get(&dm.id))
     }
 
+    /// Chevron shown next to the "Direct messages" header: down while open, right when collapsed.
+    pub(super) fn dm_header_chevron(&self) -> IconName {
+        if self.collapsed.contains("dm-list") {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        }
+    }
+
     /// The DM list's header: the collapsible "Direct messages" title, Slack's "Unreads"
     /// filter toggle and the compose pen on the right.
     pub(super) fn dm_header(&self, cx: &mut Context<Self>) -> Div {
@@ -91,6 +120,7 @@ impl Sidebar {
         let dim = theme.sidebar_foreground.opacity(0.6);
         let hover = theme.sidebar_foreground.opacity(0.08);
         let border = theme.sidebar_border;
+        let chevron = self.dm_header_chevron();
         let toggle = cx.weak_entity();
         let on_unreads = move |checked: &bool, _: &mut Window, cx: &mut gpui_kit::gpui::App| {
             toggle
@@ -125,17 +155,9 @@ impl Sidebar {
                             .font_weight(FontWeight::BOLD)
                             .child("Direct messages"),
                     )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .text_color(dim)
-                            .size(px(14.)),
-                    )
+                    .child(Icon::new(chevron).text_color(dim).size(px(14.)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let key = SharedString::from("dm-list");
-                        if !this.collapsed.remove(&key) {
-                            this.collapsed.insert(key);
-                        }
-                        cx.notify();
+                        this.toggle_section_collapsed(SharedString::from("dm-list"), cx);
                     })),
             )
             .child(
@@ -196,6 +218,8 @@ impl Sidebar {
         let stamp = last
             .map(|message| list_stamp(&message.ts))
             .unwrap_or_default();
+        let focus = self.self_state.focused();
+        let unread_id = dm.id.clone();
         let id = dm.id.clone();
         let hover_id = id.clone();
         h_flex()
@@ -241,11 +265,16 @@ impl Sidebar {
                     .child(div().line_clamp(2).text_color(preview_fg).children(preview)),
             )
             .when(unread.count > 0, |row| {
-                row.child(count_pill(
-                    unread.mentions.max(unread.count),
-                    unread.mentions > 0,
-                    cx,
-                ))
+                if focus {
+                    row.child(
+                        focus_dot(cx).debug_selector(move || format!("dm-focus-dot-{unread_id}")),
+                    )
+                } else {
+                    row.child(
+                        count_pill(unread.mentions.max(unread.count), unread.mentions > 0, cx)
+                            .debug_selector(move || format!("dm-count-pill-{unread_id}")),
+                    )
+                }
             })
             .on_click(cx.listener(move |this, _, _, cx| this.select_row(id.clone(), cx)))
     }

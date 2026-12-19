@@ -119,9 +119,10 @@ impl PopoutWindow {
                                             .size(px(14.))
                                             .text_color(pal.chrome_muted),
                                     )
-                                    .on_click(|_, window, _| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_image_viewer(window, cx);
                                         window.remove_window();
-                                    }),
+                                    })),
                             ),
                     ),
             )

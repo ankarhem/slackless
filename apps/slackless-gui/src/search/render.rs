@@ -1,9 +1,12 @@
 //! Rendering for `SearchView`: header tabs/pills, empty states, and per-tab result lists.
 
 use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -14,9 +17,11 @@ use slackless_core::search::{SearchHitKind, UnifiedSearchHit};
 use slackless_core::store::{SearchMode, SearchSort};
 use slackless_core::types::{ChannelId, File, Message, Ts};
 
+use super::SearchLinkEvent;
 use super::query::transcript_match_excerpt_for_terms;
 use super::state::{SearchEvent, SearchScope, SearchSource, SearchTab, SearchView};
-use crate::messages::{list_stamp, message_row};
+use crate::actions::{self, ActionSet, MenuOrigin};
+use crate::messages::{LinkHandler, list_stamp, message_row_linked};
 
 /// Return the parent thread root when `message` is a thread reply (as opposed to a top-level
 /// message or thread root whose `thread_ts == ts`).
@@ -29,6 +34,15 @@ fn reply_thread_ts(message: &Message) -> Option<Ts> {
 }
 
 impl SearchView {
+    fn link_handler(&self, cx: &mut Context<Self>) -> LinkHandler {
+        let view_weak = cx.weak_entity();
+        Rc::new(move |target, _, cx| {
+            let _ = view_weak.update(cx, |_, cx| {
+                cx.emit(SearchLinkEvent(target));
+            });
+        })
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (muted, border, hover, foreground, link, secondary) = (
@@ -591,9 +605,10 @@ impl SearchView {
         let thread_ts = reply_thread_ts(message);
         let ts = message.ts.clone();
         let view_weak = cx.weak_entity();
+        let open_view = cx.weak_entity();
         let act_channel = channel.clone();
         let act_ts = message.ts.clone();
-        let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
+        let handler: crate::actions::ActionHandler = Rc::new(move |action, _, cx| {
             let _ = view_weak.update(cx, |view, cx| {
                 if let Some(hit) = view
                     .remote_messages
@@ -608,7 +623,16 @@ impl SearchView {
                 }
             });
         });
-        let row = message_row(&self.fixtures, message, Some(&handler), cx);
+        let links = self.link_handler(cx);
+        let row = message_row_linked(
+            &self.fixtures,
+            Some(channel),
+            message,
+            Some(&handler),
+            Some(&links),
+            None,
+            cx,
+        );
         let transcript_match = (!self.cached_free_terms.is_empty())
             .then(|| {
                 message.files.iter().find_map(|file| {
@@ -632,53 +656,91 @@ impl SearchView {
                 })
             })
             .flatten();
-        v_flex()
-            .id(("search-hit", ix))
-            .debug_selector(move || format!("search-hit-{ix}"))
-            .gap_1()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(border)
-            .cursor_pointer()
-            .hover(|el| el.bg(hover))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{label} · {}", list_stamp(&message.ts))),
-            )
-            .child(row)
-            .when_some(transcript_match, |col, (filename, excerpt)| {
-                col.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .pl(px(44.))
+        let row_key = format!("search-remote-hit-{ix}-{}", message.ts.as_str());
+        let overlay_key = row_key.clone();
+        let set = ActionSet {
+            own: message.user.as_ref() == Some(&self.fixtures.self_user),
+            reply: thread_ts.is_none(),
+            saved: false,
+            pinned: message.pinned_to.contains(channel),
+            in_thread: thread_ts.is_some(),
+        };
+        let hover_fixtures = Arc::clone(&self.fixtures);
+        let quick = crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
+        let menu_handler = handler.clone();
+        let stamp = list_stamp(&message.ts);
+        actions::HoverOverlay::new(SharedString::from(row_key), move |ov, _, cx| {
+            let revealed = ov.revealed(cx);
+            v_flex()
+                .id(("search-hit", ix))
+                .debug_selector(move || format!("search-hit-{ix}"))
+                .relative()
+                .gap_1()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(border)
+                .cursor_pointer()
+                .when(revealed, |el| el.bg(hover))
+                .child(
+                    div()
                         .text_xs()
                         .text_color(muted)
-                        .child(
-                            Icon::new(IconName::Captions)
-                                .size(px(12.))
-                                .text_color(muted)
-                                .flex_none(),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("Transcript ({filename}): {excerpt}")),
-                        ),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{label} · {stamp}")),
                 )
-            })
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(SearchEvent::Open {
-                    channel: open_channel.clone(),
-                    thread_ts: thread_ts.clone(),
-                    ts: ts.clone(),
-                });
-            }))
+                .child(row)
+                .when_some(transcript_match, |col, (filename, excerpt)| {
+                    col.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .pl(px(44.))
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                Icon::new(IconName::Captions)
+                                    .size(px(12.))
+                                    .text_color(muted)
+                                    .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Transcript ({filename}): {excerpt}")),
+                            ),
+                    )
+                })
+                .when(revealed, |el| {
+                    el.child(
+                        actions::hover_toolbar(
+                            &overlay_key,
+                            &quick,
+                            &hover_fixtures,
+                            set,
+                            &handler,
+                            &ov,
+                            cx,
+                        )
+                        .top(px(3.)),
+                    )
+                })
+                .on_hover(ov.host_on_hover())
+                .on_click(move |_, _, cx| {
+                    let _ = open_view.update(cx, |_, cx| {
+                        cx.emit(SearchEvent::Open {
+                            channel: open_channel.clone(),
+                            thread_ts: thread_ts.clone(),
+                            ts: ts.clone(),
+                        });
+                    });
+                })
+                .context_menu(move |menu, window, cx| {
+                    actions::actions_menu(menu, set, &menu_handler, MenuOrigin::Context, window, cx)
+                })
+                .into_any_element()
+        })
     }
 
     fn file_hit_row(
@@ -827,68 +889,81 @@ impl SearchView {
         let thread_ts = reply_thread_ts(&hit.message);
         let ts = hit.message.ts.clone();
 
-        let body_el: AnyElement = if !is_foreign {
-            let view_weak = cx.weak_entity();
-            let act_channel = hit.channel.clone();
-            let act_ts = hit.message.ts.clone();
-            let handler: crate::actions::ActionHandler = std::rc::Rc::new(move |action, _, cx| {
-                let _ = view_weak.update(cx, |view, cx| {
-                    if let Some(hit) = view.local_results.iter().find(|h| {
-                        h.workspace == view.workspace
-                            && h.channel == act_channel
-                            && h.message.ts == act_ts
-                    }) {
-                        cx.emit(SearchEvent::MessageAction {
-                            channel: act_channel.clone(),
-                            message: Box::new(hit.message.clone()),
-                            action,
-                        });
-                    }
+        let (body_el, local_handler): (AnyElement, Option<crate::actions::ActionHandler>) =
+            if !is_foreign {
+                let view_weak = cx.weak_entity();
+                let act_channel = hit.channel.clone();
+                let act_ts = hit.message.ts.clone();
+                let handler: crate::actions::ActionHandler = Rc::new(move |action, _, cx| {
+                    let _ = view_weak.update(cx, |view, cx| {
+                        if let Some(hit) = view.local_results.iter().find(|h| {
+                            h.workspace == view.workspace
+                                && h.channel == act_channel
+                                && h.message.ts == act_ts
+                        }) {
+                            cx.emit(SearchEvent::MessageAction {
+                                channel: act_channel.clone(),
+                                message: Box::new(hit.message.clone()),
+                                action,
+                            });
+                        }
+                    });
                 });
-            });
-            message_row(&self.fixtures, &hit.message, Some(&handler), cx).into_any_element()
-        } else {
-            let author = hit
-                .user_name
-                .clone()
-                .or_else(|| hit.message.user.as_ref().map(|u| u.to_string()))
-                .or_else(|| hit.message.bot_id.as_ref().map(|b| b.to_string()))
-                .unwrap_or_else(|| "Unknown".to_owned());
-            let plain = slackless_core::domain::mrkdwn::mrkdwn_to_plain(&hit.message.text);
-            let files: Vec<String> = hit
-                .message
-                .files
-                .iter()
-                .filter_map(|f| f.name.clone().or_else(|| f.title.clone()))
-                .collect();
-            v_flex()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child(author),
+                let links = self.link_handler(cx);
+                let el = message_row_linked(
+                    &self.fixtures,
+                    Some(&hit.channel),
+                    &hit.message,
+                    Some(&handler),
+                    Some(&links),
+                    None,
+                    cx,
                 )
-                .when(!plain.trim().is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_sm()
-                            .line_height(px(20.))
-                            .text_color(fg)
-                            .child(plain),
-                    )
-                })
-                .when(!files.is_empty(), |col| {
-                    col.child(
+                .into_any_element();
+                (el, Some(handler))
+            } else {
+                let author = hit
+                    .user_name
+                    .clone()
+                    .or_else(|| hit.message.user.as_ref().map(|u| u.to_string()))
+                    .or_else(|| hit.message.bot_id.as_ref().map(|b| b.to_string()))
+                    .unwrap_or_else(|| "Unknown".to_owned());
+                let plain = slackless_core::domain::mrkdwn::mrkdwn_to_plain(&hit.message.text);
+                let files: Vec<String> = hit
+                    .message
+                    .files
+                    .iter()
+                    .filter_map(|f| f.name.clone().or_else(|| f.title.clone()))
+                    .collect();
+                let el = v_flex()
+                    .gap_0p5()
+                    .child(
                         div()
                             .text_xs()
-                            .text_color(muted)
-                            .child(format!("Files: {}", files.join(", "))),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(author),
                     )
-                })
-                .into_any_element()
-        };
+                    .when(!plain.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .line_height(px(20.))
+                                .text_color(fg)
+                                .child(plain),
+                        )
+                    })
+                    .when(!files.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("Files: {}", files.join(", "))),
+                        )
+                    })
+                    .into_any_element();
+                (el, None)
+            };
 
         let transcript_match = hit
             .transcript_excerpt
@@ -937,64 +1012,68 @@ impl SearchView {
                     .flatten()
             });
 
-        v_flex()
-            .id(("search-hit", ix))
-            .debug_selector(move || format!("search-hit-{ix}"))
-            .gap_1()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(border)
-            .cursor_pointer()
-            .hover(|el| el.bg(hover))
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .when(show_ws_badge, |row| {
-                        row.child(
+        let semantic_pill = self
+            .mode
+            .uses_embeddings()
+            .then_some(hit.semantic_score)
+            .flatten()
+            .map(|score| {
+                if self.mode == SearchMode::Semantic {
+                    format!("{}% match", (score.clamp(0.0, 1.0) * 100.0).round() as u32)
+                } else {
+                    "Hybrid".to_owned()
+                }
+            });
+        let stamp = list_stamp(&hit.message.ts);
+        let build_card = move |body_el: AnyElement| {
+            v_flex()
+                .id(("search-hit", ix))
+                .debug_selector(move || format!("search-hit-{ix}"))
+                .relative()
+                .gap_1()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(border)
+                .cursor_pointer()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .when(show_ws_badge, |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(link_color.opacity(0.14))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(link_color)
+                                    .child(ws_label),
+                            )
+                        })
+                        .child(
                             div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(link_color.opacity(0.14))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(link_color)
-                                .child(ws_label),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{ch_label} · {}", list_stamp(&hit.message.ts))),
-                    )
-                    .when_some(kind_badge, |row, kind| {
-                        row.child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(pill_bg)
                                 .text_xs()
                                 .text_color(muted)
-                                .child(kind),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{ch_label} · {stamp}")),
                         )
-                    })
-                    .when_some(
-                        self.mode
-                            .uses_embeddings()
-                            .then_some(hit.semantic_score)
-                            .flatten(),
-                        |row, score| {
-                            let label = if self.mode == SearchMode::Semantic {
-                                format!("{}% match", (score.clamp(0.0, 1.0) * 100.0).round() as u32)
-                            } else {
-                                "Hybrid".to_owned()
-                            };
+                        .when_some(kind_badge, |row, kind| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(pill_bg)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(kind),
+                            )
+                        })
+                        .when_some(semantic_pill, |row, label| {
                             row.child(
                                 div()
                                     .px_1p5()
@@ -1005,48 +1084,102 @@ impl SearchView {
                                     .text_color(muted)
                                     .child(label),
                             )
-                        },
-                    ),
-            )
-            .child(body_el)
-            .when_some(transcript_match, |col, (filename, excerpt)| {
-                col.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .when(!is_foreign, |row| row.pl(px(44.)))
-                        .text_xs()
-                        .text_color(muted)
-                        .child(
-                            Icon::new(IconName::Captions)
-                                .size(px(12.))
-                                .text_color(muted)
-                                .flex_none(),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("Transcript ({filename}): {excerpt}")),
-                        ),
+                        }),
                 )
+                .child(body_el)
+                .when_some(transcript_match, |col, (filename, excerpt)| {
+                    col.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!is_foreign, |row| row.pl(px(44.)))
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                Icon::new(IconName::Captions)
+                                    .size(px(12.))
+                                    .text_color(muted)
+                                    .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Transcript ({filename}): {excerpt}")),
+                            ),
+                    )
+                })
+        };
+
+        if let Some(handler) = local_handler {
+            let row_key = format!("search-local-hit-{ix}-{}", hit.message.ts.as_str());
+            let overlay_key = row_key.clone();
+            let set = ActionSet {
+                own: hit.message.user.as_ref() == Some(&self.fixtures.self_user),
+                reply: thread_ts.is_none(),
+                saved: false,
+                pinned: hit.message.pinned_to.contains(&hit.channel),
+                in_thread: thread_ts.is_some(),
+            };
+            let hover_fixtures = Arc::clone(&self.fixtures);
+            let quick =
+                crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
+            let menu_handler = handler.clone();
+            let open_view = cx.weak_entity();
+            actions::HoverOverlay::new(SharedString::from(row_key), move |ov, _, cx| {
+                let revealed = ov.revealed(cx);
+                build_card(body_el)
+                    .when(revealed, |el| el.bg(hover))
+                    .when(revealed, |el| {
+                        el.child(
+                            actions::hover_toolbar(
+                                &overlay_key,
+                                &quick,
+                                &hover_fixtures,
+                                set,
+                                &handler,
+                                &ov,
+                                cx,
+                            )
+                            .top(px(3.)),
+                        )
+                    })
+                    .on_hover(ov.host_on_hover())
+                    .on_click(move |_, _, cx| {
+                        let _ = open_view.update(cx, |_, cx| {
+                            cx.emit(SearchEvent::Open {
+                                channel: open_channel.clone(),
+                                thread_ts: thread_ts.clone(),
+                                ts: ts.clone(),
+                            });
+                        });
+                    })
+                    .context_menu(move |menu, window, cx| {
+                        actions::actions_menu(
+                            menu,
+                            set,
+                            &menu_handler,
+                            MenuOrigin::Context,
+                            window,
+                            cx,
+                        )
+                    })
+                    .into_any_element()
             })
-            .on_click(cx.listener(move |_, _, _, cx| {
-                if is_foreign {
+            .into_any_element()
+        } else {
+            build_card(body_el)
+                .hover(|el| el.bg(hover))
+                .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(SearchEvent::OpenInWorkspace {
                         workspace: open_workspace.clone(),
                         channel: open_channel.clone(),
                         thread_ts: thread_ts.clone(),
                         ts: ts.clone(),
                     });
-                } else {
-                    cx.emit(SearchEvent::Open {
-                        channel: open_channel.clone(),
-                        thread_ts: thread_ts.clone(),
-                        ts: ts.clone(),
-                    });
-                }
-            }))
+                }))
+                .into_any_element()
+        }
     }
 
     fn semantic_status_banner(&self, cx: &mut Context<Self>) -> Option<Div> {

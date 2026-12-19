@@ -513,7 +513,25 @@ impl PopoutWindow {
         };
         let label = self.title.clone();
         let workspace = *workspace;
-        later.update(cx, |later, cx| later.save(request, workspace, label, cx));
+        let thread_root = saved
+            .then(|| {
+                match &self.kind {
+                    PopoutKind::Thread { thread_ts, .. } => Some(thread_ts.clone()),
+                    PopoutKind::Huddle { .. } => self
+                        .huddle_thread_target(cx)
+                        .and_then(|(_, root)| root)
+                        .or_else(|| message.thread_ts.clone()),
+                    _ => message.thread_ts.clone(),
+                }
+                .filter(|root| !root.as_str().is_empty() && *root != message.ts)
+            })
+            .flatten();
+        let ch = channel.clone();
+        let msg_ts = message.ts.clone();
+        later.update(cx, |later, cx| {
+            later.save(request, workspace, label, cx);
+            later.set_thread_root(workspace, ch, msg_ts, thread_root);
+        });
     }
 
     pub(super) fn jump_handler(&self) -> JumpHandler {
@@ -550,6 +568,7 @@ impl PopoutWindow {
         else {
             return;
         };
+        self.close_image_viewer(window, cx);
         let viewer = ImageViewer::new(
             self.fixtures.clone(),
             self.title.clone(),
@@ -568,7 +587,31 @@ impl PopoutWindow {
             },
         ));
         self.image_viewer = Some(viewer);
+        self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Capture-phase key interceptor for the mounted [`ImageViewer`] so `Escape`, arrow keys,
+    /// zoom (`+`/`-`/`0`), `Space`, `m`, etc. are handled before any hidden composer textarea
+    /// can consume them.
+    pub(super) fn capture_image_viewer_key_down(
+        &mut self,
+        event: &gpui_kit::gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.image_viewer.clone() {
+            match viewer.update(cx, |v, cx| v.handle_keystroke(&event.keystroke, window, cx)) {
+                crate::image_viewer::ViewerKeyOutcome::Close => {
+                    self.close_image_viewer(window, cx);
+                    cx.stop_propagation();
+                }
+                crate::image_viewer::ViewerKeyOutcome::Handled => {
+                    cx.stop_propagation();
+                }
+                crate::image_viewer::ViewerKeyOutcome::Ignored => {}
+            }
+        }
     }
 
     pub(super) fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -828,9 +871,16 @@ impl PopoutWindow {
                     });
                 });
             }
-            MessageAction::OpenProfile(_) => {
-                let jump = self.jump_handler();
-                jump(channel, Some(ts), false, cx);
+            MessageAction::OpenProfile(uid) => {
+                if let Some((target_ch, target_ts)) = super::resolve_profile_jump_target(
+                    &self.fixtures,
+                    &uid,
+                    Some(channel),
+                    Some(ts),
+                ) {
+                    let jump = self.jump_handler();
+                    jump(target_ch, target_ts, false, cx);
+                }
             }
             MessageAction::OpenImage(origin) => {
                 self.open_image_viewer(&ts, origin, window, cx);

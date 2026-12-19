@@ -368,6 +368,7 @@ impl App {
         let Some(fixtures) = self.workspace_fixtures(workspace) else {
             return;
         };
+        let mut live_thread_roots: Vec<(ChannelId, Ts, Ts)> = Vec::new();
         let mapped: Vec<crate::later::LaterItem> = items
             .iter()
             .map(|item| {
@@ -446,6 +447,15 @@ impl App {
                     .unwrap_or_else(|| item.channel.to_string());
                 let (author, text) = match &item.message {
                     Some(msg) => {
+                        if let Some(root) = msg.thread_ts.as_ref().filter(|root| {
+                            !root.as_str().is_empty() && **root != item.ts && **root != msg.ts
+                        }) {
+                            live_thread_roots.push((
+                                item.channel.clone(),
+                                item.ts.clone(),
+                                root.clone(),
+                            ));
+                        }
                         let author = msg
                             .user
                             .as_ref()
@@ -472,8 +482,12 @@ impl App {
                 }
             })
             .collect();
-        self.later
-            .update(cx, |later, cx| later.replace_live(workspace, mapped, cx));
+        self.later.update(cx, |later, cx| {
+            for (channel, ts, root) in live_thread_roots {
+                later.set_thread_root(workspace, channel, ts, Some(root));
+            }
+            later.replace_live(workspace, mapped, cx);
+        });
         if workspace == self.workspace {
             self.sync_saved(cx);
         }
@@ -655,5 +669,128 @@ impl App {
             self.os
                 .update_status_bar(Some(include_bytes!("../../../icon.png")), &status_bar_state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::base::Root;
+    use slackless_core::SharedStore;
+    use slackless_core::api::{SavedItem, SavedItemState};
+    use slackless_core::auth::Session;
+    use slackless_core::store::Store;
+    use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, UserId};
+
+    use super::{App, CoreBridge};
+
+    #[gpui_kit::gpui::test]
+    fn apply_saved_loaded_preserves_thread_roots_for_replies_only(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0SAVED");
+        let ch = ChannelId::from("C0SAVED");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Saved".into(),
+                    domain: "saved".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://saved.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, _handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        let root_ts = Ts::from("1700070000.000100");
+        let reply_ts = Ts::from("1700070001.000200");
+        let items = vec![
+            SavedItem {
+                channel: ch.clone(),
+                ts: reply_ts.clone(),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: None,
+                message: Some(Message {
+                    ts: reply_ts.clone(),
+                    thread_ts: Some(root_ts.clone()),
+                    text: "Saved thread reply".into(),
+                    ..Default::default()
+                }),
+                file: None,
+            },
+            SavedItem {
+                channel: ch.clone(),
+                ts: root_ts.clone(),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: None,
+                message: Some(Message {
+                    ts: root_ts.clone(),
+                    thread_ts: Some(root_ts.clone()),
+                    text: "Saved thread root".into(),
+                    ..Default::default()
+                }),
+                file: None,
+            },
+        ];
+
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.apply_saved_loaded(0, &items, cx);
+                let later = a.later.read(cx);
+                assert_eq!(
+                    later.thread_root_for(0, &ch, &reply_ts),
+                    Some(root_ts.clone()),
+                    "apply_saved_loaded must record thread_ts for saved replies"
+                );
+                assert_eq!(
+                    later.thread_root_for(0, &ch, &root_ts),
+                    None,
+                    "apply_saved_loaded must not record self-root when thread_ts == ts"
+                );
+            });
+        });
     }
 }

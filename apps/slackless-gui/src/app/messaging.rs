@@ -203,9 +203,30 @@ impl App {
                         );
                     }
                 } else {
-                    self.messages.update(cx, |list, cx| {
-                        list.add_reaction(&channel, &ts, &choice.name, cx)
-                    });
+                    let in_list = self.messages.read(cx).has_message(&channel, &ts);
+                    if in_list {
+                        self.messages.update(cx, |list, cx| {
+                            list.add_reaction(&channel, &ts, &choice.name, cx)
+                        });
+                    }
+                    let added_pin = self.add_pin_reaction(&channel, &ts, &choice.name, cx);
+                    let added_search = self
+                        .results
+                        .update(cx, |s, cx| s.add_reaction(&channel, &ts, &choice.name, cx));
+                    if !in_list
+                        && (added_pin == Some(true)
+                            || added_search == Some(true)
+                            || (added_pin.is_none() && added_search.is_none()))
+                    {
+                        self.post_change(
+                            &channel,
+                            &MessageChange::React {
+                                ts: ts.clone(),
+                                name: choice.name.clone(),
+                                add: true,
+                            },
+                        );
+                    }
                 }
                 self.focus.focus(window, cx);
             }
@@ -2199,7 +2220,7 @@ impl App {
                         .update(cx, |t, cx| t.add_reaction(&channel, &ts, &name, cx))
                         .then_some(true),
                     MessageSurface::Pins | MessageSurface::Search => {
-                        Some(self.toggle_aux_reaction(&channel, &ts, &message, &name, cx))
+                        Some(self.toggle_aux_reaction(surface, &channel, &ts, &message, &name, cx))
                     }
                 };
                 if let Some(add) = add {
@@ -2222,7 +2243,7 @@ impl App {
                         .threads
                         .update(cx, |t, cx| t.toggle_reaction(&channel, &ts, &name, cx)),
                     MessageSurface::Pins | MessageSurface::Search => {
-                        Some(self.toggle_aux_reaction(&channel, &ts, &message, &name, cx))
+                        Some(self.toggle_aux_reaction(surface, &channel, &ts, &message, &name, cx))
                     }
                 };
                 if let Some(add) = add {
@@ -2277,16 +2298,42 @@ impl App {
                     .saved_in(self.workspace)
                     .iter()
                     .any(|(_, s_ts)| *s_ts == ts);
+                let reply_root = thread_ts
+                    .clone()
+                    .or_else(|| message.thread_ts.clone())
+                    .filter(|r| !r.as_str().is_empty() && *r != message.ts);
                 let request =
                     actions::build_save_request(&self.fixtures, channel, &message, saved, None);
+                let ws = self.workspace;
+                self.later.update(cx, |later, _| {
+                    later.set_thread_root(
+                        ws,
+                        request.channel.clone(),
+                        request.ts.clone(),
+                        saved.then_some(reply_root).flatten(),
+                    );
+                });
                 self.save_for_later(&request, cx);
                 self.sync_saved(cx);
                 actions::notify_saved_toggled(saved, String::new(), window, cx);
             }
             MessageAction::RemindMe(remind) => {
                 let due = Some(remind.at(crate::drafts::now_secs()));
+                let reply_root = thread_ts
+                    .clone()
+                    .or_else(|| message.thread_ts.clone())
+                    .filter(|r| !r.as_str().is_empty() && *r != message.ts);
                 let request =
                     actions::build_save_request(&self.fixtures, channel, &message, true, due);
+                let ws = self.workspace;
+                self.later.update(cx, |later, _| {
+                    later.set_thread_root(
+                        ws,
+                        request.channel.clone(),
+                        request.ts.clone(),
+                        reply_root,
+                    );
+                });
                 self.save_for_later(&request, cx);
                 self.sync_saved(cx);
                 notify("Reminder set", remind.label().to_lowercase(), window, cx);
@@ -2294,6 +2341,10 @@ impl App {
             MessageAction::RemindCustom => {
                 let this = cx.entity().downgrade();
                 let fixtures = self.fixtures.clone();
+                let reply_root = thread_ts
+                    .clone()
+                    .or_else(|| message.thread_ts.clone())
+                    .filter(|r| !r.as_str().is_empty() && *r != message.ts);
                 actions::open_custom_remind_for_message(
                     &fixtures,
                     channel,
@@ -2302,6 +2353,15 @@ impl App {
                     cx,
                     move |request, when, window, cx| {
                         let _ = this.update(cx, |app, cx| {
+                            let ws = app.workspace;
+                            app.later.update(cx, |later, _| {
+                                later.set_thread_root(
+                                    ws,
+                                    request.channel.clone(),
+                                    request.ts.clone(),
+                                    reply_root.clone(),
+                                );
+                            });
                             app.save_for_later(&request, cx);
                             app.sync_saved(cx);
                             notify("Reminder set", when, window, cx);
@@ -2318,7 +2378,10 @@ impl App {
                         .threads
                         .update(cx, |t, cx| t.toggle_pin(&channel, &ts, cx)),
                     MessageSurface::Pins => Some(false),
-                    MessageSurface::Search => Some(!message.pinned_to.contains(&channel)),
+                    MessageSurface::Search => self
+                        .results
+                        .update(cx, |s, cx| s.toggle_pin(&channel, &ts, cx))
+                        .or_else(|| Some(!message.pinned_to.contains(&channel))),
                 };
                 if let Some(pinned) = pinned {
                     self.post_change(&channel, &MessageChange::Pin { ts, pinned });
@@ -2340,8 +2403,9 @@ impl App {
                     self.mark_thread_unread(channel, thread_ts.unwrap_or_default(), cursor, cx);
                 }
                 MessageSurface::Pins | MessageSurface::Search => {
-                    self.post_change(&channel, &MessageChange::MarkUnread { ts: ts.clone() });
-                    self.apply_local_mark_unread(&channel, ts, cx);
+                    let cursor = crate::threads_cards::ts_just_before(&ts);
+                    self.post_change(&channel, &MessageChange::MarkUnread { ts: cursor.clone() });
+                    self.apply_local_mark_unread(&channel, cursor, cx);
                 }
             },
             MessageAction::Edit => match surface {
@@ -2462,11 +2526,31 @@ impl App {
         }
     }
 
-    /// Toggle `name` on `(channel, ts)` when triggered from Pins or Search, checking the freshest
-    /// local message state (so repeated clicks alternate cleanly instead of re-sending `add`) and
-    /// mutating the cached Pins row when present.
+    /// Add `name` reaction to a cached pinned message row in `self.ws.pins` when present.
+    /// Returns `Some(true)` if newly added, `Some(false)` if already reacted, or `None` if absent.
+    fn add_pin_reaction(
+        &mut self,
+        channel: &ChannelId,
+        ts: &Ts,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let me = self.fixtures.self_user.clone();
+        let pins = self.ws.pins.get_mut(channel)?.as_mut().ok()?;
+        let pin_msg = pins.iter_mut().find(|m| m.ts == *ts)?;
+        let added = actions::add_reaction(pin_msg, &me, name);
+        if added {
+            cx.notify();
+        }
+        Some(added)
+    }
+
+    /// Toggle `name` on `(channel, ts)` when triggered from Pins or Search, checking the clicked
+    /// surface's freshest local state first (so a stale hit in the other surface cannot invert the
+    /// direction) and syncing that exact `add` direction to both `SearchView` and cached Pins rows.
     fn toggle_aux_reaction(
         &mut self,
+        surface: MessageSurface,
         channel: &ChannelId,
         ts: &Ts,
         fallback: &Message,
@@ -2474,23 +2558,63 @@ impl App {
         cx: &mut Context<Self>,
     ) -> bool {
         let me = self.fixtures.self_user.clone();
-        let current_msg = self
-            .ws
-            .pins
-            .get(channel)
-            .and_then(|res| res.as_ref().ok())
-            .and_then(|list| list.iter().find(|m| m.ts == *ts))
-            .or_else(|| {
-                self.fixtures
-                    .messages
+        let fallback_add = |app: &Self| {
+            let current_msg = app
+                .ws
+                .pins
+                .get(channel)
+                .and_then(|res| res.as_ref().ok())
+                .and_then(|list| list.iter().find(|m| m.ts == *ts))
+                .or_else(|| {
+                    app.fixtures
+                        .messages
+                        .get(channel)
+                        .and_then(|list| list.iter().find(|m| m.ts == *ts))
+                })
+                .unwrap_or(fallback);
+            !current_msg
+                .reactions
+                .iter()
+                .any(|r| r.name == name && r.users.contains(&me))
+        };
+        let add = match surface {
+            MessageSurface::Pins => {
+                if let Some(pin_add) = self
+                    .ws
+                    .pins
                     .get(channel)
+                    .and_then(|res| res.as_ref().ok())
                     .and_then(|list| list.iter().find(|m| m.ts == *ts))
-            })
-            .unwrap_or(fallback);
-        let add = !current_msg
-            .reactions
-            .iter()
-            .any(|r| r.name == name && r.users.contains(&me));
+                    .map(|m| {
+                        !m.reactions
+                            .iter()
+                            .any(|r| r.name == name && r.users.contains(&me))
+                    })
+                {
+                    let _ = self
+                        .results
+                        .update(cx, |s, cx| s.set_reaction(channel, ts, name, pin_add, cx));
+                    pin_add
+                } else if let Some(search_add) = self
+                    .results
+                    .update(cx, |s, cx| s.toggle_reaction(channel, ts, name, cx))
+                {
+                    search_add
+                } else {
+                    fallback_add(self)
+                }
+            }
+            MessageSurface::Search | MessageSurface::Unreads | MessageSurface::Threads => {
+                if let Some(search_add) = self
+                    .results
+                    .update(cx, |s, cx| s.toggle_reaction(channel, ts, name, cx))
+                {
+                    search_add
+                } else {
+                    fallback_add(self)
+                }
+            }
+        };
         if let Some(Ok(pins)) = self.ws.pins.get_mut(channel)
             && let Some(pin_msg) = pins.iter_mut().find(|m| m.ts == *ts)
         {
@@ -2509,10 +2633,12 @@ impl App {
                 }
             } else if let Some(pos) = pin_msg.reactions.iter().position(|r| r.name == name) {
                 let r = &mut pin_msg.reactions[pos];
-                r.users.retain(|u| u != &me);
-                r.count = r.count.saturating_sub(1);
-                if r.count == 0 {
-                    pin_msg.reactions.remove(pos);
+                if r.users.contains(&me) {
+                    r.users.retain(|u| u != &me);
+                    r.count = r.count.saturating_sub(1);
+                    if r.count == 0 {
+                        pin_msg.reactions.remove(pos);
+                    }
                 }
             }
             cx.notify();
@@ -3743,5 +3869,529 @@ mod tests {
                 assert_eq!(a.composer.read(cx).text(), "canceled ws A channel draft");
             });
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pick_reaction_mark_unread_search_pin_and_save_reply_work_off_lru_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Message, Team, TeamId, Ts};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, EmojiChoice, MessageSurface, MessageTarget, PickerTarget};
+        use crate::actions::MessageAction;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0AUX");
+        let ch = ChannelId::from("C0AUX");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Aux".into(),
+                    domain: "aux".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://aux.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        // Older pin & search hit NOT in MessageList's in-memory cache.
+        let old_pin_ts = Ts::from("1600000100.000100");
+        let old_pin = Message {
+            ts: old_pin_ts.clone(),
+            user: Some(UserId::from("U0PEER")),
+            text: "ancient pinned message".into(),
+            ..Default::default()
+        };
+        let search_ts = Ts::from("1600000200.000100");
+        let search_msg = Message {
+            ts: search_ts.clone(),
+            user: Some(UserId::from("U0PEER")),
+            text: "ancient search hit".into(),
+            ..Default::default()
+        };
+        let reply_root = Ts::from("1600000300.000100");
+        let reply_ts = Ts::from("1600000301.000200");
+        let reply_msg = Message {
+            ts: reply_ts.clone(),
+            thread_ts: Some(reply_root.clone()),
+            user: Some(UserId::from("U0PEER")),
+            text: "saved thread reply".into(),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.ws.pins.insert(ch.clone(), Ok(vec![old_pin.clone()]));
+                a.results.update(cx, |s, _| {
+                    s.push_remote_hit_for_test(ch.clone(), search_msg.clone());
+                });
+                assert!(!a.messages.read(cx).has_message(&ch, &old_pin_ts));
+                assert!(!a.messages.read(cx).has_message(&ch, &search_ts));
+
+                // 1. PickReaction on older pin mutates ws.pins AND dispatches AddReaction.
+                a.open_picker(
+                    PickerTarget::Message {
+                        channel: ch.clone(),
+                        ts: old_pin_ts.clone(),
+                    },
+                    gpui::point(gpui::px(40.), gpui::px(40.)),
+                    window,
+                    cx,
+                );
+                a.pick_emoji(
+                    &EmojiChoice {
+                        name: "fire".into(),
+                        glyph: None,
+                    },
+                    window,
+                    cx,
+                );
+                let pin_reactions = &a
+                    .ws
+                    .pins
+                    .get(&ch)
+                    .and_then(|r| r.as_ref().ok())
+                    .expect("pins present")[0]
+                    .reactions;
+                assert!(
+                    pin_reactions.iter().any(|r| r.name == "fire"),
+                    "PickReaction must update ws.pins row"
+                );
+
+                // 2. PickReaction on search hit mutates SearchView AND dispatches AddReaction.
+                a.open_picker(
+                    PickerTarget::Message {
+                        channel: ch.clone(),
+                        ts: search_ts.clone(),
+                    },
+                    gpui::point(gpui::px(40.), gpui::px(40.)),
+                    window,
+                    cx,
+                );
+                a.pick_emoji(
+                    &EmojiChoice {
+                        name: "rocket".into(),
+                        glyph: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    a.results
+                        .read(cx)
+                        .remote_message_for_test(&ch, &search_ts)
+                        .expect("search hit present")
+                        .reactions
+                        .iter()
+                        .any(|r| r.name == "rocket"),
+                    "PickReaction must update SearchView hit"
+                );
+
+                // 3. ToggleReaction + TogglePin on MessageSurface::Search updates SearchView.
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Search,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    search_msg.clone(),
+                    MessageAction::ToggleReaction("rocket".into()),
+                    window,
+                    cx,
+                );
+                assert!(
+                    a.results
+                        .read(cx)
+                        .remote_message_for_test(&ch, &search_ts)
+                        .expect("search hit present")
+                        .reactions
+                        .is_empty(),
+                    "ToggleReaction on Search must remove existing reaction from SearchView"
+                );
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Search,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    search_msg.clone(),
+                    MessageAction::TogglePin,
+                    window,
+                    cx,
+                );
+                assert!(
+                    a.results
+                        .read(cx)
+                        .remote_message_for_test(&ch, &search_ts)
+                        .expect("search hit present")
+                        .pinned_to
+                        .contains(&ch),
+                    "TogglePin on Search must update pinned_to in SearchView"
+                );
+
+                // 4. MarkUnread on Pins and Search uses ts_just_before(&ts), never `ts` itself.
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Pins,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    old_pin.clone(),
+                    MessageAction::MarkUnread,
+                    window,
+                    cx,
+                );
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Search,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    search_msg.clone(),
+                    MessageAction::MarkUnread,
+                    window,
+                    cx,
+                );
+
+                // 5. SaveForLater on a thread reply records thread_root in LaterView.
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Search,
+                        channel: ch.clone(),
+                        thread_ts: Some(reply_root.clone()),
+                    },
+                    reply_msg.clone(),
+                    MessageAction::SaveForLater,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.later.read(cx).thread_root_for(0, &ch, &reply_ts),
+                    Some(reply_root.clone()),
+                    "SaveForLater on a thread reply must preserve thread_ts in LaterView"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = handle.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::AddReaction { ts, name, .. })
+                    if *ts == old_pin_ts && name == "fire"
+            )),
+            "PickReaction on older pin must dispatch AddReaction: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::AddReaction { ts, name, .. })
+                    if *ts == search_ts && name == "rocket"
+            )),
+            "PickReaction on search hit must dispatch AddReaction: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::MarkUnread { ts, .. })
+                    if *ts == crate::threads_cards::ts_just_before(&old_pin_ts)
+            )),
+            "MarkUnread on Pins must send ts_just_before(&ts): {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::MarkUnread { ts, .. })
+                    if *ts == crate::threads_cards::ts_just_before(&search_ts)
+            )),
+            "MarkUnread on Search must send ts_just_before(&ts): {cmds:?}"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn stale_search_hit_does_not_invert_pins_reaction_or_block_pick_emoji(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Message, Reaction, Team, TeamId, Ts};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, EmojiChoice, MessageSurface, MessageTarget, PickerTarget};
+        use crate::actions::MessageAction;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0STALE");
+        let ch = ChannelId::from("C0STALE");
+        let me = UserId::from("U0ME");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Stale".into(),
+                    domain: "stale".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: me.clone(),
+            workspace_url: "https://stale.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        let ts = Ts::from("1600000900.000100");
+        // Fresh Pins row has `"fire"` reacted by me, lacks `"sparkles"` and `"tada"`.
+        let fresh_pin = Message {
+            ts: ts.clone(),
+            user: Some(UserId::from("U0PEER")),
+            text: "pinned item".into(),
+            reactions: vec![Reaction {
+                name: "fire".into(),
+                count: 1,
+                users: vec![me.clone()],
+            }],
+            ..Default::default()
+        };
+        // Stale SearchView hit has the opposite: lacks `"fire"`, still has `"sparkles"` and `"tada"`.
+        let stale_search = Message {
+            ts: ts.clone(),
+            user: Some(UserId::from("U0PEER")),
+            text: "pinned item".into(),
+            reactions: vec![
+                Reaction {
+                    name: "sparkles".into(),
+                    count: 1,
+                    users: vec![me.clone()],
+                },
+                Reaction {
+                    name: "tada".into(),
+                    count: 1,
+                    users: vec![me],
+                },
+            ],
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.ws.pins.insert(ch.clone(), Ok(vec![fresh_pin.clone()]));
+                a.results.update(cx, |s, _| {
+                    s.push_remote_hit_for_test(ch.clone(), stale_search);
+                });
+
+                // 1. Clicking `"fire"` on Pins must REMOVE it despite stale SearchView lacking it.
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Pins,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    fresh_pin.clone(),
+                    MessageAction::ToggleReaction("fire".into()),
+                    window,
+                    cx,
+                );
+                let pin_after = &a
+                    .ws
+                    .pins
+                    .get(&ch)
+                    .and_then(|r| r.as_ref().ok())
+                    .expect("pins")[0];
+                assert!(
+                    !pin_after.reactions.iter().any(|r| r.name == "fire"),
+                    "Pins toggle must remove existing fire reaction"
+                );
+                assert!(
+                    !a.results
+                        .read(cx)
+                        .remote_message_for_test(&ch, &ts)
+                        .expect("search hit")
+                        .reactions
+                        .iter()
+                        .any(|r| r.name == "fire"),
+                    "SearchView must match Pins direction (not invert stale hit to add fire)"
+                );
+
+                // 2. Clicking `"sparkles"` on Pins must ADD it despite stale SearchView having it.
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Pins,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    fresh_pin,
+                    MessageAction::ToggleReaction("sparkles".into()),
+                    window,
+                    cx,
+                );
+                let pin_after2 = &a
+                    .ws
+                    .pins
+                    .get(&ch)
+                    .and_then(|r| r.as_ref().ok())
+                    .expect("pins")[0];
+                assert!(
+                    pin_after2.reactions.iter().any(|r| r.name == "sparkles"),
+                    "Pins toggle must add missing sparkles reaction"
+                );
+                assert!(
+                    a.results
+                        .read(cx)
+                        .remote_message_for_test(&ch, &ts)
+                        .expect("search hit")
+                        .reactions
+                        .iter()
+                        .any(|r| r.name == "sparkles"),
+                    "SearchView must keep sparkles reaction when Pins adds it"
+                );
+
+                // 3. `pick_emoji("tada")` must still post AddReaction when Pins adds it even if
+                //    stale SearchView already had `"tada"` (`added_pin == Some(true)`).
+                a.open_picker(
+                    PickerTarget::Message {
+                        channel: ch.clone(),
+                        ts: ts.clone(),
+                    },
+                    gpui::point(gpui::px(40.), gpui::px(40.)),
+                    window,
+                    cx,
+                );
+                a.pick_emoji(
+                    &EmojiChoice {
+                        name: "tada".into(),
+                        glyph: None,
+                    },
+                    window,
+                    cx,
+                );
+                let pin_after3 = &a
+                    .ws
+                    .pins
+                    .get(&ch)
+                    .and_then(|r| r.as_ref().ok())
+                    .expect("pins")[0];
+                assert!(
+                    pin_after3.reactions.iter().any(|r| r.name == "tada"),
+                    "pick_emoji must add tada to Pins"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = handle.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::RemoveReaction { ts: got, name, .. })
+                    if *got == ts && name == "fire"
+            )),
+            "Pins click on existing fire must emit RemoveReaction even when SearchView is stale: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::AddReaction { ts: got, name, .. })
+                    if *got == ts && name == "sparkles"
+            )),
+            "Pins click on missing sparkles must emit AddReaction even when SearchView is stale: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::AddReaction { ts: got, name, .. })
+                    if *got == ts && name == "tada"
+            )),
+            "pick_emoji must emit AddReaction when added to Pins despite stale SearchView hit: {cmds:?}"
+        );
     }
 }

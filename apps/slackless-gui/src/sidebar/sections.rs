@@ -7,7 +7,7 @@ use gpui_kit::gpui::{
 };
 use slackless_core::NotifyLevel;
 use slackless_core::types::{
-    ChannelId, ChannelSection, Conversation, ConversationKind, SectionKind,
+    ChannelId, ChannelSection, Conversation, ConversationKind, SectionKind, Ts,
 };
 
 use super::helpers::{SectionFormMode, SectionSearch};
@@ -35,12 +35,24 @@ impl Sidebar {
             .unwrap_or(&self.fixtures.sections)
     }
 
+    /// Allocate a fresh monotonic ID for a locally created fixture section (`LLOCAL1`, `LLOCAL2`, …)
+    /// so create -> create -> delete -> create never collides with an existing section ID.
+    fn alloc_local_section_id(&mut self) -> String {
+        loop {
+            let id = format!("LLOCAL{}", self.next_local_section_id);
+            self.next_local_section_id += 1;
+            if !self.section_set().iter().any(|s| s.id == id) {
+                return id;
+            }
+        }
+    }
+
     /// List a section created locally (fixture mode) after the stored ones.
     pub fn add_section(&mut self, name: String, cx: &mut Context<Self>) {
-        let index = self.section_set().len() + 1;
+        let id = self.alloc_local_section_id();
         let mut sections = self.section_set().to_vec();
         sections.push(ChannelSection {
-            id: format!("LLOCAL{index}"),
+            id,
             name,
             kind: SectionKind::Standard,
             emoji: String::new(),
@@ -59,8 +71,7 @@ impl Sidebar {
         channel: ChannelId,
         cx: &mut Context<Self>,
     ) {
-        let index = self.section_set().len() + 1;
-        let id = format!("LLOCAL{index}");
+        let id = self.alloc_local_section_id();
         let mut sections = self.section_set().to_vec();
         sections.push(ChannelSection {
             id: id.clone(),
@@ -111,6 +122,25 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if from == to {
+            return;
+        }
+        // Dragging into or out of the local fallback Starred section routes through `toggle_star`,
+        // then completes any move into a custom target section.
+        let from_local_star = from.as_deref() == Some("local-starred");
+        let to_local_star = to.as_deref() == Some("local-starred");
+        if from_local_star || to_local_star {
+            if to_local_star {
+                if !self.is_starred(&channel) {
+                    self.toggle_star(channel, cx);
+                }
+            } else {
+                if self.is_starred(&channel) {
+                    self.toggle_star(channel.clone(), cx);
+                }
+                if to.is_some() {
+                    self.move_channel(channel, None, to, cx);
+                }
+            }
             return;
         }
         // Slack refuses section moves into or out of its Starred section: star through
@@ -368,7 +398,16 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Snapshot per-section filter & sort choices for SQLite `local_state` persistence.
+    /// Toggle a sidebar section's collapsed state and persist via [`SidebarEvent::SectionPrefsChanged`].
+    pub(super) fn toggle_section_collapsed(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
+        }
+        cx.emit(SidebarEvent::SectionPrefsChanged);
+        cx.notify();
+    }
+
+    /// Snapshot per-section filter, sort, and collapse choices for SQLite `local_state` persistence.
     pub(crate) fn export_section_prefs(&self) -> crate::bridge::SectionPrefs {
         crate::bridge::SectionPrefs {
             filters: self
@@ -381,10 +420,11 @@ impl Sidebar {
                 .iter()
                 .map(|(k, &v)| (k.to_string(), v))
                 .collect(),
+            collapsed: Some(self.collapsed.iter().map(|k| k.to_string()).collect()),
         }
     }
 
-    /// Restore per-section filter & sort choices loaded from SQLite `local_state`.
+    /// Restore per-section filter, sort, and collapse choices loaded from SQLite `local_state`.
     pub(crate) fn restore_section_prefs(
         &mut self,
         prefs: crate::bridge::SectionPrefs,
@@ -400,6 +440,9 @@ impl Sidebar {
             .into_iter()
             .map(|(k, v)| (SharedString::from(k), v))
             .collect();
+        if let Some(collapsed) = prefs.collapsed {
+            self.collapsed = collapsed.into_iter().map(SharedString::from).collect();
+        }
         cx.notify();
     }
 
@@ -633,6 +676,129 @@ impl Sidebar {
         self.is_dormant_at(conversation, now_epoch_secs())
     }
 
+    /// Effective latest message timestamp for `channel`: fresher store read (`fresh_latest`),
+    /// else live `counts.latest`, else snapshot `fixtures.latest`, else the last message in
+    /// `fixtures.messages`.
+    pub(super) fn effective_latest_ts(&self, channel: &ChannelId) -> Option<&Ts> {
+        if let Some(fresh) = self.fresh_latest.get(channel) {
+            return fresh.as_ref().map(|m| &m.ts);
+        }
+        self.fixtures
+            .counts
+            .get(channel)
+            .and_then(|counts| counts.latest.as_ref())
+            .or_else(|| self.fixtures.latest.get(channel).map(|m| &m.ts))
+            .or_else(|| {
+                self.fixtures
+                    .messages
+                    .get(channel)
+                    .and_then(|history| history.last().map(|m| &m.ts))
+            })
+    }
+
+    /// Whether `conversation` matches a lowercased sidebar filter `query` (its display label, or
+    /// for 1:1 and group DMs any participant's handle / `@handle` / display name / real name).
+    pub(super) fn matches_filter_query(&self, conversation: &Conversation, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let is_dm = matches!(
+            conversation.kind(),
+            ConversationKind::Im | ConversationKind::Mpim
+        );
+        let (at_only, needle) = match query.strip_prefix('@') {
+            Some(rest) => (true, rest),
+            None => (false, query),
+        };
+        if at_only && !is_dm {
+            return false;
+        }
+        if needle.is_empty() {
+            return is_dm;
+        }
+        if self
+            .fixtures
+            .conversation_label(conversation)
+            .to_lowercase()
+            .contains(needle)
+        {
+            return true;
+        }
+        if !is_dm {
+            return false;
+        }
+        let user_matches = |uid: &slackless_core::types::UserId| {
+            let Some(user) = self.fixtures.user(uid) else {
+                return false;
+            };
+            user.name.to_lowercase().contains(needle)
+                || user
+                    .profile
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(needle))
+                || user
+                    .profile
+                    .real_name
+                    .as_deref()
+                    .or(user.real_name.as_deref())
+                    .is_some_and(|s| s.to_lowercase().contains(needle))
+        };
+        match conversation.kind() {
+            ConversationKind::Im => conversation.user.as_ref().is_some_and(user_matches),
+            ConversationKind::Mpim => conversation
+                .members
+                .iter()
+                .filter(|uid| **uid != self.fixtures.self_user)
+                .any(user_matches),
+            _ => false,
+        }
+    }
+
+    /// Top matching conversation for pressing Enter in the Home (`is_dm == false`) or DM
+    /// (`is_dm == true`) sidebar filter box.
+    pub(super) fn top_find_match(&self, is_dm: bool) -> Option<ChannelId> {
+        if is_dm {
+            let query = self.dm_find_query.as_str();
+            if query.is_empty() {
+                return None;
+            }
+            let watermark = self.read_watermark();
+            let mut dms: Vec<(&Conversation, Option<&slackless_core::types::Message>)> = self
+                .fixtures
+                .dms
+                .iter()
+                .filter(|dm| {
+                    !dm.user.as_ref().is_some_and(|user| {
+                        matches!(user.as_str(), "USLACKBOT" | "USLACK")
+                            || self.fixtures.user(user).is_some_and(|u| u.is_bot)
+                    })
+                })
+                .filter(|dm| self.matches_filter_query(dm, query))
+                .filter(|dm| {
+                    !self.dm_unreads_only || self.unread_in(dm, watermark.as_ref()).count > 0
+                })
+                .map(|dm| (dm, self.dm_latest(dm)))
+                .collect();
+            dms.sort_by(|a, b| b.1.map(|m| &m.ts).cmp(&a.1.map(|m| &m.ts)));
+            return dms.first().map(|(dm, _)| dm.id.clone());
+        }
+        let query = self.find_query.as_str();
+        if query.is_empty() {
+            return None;
+        }
+        if let Some((id, _)) = self.rows.borrow().iter().find(|(id, _)| {
+            self.listed_conversation(id)
+                .is_some_and(|c| self.matches_filter_query(c, query))
+        }) {
+            return Some(id.clone());
+        }
+        self.home_channels()
+            .chain(&self.fixtures.dms)
+            .find(|c| self.matches_filter_query(c, query))
+            .map(|c| c.id.clone())
+    }
+
     pub(super) fn is_dormant_at(&self, conversation: &Conversation, now_secs: i64) -> bool {
         const DORMANT_AFTER_SECS: i64 = 30 * 86_400;
         let flagged = (conversation.properties.as_ref())
@@ -642,10 +808,9 @@ impl Sidebar {
         if !flagged {
             return false;
         }
-        let latest = (self.fixtures.counts.get(&conversation.id))
-            .and_then(|counts| counts.latest.as_ref())
-            .or_else(|| self.fixtures.latest.get(&conversation.id).map(|m| &m.ts))
-            .and_then(|ts| ts.secs());
+        let latest = self
+            .effective_latest_ts(&conversation.id)
+            .and_then(Ts::secs);
         latest.is_none_or(|secs| now_secs - secs >= DORMANT_AFTER_SECS)
     }
 

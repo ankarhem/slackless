@@ -36,10 +36,25 @@ impl Render for ImageViewer {
                         viewer.end_image_pan(cx);
                     }
                 } else if viewer.is_dragging_pdf_selection() {
-                    viewer.pdf_mouse_move(event.position, cx);
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        viewer.pdf_mouse_move(event.position, cx);
+                    } else {
+                        viewer.pdf_mouse_up(cx);
+                    }
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|viewer, _: &MouseUpEvent, _, cx| {
+                    if viewer.is_panning_image() {
+                        viewer.end_image_pan(cx);
+                    }
+                    if viewer.is_dragging_pdf_selection() {
+                        viewer.pdf_mouse_up(cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|viewer, _: &MouseUpEvent, _, cx| {
                     if viewer.is_panning_image() {
@@ -343,5 +358,129 @@ impl ImageViewer {
                 .child(self.render_zoom_controls(chrome, cx))
                 .child(download_control),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::{Entity, Modifiers, point};
+
+    use super::*;
+    use crate::image_viewer::item::{ViewerImage, ViewerPdf, empty_placeholder_source};
+    use crate::image_viewer::playback::{PdfTextPos, PdfTextSelection, Playback};
+
+    #[gpui::test]
+    fn pdf_drag_selection_finishes_when_mouse_released_outside_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let items = Rc::new(vec![ViewerImage {
+            source: empty_placeholder_source(),
+            name: "spec.pdf".into(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Pdf(ViewerPdf {
+                file_id: "F_PDF_DRAG_OUT".into(),
+                url: String::new(),
+                local_path: None,
+            }),
+        }]);
+        let mut slot: Option<Entity<ImageViewer>> = None;
+        let win = cx.add_window(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            slot = Some(entity.clone());
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size_full().p(px(40.)).child(self.0.clone())
+                }
+            }
+            Host(entity)
+        });
+        let iv = slot.expect("mounted ImageViewer");
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Releasing mouse outside the OS window delivers a mouse-move with `pressed_button: None`:
+        //    must immediately end PDF drag selection while preserving the active range.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            iv.update(cx, |v, _| {
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    pb.selection = Some(PdfTextSelection {
+                        anchor: PdfTextPos {
+                            page: 0,
+                            char_ix: 1,
+                        },
+                        focus: PdfTextPos {
+                            page: 0,
+                            char_ix: 5,
+                        },
+                        dragging: true,
+                        active: true,
+                    });
+                }
+            });
+            assert!(iv.read(cx).is_dragging_pdf_selection());
+        });
+        vcx.simulate_mouse_move(point(px(120.), px(120.)), None, Modifiers::default());
+        vcx.update(|_, cx| {
+            assert!(
+                !iv.read(cx).is_dragging_pdf_selection(),
+                "mouse-move with no pressed button must terminate stuck PDF drag selection"
+            );
+            assert!(
+                iv.read(cx).has_pdf_selection(),
+                "completed selection range must remain active after drag release"
+            );
+        });
+
+        // 2. Releasing left mouse button outside the viewer element (`on_mouse_up_out`) must also
+        //    end PDF drag selection cleanly.
+        vcx.update(|window, cx| {
+            iv.update(cx, |v, _| {
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    pb.selection = Some(PdfTextSelection {
+                        anchor: PdfTextPos {
+                            page: 0,
+                            char_ix: 0,
+                        },
+                        focus: PdfTextPos {
+                            page: 0,
+                            char_ix: 3,
+                        },
+                        dragging: true,
+                        active: true,
+                    });
+                }
+            });
+            let _ = window.draw(cx);
+            assert!(iv.read(cx).is_dragging_pdf_selection());
+        });
+        vcx.simulate_mouse_up(
+            point(px(5.), px(5.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.update(|window, cx| {
+            assert!(
+                !iv.read(cx).is_dragging_pdf_selection(),
+                "mouse-up outside viewer bounds must terminate PDF drag selection"
+            );
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
     }
 }

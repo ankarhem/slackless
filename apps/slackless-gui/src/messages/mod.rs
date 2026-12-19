@@ -1458,6 +1458,13 @@ impl MessageList {
         cx.notify();
     }
 
+    /// Whether `channel`'s in-memory message history currently contains `ts`.
+    pub fn has_message(&self, channel: &ChannelId, ts: &Ts) -> bool {
+        self.messages
+            .get(channel)
+            .is_some_and(|history| history.iter().any(|message| message.ts == *ts))
+    }
+
     /// Add the signed-in user's `name` reaction to `ts` in `channel` (emoji picker pick).
     pub fn add_reaction(
         &mut self,

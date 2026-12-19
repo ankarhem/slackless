@@ -3,7 +3,8 @@
 //! lightweight native window that observes the main window's live entities for real-time updates
 //! and jumps back to the main window when an Activity or Saved item is clicked.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ use crate::fixtures::Fixtures;
 use crate::huddle_state::{HuddlePopoutGuard, HuddleState, HuddleVideoStore};
 use crate::image_viewer::ImageViewer;
 use crate::later::{LaterItem, LaterView};
-use crate::messages::{LinkHandler, LinkTarget};
+use crate::messages::{BodyCache, LinkHandler, LinkTarget};
 
 mod actions;
 pub mod floating_controls;
@@ -348,11 +349,48 @@ pub struct PopoutWindow {
     editing: Option<(ChannelId, Ts, Entity<TextareaState>, Subscription)>,
     show_deleted_messages: bool,
     toggled_deleted: HashSet<Ts>,
+    body_cache: RefCell<BodyCache>,
+    message_rcs: RefCell<HashMap<Ts, Rc<Message>>>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     image_viewer: Option<Entity<ImageViewer>>,
     _viewer_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Resolve the destination channel for `LinkTarget::EditHistory` in a popout window, falling back
+/// to the popout's own channel and returning `None` rather than forwarding an empty `ChannelId`.
+pub(super) fn resolve_edit_history_channel(
+    channel: ChannelId,
+    own_channel: Option<&ChannelId>,
+) -> Option<ChannelId> {
+    if !channel.as_str().is_empty() {
+        Some(channel)
+    } else {
+        own_channel.filter(|c| !c.as_str().is_empty()).cloned()
+    }
+}
+
+/// Resolve a profile click (`LinkTarget::Profile(uid)` or `MessageAction::OpenProfile(uid)`)
+/// inside a popout window: prefer an existing DM conversation with `uid`, otherwise fall back
+/// to `(fallback_channel, fallback_ts)` if non-empty.
+pub(super) fn resolve_profile_jump_target(
+    fixtures: &Fixtures,
+    uid: &slackless_core::types::UserId,
+    fallback_channel: Option<ChannelId>,
+    fallback_ts: Option<Ts>,
+) -> Option<(ChannelId, Option<Ts>)> {
+    if let Some(dm) = fixtures
+        .channels
+        .iter()
+        .chain(&fixtures.dms)
+        .find(|c| c.is_im && c.user.as_ref() == Some(uid))
+    {
+        return Some((dm.id.clone(), None));
+    }
+    fallback_channel
+        .filter(|ch| !ch.as_str().is_empty())
+        .map(|ch| (ch, fallback_ts))
 }
 
 impl Focusable for PopoutWindow {
@@ -381,12 +419,20 @@ impl PopoutWindow {
         let interactive = has_composer || is_huddle;
         let mut subscriptions = Vec::new();
         let win_id = window.window_handle().window_id();
-        window.on_window_should_close(cx, move |_, cx| {
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.close_image_viewer(window, cx);
+            });
             crate::media::stop_inline_video_for_window(win_id, cx);
             crate::media::stop_inline_audio_for_window(win_id, cx);
             true
         });
-        cx.on_release(move |_, cx| {
+        cx.on_release(move |this: &mut PopoutWindow, cx| {
+            this.image_viewer = None;
+            this._viewer_sub = None;
+            this.body_cache.borrow_mut().clear();
+            this.message_rcs.borrow_mut().clear();
             crate::media::stop_inline_video_for_window(win_id, cx);
             crate::media::stop_inline_audio_for_window(win_id, cx);
         })
@@ -742,6 +788,8 @@ impl PopoutWindow {
             editing: None,
             show_deleted_messages,
             toggled_deleted: HashSet::new(),
+            body_cache: RefCell::new(BodyCache::default()),
+            message_rcs: RefCell::new(HashMap::new()),
             scroll,
             focus,
             image_viewer: None,
@@ -752,6 +800,23 @@ impl PopoutWindow {
             win.reload_from_store(cx);
         }
         win
+    }
+
+    /// Return a stable `Rc<Message>` for `msg` so [`BodyCache`] hits across frames even though
+    /// `self.messages` stores owned `Message` values.
+    pub(super) fn cached_message_rc(&self, msg: &Message) -> Rc<Message> {
+        let mut cache = self.message_rcs.borrow_mut();
+        if let Some(existing) = cache.get(&msg.ts)
+            && existing.as_ref() == msg
+        {
+            return Rc::clone(existing);
+        }
+        let rc = Rc::new(msg.clone());
+        if cache.len() > self.messages.len().saturating_add(64) {
+            cache.clear();
+        }
+        cache.insert(msg.ts.clone(), Rc::clone(&rc));
+        rc
     }
 
     /// Whether this window shows `channel`'s stored messages: its conversation or thread, or
@@ -803,12 +868,15 @@ impl Render for PopoutWindow {
             let viewport: (f32, f32) = (viewport.width.into(), viewport.height.into());
             let root = self
                 .render_huddle_window(on_jump.clone(), on_open_canvas.clone(), viewport, cx)
-                .on_action(|_: &crate::menu_bar::CloseWindow, window, cx| {
-                    let win_id = window.window_handle().window_id();
-                    crate::media::stop_inline_video_for_window(win_id, cx);
-                    crate::media::stop_inline_audio_for_window(win_id, cx);
-                    window.remove_window();
-                })
+                .on_action(
+                    cx.listener(|this, _: &crate::menu_bar::CloseWindow, window, cx| {
+                        this.close_image_viewer(window, cx);
+                        let win_id = window.window_handle().window_id();
+                        crate::media::stop_inline_video_for_window(win_id, cx);
+                        crate::media::stop_inline_audio_for_window(win_id, cx);
+                        window.remove_window();
+                    }),
+                )
                 .on_action(
                     cx.listener(|this, _: &crate::app::ToggleHuddleMute, _, cx| {
                         if let Some(st) = this.huddle_state_entity() {
@@ -841,6 +909,17 @@ impl Render for PopoutWindow {
         let theme = cx.theme();
         let (bg, fg) = (theme.background, theme.foreground);
         let jump_for_links = self.jump_handler();
+        let own_channel = match &self.kind {
+            PopoutKind::Conversation { channel, .. } | PopoutKind::Thread { channel, .. } => {
+                Some(channel.clone())
+            }
+            PopoutKind::Canvas { channel, .. } => channel.clone(),
+            PopoutKind::Activity { .. }
+            | PopoutKind::Later { .. }
+            | PopoutKind::Files { .. }
+            | PopoutKind::Huddle { .. } => None,
+        };
+        let fixtures_for_links = Arc::clone(&self.fixtures);
         let links: LinkHandler = Rc::new(move |target, _, cx| match target {
             LinkTarget::Url(url) => cx.open_url(url.as_ref()),
             LinkTarget::Channel(channel) => jump_for_links(channel.clone(), None, false, cx),
@@ -848,9 +927,21 @@ impl Render for PopoutWindow {
                 jump_for_links(channel.clone(), Some(thread_ts.clone()), true, cx)
             }
             LinkTarget::EditHistory { channel, ts } => {
-                jump_for_links(channel.clone(), Some(ts.clone()), false, cx)
+                if let Some(target_ch) = resolve_edit_history_channel(channel, own_channel.as_ref())
+                {
+                    jump_for_links(target_ch, Some(ts), false, cx);
+                }
             }
-            LinkTarget::Profile(_) => {}
+            LinkTarget::Profile(uid) => {
+                if let Some((target_ch, target_ts)) = resolve_profile_jump_target(
+                    &fixtures_for_links,
+                    &uid,
+                    own_channel.clone(),
+                    None,
+                ) {
+                    jump_for_links(target_ch, target_ts, false, cx);
+                }
+            }
         });
         let header = self.render_header(cx);
         let body = match &self.kind {
@@ -880,31 +971,25 @@ impl Render for PopoutWindow {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .on_action(|_: &crate::menu_bar::CloseWindow, window, cx| {
-                let win_id = window.window_handle().window_id();
-                crate::media::stop_inline_video_for_window(win_id, cx);
-                crate::media::stop_inline_audio_for_window(win_id, cx);
-                window.remove_window();
-            })
+            .on_action(
+                cx.listener(|this, _: &crate::menu_bar::CloseWindow, window, cx| {
+                    this.close_image_viewer(window, cx);
+                    let win_id = window.window_handle().window_id();
+                    crate::media::stop_inline_video_for_window(win_id, cx);
+                    crate::media::stop_inline_audio_for_window(win_id, cx);
+                    window.remove_window();
+                }),
+            )
             .on_action(|_: &crate::app::ToggleHuddleMute, _, cx| {
                 crate::huddle_state::request_toggle_active_huddle_mute(cx);
             })
+            .capture_key_down(cx.listener(Self::capture_image_viewer_key_down))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::gpui::KeyDownEvent, window, cx| {
-                    if let Some(viewer) = this.image_viewer.clone() {
-                        match viewer
-                            .update(cx, |v, cx| v.handle_keystroke(&event.keystroke, window, cx))
-                        {
-                            crate::image_viewer::ViewerKeyOutcome::Close => {
-                                this.close_image_viewer(window, cx);
-                                cx.stop_propagation();
-                            }
-                            crate::image_viewer::ViewerKeyOutcome::Handled => {
-                                cx.stop_propagation();
-                            }
-                            crate::image_viewer::ViewerKeyOutcome::Ignored => {}
-                        }
-                    } else if event.keystroke.key == "escape" {
+                    if this.image_viewer.is_some() {
+                        return;
+                    }
+                    if event.keystroke.key == "escape" {
                         if this.close_picker(window, cx) {
                             cx.stop_propagation();
                         } else if this.editing.take().is_some() {
@@ -1063,5 +1148,206 @@ mod close_cleanup_tests {
             );
             crate::media::stop_inline_video_for_window(main_id, cx);
         });
+    }
+
+    #[gpui::test]
+    fn popout_edit_history_profile_and_image_viewer_lifecycle(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use slackless_core::types::{Edited, File, FileId, UserId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = fixtures.channels[0].id.clone();
+
+        // 1. resolve_edit_history_channel never returns an empty ChannelId.
+        assert_eq!(
+            resolve_edit_history_channel(ChannelId::from(""), Some(&ch)),
+            Some(ch.clone())
+        );
+        assert_eq!(
+            resolve_edit_history_channel(ChannelId::from(""), None),
+            None
+        );
+        assert_eq!(
+            resolve_edit_history_channel(ChannelId::from("C0EXPLICIT"), Some(&ch)),
+            Some(ChannelId::from("C0EXPLICIT"))
+        );
+
+        // 2. resolve_profile_jump_target prefers the user's DM when present, else falls back.
+        if let Some(dm) = fixtures.dms.iter().find(|c| c.is_im && c.user.is_some()) {
+            let uid = dm.user.as_ref().expect("dm has user");
+            assert_eq!(
+                resolve_profile_jump_target(&fixtures, uid, Some(ch.clone()), None),
+                Some((dm.id.clone(), None)),
+                "Profile jump must target the user's DM conversation when available"
+            );
+        }
+        assert_eq!(
+            resolve_profile_jump_target(
+                &fixtures,
+                &UserId::from("U_UNKNOWN"),
+                Some(ch.clone()),
+                Some(Ts::from("1700000100.000100")),
+            ),
+            Some((ch.clone(), Some(Ts::from("1700000100.000100"))))
+        );
+
+        // 3. Popout ImageViewer: opening a second viewer closes/replaces the first, focuses self,
+        //    capture-phase keydown delivers Escape even while composer had focus, and closing
+        //    the popout via CloseWindow evicts/clears image_viewer.
+        type JumpLog = Rc<RefCell<Vec<(ChannelId, Option<Ts>, bool)>>>;
+        let jumped: JumpLog = Rc::new(RefCell::new(Vec::new()));
+        let jumped_in = Rc::clone(&jumped);
+        let msg_ts = Ts::from("1700099111.000100");
+        let edited_msg = Message {
+            ts: msg_ts.clone(),
+            user: Some(fixtures.self_user.clone()),
+            text: ":rocket:".into(),
+            edited: Some(Edited {
+                user: Some(fixtures.self_user.clone()),
+                ts: Ts::from("1700099112.000100"),
+            }),
+            ..Default::default()
+        };
+        let img_msg = Message {
+            ts: Ts::from("1700099113.000100"),
+            user: Some(fixtures.self_user.clone()),
+            text: "photo attachment".into(),
+            files: vec![File {
+                id: FileId::from("F_POP_IMG"),
+                name: Some("photo.png".into()),
+                mimetype: Some("image/png".into()),
+                url_private: Some("https://files.slack.com/pri/photo.png".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let fx_in = fixtures.clone();
+        let ch_in = ch.clone();
+        let msg_in = img_msg.clone();
+        let mut popout_slot: Option<Entity<PopoutWindow>> = None;
+        let pop_handle = cx.add_window(|window, cx| {
+            let send: CommandForward = Arc::new(|_| {});
+            let on_jump: JumpHandler = Rc::new(move |c, t, b, _| {
+                jumped_in.borrow_mut().push((c, t, b));
+            });
+            let win = cx.new(|cx| {
+                let mut w = PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Conversation {
+                            channel: ch_in,
+                            on_jump,
+                        },
+                        title: "# general".to_owned(),
+                        fixtures: fx_in,
+                        store: None,
+                        team: None,
+                        send,
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                );
+                w.messages = vec![edited_msg, msg_in];
+                w
+            });
+            popout_slot = Some(win.clone());
+            gpui_kit::component::Root::new(win, window, cx)
+        });
+        let pop = popout_slot.expect("PopoutWindow mounted");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(pop_handle.into(), cx);
+        vcx.run_until_parked();
+
+        // Clicking `(edited)` badge routes non-empty popout channel into on_jump.
+        let edited_bounds = vcx
+            .debug_bounds("msg-1700099111.000100-edited-jumbo")
+            .expect("edited badge rendered in PopoutWindow");
+        vcx.simulate_click(edited_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            jumped.borrow().as_slice(),
+            &[(ch.clone(), Some(msg_ts.clone()), false)],
+            "Popout (edited) click must jump with popout's own ChannelId"
+        );
+
+        // Cached Rc<Message> pointer is reused across frames for BodyCache hits.
+        let (rc1, rc2) = vcx.read(|cx| {
+            let w = pop.read(cx);
+            (w.cached_message_rc(&img_msg), w.cached_message_rc(&img_msg))
+        });
+        assert!(
+            Rc::ptr_eq(&rc1, &rc2),
+            "PopoutWindow::cached_message_rc must reuse Rc pointer for BodyCache hits"
+        );
+
+        // Focus composer, then open ImageViewer: focus must shift to popout root and Escape must
+        // close ImageViewer via capture-phase key handling without composer swallowing it.
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                if let Some(composer) = w.composer.clone() {
+                    composer.update(cx, |c, cx| c.focus_input(window, cx));
+                }
+                w.handle_message_action(
+                    ch.clone(),
+                    img_msg.clone(),
+                    crate::actions::MessageAction::OpenImage(
+                        crate::image_viewer::ImageOrigin::File(0),
+                    ),
+                    window,
+                    cx,
+                );
+                assert!(w.image_viewer.is_some(), "ImageViewer must open in popout");
+                // Opening a second time replaces the first cleanly.
+                let first_id = w.image_viewer.as_ref().map(|v| v.entity_id());
+                w.handle_message_action(
+                    ch.clone(),
+                    img_msg.clone(),
+                    crate::actions::MessageAction::OpenImage(
+                        crate::image_viewer::ImageOrigin::File(0),
+                    ),
+                    window,
+                    cx,
+                );
+                let second_id = w.image_viewer.as_ref().map(|v| v.entity_id());
+                assert_ne!(
+                    first_id, second_id,
+                    "re-opening ImageViewer must close and replace prior instance"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(
+                pop.read(cx).image_viewer.is_none(),
+                "Escape must close PopoutWindow ImageViewer even when composer was focused"
+            );
+        });
+
+        // Re-open viewer and dispatch CloseWindow action: must close viewer cleanly.
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                w.handle_message_action(
+                    ch.clone(),
+                    img_msg.clone(),
+                    crate::actions::MessageAction::OpenImage(
+                        crate::image_viewer::ImageOrigin::File(0),
+                    ),
+                    window,
+                    cx,
+                );
+                assert!(w.image_viewer.is_some());
+            });
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(crate::menu_bar::CloseWindow), cx);
+        });
+        vcx.run_until_parked();
     }
 }

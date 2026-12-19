@@ -83,6 +83,7 @@ pub(super) fn drop_target(
         },
         None => match key.as_ref() {
             "channels" | "private-channels" | "dms" => Some(None),
+            "local-starred" => Some(Some("local-starred".to_owned())),
             _ => None,
         },
     }
@@ -101,6 +102,7 @@ pub(super) fn drop_accepts(section: Option<&ChannelSection>, key: &SharedString)
             "dms" => DropAccepts::DmsOnly,
             "private-channels" => DropAccepts::PrivateChannels,
             "channels" => DropAccepts::Channels,
+            "local-starred" => DropAccepts::Any,
             _ => DropAccepts::Any,
         },
     }
@@ -281,7 +283,7 @@ pub(super) fn focus_dot(cx: &gpui_kit::gpui::App) -> Div {
 
 /// Slack-style inline count pill: red for mentions (and DM messages), the sidebar's primary
 /// emphasis colors otherwise.
-pub(super) fn count_pill(count: u32, mentions: bool, cx: &gpui_kit::gpui::App) -> Div {
+pub(crate) fn count_pill(count: u32, mentions: bool, cx: &gpui_kit::gpui::App) -> Div {
     let theme = cx.theme();
     let (bg, fg) = if mentions {
         crate::theme::mention_badge(cx)

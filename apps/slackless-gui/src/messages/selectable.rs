@@ -817,6 +817,7 @@ impl SelectableParagraph {
                     .iter()
                     .find(|(range, _)| range.contains(&down) && range.contains(&release))
                 {
+                    cx.stop_propagation();
                     hover_card::link_dismiss(window, cx);
                     route_link(handler.as_ref(), target.clone(), window, cx);
                 }
