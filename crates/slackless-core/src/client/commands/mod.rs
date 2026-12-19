@@ -105,7 +105,12 @@ impl<B: Backend> Core<B> {
                 channel,
                 scheduled_message_id,
             } => self.delete_scheduled_message(channel, scheduled_message_id),
-            MessagingCommand::SyncDraft { channel, text } => self.sync_draft(channel, text),
+            MessagingCommand::SyncDraft { channel, text } => self.sync_draft(channel, None, text),
+            MessagingCommand::SyncThreadDraft {
+                channel,
+                thread_ts,
+                text,
+            } => self.sync_draft(channel, Some(thread_ts), text),
             MessagingCommand::FetchCloudDrafts => self.fetch_cloud_drafts(),
             MessagingCommand::MarkRead { channel, ts } => self.mark_read(channel, ts),
             MessagingCommand::MarkUnread { channel, ts } => self.mark_unread(channel, ts),

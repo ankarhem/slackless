@@ -509,6 +509,7 @@ struct ExplicitBackfill {
 }
 
 type HistoryJumpMap = Arc<Mutex<HashMap<ChannelId, (u64, Option<AbortHandle>)>>>;
+type DraftKey = (ChannelId, Option<Ts>);
 
 pub(crate) struct Core<B: Backend> {
     backend: B,
@@ -555,24 +556,25 @@ pub(crate) struct Core<B: Backend> {
     /// `blocks.actions`, `chat.attachmentAction`), used to gate `dialog_opened` so dialogs
     /// triggered by other Slack clients do not pop up here (`docs/research/api-apps-blocks.md`).
     recent_client_tokens: Arc<Mutex<VecDeque<(String, std::time::Instant)>>>,
-    /// Cloud-synced draft per channel with its conflict token (`drafts.list` / `drafts.create` /
-    /// `drafts.update` / `drafts.delete`).
-    cloud_drafts: Arc<Mutex<HashMap<ChannelId, crate::api::DraftHandle>>>,
+    /// Cloud-synced draft per `(channel, thread_ts)` target with its conflict token
+    /// (`drafts.list` / `drafts.create` / `drafts.update` / `drafts.delete`).
+    cloud_drafts: Arc<Mutex<HashMap<DraftKey, crate::api::DraftHandle>>>,
     /// Monotonic sequence bumped on every local `sync_draft` write so an in-flight `drafts.list`
-    /// never overwrites or wipes a channel whose draft changed while the list was in flight.
+    /// never overwrites or wipes a target whose draft changed while the list was in flight.
     draft_sync_seq: Arc<AtomicU64>,
-    /// Per-channel latest `draft_sync_seq` written by `sync_draft`.
-    draft_dirty_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
-    /// Per-channel latest `draft_sync_seq` enqueued by `sync_draft` (recorded synchronously
+    /// Per-target latest `draft_sync_seq` written by `sync_draft`.
+    draft_dirty_seq: Arc<Mutex<HashMap<DraftKey, u64>>>,
+    /// Per-target latest `draft_sync_seq` enqueued by `sync_draft` (recorded synchronously
     /// before spawning so older tasks that wake after a newer write bail out instead of
     /// clobbering or resurrecting deleted drafts).
-    draft_pending_seq: Arc<Mutex<HashMap<ChannelId, u64>>>,
-    /// Per-channel count of currently active `sync_draft` tasks (incremented synchronously before
+    draft_pending_seq: Arc<Mutex<HashMap<DraftKey, u64>>>,
+    /// Per-target count of currently active `sync_draft` tasks (incremented synchronously before
     /// spawning and decremented unconditionally via an RAII drop guard) so `fetch_cloud_drafts`
-    /// protects in-flight syncs without permanently blackholing channels on no-op or failed syncs.
-    draft_in_flight: Arc<Mutex<HashMap<ChannelId, usize>>>,
-    /// Per-channel async mutexes serializing `SyncDraft` so concurrent edits never double-create.
-    draft_locks: Arc<Mutex<HashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// protects in-flight syncs without permanently blackholing targets on no-op or failed syncs.
+    draft_in_flight: Arc<Mutex<HashMap<DraftKey, usize>>>,
+    /// Per-target async mutexes serializing `SyncDraft` / `SyncThreadDraft` so concurrent edits
+    /// never double-create.
+    draft_locks: Arc<Mutex<HashMap<DraftKey, Arc<tokio::sync::Mutex<()>>>>>,
     /// Monotonic sequence bumped on every outbound `mark_read` call.
     mark_read_seq: Arc<AtomicU64>,
     /// Per-channel latest `mark_read_seq` dispatched so an older in-flight `conversations.mark`
@@ -1000,8 +1002,8 @@ pub(in crate::client) mod regression_test_support {
         UsersBackend, WorkspaceBackend,
     };
     use crate::types::{
-        ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team, TeamId, Ts, User,
-        UserId, UserPresence,
+        Block, ChannelId, ChannelSection, Conversation, DndStatus, File, Message, Team, TeamId, Ts,
+        User, UserId, UserPresence,
     };
 
     fn test_media_tx() -> HuddleMediaSender {
@@ -1046,12 +1048,17 @@ pub(in crate::client) mod regression_test_support {
     }
 
     type SavedUpdateCall = (ChannelId, Ts, Option<SavedMark>, Option<Option<u64>>);
+    type DraftCreateCall = (ChannelId, Option<Ts>, Vec<Block>);
+    type DraftUpdateCall = (api::DraftHandle, ChannelId, Option<Ts>, Vec<Block>);
 
     #[derive(Default)]
     pub(crate) struct RegressionState {
         pub user_boot: Option<UserBoot>,
         pub dm_list: Option<Vec<Conversation>>,
         pub cloud_drafts: Vec<CloudDraft>,
+        pub draft_creates: Vec<DraftCreateCall>,
+        pub draft_updates: Vec<DraftUpdateCall>,
+        pub draft_deletes: Vec<api::DraftHandle>,
         pub mark_calls: Vec<(ChannelId, Ts)>,
         pub fail_next_mark_read: Option<ApiError>,
         pub mark_all_read_calls: usize,
@@ -1312,7 +1319,92 @@ pub(in crate::client) mod regression_test_support {
                 .await
         }
         async fn drafts_list(&self) -> api::Result<Vec<CloudDraft>> {
-            Ok(self.state.lock().unwrap().cloud_drafts.clone())
+            Ok(self
+                .state
+                .lock()
+                .expect("regression state lock")
+                .cloud_drafts
+                .clone())
+        }
+        async fn drafts_create(
+            &self,
+            channel: ChannelId,
+            blocks: Vec<Block>,
+        ) -> api::Result<Option<api::DraftHandle>> {
+            self.drafts_create_in_thread(channel, None, blocks).await
+        }
+        async fn drafts_create_in_thread(
+            &self,
+            channel: ChannelId,
+            thread_ts: Option<Ts>,
+            blocks: Vec<Block>,
+        ) -> api::Result<Option<api::DraftHandle>> {
+            let mut st = self.state.lock().expect("regression state lock");
+            st.draft_creates
+                .push((channel.clone(), thread_ts.clone(), blocks.clone()));
+            let n = st.draft_creates.len();
+            let handle = api::DraftHandle {
+                id: format!("DrReg{n:02}"),
+                last_updated_ts: Some(format!("{n}.0000000")),
+            };
+            st.cloud_drafts
+                .retain(|d| !(d.channel == channel && d.thread_ts == thread_ts));
+            st.cloud_drafts.push(CloudDraft {
+                id: handle.id.clone(),
+                channel,
+                thread_ts,
+                text: String::new(),
+                blocks,
+                updated_secs: Some(1_700_000_000 + n as u64),
+                last_updated_ts: handle.last_updated_ts.clone(),
+            });
+            Ok(Some(handle))
+        }
+        async fn drafts_update(
+            &self,
+            draft: api::DraftHandle,
+            channel: ChannelId,
+            blocks: Vec<Block>,
+        ) -> api::Result<api::DraftHandle> {
+            self.drafts_update_in_thread(draft, channel, None, blocks)
+                .await
+        }
+        async fn drafts_update_in_thread(
+            &self,
+            draft: api::DraftHandle,
+            channel: ChannelId,
+            thread_ts: Option<Ts>,
+            blocks: Vec<Block>,
+        ) -> api::Result<api::DraftHandle> {
+            let mut st = self.state.lock().expect("regression state lock");
+            st.draft_updates.push((
+                draft.clone(),
+                channel.clone(),
+                thread_ts.clone(),
+                blocks.clone(),
+            ));
+            let n = st.draft_updates.len();
+            let updated = api::DraftHandle {
+                last_updated_ts: Some(format!("{n}.5000000")),
+                ..draft
+            };
+            st.cloud_drafts.retain(|d| d.id != updated.id);
+            st.cloud_drafts.push(CloudDraft {
+                id: updated.id.clone(),
+                channel,
+                thread_ts,
+                text: String::new(),
+                blocks,
+                updated_secs: Some(1_700_000_100 + n as u64),
+                last_updated_ts: updated.last_updated_ts.clone(),
+            });
+            Ok(updated)
+        }
+        async fn drafts_delete(&self, draft: api::DraftHandle) -> api::Result<()> {
+            let mut st = self.state.lock().expect("regression state lock");
+            st.draft_deletes.push(draft.clone());
+            st.cloud_drafts.retain(|d| d.id != draft.id);
+            Ok(())
         }
         async fn saved_list(&self, _filter: &'static str) -> api::Result<Vec<SavedItem>> {
             Ok(Vec::new())

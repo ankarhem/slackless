@@ -351,6 +351,17 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = api::Result<Option<api::DraftHandle>>> + Send {
         async { Ok(None) }
     }
+    /// Create a cloud draft (`drafts.create`), optionally scoped to a thread (`thread_ts`), with
+    /// the conflict token its next write sends.
+    fn drafts_create_in_thread(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        blocks: Vec<Block>,
+    ) -> impl Future<Output = api::Result<Option<api::DraftHandle>>> + Send {
+        let _ = thread_ts;
+        async move { self.drafts_create(channel, blocks).await }
+    }
     /// Update an existing cloud draft (`drafts.update`); returns it with its new conflict token.
     fn drafts_update(
         &self,
@@ -359,6 +370,18 @@ pub trait MessagingBackend: Clone + Send + Sync + 'static {
         _blocks: Vec<Block>,
     ) -> impl Future<Output = api::Result<api::DraftHandle>> + Send {
         async { Ok(draft) }
+    }
+    /// Update an existing cloud draft (`drafts.update`), optionally scoped to a thread
+    /// (`thread_ts`); returns it with its new conflict token.
+    fn drafts_update_in_thread(
+        &self,
+        draft: api::DraftHandle,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        blocks: Vec<Block>,
+    ) -> impl Future<Output = api::Result<api::DraftHandle>> + Send {
+        let _ = thread_ts;
+        async move { self.drafts_update(draft, channel, blocks).await }
     }
     /// Delete a cloud draft (`drafts.delete`).
     fn drafts_delete(

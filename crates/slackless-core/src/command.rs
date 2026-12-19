@@ -147,6 +147,13 @@ pub enum MessagingCommand {
         channel: ChannelId,
         text: String,
     },
+    /// Sync a thread reply draft to Slack (`drafts.create` / `drafts.update` / `drafts.delete`
+    /// scoped to `thread_ts`).
+    SyncThreadDraft {
+        channel: ChannelId,
+        thread_ts: Ts,
+        text: String,
+    },
     /// Fetch the signed-in user's cloud-synced drafts (`drafts.list`).
     FetchCloudDrafts,
     /// Move the read cursor of a conversation forward to `ts` (monotonic: never rewinds).

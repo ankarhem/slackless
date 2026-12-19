@@ -1018,7 +1018,27 @@ pub fn is_markdown_table_separator(line: &str) -> bool {
         })
 }
 
-/// Split a markdown pipe-table row, honoring escaped `\|` inside cells.
+fn has_closing_backtick_run(rest: &str, run_len: usize) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == run_len {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Split a markdown pipe-table row, honoring escaped `\|` and inline backtick code spans
+/// (`` `...` ``) inside cells.
 pub fn split_markdown_table_row(row: &str) -> Vec<String> {
     let trimmed = row.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
@@ -1029,12 +1049,41 @@ pub fn split_markdown_table_row(row: &str) -> Vec<String> {
     };
     let mut cells = Vec::new();
     let mut current = String::new();
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') {
+    let mut code_ticks: Option<usize> = None;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(|&(_, next)| next == '|') {
             let _ = chars.next();
             current.push('|');
-        } else if ch == '|' {
+        } else if ch == '\\'
+            && code_ticks.is_none()
+            && chars.peek().is_some_and(|&(_, next)| next == '`')
+        {
+            let _ = chars.next();
+            current.push('\\');
+            current.push('`');
+        } else if ch == '`' {
+            let mut run_len = 1;
+            while chars.peek().is_some_and(|&(_, next)| next == '`') {
+                let _ = chars.next();
+                run_len += 1;
+            }
+            for _ in 0..run_len {
+                current.push('`');
+            }
+            match code_ticks {
+                Some(open_len) if open_len == run_len => {
+                    code_ticks = None;
+                }
+                None => {
+                    let rest = chars.peek().map_or("", |&(idx, _)| &trimmed[idx..]);
+                    if has_closing_backtick_run(rest, run_len) {
+                        code_ticks = Some(run_len);
+                    }
+                }
+                Some(_) => {}
+            }
+        } else if ch == '|' && code_ticks.is_none() {
             cells.push(current.trim().to_owned());
             current.clear();
         } else {
@@ -3871,6 +3920,30 @@ HTTP://files.slack.com/audio.mp3";
                 CanvasBlock::Paragraph("Data".into()),
                 CanvasBlock::Paragraph("Local".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn split_markdown_table_row_preserves_pipes_in_inline_code_spans_and_escapes() {
+        assert_eq!(
+            split_markdown_table_row("| `a | b` | desc |"),
+            vec!["`a | b`", "desc"]
+        );
+        assert_eq!(
+            split_markdown_table_row("| ``a | `b` `` | desc |"),
+            vec!["``a | `b` ``", "desc"]
+        );
+        assert_eq!(
+            split_markdown_table_row(r"| a \| b | `c \| d` |"),
+            vec!["a | b", "`c | d`"]
+        );
+        assert_eq!(
+            split_markdown_table_row("| unmatched ` tick | col2 |"),
+            vec!["unmatched ` tick", "col2"]
+        );
+        assert_eq!(
+            split_markdown_table_row(r"| \`escaped | tick\` |"),
+            vec![r"\`escaped", r"tick\`"]
         );
     }
 }

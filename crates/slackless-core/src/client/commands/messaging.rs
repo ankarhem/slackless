@@ -10,22 +10,22 @@ use crate::api::{
 use crate::outbox::{OutboxPayload, is_transient_send_error};
 use crate::reducer::{update_conversation_last_read, update_conversation_last_read_monotonic};
 
-/// Prune idle `draft_locks` entries once the per-channel lock map exceeds this threshold.
+/// Prune idle `draft_locks` entries once the per-target lock map exceeds this threshold.
 const DRAFT_LOCKS_PRUNE_THRESHOLD: usize = 64;
 
-/// RAII guard decrementing `Core::draft_in_flight[channel]` unconditionally when a `sync_draft`
+/// RAII guard decrementing `Core::draft_in_flight[key]` unconditionally when a `sync_draft`
 /// task exits (normal return, early return, error, cancellation, or panic).
 struct DraftInFlightGuard {
-    map: Arc<Mutex<HashMap<ChannelId, usize>>>,
-    channel: ChannelId,
+    map: Arc<Mutex<HashMap<DraftKey, usize>>>,
+    key: DraftKey,
 }
 
 impl Drop for DraftInFlightGuard {
     fn drop(&mut self) {
         let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = guard.get_mut(&self.channel) {
+        if let Some(count) = guard.get_mut(&self.key) {
             if *count <= 1 {
-                guard.remove(&self.channel);
+                guard.remove(&self.key);
             } else {
                 *count -= 1;
             }
@@ -744,11 +744,8 @@ impl<B: Backend> Core<B> {
         self.spawn("drafts.list", async move {
             let start_seq = draft_sync_seq.load(Ordering::Acquire);
             let mut drafts = ctx.backend.drafts_list().await?;
-            // Slackless syncs channel-level drafts only (`SyncDraft` carries a channel only):
-            // keep thread-reply drafts out of the channel handle map and `Event::CloudDrafts` so
-            // they can never surface as a channel draft or be overwritten by a channel update.
-            drafts.retain(|d| d.thread_ts.is_none());
             for draft in &mut drafts {
+                draft.thread_ts = draft.thread_ts.take().filter(|ts| !ts.as_str().is_empty());
                 if let Some(text) = crate::domain::mrkdwn::draft_from_blocks(&draft.blocks) {
                     draft.text = text;
                 }
@@ -763,20 +760,23 @@ impl<B: Backend> Core<B> {
                 let in_flight = draft_in_flight
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let is_locally_modified = |ch: &ChannelId| {
-                    let dirty_seq = dirty.get(ch).copied().unwrap_or(0);
-                    let pending_seq = pending.get(ch).copied().unwrap_or(0);
-                    let active = in_flight.get(ch).copied().unwrap_or(0);
+                let is_locally_modified = |key: &DraftKey| {
+                    let dirty_seq = dirty.get(key).copied().unwrap_or(0);
+                    let pending_seq = pending.get(key).copied().unwrap_or(0);
+                    let active = in_flight.get(key).copied().unwrap_or(0);
                     dirty_seq > start_seq || pending_seq > start_seq || active > 0
                 };
                 let mut guard = cloud_drafts.lock().unwrap_or_else(PoisonError::into_inner);
-                // Keep any channel modified or queued by a concurrent `sync_draft` while
+                // Keep any target modified or queued by a concurrent `sync_draft` while
                 // `drafts.list` was in flight so we never wipe a fresh DraftHandle or
                 // resurrect a locally cleared/sent draft via `Event::CloudDrafts`.
-                guard.retain(|ch, _| is_locally_modified(ch));
-                drafts.retain(|d| !is_locally_modified(&d.channel));
+                guard.retain(|key, _| is_locally_modified(key));
+                drafts.retain(|d| {
+                    let key = (d.channel.clone(), d.thread_ts.clone());
+                    !is_locally_modified(&key)
+                });
                 for d in &drafts {
-                    guard.insert(d.channel.clone(), d.handle());
+                    guard.insert((d.channel.clone(), d.thread_ts.clone()), d.handle());
                 }
             }
             ctx.events.emit(Event::CloudDrafts(drafts));
@@ -784,7 +784,9 @@ impl<B: Backend> Core<B> {
         });
     }
 
-    pub(super) fn sync_draft(&self, channel: ChannelId, text: String) {
+    pub(super) fn sync_draft(&self, channel: ChannelId, thread_ts: Option<Ts>, text: String) {
+        let thread_ts = thread_ts.filter(|ts| !ts.as_str().is_empty());
+        let key: DraftKey = (channel.clone(), thread_ts.clone());
         let ctx = self.ctx();
         let cloud_drafts = Arc::clone(&self.cloud_drafts);
         let draft_sync_seq = Arc::clone(&self.draft_sync_seq);
@@ -792,29 +794,29 @@ impl<B: Backend> Core<B> {
         let draft_pending_seq = Arc::clone(&self.draft_pending_seq);
         let draft_locks = Arc::clone(&self.draft_locks);
         // Record our sequence number and in-flight count synchronously before spawning so a later
-        // `sync_draft` for the same channel can never be overwritten or resurrected by an older
-        // task waking up later on a multi-threaded executor, and `fetch_cloud_drafts` protects
-        // in-flight writes without permanently blackholing completed no-op/failed syncs.
+        // `sync_draft` for the same `(channel, thread_ts)` can never be overwritten or resurrected
+        // by an older task waking up later on a multi-threaded executor, and `fetch_cloud_drafts`
+        // protects in-flight writes without permanently blackholing completed no-op/failed syncs.
         let my_seq = self.draft_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
         {
             let mut pending = self
                 .draft_pending_seq
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            pending.insert(channel.clone(), my_seq);
+            pending.insert(key.clone(), my_seq);
         }
         {
             let mut active = self
                 .draft_in_flight
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            *active.entry(channel.clone()).or_insert(0) += 1;
+            *active.entry(key.clone()).or_insert(0) += 1;
         }
         let in_flight_guard = DraftInFlightGuard {
             map: Arc::clone(&self.draft_in_flight),
-            channel: channel.clone(),
+            key: key.clone(),
         };
-        let channel_lock = {
+        let target_lock = {
             let mut locks = self
                 .draft_locks
                 .lock()
@@ -824,17 +826,17 @@ impl<B: Backend> Core<B> {
             }
             Arc::clone(
                 locks
-                    .entry(channel.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
         self.spawn("drafts.sync", async move {
             let _in_flight = in_flight_guard;
-            let _permit = channel_lock.lock().await;
+            let _permit = target_lock.lock().await;
             let superseded = draft_pending_seq
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(&channel)
+                .get(&key)
                 .copied()
                 .is_some_and(|latest| latest > my_seq);
             if superseded {
@@ -842,42 +844,43 @@ impl<B: Backend> Core<B> {
                 return Ok(());
             }
             let drafts = || cloud_drafts.lock().unwrap_or_else(PoisonError::into_inner);
-            let mark_dirty = |ch: &ChannelId| {
+            let mark_dirty = |target: &DraftKey| {
                 let seq = draft_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 draft_dirty_seq
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(ch.clone(), seq);
+                    .insert(target.clone(), seq);
             };
             // After a failed write the token may be stale (another device wrote the draft): the
             // next write looks the current one up instead.
-            let forget_token = |channel: &ChannelId| {
-                if let Some(draft) = drafts().get_mut(channel) {
+            let forget_token = |target: &DraftKey| {
+                if let Some(draft) = drafts().get_mut(target) {
                     draft.last_updated_ts = None;
                 }
             };
-            let existing: Option<DraftHandle> = drafts().get(&channel).cloned();
+            let existing: Option<DraftHandle> = drafts().get(&key).cloned();
             let result = if text.trim().is_empty() {
                 if let Some(draft) = existing {
                     match ctx.backend.drafts_delete(draft).await {
                         Ok(()) => {
-                            mark_dirty(&channel);
-                            drafts().remove(&channel);
+                            mark_dirty(&key);
+                            drafts().remove(&key);
                             Ok(())
                         }
                         Err(ApiError::Slack(ref code)) if code == "draft_not_found" => {
                             tracing::debug!(
                                 %channel,
+                                ?thread_ts,
                                 "drafts.delete failed with draft_not_found; evicting stale handle"
                             );
-                            mark_dirty(&channel);
-                            drafts().remove(&channel);
+                            mark_dirty(&key);
+                            drafts().remove(&key);
                             Ok(())
                         }
                         Err(e) if e.is_auth_expired() => Err(e),
                         Err(e) => {
-                            tracing::debug!(%channel, %e, "drafts.delete failed");
-                            forget_token(&channel);
+                            tracing::debug!(%channel, ?thread_ts, %e, "drafts.delete failed");
+                            forget_token(&key);
                             Ok(())
                         }
                     }
@@ -907,7 +910,7 @@ impl<B: Backend> Core<B> {
                     {
                         Ok(known) => known,
                         Err(err) => {
-                            tracing::debug!(%channel, %err, "custom emoji lookup for draft failed");
+                            tracing::debug!(%channel, ?thread_ts, %err, "custom emoji lookup for draft failed");
                             HashSet::new()
                         }
                     }
@@ -917,34 +920,48 @@ impl<B: Backend> Core<B> {
                 if let Some(draft) = existing {
                     match ctx
                         .backend
-                        .drafts_update(draft, channel.clone(), blocks.clone())
+                        .drafts_update_in_thread(
+                            draft,
+                            channel.clone(),
+                            thread_ts.clone(),
+                            blocks.clone(),
+                        )
                         .await
                     {
                         Ok(updated) => {
-                            mark_dirty(&channel);
-                            drafts().insert(channel.clone(), updated);
+                            mark_dirty(&key);
+                            drafts().insert(key.clone(), updated);
                             Ok(())
                         }
                         Err(ApiError::Slack(ref code)) if code == "draft_not_found" => {
                             tracing::debug!(
                                 %channel,
+                                ?thread_ts,
                                 "drafts.update failed with draft_not_found; evicting stale handle"
                             );
-                            mark_dirty(&channel);
-                            drafts().remove(&channel);
+                            mark_dirty(&key);
+                            drafts().remove(&key);
                             let superseded = draft_pending_seq
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .get(&channel)
+                                .get(&key)
                                 .copied()
                                 .is_some_and(|latest| latest > my_seq);
                             if superseded {
                                 Ok(())
                             } else {
-                                match ctx.backend.drafts_create(channel.clone(), blocks).await {
+                                match ctx
+                                    .backend
+                                    .drafts_create_in_thread(
+                                        channel.clone(),
+                                        thread_ts.clone(),
+                                        blocks,
+                                    )
+                                    .await
+                                {
                                     Ok(Some(created)) => {
-                                        mark_dirty(&channel);
-                                        drafts().insert(channel.clone(), created);
+                                        mark_dirty(&key);
+                                        drafts().insert(key.clone(), created);
                                         Ok(())
                                     }
                                     Ok(None) => Ok(()),
@@ -952,6 +969,7 @@ impl<B: Backend> Core<B> {
                                     Err(e) => {
                                         tracing::debug!(
                                             %channel,
+                                            ?thread_ts,
                                             %e,
                                             "drafts.create retry after draft_not_found failed"
                                         );
@@ -962,29 +980,33 @@ impl<B: Backend> Core<B> {
                         }
                         Err(e) if e.is_auth_expired() => Err(e),
                         Err(e) => {
-                            tracing::debug!(%channel, %e, "drafts.update failed");
-                            forget_token(&channel);
+                            tracing::debug!(%channel, ?thread_ts, %e, "drafts.update failed");
+                            forget_token(&key);
                             Ok(())
                         }
                     }
                 } else {
-                    match ctx.backend.drafts_create(channel.clone(), blocks).await {
+                    match ctx
+                        .backend
+                        .drafts_create_in_thread(channel.clone(), thread_ts.clone(), blocks)
+                        .await
+                    {
                         Ok(Some(created)) => {
-                            mark_dirty(&channel);
-                            drafts().insert(channel.clone(), created);
+                            mark_dirty(&key);
+                            drafts().insert(key.clone(), created);
                             Ok(())
                         }
                         Ok(None) => Ok(()),
                         Err(e) if e.is_auth_expired() => Err(e),
                         Err(e) => {
-                            tracing::debug!(%channel, %e, "drafts.create failed");
+                            tracing::debug!(%channel, ?thread_ts, %e, "drafts.create failed");
                             Ok(())
                         }
                     }
                 }
             };
             drop(_permit);
-            // Prune idle channel locks when map grows large.
+            // Prune idle target locks when map grows large.
             {
                 let mut locks = draft_locks.lock().unwrap_or_else(PoisonError::into_inner);
                 if locks.len() > DRAFT_LOCKS_PRUNE_THRESHOLD {
@@ -1301,7 +1323,11 @@ mod tests {
             "empty SyncDraft finished and cleared in-flight counter",
             || {
                 core.tasks.active_count() == 0
-                    && !core.draft_in_flight.lock().unwrap().contains_key(&c1)
+                    && !core
+                        .draft_in_flight
+                        .lock()
+                        .expect("draft_in_flight lock")
+                        .contains_key(&(c1.clone(), None))
             },
         )
         .await;
@@ -1329,6 +1355,199 @@ mod tests {
         );
         assert_eq!(drafts[0].channel, c1);
         assert_eq!(drafts[0].text, "from phone");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn thread_and_channel_cloud_drafts_sync_and_isolate_handles() {
+        let backend = RegressionBackend::default();
+        let c1 = ChannelId::from("C1");
+        let t1 = Ts::from("1700000001.000100");
+        let t2 = Ts::from("1700000002.000200");
+        {
+            let mut st = backend.state.lock().expect("regression state lock");
+            st.cloud_drafts = vec![
+                CloudDraft {
+                    id: "DrChan".into(),
+                    channel: c1.clone(),
+                    thread_ts: None,
+                    text: "channel draft".into(),
+                    blocks: Vec::new(),
+                    updated_secs: Some(100),
+                    last_updated_ts: Some("100.0000000".into()),
+                },
+                CloudDraft {
+                    id: "DrThread".into(),
+                    channel: c1.clone(),
+                    thread_ts: Some(t1.clone()),
+                    text: "thread draft".into(),
+                    blocks: Vec::new(),
+                    updated_secs: Some(200),
+                    last_updated_ts: Some("200.0000000".into()),
+                },
+            ];
+        }
+        let (mut core, _store, mut rx) = new_core(backend.clone()).await;
+
+        // 1. FetchCloudDrafts delivers BOTH channel and thread drafts and seeds distinct handles.
+        core.handle(Command::Messaging(MessagingCommand::FetchCloudDrafts))
+            .await;
+        let Event::CloudDrafts(drafts) = next_event(&mut rx).await else {
+            panic!("expected Event::CloudDrafts");
+        };
+        assert_eq!(
+            drafts.len(),
+            2,
+            "both channel and thread drafts must surface"
+        );
+        assert!(drafts.iter().any(|d| {
+            d.id == "DrChan"
+                && d.channel == c1
+                && d.thread_ts.is_none()
+                && d.text == "channel draft"
+        }));
+        assert!(drafts.iter().any(|d| {
+            d.id == "DrThread"
+                && d.channel == c1
+                && d.thread_ts.as_ref() == Some(&t1)
+                && d.text == "thread draft"
+        }));
+        {
+            let handles = core.cloud_drafts.lock().expect("cloud_drafts lock");
+            assert_eq!(
+                handles.get(&(c1.clone(), None)).map(|h| h.id.as_str()),
+                Some("DrChan")
+            );
+            assert_eq!(
+                handles
+                    .get(&(c1.clone(), Some(t1.clone())))
+                    .map(|h| h.id.as_str()),
+                Some("DrThread")
+            );
+        }
+
+        // 2. SyncThreadDraft updates DrThread via drafts_update_in_thread without touching DrChan.
+        core.handle(Command::Messaging(MessagingCommand::SyncThreadDraft {
+            channel: c1.clone(),
+            thread_ts: t1.clone(),
+            text: "thread draft edited".into(),
+        }))
+        .await;
+        wait_until("thread draft update finished", || {
+            core.tasks.active_count() == 0
+                && backend
+                    .state
+                    .lock()
+                    .expect("regression state lock")
+                    .draft_updates
+                    .len()
+                    == 1
+        })
+        .await;
+        {
+            let st = backend.state.lock().expect("regression state lock");
+            let (handle, ch, ts, _blocks) = &st.draft_updates[0];
+            assert_eq!(handle.id, "DrThread");
+            assert_eq!(handle.last_updated_ts.as_deref(), Some("200.0000000"));
+            assert_eq!(ch, &c1);
+            assert_eq!(ts.as_ref(), Some(&t1));
+        }
+        {
+            let handles = core.cloud_drafts.lock().expect("cloud_drafts lock");
+            assert_eq!(
+                handles.get(&(c1.clone(), None)),
+                Some(&DraftHandle {
+                    id: "DrChan".into(),
+                    last_updated_ts: Some("100.0000000".into()),
+                }),
+                "channel handle must remain untouched by SyncThreadDraft"
+            );
+            assert_eq!(
+                handles
+                    .get(&(c1.clone(), Some(t1.clone())))
+                    .and_then(|h| h.last_updated_ts.as_deref()),
+                Some("1.5000000")
+            );
+        }
+
+        // 3. Channel SyncDraft updates DrChan with thread_ts=None without colliding with DrThread.
+        core.handle(Command::Messaging(MessagingCommand::SyncDraft {
+            channel: c1.clone(),
+            text: "channel draft edited".into(),
+        }))
+        .await;
+        wait_until("channel draft update finished", || {
+            core.tasks.active_count() == 0
+                && backend
+                    .state
+                    .lock()
+                    .expect("regression state lock")
+                    .draft_updates
+                    .len()
+                    == 2
+        })
+        .await;
+        {
+            let st = backend.state.lock().expect("regression state lock");
+            let (handle, ch, ts, _blocks) = &st.draft_updates[1];
+            assert_eq!(handle.id, "DrChan");
+            assert_eq!(ch, &c1);
+            assert_eq!(*ts, None);
+        }
+
+        // 4. SyncThreadDraft on a brand-new thread calls drafts_create_in_thread with Some(t2).
+        core.handle(Command::Messaging(MessagingCommand::SyncThreadDraft {
+            channel: c1.clone(),
+            thread_ts: t2.clone(),
+            text: "new thread draft".into(),
+        }))
+        .await;
+        wait_until("new thread draft created", || {
+            core.tasks.active_count() == 0
+                && backend
+                    .state
+                    .lock()
+                    .expect("regression state lock")
+                    .draft_creates
+                    .len()
+                    == 1
+        })
+        .await;
+        {
+            let st = backend.state.lock().expect("regression state lock");
+            assert_eq!(st.draft_creates[0].0, c1);
+            assert_eq!(st.draft_creates[0].1.as_ref(), Some(&t2));
+        }
+
+        // 5. Clearing (C1, Some(T1)) deletes only DrThread; (C1, None) and (C1, Some(T2)) stay.
+        core.handle(Command::Messaging(MessagingCommand::SyncThreadDraft {
+            channel: c1.clone(),
+            thread_ts: t1.clone(),
+            text: String::new(),
+        }))
+        .await;
+        wait_until("thread draft deleted", || {
+            core.tasks.active_count() == 0
+                && backend
+                    .state
+                    .lock()
+                    .expect("regression state lock")
+                    .draft_deletes
+                    .len()
+                    == 1
+        })
+        .await;
+        {
+            let st = backend.state.lock().expect("regression state lock");
+            assert_eq!(st.draft_deletes[0].id, "DrThread");
+        }
+        {
+            let handles = core.cloud_drafts.lock().expect("cloud_drafts lock");
+            assert!(handles.contains_key(&(c1.clone(), None)));
+            assert!(!handles.contains_key(&(c1.clone(), Some(t1))));
+            assert!(handles.contains_key(&(c1, Some(t2))));
+        }
+
         core.shutdown().await;
     }
 

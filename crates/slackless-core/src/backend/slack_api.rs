@@ -452,6 +452,14 @@ impl MessagingBackend for SlackApi {
     ) -> api::Result<Option<api::DraftHandle>> {
         SlackApi::drafts_create(self, &channel, &blocks).await
     }
+    async fn drafts_create_in_thread(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        blocks: Vec<Block>,
+    ) -> api::Result<Option<api::DraftHandle>> {
+        SlackApi::drafts_create_in_thread(self, &channel, thread_ts.as_ref(), &blocks).await
+    }
     async fn drafts_update(
         &self,
         draft: api::DraftHandle,
@@ -459,6 +467,15 @@ impl MessagingBackend for SlackApi {
         blocks: Vec<Block>,
     ) -> api::Result<api::DraftHandle> {
         SlackApi::drafts_update(self, &draft, &channel, &blocks).await
+    }
+    async fn drafts_update_in_thread(
+        &self,
+        draft: api::DraftHandle,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        blocks: Vec<Block>,
+    ) -> api::Result<api::DraftHandle> {
+        SlackApi::drafts_update_in_thread(self, &draft, &channel, thread_ts.as_ref(), &blocks).await
     }
     async fn drafts_delete(&self, draft: api::DraftHandle) -> api::Result<()> {
         SlackApi::drafts_delete(self, &draft).await

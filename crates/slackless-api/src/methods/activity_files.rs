@@ -200,11 +200,29 @@ impl SlackApi {
         channel: &ChannelId,
         blocks: &[Block],
     ) -> Result<Option<DraftHandle>> {
+        self.drafts_create_in_thread(channel, None, blocks).await
+    }
+
+    /// `drafts.create` optionally scoped to a thread (`destinations[0].thread_ts` when
+    /// `thread_ts` is `Some` and non-empty). Returns the draft with the conflict token its next
+    /// write sends.
+    pub async fn drafts_create_in_thread(
+        &self,
+        channel: &ChannelId,
+        thread_ts: Option<&Ts>,
+        blocks: &[Block],
+    ) -> Result<Option<DraftHandle>> {
         let blocks = serde_json::to_string(blocks)?;
-        let destinations = serde_json::json!([{ "channel_id": channel.as_str() }]);
+        let mut dest = serde_json::json!({ "channel_id": channel.as_str() });
+        if let Some(ts) = thread_ts.filter(|ts| !ts.as_str().is_empty())
+            && let Some(obj) = dest.as_object_mut()
+        {
+            obj.insert("thread_ts".to_owned(), Value::String(ts.to_string()));
+        }
+        let destinations = Value::Array(vec![dest]).to_string();
         let params = vec![
             ("blocks", blocks),
-            ("destinations", destinations.to_string()),
+            ("destinations", destinations),
             ("file_ids", "[]".to_owned()),
             ("client_msg_id", uuid::Uuid::new_v4().to_string()),
             ("is_from_composer", "true".to_owned()),
@@ -959,9 +977,60 @@ impl SlackApi {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use wiremock::MockServer;
+    use wiremock::matchers::{method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn drafts_create_in_thread_includes_thread_ts_in_destination() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path(format!("/api/{}", method::DRAFTS_CREATE)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "draft": { "id": "DrThread01", "last_updated_ts": "100.0000000" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ch = ChannelId::from("C1");
+        let root = Ts::from("1700000001.000100");
+        let blocks = vec![Block::from(RichTextBlock::plain_text("thread draft"))];
+
+        let handle = api
+            .drafts_create_in_thread(&ch, Some(&root), &blocks)
+            .await
+            .expect("drafts_create_in_thread")
+            .expect("draft handle");
+        assert_eq!(handle.id, "DrThread01");
+        assert_eq!(handle.last_updated_ts.as_deref(), Some("100.0000000"));
+
+        let requests = server.received_requests().await.expect("received requests");
+        let thread_req = requests.last().expect("thread create request");
+        let form: HashMap<String, String> = url::form_urlencoded::parse(&thread_req.body)
+            .into_owned()
+            .collect();
+        let destinations: Value =
+            serde_json::from_str(&form["destinations"]).expect("parse destinations JSON");
+        assert_eq!(destinations[0]["channel_id"], "C1");
+        assert_eq!(destinations[0]["thread_ts"], "1700000001.000100");
+
+        api.drafts_create(&ch, &blocks)
+            .await
+            .expect("drafts_create");
+        let requests = server.received_requests().await.expect("received requests");
+        let chan_req = requests.last().expect("channel create request");
+        let form: HashMap<String, String> = url::form_urlencoded::parse(&chan_req.body)
+            .into_owned()
+            .collect();
+        let destinations: Value =
+            serde_json::from_str(&form["destinations"]).expect("parse destinations JSON");
+        assert_eq!(destinations[0]["channel_id"], "C1");
+        assert!(destinations[0].get("thread_ts").is_none());
+    }
 
     #[tokio::test]
     async fn upload_files_rejects_empty_file_before_sending_any_http_requests() {

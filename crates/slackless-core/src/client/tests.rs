@@ -1348,6 +1348,15 @@ impl crate::backend::MessagingBackend for FakeBackend {
         channel: ChannelId,
         blocks: Vec<Block>,
     ) -> api::Result<Option<api::DraftHandle>> {
+        self.drafts_create_in_thread(channel, None, blocks).await
+    }
+
+    async fn drafts_create_in_thread(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        blocks: Vec<Block>,
+    ) -> api::Result<Option<api::DraftHandle>> {
         let gate = {
             let mut state = self.state.lock().unwrap();
             state.draft_creates.push((channel.clone(), blocks.clone()));
@@ -1367,11 +1376,11 @@ impl crate::backend::MessagingBackend for FakeBackend {
         };
         state
             .cloud_drafts
-            .retain(|d| !(d.channel == channel && d.thread_ts.is_none()));
+            .retain(|d| !(d.channel == channel && d.thread_ts == thread_ts));
         state.cloud_drafts.push(api::CloudDraft {
             id: handle.id.clone(),
             channel,
-            thread_ts: None,
+            thread_ts,
             text: "flattened fallback".into(),
             blocks,
             updated_secs: Some(1_700_000_000 + n as u64),
@@ -1384,6 +1393,17 @@ impl crate::backend::MessagingBackend for FakeBackend {
         &self,
         draft: api::DraftHandle,
         channel: ChannelId,
+        blocks: Vec<Block>,
+    ) -> api::Result<api::DraftHandle> {
+        self.drafts_update_in_thread(draft, channel, None, blocks)
+            .await
+    }
+
+    async fn drafts_update_in_thread(
+        &self,
+        draft: api::DraftHandle,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
         blocks: Vec<Block>,
     ) -> api::Result<api::DraftHandle> {
         let mut state = self.state.lock().unwrap();
@@ -1402,7 +1422,7 @@ impl crate::backend::MessagingBackend for FakeBackend {
         state.cloud_drafts.push(api::CloudDraft {
             id: updated.id.clone(),
             channel,
-            thread_ts: None,
+            thread_ts,
             text: "flattened fallback".into(),
             blocks,
             updated_secs: Some(1_700_000_100 + n as u64),
@@ -7115,7 +7135,10 @@ async fn a_refused_draft_write_stays_quiet_but_an_expired_session_is_reported() 
                 }))
                 .await;
                 wait_until("the first draft was written", || {
-                    core.cloud_drafts.lock().unwrap().contains_key(&c1())
+                    core.cloud_drafts
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(c1(), None))
                 })
                 .await;
             }
@@ -7143,7 +7166,7 @@ async fn a_refused_draft_write_stays_quiet_but_an_expired_session_is_reported() 
                 .filter(|event| matches!(event, Event::Error(_) | Event::AuthExpired(_)))
                 .collect();
             assert!(reported.is_empty(), "{write}: {reported:?}");
-            let token = (core.cloud_drafts.lock().unwrap().get(&c1()))
+            let token = (core.cloud_drafts.lock().unwrap().get(&(c1(), None)))
                 .map(|draft| draft.last_updated_ts.clone());
             assert_eq!(
                 token,
@@ -7183,7 +7206,10 @@ async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_
     }))
     .await;
     wait_until("the first sync stored its handle", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
     })
     .await;
     gate.notify_one();
@@ -7212,7 +7238,10 @@ async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_
     }))
     .await;
     wait_until("the C2 draft was created", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c2)
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c2.clone(), None))
     })
     .await;
     {
@@ -7224,7 +7253,11 @@ async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_
         .await;
     while !matches!(next(&mut rx).await, Event::CloudDrafts(_)) {}
     assert!(
-        !core.cloud_drafts.lock().unwrap().contains_key(&c2),
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c2.clone(), None)),
         "a draft deleted elsewhere loses its handle"
     );
 
@@ -7262,7 +7295,10 @@ async fn fetching_drafts_keeps_handles_written_meanwhile_and_drops_ones_deleted_
     .await;
     create.notify_one();
     wait_until("the C3 write stored its handle", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c3)
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c3.clone(), None))
     })
     .await;
     list.notify_one();
@@ -7358,7 +7394,11 @@ async fn fetch_cloud_drafts_never_resurrects_completed_or_in_flight_cleared_draf
     }))
     .await;
     wait_until("C1 clear completed", || {
-        !core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
     })
     .await;
 
@@ -7388,15 +7428,28 @@ async fn fetch_cloud_drafts_never_resurrects_completed_or_in_flight_cleared_draf
         "cleared/in-flight-cleared channels must not be resurrected in Event::CloudDrafts"
     );
     assert!(
-        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None)),
         "completed clear handle must not be re-inserted by stale drafts.list"
     );
-    assert!(core.cloud_drafts.lock().unwrap().contains_key(&c3));
+    assert!(
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c3.clone(), None))
+    );
 
     // Finish the in-flight C2 delete cleanly.
     delete_gate.notify_one();
     wait_until("C2 clear finished", || {
-        !core.cloud_drafts.lock().unwrap().contains_key(&c2)
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c2.clone(), None))
     })
     .await;
 }
@@ -7424,7 +7477,10 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
     }))
     .await;
     wait_until("initial draft created", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
             && core.tasks.inner.lock().unwrap().handles.is_empty()
     })
     .await;
@@ -7440,7 +7496,11 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
     })
     .await;
     assert!(
-        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None)),
         "draft_not_found on delete must evict stale handle"
     );
     let reported: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -7460,7 +7520,10 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
     }))
     .await;
     wait_until("second draft created", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
             && core.tasks.inner.lock().unwrap().handles.is_empty()
     })
     .await;
@@ -7468,7 +7531,7 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
         .cloud_drafts
         .lock()
         .unwrap()
-        .get(&c1())
+        .get(&(c1(), None))
         .unwrap()
         .id
         .clone();
@@ -7487,7 +7550,7 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
         .cloud_drafts
         .lock()
         .unwrap()
-        .get(&c1())
+        .get(&(c1(), None))
         .expect("fresh draft handle stored after create retry")
         .id
         .clone();
@@ -7514,7 +7577,11 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
     })
     .await;
     assert!(
-        !core.cloud_drafts.lock().unwrap().contains_key(&c1()),
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None)),
         "dead handle must remain evicted even when immediate create retry fails"
     );
 
@@ -7526,7 +7593,10 @@ async fn sync_draft_evicts_stale_handle_on_draft_not_found() {
     }))
     .await;
     wait_until("next edit created fresh draft", || {
-        core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        core.cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
             && core.tasks.inner.lock().unwrap().handles.is_empty()
     })
     .await;
@@ -7580,8 +7650,12 @@ async fn pruning_draft_locks_keeps_the_one_a_running_write_holds() {
         let channel = ChannelId::from(format!("C{i:03}").as_str());
         core.handle(sync(channel.as_str(), "")).await;
         wait_until("the empty write finished", || {
-            (core.draft_locks.lock().unwrap().get(&channel))
-                .is_none_or(|lock| Arc::strong_count(lock) == 1)
+            (core
+                .draft_locks
+                .lock()
+                .unwrap()
+                .get(&(channel.clone(), None)))
+            .is_none_or(|lock| Arc::strong_count(lock) == 1)
         })
         .await;
     }
@@ -7592,7 +7666,7 @@ async fn pruning_draft_locks_keeps_the_one_a_running_write_holds() {
             "idle locks are pruned: {} kept",
             locks.len()
         );
-        let held = locks.get(&busy).map(Arc::strong_count);
+        let held = locks.get(&(busy.clone(), None)).map(Arc::strong_count);
         assert!(
             held.is_some_and(|count| count > 1),
             "the running write's lock survives pruning: {held:?}"
@@ -7607,8 +7681,12 @@ async fn pruning_draft_locks_keeps_the_one_a_running_write_holds() {
         let channel = ChannelId::from(format!("D{i:03}").as_str());
         core.handle(sync(channel.as_str(), "")).await;
         wait_until("the empty write finished", || {
-            (core.draft_locks.lock().unwrap().get(&channel))
-                .is_none_or(|lock| Arc::strong_count(lock) == 1)
+            (core
+                .draft_locks
+                .lock()
+                .unwrap()
+                .get(&(channel.clone(), None)))
+            .is_none_or(|lock| Arc::strong_count(lock) == 1)
         })
         .await;
     }
@@ -7628,7 +7706,9 @@ async fn pruning_draft_locks_keeps_the_one_a_running_write_holds() {
             locks.len()
         );
         for channel in [&busy, &second] {
-            let held = locks.get(channel).map(Arc::strong_count);
+            let held = locks
+                .get(&(ChannelId::clone(channel), None))
+                .map(Arc::strong_count);
             assert!(
                 held.is_some_and(|count| count > 1),
                 "{channel:?}'s running write keeps its lock: {held:?}"
@@ -7720,7 +7800,7 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
         "the delete sends the token drafts.update returned"
     );
     assert_eq!(
-        core.cloud_drafts.lock().unwrap().get(&c1()),
+        core.cloud_drafts.lock().unwrap().get(&(c1(), None)),
         Some(&api::DraftHandle {
             id: "Dr01".into(),
             last_updated_ts: None,
@@ -7735,13 +7815,17 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
     }))
     .await;
     wait_until("successful drafts_delete removes cached draft id", || {
-        !core.cloud_drafts.lock().unwrap().contains_key(&c1())
+        !core
+            .cloud_drafts
+            .lock()
+            .unwrap()
+            .contains_key(&(c1(), None))
     })
     .await;
 
     // 3. FetchCloudDrafts seeds cloud_drafts and reconciles/removes stale entries.
     core.cloud_drafts.lock().unwrap().insert(
-        ChannelId::from("CSTALE"),
+        (ChannelId::from("CSTALE"), None),
         api::DraftHandle {
             id: "DrStale".into(),
             last_updated_ts: None,
@@ -7764,11 +7848,11 @@ async fn drafts_sync_lifecycle_concurrency_delete_failure_and_fetch_reconciliati
     assert_eq!(drafts.len(), 1);
     let map = core.cloud_drafts.lock().unwrap();
     assert!(
-        !map.contains_key(&ChannelId::from("CSTALE")),
+        !map.contains_key(&(ChannelId::from("CSTALE"), None)),
         "stale entry cleared"
     );
     assert_eq!(
-        map.get(&ChannelId::from("C2")),
+        map.get(&(ChannelId::from("C2"), None)),
         Some(&api::DraftHandle {
             id: "DrFresh".into(),
             last_updated_ts: Some("100.0000000".into()),
@@ -8286,23 +8370,43 @@ async fn fetch_cloud_drafts_keeps_thread_drafts_from_colliding_with_channel_draf
     };
     assert_eq!(
         drafts.len(),
-        2,
-        "thread drafts must not appear in channel Event::CloudDrafts: {drafts:?}"
+        5,
+        "both channel and thread drafts must surface in Event::CloudDrafts: {drafts:?}"
     );
-    assert!(drafts.iter().all(|d| d.thread_ts.is_none()));
     assert_eq!(
         drafts
             .iter()
-            .find(|d| d.channel == c1)
+            .find(|d| d.channel == c1 && d.thread_ts.is_none())
             .map(|d| (d.id.as_str(), d.text.as_str())),
         Some(("DrC1Chan", "c1 channel draft"))
     );
     assert_eq!(
         drafts
             .iter()
-            .find(|d| d.channel == c2)
+            .find(|d| d.channel == c1 && d.thread_ts.as_ref() == Some(&t1))
+            .map(|d| (d.id.as_str(), d.text.as_str())),
+        Some(("DrC1Thread", "c1 thread draft"))
+    );
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.channel == c2 && d.thread_ts.is_none())
             .map(|d| (d.id.as_str(), d.text.as_str())),
         Some(("DrC2Chan", "c2 channel draft"))
+    );
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.channel == c2 && d.thread_ts.as_ref() == Some(&t2))
+            .map(|d| (d.id.as_str(), d.text.as_str())),
+        Some(("DrC2Thread", "c2 thread draft"))
+    );
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.channel == c3 && d.thread_ts.as_ref() == Some(&t3))
+            .map(|d| (d.id.as_str(), d.text.as_str())),
+        Some(("DrC3Thread", "c3 thread only"))
     );
 
     // Next channel SyncDraft updates C1/C2 channel handles (never thread handles) and creates a
@@ -8419,7 +8523,7 @@ async fn sync_draft_back_to_back_clear_never_resurrects_superseded_draft() {
                 .cloud_drafts
                 .lock()
                 .expect("cloud_drafts lock")
-                .contains_key(&ch),
+                .contains_key(&(ch.clone(), None)),
             "zombie cloud draft left behind for {ch}"
         );
     }
