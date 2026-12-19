@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -275,7 +275,7 @@ pub struct FilesPage {
     section: FilesSection,
     chip: FilesChip,
     sort: FilesSort,
-    search: Entity<TextareaState>,
+    search: Entity<InputState>,
     /// The search, trimmed and lowercased; empty lists every row.
     query: String,
     /// Per [`Source`], its rows.
@@ -301,11 +301,8 @@ impl EventEmitter<FilesPageEvent> for FilesPage {}
 impl FilesPage {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<FilesPage> {
         cx.new(|cx| {
-            let search = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder(FilesSection::All.placeholder())
-                    .auto_grow(1, 1)
-            });
+            let search = cx
+                .new(|cx| InputState::new(window, cx).placeholder(FilesSection::All.placeholder()));
             let subscriptions = vec![cx.subscribe(
                 &search,
                 |this: &mut FilesPage, search, event: &InputEvent, cx| {
@@ -410,9 +407,13 @@ impl FilesPage {
         now_starred
     }
 
-    /// Remove a restored file from the Deleted list immediately (`Event::FileRestored`).
+    /// Remove a restored file from the Deleted list immediately (`Event::FileRestored`) and
+    /// invalidate cached sources so switching back to All files / Canvases / Lists refetches it.
     pub fn mark_restored(&mut self, file_id: &str, cx: &mut Context<Self>) {
         self.deleted.retain(|d| d.id != file_id);
+        for rows in &mut self.rows {
+            rows.fresh = false;
+        }
         cx.notify();
     }
 
@@ -509,6 +510,11 @@ impl FilesPage {
         for rows in &mut self.rows {
             rows.files.retain(|f| f.id.as_str() != file_id);
             rows.meta = metas(&self.fixtures, &rows.files);
+        }
+        self.favorites.remove(file_id);
+        self.saved_files.remove(file_id);
+        for collection in &mut self.collections {
+            collection.file_ids.retain(|id| id != file_id);
         }
         self.refilter();
         cx.notify();
@@ -614,7 +620,7 @@ impl FilesPage {
 
     /// Slack's search box: a full-width field led by the magnifier.
     fn search_field(&self, cx: &Context<Self>) -> Div {
-        crate::preferences::search_input_box(&self.search, cx)
+        crate::ui::forms::single_line_search_box(&self.search, cx)
     }
 
     /// Slack's ownership chips; the chosen one is filled.
@@ -1115,11 +1121,7 @@ fn open_single_input_dialog(
 ) {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::gpui::Focusable as _;
-    let input_state = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .placeholder(spec.placeholder)
-            .auto_grow(1, 1)
-    });
+    let input_state = cx.new(|cx| InputState::new(window, cx).placeholder(spec.placeholder));
     let initial_focus = input_state.read(cx).focus_handle(cx);
     let make_event = std::rc::Rc::new(make_event);
     crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
@@ -1161,7 +1163,7 @@ fn open_single_input_dialog(
                 .p_4()
                 .children(template_strip)
                 .child(
-                    crate::ui::forms::text_input_box(&input_state, false, cx)
+                    crate::ui::forms::single_line_input_box(&input_state, cx)
                         .debug_selector(|| "files-single-input".to_owned())
                         .bg(bg),
                 )
@@ -2235,5 +2237,94 @@ mod tests {
             vec!["save:F0WS".to_owned()],
             "clicking save again must emit SaveFile"
         );
+    }
+
+    #[::gpui::test]
+    fn files_page_mark_restored_invalidates_fresh_and_remove_file_prunes_extras(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let fx = Arc::new(fx);
+
+        let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::<FilesFilter>::new()));
+        let loads_sub = loads.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = FilesPage::new(fx, window, cx);
+            cx.subscribe(&page, move |_, _, event, _| {
+                if let FilesPageEvent::Load(filter) = event {
+                    loads_sub.borrow_mut().push(filter.clone());
+                }
+            })
+            .detach();
+            *slot.borrow_mut() = Some(page.clone());
+            gpui_kit::component::Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("FilesPage mounted");
+
+        // 1. `mark_restored` removes the item from `deleted` and marks every cached source stale
+        //    so switching back to All files / Canvases refetches it.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                for rows in &mut p.rows {
+                    rows.fresh = true;
+                }
+                p.set_extras(
+                    Some(vec!["F0DEL".into(), "F0KEEP".into()]),
+                    Some(vec![FileCollection {
+                        id: "COL1".into(),
+                        name: "Docs".into(),
+                        file_ids: vec!["F0DEL".into(), "F0KEEP".into()],
+                        ..Default::default()
+                    }]),
+                    Some(vec![DeletedFile {
+                        id: "F0RES".into(),
+                        title: "Restored Doc".into(),
+                        file_type: "quip".into(),
+                        date_delete: 1_700_000_000,
+                    }]),
+                    cx,
+                );
+                p.replace_saved_files(HashSet::from(["F0DEL".to_owned(), "F0KEEP".to_owned()]), cx);
+                p.show_section(FilesSection::Deleted, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        loads.borrow_mut().clear();
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.mark_restored("F0RES", cx);
+                assert!(p.deleted.is_empty());
+                assert!(
+                    p.rows.iter().all(|r| !r.fresh),
+                    "mark_restored must invalidate rows.fresh across all cached sources"
+                );
+                p.show_section(FilesSection::All, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            loads.borrow().contains(&Source::Workspace.filter()),
+            "switching back to All files after mark_restored must trigger refetch"
+        );
+
+        // 2. `remove_file` prunes `file_id` from favorites, saved_files, and every collection.
+        vcx.update(|_, cx| {
+            page.update(cx, |p, cx| {
+                p.remove_file("F0DEL", cx);
+                assert!(!p.favorites.contains("F0DEL"));
+                assert!(p.favorites.contains("F0KEEP"));
+                assert!(!p.saved_files.contains("F0DEL"));
+                assert!(p.saved_files.contains("F0KEEP"));
+                assert_eq!(p.collections[0].file_ids, vec!["F0KEEP".to_owned()]);
+            });
+        });
     }
 }

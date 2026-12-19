@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -300,7 +300,7 @@ pub struct DirectoryView {
     /// preserve pagination/scroll while switching workspaces resets them.
     workspace: (Option<TeamId>, UserId),
     tab: DirectoryTab,
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
     /// Channels joined from this directory during the session.
     joined: HashSet<ChannelId>,
     /// Expanded user group id showing clickable member and default channel chips.
@@ -324,11 +324,8 @@ impl DirectoryView {
         cx: &mut App,
     ) -> Entity<DirectoryView> {
         cx.new(|cx| {
-            let filter = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Search the directory")
-                    .auto_grow(1, 1)
-            });
+            let filter =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search the directory"));
             let subscriptions = vec![cx.subscribe(
                 &filter,
                 |this: &mut DirectoryView, _, event: &InputEvent, cx| {
@@ -650,7 +647,7 @@ impl Render for DirectoryView {
                     .children(tab_row),
             )
             .child(
-                crate::preferences::search_input_box(&self.filter, cx)
+                crate::ui::forms::single_line_search_box(&self.filter, cx)
                     .flex_none()
                     .mx_4()
                     .my_2(),
@@ -1338,5 +1335,47 @@ mod tests {
             vcx.debug_bounds("directory-person-50").is_none(),
             "workspace switch must reset rendered rows back to the first page"
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_filter_does_not_insert_newline_on_enter(cx: &mut gpui_kit::TestAppContext) {
+        use ::gpui::Focusable as _;
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<Entity<DirectoryView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = DirectoryView::new(fx.clone(), window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("DirectoryView");
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let focus = view.read(cx).filter.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("alice");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let val = view.read(cx).filter.read(cx).value();
+            assert_eq!(val, "alice");
+            assert!(
+                !val.contains('\n'),
+                "pressing Enter in DirectoryView filter must not insert a newline; got {val:?}"
+            );
+        });
     }
 }

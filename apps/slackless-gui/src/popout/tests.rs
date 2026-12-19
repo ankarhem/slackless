@@ -756,12 +756,12 @@ fn popout_mark_unread_edit_mrkdwn_refresh_edits_and_readonly_skips_composer(
 
     let cmds = sent.lock().unwrap();
     match &cmds[0] {
-        Command::Messaging(MessagingCommand::MarkRead { ts, .. }) => {
+        Command::Messaging(MessagingCommand::MarkUnread { ts, .. }) => {
             let first_ts = vcx.read(|cx| conv.read(cx).messages[0].ts.clone());
             assert_eq!(*ts, crate::threads_cards::ts_just_before(&first_ts));
             assert_ne!(*ts, first_ts);
         }
-        other => panic!("expected MarkRead for MarkUnread, got {other:?}"),
+        other => panic!("expected MarkUnread for MarkUnread, got {other:?}"),
     }
     match cmds.last().unwrap() {
         Command::Messaging(MessagingCommand::SendMessage { content, .. }) => {
@@ -4393,7 +4393,7 @@ fn popout_message_actions_delete_remind_image_viewer_and_secret_guard_work(
     )));
     assert!(
         cmds.iter()
-            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. })))
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkUnread { .. })))
     );
     assert!(cmds.iter().any(|c| matches!(
         c,
@@ -6852,10 +6852,13 @@ fn huddle_thread_blocks_send_and_mark_unread_until_thread_root_ts_arrives(cx: &m
         "MarkUnread with thread_root_ts must emit MarkThreadRead: {cmds:?}"
     );
     assert!(
-        !cmds
-            .iter()
-            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
-        "PopoutKind::Huddle MarkUnread must never emit channel-level MarkRead: {cmds:?}"
+        !cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(
+                MessagingCommand::MarkRead { .. } | MessagingCommand::MarkUnread { .. }
+            )
+        )),
+        "PopoutKind::Huddle MarkUnread must never emit channel-level MarkRead/MarkUnread: {cmds:?}"
     );
 }
 

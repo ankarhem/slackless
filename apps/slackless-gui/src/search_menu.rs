@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _, Toggle};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, ThemeStyled as _, h_flex, v_flex,
 };
@@ -129,7 +129,7 @@ enum Row {
 pub struct SearchMenu {
     fixtures: Arc<Fixtures>,
     /// The pill's field, rendered in the panel's first row while the panel is open.
-    search: Entity<TextareaState>,
+    search: Entity<InputState>,
     /// The pill's text, trimmed and lowercased for matching (the switcher's convention).
     query: String,
     /// The pill's trimmed text as typed, for the "Search for ..." row.
@@ -173,11 +173,7 @@ pub struct SearchMenu {
 impl EventEmitter<SearchMenuEvent> for SearchMenu {}
 
 impl SearchMenu {
-    pub fn new(
-        fixtures: Arc<Fixtures>,
-        search: Entity<TextareaState>,
-        cx: &mut App,
-    ) -> Entity<Self> {
+    pub fn new(fixtures: Arc<Fixtures>, search: Entity<InputState>, cx: &mut App) -> Entity<Self> {
         cx.new(|_| {
             let mut menu = Self {
                 fixtures,
@@ -588,11 +584,11 @@ impl SearchMenu {
                     .child(self.ghost_leading(cx)),
             )
             .child(
-                div().flex_1().min_w_0().text_sm().child(
-                    Textarea::new(&self.search)
-                        .appearance(false)
-                        .bordered(false),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .child(Input::new(&self.search).appearance(false).bordered(false)),
             )
             .child(
                 // Pressing a toggle keeps focus in the field, as in Slack: the panel folds
@@ -1334,7 +1330,7 @@ mod tests {
         let menu_slot_in = menu_slot.clone();
         let fx_in = fx.clone();
         let (_root, vcx) = cx.add_window_view(move |window, cx| {
-            let input = cx.new(|cx| TextareaState::new(window, cx));
+            let input = cx.new(|cx| InputState::new(window, cx));
             let menu = SearchMenu::new(fx_in, input, cx);
             cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
                 let tag = match ev {
@@ -1541,7 +1537,7 @@ mod tests {
         let menu_in = menu_slot.clone();
         let fx_in = fx_arc.clone();
         let (_root, vcx) = cx.add_window_view(move |window, cx| {
-            let input = cx.new(|cx| TextareaState::new(window, cx));
+            let input = cx.new(|cx| InputState::new(window, cx));
             let menu = SearchMenu::new(fx_in, input, cx);
             cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
                 let tag = match ev {

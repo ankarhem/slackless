@@ -9,15 +9,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use slackless_core::types::{ChannelId, Conversation};
+use slackless_core::types::{ChannelId, Conversation, TeamId};
 
 use crate::directory_rows::{ChannelRowSpec, filter_channels, render_channel_row};
 use crate::fixtures::Fixtures;
@@ -29,9 +29,14 @@ pub enum ChannelBrowserEvent {
 
 pub struct ChannelBrowser {
     fixtures: Arc<Fixtures>,
+    team_id: TeamId,
     /// Channels joined from this browser during the session.
     joined: HashSet<ChannelId>,
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
+    /// Set on workspace switch or row open so the next render clears any stale query.
+    pending_clear: bool,
+    /// Focus the search input on first render and after reopen.
+    needs_focus: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -44,11 +49,8 @@ impl ChannelBrowser {
         cx: &mut gpui_kit::gpui::App,
     ) -> Entity<ChannelBrowser> {
         cx.new(|cx| {
-            let filter = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Search for channels")
-                    .auto_grow(1, 1)
-            });
+            let filter =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search for channels"));
             let subscriptions = vec![cx.subscribe_in(
                 &filter,
                 window,
@@ -58,21 +60,49 @@ impl ChannelBrowser {
                     }
                 },
             )];
+            let team_id = fixtures
+                .own_team()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
             ChannelBrowser {
                 fixtures,
+                team_id,
                 joined: HashSet::new(),
                 filter,
+                pending_clear: false,
+                needs_focus: true,
                 _subscriptions: subscriptions,
             }
         })
     }
 
-    /// Live refresh: list the channels in `fixtures`, keeping the typed filter.
+    /// Live refresh: list the channels in `fixtures`, keeping the typed filter within the same
+    /// workspace and clearing stale state when switching workspaces.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         if !self.fixtures.shares_data(&fixtures) {
             self.joined.clear();
         }
+        let next_team = fixtures
+            .own_team()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        if next_team != self.team_id {
+            self.team_id = next_team;
+            self.pending_clear = true;
+            self.needs_focus = true;
+        }
         self.fixtures = fixtures;
+        cx.notify();
+    }
+
+    /// Clear any stale filter query and focus the search input for a fresh dialog open.
+    pub fn reset_for_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_clear = false;
+        self.needs_focus = true;
+        self.filter.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus_handle(cx).focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -101,10 +131,14 @@ impl ChannelBrowser {
             },
             cx.listener(move |this, _, _, cx| {
                 this.joined.insert(join_id.clone());
+                this.pending_clear = true;
+                this.needs_focus = true;
                 cx.emit(ChannelBrowserEvent::Join(join_id.clone()));
                 cx.notify();
             }),
-            cx.listener(move |_, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
+                this.pending_clear = true;
+                this.needs_focus = true;
                 cx.emit(ChannelBrowserEvent::Open(open_id.clone()));
             }),
             cx,
@@ -113,7 +147,15 @@ impl ChannelBrowser {
 }
 
 impl Render for ChannelBrowser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_clear {
+            self.pending_clear = false;
+            self.filter.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.needs_focus {
+            self.needs_focus = false;
+            self.filter.read(cx).focus_handle(cx).focus(window, cx);
+        }
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let channels = self.visible(cx);
@@ -124,7 +166,7 @@ impl Render for ChannelBrowser {
             .w_full()
             .gap_2()
             .text_sm()
-            .child(crate::ui::forms::search_input_box(&self.filter, cx).mx_4())
+            .child(crate::ui::forms::single_line_search_box(&self.filter, cx).mx_4())
             .child(
                 div()
                     .px_4()
@@ -157,7 +199,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::gpui::Modifiers;
 
     use super::*;
@@ -274,6 +316,143 @@ mod tests {
                 b.joined.is_empty(),
                 "fresh snapshot data must clear stale joined overrides"
             );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn channel_browser_focuses_clears_stale_query_on_workspace_switch_and_ignores_enter(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let mounted: Rc<RefCell<Option<Entity<ChannelBrowser>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let browser = ChannelBrowser::new(fx.clone(), window, cx);
+            *slot.borrow_mut() = Some(browser.clone());
+            Root::new(browser, window, cx)
+        });
+        let browser = mounted.borrow_mut().take().expect("ChannelBrowser");
+
+        // Initial render focuses the filter input.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let focus = browser.read(cx).filter.read(cx).focus_handle(cx);
+            assert!(
+                focus.is_focused(window),
+                "ChannelBrowser must focus its filter input on open"
+            );
+        });
+
+        // Typing text + pressing Enter in single-line InputState must NOT insert '\n'.
+        vcx.simulate_input("eng");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let val = browser.read(cx).filter.read(cx).value();
+            assert_eq!(val, "eng");
+            assert!(!val.contains('\n'));
+        });
+
+        // Switching to a different workspace schedules clearing the stale query on next render.
+        vcx.update(|window, cx| {
+            let mut other = crate::fixtures::load();
+            other.teams = vec![slackless_core::types::Team {
+                id: TeamId::from("T_OTHER_WS"),
+                name: "Other".into(),
+                domain: "other".into(),
+                ..Default::default()
+            }];
+            browser.update(cx, |b, cx| b.set_fixtures(Arc::new(other), cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                browser.read(cx).filter.read(cx).value(),
+                "",
+                "workspace switch must clear stale ChannelBrowser filter query"
+            );
+        });
+
+        // `reset_for_open` immediately clears a stale query and focuses the filter input.
+        vcx.simulate_input("design");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert_eq!(browser.read(cx).filter.read(cx).value(), "design");
+        });
+        vcx.update(|window, cx| {
+            browser.update(cx, |b, cx| b.reset_for_open(window, cx));
+            assert_eq!(
+                browser.read(cx).filter.read(cx).value(),
+                "",
+                "reset_for_open must clear stale filter query"
+            );
+            assert!(
+                browser
+                    .read(cx)
+                    .filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "reset_for_open must focus the filter input"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn channel_browser_inside_dialog_ignores_enter_without_dismissing_or_inserting_newline(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct EmptyHost;
+        impl Render for EmptyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+
+        let fx = Arc::new(crate::fixtures::load());
+        let mounted: Rc<RefCell<Option<Entity<ChannelBrowser>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let browser = ChannelBrowser::new(fx.clone(), window, cx);
+            *slot.borrow_mut() = Some(browser);
+            let host = cx.new(|_| EmptyHost);
+            Root::new(host, window, cx)
+        });
+        let browser = mounted.borrow_mut().take().expect("ChannelBrowser");
+
+        vcx.update(|window, cx| {
+            let b = browser.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog.title("Browse channels").w(px(640.)).child(b.clone())
+            });
+            browser.update(cx, |b, cx| b.reset_for_open(window, cx));
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+
+        vcx.simulate_input("eng");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "pressing Enter in ChannelBrowser filter inside open_dialog must NOT dismiss the dialog"
+            );
+            let val = browser.read(cx).filter.read(cx).value();
+            assert_eq!(val, "eng");
+            assert!(!val.contains('\n'));
         });
     }
 }

@@ -2,7 +2,7 @@
 
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
@@ -19,7 +19,7 @@ pub enum PauseEvent {
 
 /// Slack's "Custom…" pause dialog: a wall-clock time field with a live "Until …" hint.
 pub(super) struct PausePicker {
-    pub(super) text: Entity<TextareaState>,
+    pub(super) text: Entity<InputState>,
     /// The parsed pause end (Unix seconds), if the field holds a time.
     until: Option<i64>,
     /// The field holds text that is not a time.
@@ -32,11 +32,7 @@ impl EventEmitter<PauseEvent> for PausePicker {}
 impl PausePicker {
     pub fn new(window: &mut Window, cx: &mut App) -> Entity<PausePicker> {
         cx.new(|cx| {
-            let text = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Until 4:30 PM")
-                    .auto_grow(1, 1)
-            });
+            let text = cx.new(|cx| InputState::new(window, cx).placeholder("Until 4:30 PM"));
             let subscriptions = vec![cx.subscribe_in(
                 &text,
                 window,
@@ -93,7 +89,7 @@ impl Render for PausePicker {
                     .text_color(foreground)
                     .child("Pause notifications until a time you pick."),
             )
-            .child(crate::preferences::text_input_box(&self.text, false, cx))
+            .child(crate::ui::forms::single_line_input_box(&self.text, cx))
             .child(div().text_xs().text_color(hint_color).child(hint))
             .child(
                 h_flex()

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::gpui::{App, BackgroundExecutor, Global, Window};
+use gpui_kit::gpui::{App, AsyncApp, BackgroundExecutor, Global, Window, WindowId};
 use slackless_core::Fetcher;
 use slackless_core::huddle::NativeVideoPlayer;
 use slackless_core::maintenance::{
@@ -54,6 +54,7 @@ pub struct AudioSnapshot {
 struct ActiveAudio {
     generation: u64,
     tick_gen: u64,
+    owner_window: Option<WindowId>,
     file_id: String,
     player: Option<NativeVideoPlayer>,
     fallback_duration_ms: Option<u64>,
@@ -94,6 +95,30 @@ impl MediaPlayer {
     fn stop_all(&mut self) {
         self.next_gen();
         self.audio = None;
+    }
+
+    fn stop_for_window(&mut self, win_id: WindowId) -> bool {
+        let matches = self
+            .audio
+            .as_ref()
+            .is_some_and(|active| active.owner_window == Some(win_id));
+        if !matches {
+            return false;
+        }
+        self.stop_all();
+        true
+    }
+
+    fn clear_if_generation(&mut self, generation: u64) -> bool {
+        let matches = self
+            .audio
+            .as_ref()
+            .is_some_and(|active| active.generation == generation);
+        if !matches {
+            return false;
+        }
+        self.stop_all();
+        true
     }
 
     fn snapshot(&self, file_id: &str) -> Option<AudioSnapshot> {
@@ -295,6 +320,16 @@ pub fn stop_audio(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Stop and clear any active inline audio owned by `win_id` (e.g. when a pop-out window closes
+/// while audio is loading or playing so `NativeVideoPlayer` is dropped and `loading: true` can
+/// never remain stuck). Returns `true` if an audio clip was stopped.
+pub fn stop_inline_audio_for_window(win_id: WindowId, cx: &mut App) -> bool {
+    if !cx.has_global::<MediaPlayer>() {
+        return false;
+    }
+    cx.global_mut::<MediaPlayer>().stop_for_window(win_id)
+}
+
 fn spawn_audio_settle_loop(generation: u64, tick_gen: u64, window: &mut Window, cx: &mut App) {
     window
         .spawn(cx, async move |cx| {
@@ -302,44 +337,63 @@ fn spawn_audio_settle_loop(generation: u64, tick_gen: u64, window: &mut Window, 
                 cx.background_executor()
                     .timer(AUDIO_SETTLE_TICK_INTERVAL)
                     .await;
-                let keep_going = cx
-                    .update(|window, cx| {
-                        let mgr = cx.default_global::<MediaPlayer>();
-                        let Some(active) = mgr.audio.as_ref() else {
-                            return false;
-                        };
-                        if active.generation != generation || active.tick_gen != tick_gen {
-                            return false;
-                        }
-                        let Some(player) = active.player.as_ref() else {
-                            return false;
-                        };
-                        let st = player.state();
-                        if st.failed || st.ended {
-                            mgr.audio = None;
-                            window.refresh();
-                            return false;
-                        }
-                        refresh_media_views(window, cx);
-                        !st.playing
-                    })
-                    .unwrap_or(false);
+                let keep_going = match cx.update(|window, cx| {
+                    let mgr = cx.default_global::<MediaPlayer>();
+                    let Some(active) = mgr.audio.as_ref() else {
+                        return false;
+                    };
+                    if active.generation != generation || active.tick_gen != tick_gen {
+                        return false;
+                    }
+                    let Some(player) = active.player.as_ref() else {
+                        return false;
+                    };
+                    let st = player.state();
+                    if st.failed || st.ended {
+                        mgr.audio = None;
+                        window.refresh();
+                        return false;
+                    }
+                    refresh_media_views(window, cx);
+                    !st.playing
+                }) {
+                    Ok(keep_going) => keep_going,
+                    Err(_) => {
+                        AsyncApp::update(cx, |cx| {
+                            if cx.has_global::<MediaPlayer>() {
+                                cx.global_mut::<MediaPlayer>()
+                                    .clear_if_generation(generation);
+                            }
+                        });
+                        return;
+                    }
+                };
                 if !keep_going {
                     break;
                 }
             }
-            let _ = cx.update(|window, cx| {
-                let is_same = cx
-                    .try_global::<MediaPlayer>()
-                    .and_then(|mgr| mgr.audio.as_ref())
-                    .is_some_and(|a| a.generation == generation && a.tick_gen == tick_gen);
-                if is_same {
-                    if let Some(active) = cx.default_global::<MediaPlayer>().audio.as_mut() {
-                        active.settle_until = None;
+            if cx
+                .update(|window, cx| {
+                    let is_same = cx
+                        .try_global::<MediaPlayer>()
+                        .and_then(|mgr| mgr.audio.as_ref())
+                        .is_some_and(|a| a.generation == generation && a.tick_gen == tick_gen);
+                    if is_same {
+                        if let Some(active) = cx.default_global::<MediaPlayer>().audio.as_mut() {
+                            active.settle_until = None;
+                        }
+                        refresh_media_views(window, cx);
                     }
-                    refresh_media_views(window, cx);
-                }
-            });
+                })
+                .is_err()
+            {
+                AsyncApp::update(cx, |cx| {
+                    if cx.has_global::<MediaPlayer>() {
+                        cx.global_mut::<MediaPlayer>()
+                            .clear_if_generation(generation);
+                    }
+                });
+            }
         })
         .detach();
 }
@@ -361,38 +415,47 @@ async fn run_audio_progress_loop(
     let mut ever_playing = false;
     loop {
         cx.background_executor().timer(AUDIO_TICK_INTERVAL).await;
-        let keep_going = cx
-            .update(|window, cx| {
-                let mgr = cx.default_global::<MediaPlayer>();
-                let Some(active) = mgr.audio.as_ref() else {
-                    return false;
-                };
-                if active.generation != generation || active.tick_gen != tick_gen {
-                    return false;
-                }
-                let Some(player) = active.player.as_ref() else {
-                    return false;
-                };
-                let st = player.state();
-                if st.failed || st.ended {
-                    mgr.audio = None;
-                    window.refresh();
-                    return false;
-                }
-                refresh_media_views(window, cx);
-                if st.playing {
-                    ever_playing = true;
-                    startup_ticks = 0;
-                    true
-                } else if !ever_playing && startup_ticks < AUDIO_STARTUP_GRACE_TICKS {
-                    startup_ticks += 1;
-                    true
-                } else {
-                    // Paused or stopped: exit immediately for 0% idle CPU.
-                    false
-                }
-            })
-            .unwrap_or(false);
+        let keep_going = match cx.update(|window, cx| {
+            let mgr = cx.default_global::<MediaPlayer>();
+            let Some(active) = mgr.audio.as_ref() else {
+                return false;
+            };
+            if active.generation != generation || active.tick_gen != tick_gen {
+                return false;
+            }
+            let Some(player) = active.player.as_ref() else {
+                return false;
+            };
+            let st = player.state();
+            if st.failed || st.ended {
+                mgr.audio = None;
+                window.refresh();
+                return false;
+            }
+            refresh_media_views(window, cx);
+            if st.playing {
+                ever_playing = true;
+                startup_ticks = 0;
+                true
+            } else if !ever_playing && startup_ticks < AUDIO_STARTUP_GRACE_TICKS {
+                startup_ticks += 1;
+                true
+            } else {
+                // Paused or stopped: exit immediately for 0% idle CPU.
+                false
+            }
+        }) {
+            Ok(keep_going) => keep_going,
+            Err(_) => {
+                AsyncApp::update(cx, |cx| {
+                    if cx.has_global::<MediaPlayer>() {
+                        cx.global_mut::<MediaPlayer>()
+                            .clear_if_generation(generation);
+                    }
+                });
+                false
+            }
+        };
         if !keep_going {
             break;
         }
@@ -540,11 +603,13 @@ fn begin_audio_loading(
     cx: &mut App,
 ) -> u64 {
     let stopped_video = super::video_player::stop_inline_video_for_audio(cx);
+    let owner_window = Some(window.window_handle().window_id());
     let mgr = cx.default_global::<MediaPlayer>();
     let generation = mgr.next_gen();
     mgr.audio = Some(ActiveAudio {
         generation,
         tick_gen: 0,
+        owner_window,
         file_id: file_id.to_owned(),
         player: None,
         fallback_duration_ms: duration_ms,
@@ -608,53 +673,79 @@ pub fn toggle_audio(
                     .map_err(|e| e.to_string()),
                 Err(err) => Err(err),
             };
-            let tick = cx
-                .update(|window, cx| {
-                    let mgr = cx.default_global::<MediaPlayer>();
-                    let matches = mgr
-                        .audio
-                        .as_ref()
-                        .is_some_and(|a| a.generation == generation);
-                    if !matches {
-                        drop(open_res);
-                        return None;
-                    }
-                    match open_res {
-                        Ok(player) => {
-                            player.play();
-                            let mut tick_gen = 0;
-                            if let Some(active) = mgr.audio.as_mut() {
-                                active.loading = false;
-                                active.player = Some(player);
-                                active.tick_gen = active.tick_gen.wrapping_add(1);
-                                tick_gen = active.tick_gen;
-                            }
-                            transcribe_media(
-                                FileId::from(file_id.clone()),
-                                url,
-                                ext,
-                                true,
-                                window,
-                                cx,
-                            );
-                            refresh_media_views(window, cx);
-                            Some(tick_gen)
+            let update_res = cx.update(|window, cx| {
+                let mgr = cx.default_global::<MediaPlayer>();
+                let matches = mgr
+                    .audio
+                    .as_ref()
+                    .is_some_and(|a| a.generation == generation);
+                if !matches {
+                    drop(open_res);
+                    return None;
+                }
+                match open_res {
+                    Ok(player) => {
+                        player.play();
+                        let mut tick_gen = 0;
+                        if let Some(active) = mgr.audio.as_mut() {
+                            active.loading = false;
+                            active.player = Some(player);
+                            active.tick_gen = active.tick_gen.wrapping_add(1);
+                            tick_gen = active.tick_gen;
                         }
-                        Err(e) => {
-                            mgr.audio = None;
-                            crate::actions::notify("Audio playback failed", e, window, cx);
-                            refresh_media_views(window, cx);
-                            None
-                        }
+                        transcribe_media(FileId::from(file_id.clone()), url, ext, true, window, cx);
+                        refresh_media_views(window, cx);
+                        Some(tick_gen)
                     }
-                })
-                .ok()
-                .flatten();
+                    Err(e) => {
+                        mgr.audio = None;
+                        crate::actions::notify("Audio playback failed", e, window, cx);
+                        refresh_media_views(window, cx);
+                        None
+                    }
+                }
+            });
+            let tick = match update_res {
+                Ok(tick) => tick,
+                Err(_) => {
+                    // Owning window closed while loading: `open_res` was dropped with the
+                    // uninvoked closure; clear `MediaPlayer.audio` for this generation so
+                    // `loading: true` can never remain stuck.
+                    AsyncApp::update(cx, |cx| {
+                        if cx.has_global::<MediaPlayer>() {
+                            cx.global_mut::<MediaPlayer>()
+                                .clear_if_generation(generation);
+                        }
+                    });
+                    None
+                }
+            };
             if let Some(tick_gen) = tick {
                 run_audio_progress_loop(generation, tick_gen, cx).await;
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+pub(crate) fn seed_inline_audio_in_window_for_test(
+    file_id: &str,
+    loading: bool,
+    owner_window: Option<WindowId>,
+    cx: &mut App,
+) {
+    let mgr = cx.default_global::<MediaPlayer>();
+    let generation = mgr.next_gen();
+    mgr.audio = Some(ActiveAudio {
+        generation,
+        tick_gen: 0,
+        owner_window,
+        file_id: file_id.to_owned(),
+        player: None,
+        fallback_duration_ms: Some(5_000),
+        loading,
+        settle_until: None,
+    });
 }
 
 #[cfg(test)]
@@ -750,6 +841,7 @@ mod tests {
         mgr.audio = Some(ActiveAudio {
             generation: g1,
             tick_gen: 0,
+            owner_window: None,
             file_id: "F_AUD1".into(),
             player: None,
             fallback_duration_ms: Some(12_500),
@@ -815,6 +907,7 @@ mod tests {
         mgr.audio = Some(ActiveAudio {
             generation: g,
             tick_gen: 0,
+            owner_window: None,
             file_id: "F_WAV".into(),
             player: Some(player),
             fallback_duration_ms: None,
@@ -875,6 +968,7 @@ mod tests {
         let paused = ActiveAudio {
             generation: 1,
             tick_gen: 0,
+            owner_window: None,
             file_id: "F_PAUSED".into(),
             player: None,
             fallback_duration_ms: None,
@@ -892,6 +986,7 @@ mod tests {
         let settling = ActiveAudio {
             generation: 2,
             tick_gen: 0,
+            owner_window: None,
             file_id: "F_SETTLE".into(),
             player: None,
             fallback_duration_ms: None,
@@ -1038,6 +1133,7 @@ mod tests {
             mgr.audio = Some(ActiveAudio {
                 generation: g,
                 tick_gen: 0,
+                owner_window: Some(window.window_handle().window_id()),
                 file_id: "F_PAUSED_SEEK".into(),
                 player: Some(player),
                 fallback_duration_ms: Some(1_000),
@@ -1095,5 +1191,46 @@ mod tests {
             stop_audio(window, cx);
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn stop_inline_audio_for_window_stops_only_matching_window_and_closed_window_tick_clears_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let main_win = cx.add_window(|_, _| gpui::Empty);
+        let popout_win = cx.add_window(|_, _| gpui::Empty);
+        let main_id = main_win.window_id();
+        let popout_id = popout_win.window_id();
+
+        // 1. Stopping for a different window leaves the pop-out's inline audio untouched.
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(popout_win.into(), cx);
+            vcx.update(|window, cx| {
+                let _ = begin_audio_loading("F_POPOUT_AUD", Some(4_000), window, cx);
+                assert!(audio_active(cx));
+                assert!(!stop_inline_audio_for_window(main_id, cx));
+                assert!(audio_state("F_POPOUT_AUD", cx).is_some());
+                assert!(stop_inline_audio_for_window(popout_id, cx));
+                assert!(audio_state("F_POPOUT_AUD", cx).is_none());
+                assert!(!audio_active(cx));
+
+                // 2. Closing the window directly while a progress loop is running clears the
+                //    active audio entry via the AsyncApp fallback.
+                let generation = begin_audio_loading("F_CLOSED_AUD", Some(4_000), window, cx);
+                spawn_audio_progress_loop(generation, 0, window, cx);
+                window.remove_window();
+            });
+            vcx.run_until_parked();
+            vcx.executor()
+                .advance_clock(AUDIO_TICK_INTERVAL + Duration::from_millis(10));
+            vcx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert!(
+                cx.global::<MediaPlayer>().audio.is_none(),
+                "closed window audio tick fallback must clear stuck loading/playing audio"
+            );
+            assert!(!audio_active(cx));
+        });
     }
 }

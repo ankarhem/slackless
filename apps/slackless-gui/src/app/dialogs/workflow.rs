@@ -359,7 +359,7 @@ pub(in crate::app) struct CallingAppLauncher {
     apps: Vec<CallingApp>,
     selected_ix: usize,
     mode: CallMode,
-    topic: Entity<TextareaState>,
+    topic: Entity<InputState>,
 }
 
 impl CallingAppLauncher {
@@ -370,9 +370,7 @@ impl CallingAppLauncher {
         cx: &mut gpui::App,
     ) -> Entity<Self> {
         let topic = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Optional meeting title or topic\u{2026}")
-                .auto_grow(1, 1)
+            InputState::new(window, cx).placeholder("Optional meeting title or topic\u{2026}")
         });
         cx.new(|_| Self {
             app,
@@ -542,7 +540,7 @@ impl Render for CallingAppLauncher {
                             .text_color(muted)
                             .child("Meeting title (optional)"),
                     )
-                    .child(crate::preferences::text_input_box(&self.topic, false, cx)),
+                    .child(crate::ui::forms::single_line_input_box(&self.topic, cx)),
             )
             .child(
                 h_flex()

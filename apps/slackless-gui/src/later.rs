@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
@@ -52,16 +52,12 @@ pub fn open_custom_datetime_dialog(
     let on_confirm = std::rc::Rc::new(on_confirm);
     let (default_date, default_time) = crate::messages::default_custom_datetime();
     let date_state = cx.new(|cx| {
-        let mut s = TextareaState::new(window, cx)
-            .placeholder("YYYY-MM-DD")
-            .auto_grow(1, 1);
+        let mut s = InputState::new(window, cx).placeholder("YYYY-MM-DD");
         s.set_value(default_date, window, cx);
         s
     });
     let time_state = cx.new(|cx| {
-        let mut s = TextareaState::new(window, cx)
-            .placeholder("HH:MM")
-            .auto_grow(1, 1);
+        let mut s = InputState::new(window, cx).placeholder("HH:MM");
         s.set_value(default_time, window, cx);
         s
     });
@@ -91,8 +87,7 @@ pub fn open_custom_datetime_dialog(
                                         .child("Date"),
                                 )
                                 .child(
-                                    crate::preferences::text_input_box(&date_state, false, cx)
-                                        .bg(bg),
+                                    crate::ui::forms::single_line_input_box(&date_state, cx).bg(bg),
                                 ),
                         )
                         .child(
@@ -107,8 +102,7 @@ pub fn open_custom_datetime_dialog(
                                         .child("Time"),
                                 )
                                 .child(
-                                    crate::preferences::text_input_box(&time_state, false, cx)
-                                        .bg(bg),
+                                    crate::ui::forms::single_line_input_box(&time_state, cx).bg(bg),
                                 ),
                         ),
                 )
@@ -567,6 +561,7 @@ impl LaterView {
         if self.workspace != workspace {
             self.workspace = workspace;
             self.creating_todo = false;
+            self.todo_input = None;
             cx.emit(LaterEvent::Changed);
             cx.notify();
         }
@@ -679,10 +674,14 @@ impl LaterView {
             .iter()
             .position(|item| item.is(workspace, &request.channel, &request.ts));
         match (request.saved, existing) {
-            (false, Some(ix)) => {
-                self.items.remove(ix);
+            (false, existing) => {
+                if let Some(ix) = existing {
+                    self.items.remove(ix);
+                }
+                if let Some(set) = self.persisted_todo_keys.get_mut(&workspace) {
+                    set.remove(&(request.channel, request.ts));
+                }
             }
-            (false, None) => {}
             (true, Some(ix)) => {
                 let item = &mut self.items[ix];
                 item.state = LaterState::InProgress;
@@ -858,6 +857,9 @@ impl LaterView {
             })
             .collect();
         if !due.is_empty() {
+            if due.iter().any(LaterItem::is_personal_todo) {
+                cx.emit(LaterEvent::Changed);
+            }
             cx.notify();
         }
         due
@@ -1484,6 +1486,7 @@ impl Render for LaterView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.creating_todo = false;
+                            this.todo_input = None;
                             cx.notify();
                         })),
                     )
@@ -1520,14 +1523,17 @@ impl Render for LaterView {
                                     .label("New to-do")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.creating_todo = !this.creating_todo;
-                                        if this.creating_todo && this.todo_input.is_none() {
-                                            let input = cx.new(|cx| {
-                                                TextareaState::new(window, cx)
-                                                    .placeholder("What do you need to get done?")
-                                                    .auto_grow(1, 2)
+                                        if this.creating_todo {
+                                            let input = this.todo_input.get_or_insert_with(|| {
+                                                cx.new(|cx| {
+                                                    TextareaState::new(window, cx)
+                                                        .placeholder(
+                                                            "What do you need to get done?",
+                                                        )
+                                                        .auto_grow(1, 2)
+                                                })
                                             });
                                             input.read(cx).focus_handle(cx).focus(window, cx);
-                                            this.todo_input = Some(input);
                                         }
                                         cx.notify();
                                     })),
@@ -2546,6 +2552,176 @@ mod tests {
                 .iter()
                 .any(|it| it.channel == ch && it.ts == ts_msg && it.is_todo),
             "moved-to-todo key must survive export/import + replace_live"
+        );
+    }
+
+    #[gpui::test]
+    fn later_todo_input_clears_and_refocuses_persisted_keys_prune_and_take_due_persists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let changed_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let changed_sub = changed_count.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = LaterView::new(cx);
+            cx.subscribe(&view, move |_, _, event, _| {
+                if matches!(event, LaterEvent::Changed) {
+                    changed_sub.set(changed_sub.get() + 1);
+                }
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("LaterView mounted");
+
+        // 1. Opening New to-do focuses todo_input; Cancel drops todo_input; set_workspace drops todo_input;
+        //    reopening focuses todo_input even when reused after Add.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let new_pt = vcx
+            .debug_bounds("later-new-todo")
+            .expect("New to-do button")
+            .center();
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let input = view.read(cx).todo_input.clone().expect("todo_input");
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            input.update(cx, |st, cx| st.set_value("Draft text", window, cx));
+        });
+
+        // Cancel clears `todo_input` so abandoned draft text does not leak.
+        let cancel_pt = vcx
+            .debug_bounds("later-todo-cancel")
+            .expect("Cancel button")
+            .center();
+        vcx.simulate_click(cancel_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!view.read(cx).creating_todo);
+            assert!(view.read(cx).todo_input.is_none());
+        });
+
+        // Open again, type, add (which keeps `todo_input` empty), then reopen -> must focus again.
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let input = view
+                .read(cx)
+                .todo_input
+                .clone()
+                .expect("recreated todo_input");
+            assert!(input.read(cx).value().is_empty());
+            input.update(cx, |st, cx| st.set_value("Ship fix", window, cx));
+            let _ = window.draw(cx);
+        });
+        let add_pt = vcx
+            .debug_bounds("later-todo-add")
+            .expect("Add button")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.blur(cx);
+        });
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let input = view.read(cx).todo_input.clone().expect("reused todo_input");
+            assert!(
+                input.read(cx).focus_handle(cx).is_focused(window),
+                "reopening New to-do must refocus todo_input"
+            );
+        });
+
+        // Switching workspaces clears `todo_input` so it cannot leak across workspaces.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.set_workspace(1, cx));
+            assert!(!view.read(cx).creating_todo);
+            assert!(view.read(cx).todo_input.is_none());
+        });
+
+        // 2. `save(saved: false)` removes `(channel, ts)` from `persisted_todo_keys`.
+        let ch = ChannelId::from("C0ENG");
+        let ts = Ts::from("1700000100.000100");
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_workspace(0, cx);
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: ts.clone(),
+                        author: "Alice".into(),
+                        text: "Follow up".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                v.toggle_todo(
+                    &LaterKey {
+                        workspace: 0,
+                        channel: ch.clone(),
+                        ts: ts.clone(),
+                    },
+                    cx,
+                );
+                assert!(
+                    v.persisted_todo_keys
+                        .get(&0)
+                        .is_some_and(|set| set.contains(&(ch.clone(), ts.clone())))
+                );
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: ts.clone(),
+                        author: String::new(),
+                        text: String::new(),
+                        saved: false,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                assert!(
+                    !v.persisted_todo_keys
+                        .get(&0)
+                        .is_some_and(|set| set.contains(&(ch.clone(), ts.clone()))),
+                    "unsaving via save(saved: false) must prune persisted_todo_keys"
+                );
+            });
+        });
+
+        // 3. `take_due` emits `LaterEvent::Changed` when a personal to-do fires so `fired = true` persists.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                if let Some(todo) = v.items.iter_mut().find(|it| it.is_personal_todo()) {
+                    todo.due = Some(1_000);
+                    todo.fired = false;
+                }
+            });
+        });
+        vcx.run_until_parked();
+        changed_count.set(0);
+        let due = vcx.update(|_, cx| view.update(cx, |v, cx| v.take_due(2_000, cx)));
+        vcx.run_until_parked();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].is_personal_todo());
+        assert_eq!(
+            changed_count.get(),
+            1,
+            "firing a due personal to-do must emit LaterEvent::Changed so fired=true persists"
         );
     }
 }

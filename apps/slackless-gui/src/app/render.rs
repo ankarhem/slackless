@@ -1267,12 +1267,18 @@ impl App {
         .on_action(
             cx.listener(|this, _: &NextUnread, _, cx| this.step_conversation(true, true, cx)),
         )
-        .on_action(cx.listener(|this, _: &MarkConversationRead, _, cx| this.mark_open_read(cx)))
+        .on_action(cx.listener(|this, _: &MarkConversationRead, window, cx| {
+            if !window.has_active_dialog(cx) {
+                this.mark_open_read(cx);
+            }
+        }))
         // A focused field passes Esc on when it has nothing to close (the composer's menu,
         // extra cursors): that marks the conversation read too, as in Slack, and Esc still
         // reaches the listeners outside the root (an open dialog's).
-        .on_action(cx.listener(|this, _: &InputEscape, _, cx| {
-            this.mark_open_read(cx);
+        .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+            if !window.has_active_dialog(cx) {
+                this.mark_open_read(cx);
+            }
             cx.propagate();
         }))
         // Slack's one-key message shortcuts (E, Delete, T/Right, F, P, A, U, M, R), all
@@ -1677,7 +1683,11 @@ impl App {
             )
         })
         .when_some(
-            crate::media::active_pip_video(self.image_viewer.is_some(), cx),
+            crate::media::active_pip_video(
+                self.image_viewer.is_some(),
+                window.window_handle().window_id(),
+                cx,
+            ),
             |root, pip| {
                 let chrome = crate::theme::viewer_chrome();
                 let fg = crate::theme::media_overlay_foreground();

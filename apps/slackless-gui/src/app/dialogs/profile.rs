@@ -334,37 +334,28 @@ impl App {
         let initial_tz = me.as_ref().and_then(|u| u.tz.clone()).unwrap_or_default();
 
         let display_in = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("Display name")
-                .auto_grow(1, 1);
+            let mut s = InputState::new(window, cx).placeholder("Display name");
             s.set_value(initial_display.clone(), window, cx);
             s
         });
         let title_in = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("What I do (e.g. Developer)")
-                .auto_grow(1, 1);
+            let mut s = InputState::new(window, cx).placeholder("What I do (e.g. Developer)");
             s.set_value(initial_title.clone(), window, cx);
             s
         });
         let phone_in = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("Phone number")
-                .auto_grow(1, 1);
+            let mut s = InputState::new(window, cx).placeholder("Phone number");
             s.set_value(initial_phone.clone(), window, cx);
             s
         });
         let pronouns_in = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("Pronouns (optional)")
-                .auto_grow(1, 1);
+            let mut s = InputState::new(window, cx).placeholder("Pronouns (optional)");
             s.set_value(initial_pronouns.clone(), window, cx);
             s
         });
         let tz_in = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("Time zone (e.g. Europe/Stockholm)")
-                .auto_grow(1, 1);
+            let mut s =
+                InputState::new(window, cx).placeholder("Time zone (e.g. Europe/Stockholm)");
             s.set_value(initial_tz.clone(), window, cx);
             s
         });
@@ -389,7 +380,7 @@ impl App {
             let tz_lock = lock_reason(&["tz", "time zone", "timezone"]);
 
             let field = |label: &'static str,
-                         state: &Entity<TextareaState>,
+                         state: &Entity<InputState>,
                          current_val: &str,
                          lock: Option<&str>| {
                 if let Some(reason) = lock {
@@ -455,7 +446,7 @@ impl App {
                                 .text_color(muted)
                                 .child(label),
                         )
-                        .child(preferences::text_input_box(state, false, cx))
+                        .child(crate::ui::forms::single_line_input_box(state, cx))
                 }
             };
             let show_pronouns_val = show_pronouns_state.get();

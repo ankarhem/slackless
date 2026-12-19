@@ -6,7 +6,7 @@ use super::super::*;
 /// immediately re-renders the normalized `#slug` preview without clicking elsewhere.
 struct CreateChannelDialogView {
     app: gpui::WeakEntity<App>,
-    name_state: Entity<TextareaState>,
+    name_state: Entity<InputState>,
     purpose_state: Entity<TextareaState>,
     is_private: bool,
     _sub: Subscription,
@@ -48,7 +48,7 @@ impl Render for CreateChannelDialogView {
                             .text_color(muted)
                             .child("Name"),
                     )
-                    .child(preferences::text_input_box(&self.name_state, false, cx).bg(bg))
+                    .child(crate::ui::forms::single_line_input_box(&self.name_state, cx).bg(bg))
                     .when(!preview.is_empty(), |col| {
                         col.child(
                             div()
@@ -184,7 +184,7 @@ struct AddPeopleDialogView {
     is_dm: bool,
     existing: HashSet<UserId>,
     candidates: Vec<(UserId, String, String)>,
-    filter_state: Entity<TextareaState>,
+    filter_state: Entity<InputState>,
     selected: Vec<UserId>,
     _sub: Subscription,
 }
@@ -240,7 +240,7 @@ impl Render for AddPeopleDialogView {
         v_flex()
             .gap_3()
             .p_4()
-            .child(preferences::search_input_box(&self.filter_state, cx).bg(bg))
+            .child(crate::ui::forms::single_line_search_box(&self.filter_state, cx).bg(bg))
             .child(
                 v_flex()
                     .id("add-people-list")
@@ -345,11 +345,8 @@ impl App {
     ) {
         let this = cx.weak_entity();
         let view = cx.new(|cx| {
-            let name_state = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("e.g. plan-budget")
-                    .auto_grow(1, 1)
-            });
+            let name_state =
+                cx.new(|cx| InputState::new(window, cx).placeholder("e.g. plan-budget"));
             let purpose_state = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder("What is this channel about? (optional)")
@@ -427,11 +424,8 @@ impl App {
             format!("Add people to {}", self.label(&channel))
         };
         let view = cx.new(|cx| {
-            let filter_state = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Search people by name…")
-                    .auto_grow(1, 1)
-            });
+            let filter_state =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search people by name…"));
             let _sub = cx.subscribe(&filter_state, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -742,9 +736,8 @@ impl App {
             .map(|c| self.fixtures.conversation_label(c))
             .unwrap_or_else(|| channel.to_string());
         let email_in = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            InputState::new(window, cx)
                 .placeholder("External collaborator email (e.g. partner@company.com)")
-                .auto_grow(1, 1)
         });
         let limited = Rc::new(Cell::new(true));
         let initial_focus = email_in.read(cx).focus_handle(cx);
@@ -781,7 +774,7 @@ impl App {
                                         .text_color(muted)
                                         .child("Recipient email"),
                                 )
-                                .child(preferences::text_input_box(&email_in, false, cx).bg(bg)),
+                                .child(crate::ui::forms::single_line_input_box(&email_in, cx).bg(bg)),
                         )
                         .child(
                             h_flex()
@@ -881,9 +874,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let name_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("channel-name")
-                .auto_grow(1, 1);
+            let mut st = InputState::new(window, cx).placeholder("channel-name");
             st.set_value(suggested_name, window, cx);
             st
         });
@@ -916,7 +907,7 @@ impl App {
                                         .text_color(muted)
                                         .child("Channel name in your workspace"),
                                 )
-                                .child(preferences::text_input_box(&name_in, false, cx).bg(bg)),
+                                .child(crate::ui::forms::single_line_input_box(&name_in, cx).bg(bg)),
                         )
                         .child(
                             h_flex()

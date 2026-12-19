@@ -25,7 +25,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -132,7 +132,7 @@ pub enum SectionFormEvent {
 
 /// The "Create / Rename a channel section" dialog body: a name field and primary submit button.
 pub struct SectionNameForm {
-    name: Entity<TextareaState>,
+    name: Entity<InputState>,
     editing: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -142,11 +142,7 @@ impl EventEmitter<SectionFormEvent> for SectionNameForm {}
 impl SectionNameForm {
     pub fn new(window: &mut Window, cx: &mut App) -> Entity<SectionNameForm> {
         cx.new(|cx| {
-            let name = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Name your section")
-                    .auto_grow(1, 1)
-            });
+            let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name your section"));
             let subscriptions = vec![cx.subscribe(
                 &name,
                 |this: &mut SectionNameForm, _, event: &InputEvent, cx| {
@@ -187,8 +183,9 @@ impl SectionNameForm {
     }
 
     fn set_value(&self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let normalized = value.replace(['\r', '\n', '\t'], " ");
         self.name
-            .update(cx, |state, cx| state.set_value(value, window, cx));
+            .update(cx, |state, cx| state.set_value(normalized, window, cx));
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
@@ -234,6 +231,7 @@ impl Render for SectionNameForm {
                     .rounded_md()
                     .border_1()
                     .border_color(border)
+                    .on_action(|_: &Enter, _, _| {})
                     .child(
                         Icon::new(IconName::Tag)
                             .flex_none()
@@ -242,7 +240,7 @@ impl Render for SectionNameForm {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Textarea::new(&self.name)
+                            Input::new(&self.name)
                                 .with_size(m.input_size)
                                 .appearance(false)
                                 .bordered(false),

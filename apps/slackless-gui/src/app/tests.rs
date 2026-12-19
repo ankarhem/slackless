@@ -1511,15 +1511,16 @@ fn qa_image_viewer_keyboard_zoom_step_and_zero_subscription_leak(cx: &mut gpui::
             false,
             cx,
         );
+        let win_id = window.window_handle().window_id();
         let _ = window.draw(cx);
         assert!(
-            crate::media::active_pip_video(false, cx).is_some(),
+            crate::media::active_pip_video(false, win_id, cx).is_some(),
             "floating mini-player dock should be active when inline video is off-screen"
         );
         // Switching workspaces cleanly stops any active inline video / PiP from the outgoing workspace.
         app.update(cx, |app, cx| app.switch_workspace(1, window, cx));
         assert!(
-            crate::media::active_pip_video(false, cx).is_none(),
+            crate::media::active_pip_video(false, win_id, cx).is_none(),
             "switching workspaces must stop outgoing inline video / PiP"
         );
     });

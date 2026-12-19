@@ -282,7 +282,8 @@ impl Preferences {
             |s| &mut s.catchup_reminder_enabled,
             cx,
         );
-        let time_box = text_input_box_for(&self.catchup_time_input, true, false, m, cx).w(px(120.));
+        let time_box =
+            single_line_input_box_for(&self.catchup_time_input, false, m, cx).w(px(120.));
         let time_raw = self.settings.catchup_reminder_time.clone();
         let valid_time = slackless_core::rules::parse_daily_time_hhmm(&time_raw);
         let theme = cx.theme();
@@ -729,26 +730,26 @@ impl Preferences {
                 )
                 .child(self.labeled(
                     "Rule name",
-                    text_input_box_for(&self.rule_editor.name, true, false, m, cx)
+                    single_line_input_box_for(&self.rule_editor.name, false, m, cx)
                         .w_full()
                         .max_w(px(420.)),
                 ))
                 .child(self.labeled("Action", action_chips))
                 .child(self.labeled(
                     "From users (IDs, @handles, or names)",
-                    text_input_box_for(&self.rule_editor.from_users, true, false, m, cx)
+                    single_line_input_box_for(&self.rule_editor.from_users, false, m, cx)
                         .w_full()
                         .max_w(px(420.)),
                 ))
                 .child(self.labeled(
                     "In channels (IDs or #names)",
-                    text_input_box_for(&self.rule_editor.in_channels, true, false, m, cx)
+                    single_line_input_box_for(&self.rule_editor.in_channels, false, m, cx)
                         .w_full()
                         .max_w(px(420.)),
                 ))
                 .child(self.labeled(
                     "Keywords (any matches, case-insensitive)",
-                    text_input_box_for(&self.rule_editor.keywords, true, false, m, cx)
+                    single_line_input_box_for(&self.rule_editor.keywords, false, m, cx)
                         .w_full()
                         .max_w(px(420.)),
                 ))
@@ -757,9 +758,8 @@ impl Preferences {
                         .gap_1()
                         .child(self.labeled(
                             "Regex pattern (optional, case-insensitive)",
-                            text_input_box_for(
+                            single_line_input_box_for(
                                 &self.rule_editor.regex_pattern,
-                                true,
                                 true,
                                 m,
                                 cx,
@@ -806,7 +806,7 @@ impl Preferences {
                         .gap_1p5()
                         .child(self.labeled(
                             "Semantic topic (optional, uses local embeddings when installed)",
-                            text_input_box_for(&self.rule_editor.semantic_topic, true, false, m, cx)
+                            single_line_input_box_for(&self.rule_editor.semantic_topic, false, m, cx)
                                 .w_full()
                                 .max_w(px(420.)),
                         ))
@@ -842,9 +842,8 @@ impl Preferences {
                                 .flex_wrap()
                                 .gap_2()
                                 .child(
-                                    text_input_box_for(
+                                    single_line_input_box_for(
                                         &self.rule_editor.test_sender,
-                                        true,
                                         false,
                                         m,
                                         cx,
@@ -852,9 +851,8 @@ impl Preferences {
                                     .w(px(160.)),
                                 )
                                 .child(
-                                    text_input_box_for(
+                                    single_line_input_box_for(
                                         &self.rule_editor.test_channel,
-                                        true,
                                         false,
                                         m,
                                         cx,

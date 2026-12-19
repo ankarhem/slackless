@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, EventEmitter, Pixels, Point, ScrollHandle, SharedString,
     Subscription, Task, Window, point, px,
@@ -83,12 +83,15 @@ pub struct Sidebar {
     pub(super) collapsed: HashSet<SharedString>,
     /// Conversations read in this session since Slack's counts were taken.
     pub(super) read: HashSet<ChannelId>,
+    /// Conversations explicitly marked unread while open, so [`Self::unread_in`] does not
+    /// suppress their unread state until they are re-selected, marked read, or workspace-switched.
+    pub(super) explicit_unread: HashSet<ChannelId>,
     /// The "Find a conversation…" field above the sections.
-    pub(super) find: Entity<TextareaState>,
+    pub(super) find: Entity<InputState>,
     /// The "Find a conversation…" query, trimmed and lowercased; empty lists everything.
     pub(super) find_query: String,
     /// The DM list's "Find a DM…" field.
-    pub(super) dm_find: Entity<TextareaState>,
+    pub(super) dm_find: Entity<InputState>,
     /// The DM list's "Find a DM…" query, trimmed and lowercased; empty lists every DM.
     pub(super) dm_find_query: String,
     /// Live mode: DMs' newest messages read from the store since the last snapshot (a send,
@@ -195,8 +198,8 @@ impl Sidebar {
         cx: &mut gpui_kit::gpui::App,
     ) -> Entity<Sidebar> {
         cx.new(|cx| {
-            let find = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 1));
-            let dm_find = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 1));
+            let find = cx.new(|cx| InputState::new(window, cx));
+            let dm_find = cx.new(|cx| InputState::new(window, cx));
             let section_form = SectionNameForm::new(window, cx);
             let collapsed = fixtures
                 .collapsed_sections
@@ -265,6 +268,7 @@ impl Sidebar {
                 nav_offsets: HashMap::new(),
                 collapsed,
                 read: HashSet::new(),
+                explicit_unread: HashSet::new(),
                 find_query: String::new(),
                 find,
                 dm_find,
@@ -384,12 +388,11 @@ impl Sidebar {
 
     /// Mark `channel` selected without emitting (the root opened it from elsewhere).
     pub fn set_selected(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
-        if self.selected != channel || self.active_home_page.is_some() {
-            if self.selected != channel {
-                self.bump_unread_rev();
-            }
+        let cleared_explicit = self.explicit_unread.remove(&channel);
+        if self.selected != channel || self.active_home_page.is_some() || cleared_explicit {
             self.selected = channel;
             self.active_home_page = None;
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -398,6 +401,7 @@ impl Sidebar {
     pub fn set_home_page(&mut self, page: Option<HomePage>, cx: &mut Context<Self>) {
         if self.active_home_page != page {
             self.active_home_page = page;
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -406,6 +410,8 @@ impl Sidebar {
     pub fn set_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.active_workspace != index {
             self.active_workspace = index;
+            self.explicit_unread.clear();
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -431,6 +437,9 @@ impl Sidebar {
         let offset = self.nav_offsets.get(&item).copied();
         self.scroll
             .set_offset(offset.unwrap_or_else(|| point(px(0.), px(0.))));
+        if self.active_nav != item {
+            self.bump_unread_rev();
+        }
         self.active_nav = item;
         cx.notify();
     }
@@ -477,7 +486,9 @@ impl Sidebar {
 
     /// Show `channel` as read (the root just marked it read in Slack).
     pub fn mark_read(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
-        if self.read.insert(channel) {
+        let removed_explicit = self.explicit_unread.remove(&channel);
+        let inserted_read = self.read.insert(channel);
+        if inserted_read || removed_explicit {
             self.bump_unread_rev();
             cx.notify();
         }
@@ -485,7 +496,9 @@ impl Sidebar {
 
     /// Allow `channel` to display as unread again (e.g. a new message arrived or it was marked unread).
     pub fn mark_unread(&mut self, channel: &ChannelId, cx: &mut Context<Self>) {
-        if self.read.remove(channel) {
+        let removed_read = self.read.remove(channel);
+        let inserted_explicit = self.explicit_unread.insert(channel.clone());
+        if removed_read || inserted_explicit {
             self.bump_unread_rev();
             cx.notify();
         }
@@ -612,10 +625,12 @@ impl Sidebar {
 
     pub(crate) fn select_row(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.hover_prefetch = None;
-        if self.selected != id {
+        let cleared_explicit = self.explicit_unread.remove(&id);
+        if self.selected != id || self.active_home_page.is_some() || cleared_explicit {
             self.bump_unread_rev();
         }
         self.selected = id.clone();
+        self.active_home_page = None;
         cx.emit(SidebarEvent::SelectConversation(id));
         cx.notify();
     }

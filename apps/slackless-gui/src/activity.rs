@@ -35,7 +35,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -1267,7 +1267,7 @@ pub struct ActivityFeed {
     search_open: bool,
     /// Inline search filter input state (created lazily when opened, since `ActivityFeed::new`
     /// has no `&mut Window`).
-    search_input: Option<Entity<TextareaState>>,
+    search_input: Option<Entity<InputState>>,
     /// Subscription observing `search_input` edits.
     _search_subscription: Option<Subscription>,
     /// Raw search query as typed by the user (preserved across tab switches).
@@ -1812,15 +1812,11 @@ impl ActivityFeed {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
+    ) -> Entity<InputState> {
         if let Some(existing) = &self.search_input {
             return existing.clone();
         }
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Type to filter")
-                .auto_grow(1, 1)
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type to filter"));
         let sub = cx.subscribe(
             &input,
             |this: &mut ActivityFeed, input, event: &InputEvent, cx| {
@@ -2629,6 +2625,17 @@ impl ActivityFeed {
         self.recompute_unread_count();
         self.rebuild_visible(true);
         cx.notify();
+    }
+
+    /// Restore a previously known unread badge count right after [`Self::clear_for_workspace`]
+    /// so switching to another workspace does not flash the rail/dock badge down to `0` while
+    /// the incoming workspace's live activity feed is still fetching.
+    pub fn restore_unread_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if self.unread_count != count {
+            self.unread_count = count;
+            cx.notify();
+        }
     }
 
     /// A live fetch started; only the first page shows a loading state (refreshes keep the
@@ -5031,13 +5038,13 @@ impl ActivityFeed {
             .child(list)
     }
 
-    /// Inline toolbar search filter field: reuses `ui::forms::search_input_box` (leading
+    /// Inline toolbar search filter field: reuses `ui::forms::single_line_search_box` (leading
     /// magnifier + borderless `"Type to filter"` input) with a trailing clear `X` button.
     fn search_field(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(input) = self.search_input.as_ref() else {
             return div().into_any_element();
         };
-        crate::ui::forms::search_input_box(input, cx)
+        crate::ui::forms::single_line_search_box(input, cx)
             .id("activity-search-field")
             .debug_selector(|| "activity-search-field".to_owned())
             .w(px(220.))
@@ -14571,6 +14578,32 @@ mod tests {
                     "clear_all_pending_settings must snap remaining pending toggles back to confirmed snapshot"
                 );
             });
+        });
+    }
+
+    #[gpui::test]
+    fn clear_for_workspace_and_restore_unread_count_preserve_badge_until_fetch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx_live = crate::fixtures::load();
+        fx_live.sample = false;
+        let fx_live = Arc::new(fx_live);
+        let feed = cx.update(|cx| ActivityFeed::new(fx_live.clone(), cx));
+
+        feed.update(cx, |f, cx| {
+            f.clear_for_workspace(fx_live.clone(), cx);
+            assert_eq!(f.unread_count(), 0);
+            f.restore_unread_count(7, cx);
+            assert_eq!(f.unread_count(), 7);
+            // Clamping large counts saturates at u32::MAX without panicking.
+            f.restore_unread_count(usize::MAX, cx);
+            assert_eq!(f.unread_count(), u32::MAX);
+            f.restore_unread_count(0, cx);
+            assert_eq!(f.unread_count(), 0);
         });
     }
 }

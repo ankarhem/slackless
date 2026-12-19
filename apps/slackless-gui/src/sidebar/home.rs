@@ -24,7 +24,7 @@ use slackless_core::types::{
 
 use super::{
     HiddenUnreads, ListChild, PILL_CLEARANCE, SCROLL_ANIM, ScrollAnim, Sidebar, SidebarEvent,
-    accepts_dms, count_pill, drop_target, focus_dot, org_tooltip, section_title,
+    Unread, count_pill, drop_accepts, drop_target, focus_dot, org_tooltip, section_title,
 };
 use crate::avatars::conversation_avatar;
 use crate::files_page::FilesSection;
@@ -117,7 +117,8 @@ impl Sidebar {
             if !listed {
                 continue;
             }
-            if seen_rows.insert(conversation.id.clone()) {
+            let first_seen = seen_rows.insert(conversation.id.clone());
+            if first_seen {
                 if !recorded_head {
                     self.section_heads
                         .borrow_mut()
@@ -128,7 +129,7 @@ impl Sidebar {
                     .borrow_mut()
                     .push((conversation.id.clone(), unread.count > 0));
             }
-            let kind = if unread.count > 0 {
+            let kind = if first_seen && unread.count > 0 {
                 ListChild::Unread(unread.mentions > 0)
             } else {
                 ListChild::Plain
@@ -136,7 +137,7 @@ impl Sidebar {
             row_children.push((
                 v_flex()
                     .px_2()
-                    .child(self.conversation_row(conversation, watermark, section, &key, cx))
+                    .child(self.conversation_row(conversation, unread, section, &key, cx))
                     .into_any_element(),
                 kind,
             ));
@@ -389,17 +390,17 @@ impl Sidebar {
             );
         let header = match drop_target(section, &key) {
             Some(target) => {
-                let (this, accepts_dms) = (cx.entity().downgrade(), accepts_dms(section, &key));
+                let (this, accepts) = (cx.entity().downgrade(), drop_accepts(section, &key));
                 header
                     .drag_over::<ChannelDrag>(move |style, drag, _, cx| {
-                        if accepts_dms || !drag.is_dm {
+                        if accepts.allows(drag.is_dm, drag.private) {
                             style.bg(cx.theme().sidebar_foreground.opacity(0.12))
                         } else {
                             style
                         }
                     })
                     .on_drop(move |drag: &ChannelDrag, _, cx| {
-                        if !accepts_dms && drag.is_dm {
+                        if !accepts.allows(drag.is_dm, drag.private) {
                             return;
                         }
                         let _ = this.update(cx, |sidebar, cx| {
@@ -474,6 +475,18 @@ impl Sidebar {
                 _ => true,
             }
         };
+        let mut unreads_section_ids: HashSet<ChannelId> = HashSet::new();
+        let unread_all: Vec<&Conversation> = if self.home_prefs.unreads_section {
+            let rows: Vec<&Conversation> = self
+                .home_channels()
+                .chain(&self.fixtures.dms)
+                .filter(|c| self.unread_in(c, watermark).count > 0)
+                .collect();
+            unreads_section_ids.extend(rows.iter().map(|c| c.id.clone()));
+            rows
+        } else {
+            Vec::new()
+        };
         let mut list = Vec::new();
         // Dedicated VIPs section at top of Home when VIP colleagues are configured (`F-SHELL-058`).
         if !self.vip_users.trim().is_empty() {
@@ -486,7 +499,8 @@ impl Sidebar {
                 .dms
                 .iter()
                 .filter(|conv| {
-                    home_keep(conv)
+                    !unreads_section_ids.contains(&conv.id)
+                        && home_keep(conv)
                         && conv.user.as_ref().is_some_and(|uid| {
                             let u = self.fixtures.user(uid);
                             let handle = u.map(|x| x.name.as_str()).unwrap_or("");
@@ -518,31 +532,32 @@ impl Sidebar {
                 );
             }
         }
-        if self.home_prefs.unreads_section {
-            let unread_all: Vec<&Conversation> = self
-                .home_channels()
-                .chain(&self.fixtures.dms)
-                .filter(|c| self.unread_in(c, watermark).count > 0)
-                .collect();
-            if !unread_all.is_empty() {
-                list.extend(self.section(
-                    "home-unreads-section".into(),
-                    ("Unreads", None),
-                    &unread_all,
-                    watermark,
-                    None,
-                    &mut seen_rows,
-                    now_secs,
-                    cx,
-                ));
-            }
+        if !unread_all.is_empty() {
+            list.extend(self.section(
+                "home-unreads-section".into(),
+                ("Unreads", None),
+                &unread_all,
+                watermark,
+                None,
+                &mut seen_rows,
+                now_secs,
+                cx,
+            ));
         }
-        let has_server_stars = sections.iter().any(|s| s.kind == SectionKind::Stars);
+        let stars_section_id = sections
+            .iter()
+            .find(|s| s.kind == SectionKind::Stars)
+            .map(|s| s.id.as_str());
+        let has_server_stars = stars_section_id.is_some();
         if !has_server_stars && !self.local_starred.is_empty() {
             let starred_rows: Vec<&Conversation> = self
                 .home_channels()
                 .chain(&self.fixtures.dms)
-                .filter(|c| self.local_starred.contains(&c.id) && home_keep(c))
+                .filter(|c| {
+                    !unreads_section_ids.contains(&c.id)
+                        && self.local_starred.contains(&c.id)
+                        && home_keep(c)
+                })
                 .collect();
             if !starred_rows.is_empty() {
                 list.extend(
@@ -570,13 +585,22 @@ impl Sidebar {
         if sections.is_empty() {
             let mut filtered_ch: Vec<&Conversation> = self
                 .home_channels()
-                .filter(|c| !self.local_starred.contains(&c.id) && home_keep(c))
+                .filter(|c| {
+                    !unreads_section_ids.contains(&c.id)
+                        && !self.local_starred.contains(&c.id)
+                        && home_keep(c)
+                })
                 .collect();
             let mut filtered_dm: Vec<&Conversation> = self
                 .fixtures
                 .dms
                 .iter()
-                .filter(|c| !self.local_starred.contains(&c.id) && self.dm_open(c) && home_keep(c))
+                .filter(|c| {
+                    !unreads_section_ids.contains(&c.id)
+                        && !self.local_starred.contains(&c.id)
+                        && self.dm_open(c)
+                        && home_keep(c)
+                })
                 .collect();
             if self.home_prefs.separate_private {
                 let (mut private, mut public): (Vec<&Conversation>, Vec<&Conversation>) =
@@ -652,13 +676,27 @@ impl Sidebar {
             .collect();
         ranked.sort_by_key(|section| rank(&section.kind));
         let mut claimed: HashMap<&ChannelId, &str> = HashMap::new();
-        if !has_server_stars {
+        if let Some(stars_id) = stars_section_id {
+            for (id, &(starred, _)) in &self.pending_star {
+                if starred {
+                    claimed.insert(id, stars_id);
+                }
+            }
+        } else {
             for id in &self.local_starred {
                 claimed.entry(id).or_insert("local-starred");
             }
         }
         for section in ranked {
             for id in &section.channel_ids {
+                if section.kind == SectionKind::Stars
+                    && self
+                        .pending_star
+                        .get(id)
+                        .is_some_and(|&(starred, _)| !starred)
+                {
+                    continue;
+                }
                 claimed.entry(id).or_insert(section.id.as_str());
             }
         }
@@ -666,11 +704,13 @@ impl Sidebar {
             let mut rows: Vec<&Conversation> = match section.kind {
                 SectionKind::Channels => self
                     .home_channels()
-                    .filter(|c| !claimed.contains_key(&c.id) && !(connect && c.is_ext_shared))
+                    .filter(|c| {
+                        !claimed.contains_key(&c.id) && !(connect && c.is_external_connect())
+                    })
                     .collect(),
                 SectionKind::SlackConnect => self
                     .home_channels()
-                    .filter(|c| c.is_ext_shared && !claimed.contains_key(&c.id))
+                    .filter(|c| c.is_external_connect() && !claimed.contains_key(&c.id))
                     .collect(),
                 SectionKind::DirectMessages => self
                     .fixtures
@@ -678,6 +718,24 @@ impl Sidebar {
                     .iter()
                     .filter(|c| !claimed.contains_key(&c.id) && self.dm_open(c))
                     .collect(),
+                SectionKind::Stars => {
+                    let mut ids: Vec<&ChannelId> = section
+                        .channel_ids
+                        .iter()
+                        .filter(|id| claimed.get(id) == Some(&section.id.as_str()))
+                        .collect();
+                    for (id, &(starred, _)) in &self.pending_star {
+                        if starred
+                            && claimed.get(id) == Some(&section.id.as_str())
+                            && !ids.contains(&id)
+                        {
+                            ids.push(id);
+                        }
+                    }
+                    ids.into_iter()
+                        .filter_map(|id| self.listed_conversation(id))
+                        .collect()
+                }
                 _ => section
                     .channel_ids
                     .iter()
@@ -685,7 +743,7 @@ impl Sidebar {
                     .filter_map(|id| self.listed_conversation(id))
                     .collect(),
             };
-            rows.retain(|c| home_keep(c));
+            rows.retain(|c| !unreads_section_ids.contains(&c.id) && home_keep(c));
             if rows.is_empty() && !builtin(&section.kind) && section.kind != SectionKind::Standard {
                 continue;
             }
@@ -944,7 +1002,7 @@ impl Sidebar {
     pub(super) fn conversation_row(
         &self,
         conversation: &Conversation,
-        watermark: Option<&Ts>,
+        unread: Unread,
         section: Option<&ChannelSection>,
         key: &SharedString,
         cx: &mut Context<Self>,
@@ -952,7 +1010,6 @@ impl Sidebar {
         let theme = cx.theme();
         let id = conversation.id.clone();
         let selected = self.active_home_page.is_none() && id == self.selected;
-        let unread = self.unread_in(conversation, watermark);
         let label = self.fixtures.conversation_label(conversation);
         // Focus mode marks new activity with a subtle dot instead of bolding and counts.
         let focus = self.self_state.focused();
@@ -1203,7 +1260,9 @@ impl Sidebar {
             private: matches!(kind, ConversationKind::PrivateChannel),
             is_dm: matches!(kind, ConversationKind::Im | ConversationKind::Mpim),
             from: section
-                .filter(|section| section.kind == SectionKind::Standard)
+                .filter(|section| {
+                    matches!(section.kind, SectionKind::Standard | SectionKind::Stars)
+                })
                 .map(|section| section.id.clone()),
             position: Point::default(),
         };
@@ -1215,16 +1274,16 @@ impl Sidebar {
         });
         let row = match drop_target(section, key) {
             Some(target) => {
-                let (this, accepts_dms) = (cx.entity().downgrade(), accepts_dms(section, key));
+                let (this, accepts) = (cx.entity().downgrade(), drop_accepts(section, key));
                 row.drag_over::<ChannelDrag>(move |style, drag, _, cx| {
-                    if accepts_dms || !drag.is_dm {
+                    if accepts.allows(drag.is_dm, drag.private) {
                         style.bg(cx.theme().sidebar_foreground.opacity(0.12))
                     } else {
                         style
                     }
                 })
                 .on_drop(move |drag: &ChannelDrag, _, cx| {
-                    if !accepts_dms && drag.is_dm {
+                    if !accepts.allows(drag.is_dm, drag.private) {
                         return;
                     }
                     let _ = this.update(cx, |sidebar, cx| {
@@ -1303,7 +1362,9 @@ impl Sidebar {
             ),
             starred: self.is_starred(&conversation.id),
             from: section
-                .filter(|section| section.kind == SectionKind::Standard)
+                .filter(|section| {
+                    matches!(section.kind, SectionKind::Standard | SectionKind::Stars)
+                })
                 .map(|section| (section.id.clone(), section.name.clone())),
             sections,
             level: self

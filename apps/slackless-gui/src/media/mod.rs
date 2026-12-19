@@ -13,9 +13,11 @@ mod picture;
 mod video_player;
 
 pub(crate) use audio_player::fetch_cached_media;
+#[cfg(test)]
+pub(crate) use audio_player::seed_inline_audio_in_window_for_test;
 pub use audio_player::{
     audio_state, cycle_audio_rate, media_cache_policy, seek_audio, set_media_cache_policy,
-    stop_audio, toggle_audio, toggle_audio_mute,
+    stop_audio, stop_inline_audio_for_window, toggle_audio, toggle_audio_mute,
 };
 pub use cache::{BoundedImageCache, DEFAULT_MEDIA_IMAGE_CACHE_BYTES, TRANSIENT_IMAGE_CACHE_BYTES};
 pub(crate) use cache::{default_image_cache, set_default_image_cache};
@@ -38,8 +40,6 @@ pub(crate) use pdf::{
     evict_pdf_image, extract_pdf_doc_page_text, fetch_open_pdf_doc, render_pdf_doc_page,
 };
 pub use picture::{Picture, thumb_tiny_source};
-#[cfg(test)]
-pub(crate) use video_player::seed_inline_video_for_test;
 pub use video_player::{
     InlineVideoMeta, VideoSurface, active_pip_video, cycle_inline_video_rate, finish_transcription,
     format_playback_rate, format_video_time, inline_video_begin_paint, inline_video_finish_paint,
@@ -48,8 +48,11 @@ pub use video_player::{
     play_inline_video_with_meta, progress_fraction, render_video_surface,
     reset_transcriptions_for_workspace_switch, sanitize_secs, seek_inline_video,
     stop_active_inline_video, stop_inline_video, stop_inline_video_for_expand,
-    toggle_inline_video_mute, toggle_inline_video_pause, transcribe_media, video_scrub_bar,
+    stop_inline_video_for_window, toggle_inline_video_mute, toggle_inline_video_pause,
+    transcribe_media, video_scrub_bar,
 };
 pub(crate) use video_player::{
     VIDEO_FRAME_INTERVAL, copy_player_surface, inline_media_active, take_inline_handoff_for_viewer,
 };
+#[cfg(test)]
+pub(crate) use video_player::{seed_inline_video_for_test, seed_inline_video_in_window_for_test};

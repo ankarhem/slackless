@@ -4,7 +4,7 @@ use slackless_core::NotifyLevel;
 use slackless_core::types::{ChannelId, Conversation, Message, Ts};
 
 use super::helpers::mentions_user;
-use super::{Sidebar, Unread};
+use super::{NavItem, Sidebar, Unread};
 
 impl Sidebar {
     /// The dock badge count: unread Activity items plus unread DM messages.
@@ -46,13 +46,22 @@ impl Sidebar {
             .and_then(|history| history.iter().map(|message| &message.ts).max().cloned())
     }
 
+    /// Whether `id`'s unread badge should be suppressed because it is the actively displayed
+    /// conversation and has not been explicitly marked unread.
+    pub(super) fn suppresses_selected(&self, id: &ChannelId) -> bool {
+        *id == self.selected
+            && self.active_home_page.is_none()
+            && matches!(self.active_nav, NavItem::Home | NavItem::Dms)
+            && !self.explicit_unread.contains(id)
+    }
+
     /// Messages in `conversation` the signed-in user has not read (see [`Unread`]).
     pub(super) fn unread_messages(
         &self,
         conversation: &Conversation,
         watermark: Option<&Ts>,
     ) -> Vec<&Message> {
-        if conversation.id == self.selected || self.read.contains(&conversation.id) {
+        if self.suppresses_selected(&conversation.id) || self.read.contains(&conversation.id) {
             return Vec::new();
         }
         let history = self.fixtures.messages.get(&conversation.id);
@@ -72,7 +81,7 @@ impl Sidebar {
     pub(super) fn unread_in(&self, conversation: &Conversation, watermark: Option<&Ts>) -> Unread {
         // Live: Slack's own unread state. A DM's unread messages all count as mentions.
         let unread = if let Some(counts) = self.fixtures.counts.get(&conversation.id) {
-            if conversation.id == self.selected || self.read.contains(&conversation.id) {
+            if self.suppresses_selected(&conversation.id) || self.read.contains(&conversation.id) {
                 return Unread::default();
             }
             Unread {

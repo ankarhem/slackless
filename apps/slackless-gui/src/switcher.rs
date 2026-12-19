@@ -13,9 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Enter, Escape, InputEvent, MoveDown, MoveUp, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -50,6 +49,8 @@ pub enum SwitcherEvent {
     /// The highlighted or hovered switcher row points at a joined conversation; speculatively
     /// warm its local history & author avatars before Enter/click lands.
     Prefetch(ChannelId),
+    /// The user dismissed the switcher via Escape or the close button.
+    Close,
 }
 
 #[derive(Clone)]
@@ -166,7 +167,7 @@ fn user_extra_keys(user: &User, primary_label: &str) -> Vec<String> {
 
 pub struct QuickSwitcher {
     fixtures: Arc<Fixtures>,
-    input: Entity<TextareaState>,
+    input: Entity<InputState>,
     scroll: UniformListScrollHandle,
     query: String,
     selected: usize,
@@ -198,11 +199,8 @@ impl QuickSwitcher {
         cx: &mut App,
     ) -> Entity<QuickSwitcher> {
         cx.new(|cx| {
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Where would you like to go?")
-                    .auto_grow(1, 1)
-            });
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Where would you like to go?"));
             let subscriptions = vec![cx.subscribe_in(
                 &input,
                 window,
@@ -598,13 +596,13 @@ impl QuickSwitcher {
         cx.stop_propagation();
     }
 
-    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending();
-        window.close_dialog(cx);
+        cx.emit(SwitcherEvent::Close);
         cx.stop_propagation();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
@@ -614,7 +612,7 @@ impl QuickSwitcher {
             "enter" => self.confirm(cx),
             "escape" => {
                 self.cancel_pending();
-                window.close_dialog(cx);
+                cx.emit(SwitcherEvent::Close);
             }
             _ => return,
         }
@@ -946,7 +944,7 @@ impl Render for QuickSwitcher {
             .w_full()
             .gap_2()
             // Capture the focused input's MoveUp/MoveDown/Enter/Escape actions before
-            // TextareaState consumes them (GPUI dispatches keybound actions ahead of
+            // InputState consumes them (GPUI dispatches keybound actions ahead of
             // capture_key_down).
             .capture_action(cx.listener(Self::on_up))
             .capture_action(cx.listener(Self::on_down))
@@ -959,7 +957,7 @@ impl Render for QuickSwitcher {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        crate::preferences::search_input_box(&self.input, cx)
+                        crate::ui::forms::single_line_search_box(&self.input, cx)
                             .flex_1()
                             .min_w_0(),
                     )
@@ -970,9 +968,9 @@ impl Render for QuickSwitcher {
                             .with_size(Size::Small)
                             .icon(IconName::X)
                             .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_pending();
-                                window.close_dialog(cx);
+                                cx.emit(SwitcherEvent::Close);
                             })),
                     ),
             )
@@ -997,6 +995,7 @@ impl Render for QuickSwitcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::gpui;
 
     #[gpui::test]
@@ -1199,7 +1198,9 @@ mod tests {
                 SwitcherEvent::OpenRemoteChannel(c) => {
                     opened_sub.borrow_mut().push(format!("rch:{}", c.id))
                 }
-                SwitcherEvent::SearchRemote(_) | SwitcherEvent::Prefetch(_) => {}
+                SwitcherEvent::SearchRemote(_)
+                | SwitcherEvent::Prefetch(_)
+                | SwitcherEvent::Close => {}
             })
             .detach();
         });
@@ -1371,24 +1372,28 @@ mod tests {
         fixtures.users_mut().clear();
 
         let fixtures = Arc::new(fixtures);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let opened_sub = opened.clone();
         let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
         let slot = mounted.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let switcher = QuickSwitcher::new(fixtures.clone(), window, cx);
+            cx.subscribe_in(
+                &switcher,
+                window,
+                move |_, _, event: &SwitcherEvent, window, cx| match event {
+                    SwitcherEvent::Open(ch) => opened_sub.borrow_mut().push(ch.clone()),
+                    SwitcherEvent::Close => window.close_dialog(cx),
+                    _ => {}
+                },
+            )
+            .detach();
             *slot.borrow_mut() = Some(switcher);
             let host = cx.new(|_| gpui::Empty);
             gpui_kit::component::Root::new(host, window, cx)
         });
         let switcher = mounted.borrow_mut().take().unwrap();
-        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
-        let opened_sub = opened.clone();
         cx.update(|window, cx| {
-            cx.subscribe(&switcher, move |_, event, _| {
-                if let SwitcherEvent::Open(ch) = event {
-                    opened_sub.borrow_mut().push(ch.clone());
-                }
-            })
-            .detach();
             let switcher_in_dialog = switcher.clone();
             window.open_dialog(cx, move |dialog, _, _| {
                 dialog
@@ -1741,12 +1746,21 @@ mod tests {
         let slot = mounted.clone();
         let (_root, vcx) = cx.add_window_view(move |window, cx| {
             let switcher = QuickSwitcher::new(fixtures.clone(), window, cx);
-            cx.subscribe(&switcher, move |_, _, ev: &SwitcherEvent, _| match ev {
-                SwitcherEvent::Open(ch) => ev_sub.borrow_mut().push(format!("open:{ch}")),
-                SwitcherEvent::SearchRemote(q) => ev_sub.borrow_mut().push(format!("remote:{q}")),
-                SwitcherEvent::Prefetch(ch) => ev_sub.borrow_mut().push(format!("prefetch:{ch}")),
-                _ => {}
-            })
+            cx.subscribe_in(
+                &switcher,
+                window,
+                move |_, _, ev: &SwitcherEvent, window, cx| match ev {
+                    SwitcherEvent::Open(ch) => ev_sub.borrow_mut().push(format!("open:{ch}")),
+                    SwitcherEvent::SearchRemote(q) => {
+                        ev_sub.borrow_mut().push(format!("remote:{q}"))
+                    }
+                    SwitcherEvent::Prefetch(ch) => {
+                        ev_sub.borrow_mut().push(format!("prefetch:{ch}"))
+                    }
+                    SwitcherEvent::Close => window.close_dialog(cx),
+                    _ => {}
+                },
+            )
             .detach();
             *slot.borrow_mut() = Some(switcher);
             let host = cx.new(|_| gpui::Empty);

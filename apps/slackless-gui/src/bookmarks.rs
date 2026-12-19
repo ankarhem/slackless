@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -352,12 +352,7 @@ pub fn bar(
 }
 
 /// One labelled input of the add-link dialog.
-fn field(
-    label: &'static str,
-    selector: &'static str,
-    input: &Entity<TextareaState>,
-    cx: &App,
-) -> Div {
+fn field(label: &'static str, selector: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
     v_flex()
         .gap_1()
         .child(
@@ -367,14 +362,14 @@ fn field(
                 .child(label),
         )
         .child(
-            crate::preferences::text_input_box(input, false, cx)
+            crate::ui::forms::single_line_input_box(input, cx)
                 .debug_selector(move || selector.to_owned()),
         )
 }
 
 struct AddBookmarkForm {
-    link: Entity<TextareaState>,
-    title: Entity<TextareaState>,
+    link: Entity<InputState>,
+    title: Entity<InputState>,
     error: Option<&'static str>,
     on_add: OnAdd,
     _subs: Vec<Subscription>,
@@ -448,16 +443,8 @@ pub fn open_add_dialog(
 ) {
     let on_add: OnAdd = Rc::new(on_add);
     let form = cx.new(|cx| {
-        let link = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("https://…")
-                .auto_grow(1, 1)
-        });
-        let title = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Title")
-                .auto_grow(1, 1)
-        });
+        let link = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let _subs = vec![
             cx.subscribe_in(
                 &link,
@@ -897,6 +884,142 @@ mod tests {
             *add_clicks.borrow(),
             1,
             "Add a bookmark button must stay clickable even with 15 bookmarks"
+        );
+    }
+
+    #[gpui::test]
+    fn add_bookmark_single_line_inputs_do_not_insert_newline_on_enter(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let slot: Rc<std::cell::RefCell<Option<Entity<AddBookmarkForm>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let form = cx.new(|cx| {
+                let link = cx.new(|cx| InputState::new(window, cx).placeholder("https://…"));
+                let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+                let _subs = vec![
+                    cx.subscribe_in(
+                        &link,
+                        window,
+                        |this: &mut AddBookmarkForm, _, event: &InputEvent, window, cx| match event
+                        {
+                            InputEvent::Change if this.error.is_some() => {
+                                this.error = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter { .. } => this.submit(window, cx),
+                            _ => {}
+                        },
+                    ),
+                    cx.subscribe_in(
+                        &title,
+                        window,
+                        |this: &mut AddBookmarkForm, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                this.submit(window, cx);
+                            }
+                        },
+                    ),
+                ];
+                AddBookmarkForm {
+                    link,
+                    title,
+                    error: None,
+                    on_add: Rc::new(|_, _, _| {}),
+                    _subs,
+                }
+            });
+            *slot_in.borrow_mut() = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let form = slot.borrow_mut().take().expect("AddBookmarkForm");
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let focus = form.read(cx).link.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("not-a-url");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let f = form.read(cx);
+            let val = f.link.read(cx).value();
+            assert_eq!(val, "not-a-url");
+            assert!(
+                !val.contains('\n'),
+                "pressing Enter in bookmark Link InputState must not insert a newline; got {val:?}"
+            );
+            assert!(
+                f.error.is_some(),
+                "invalid URL submit on Enter should set validation error"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn add_bookmark_dialog_enter_with_invalid_url_does_not_dismiss_dialog_or_insert_newline(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct EmptyHost;
+        impl Render for EmptyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyHost);
+            Root::new(host, window, cx)
+        });
+
+        let added: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let added_in = added.clone();
+        vcx.update(|window, cx| {
+            open_add_dialog(window, cx, move |title, url, _| {
+                added_in.borrow_mut().push((title, url));
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+
+        vcx.simulate_input("not-a-url");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "pressing Enter with an invalid URL inside open_dialog must NOT propagate to Dialog::Confirm and dismiss the dialog"
+            );
+            assert_eq!(
+                window.focused_input(cx).map(|input| input.value(cx)),
+                Some(SharedString::from("not-a-url")),
+                "pressing Enter must not insert a newline into the single-line Link input"
+            );
+        });
+        assert!(added.borrow().is_empty(), "invalid URL must not submit");
+        assert!(
+            vcx.debug_bounds("link-error").is_some(),
+            "inline validation error must remain visible after Enter with invalid URL"
         );
     }
 }

@@ -115,7 +115,7 @@ impl App {
                 pinned: *pinned,
             }
             .into(),
-            MessageChange::MarkUnread { ts } => MessagingCommand::MarkRead {
+            MessageChange::MarkUnread { ts } => MessagingCommand::MarkUnread {
                 channel,
                 ts: ts.clone(),
             }
@@ -547,6 +547,15 @@ impl App {
     /// Files, ...) marks nothing: the conversation behind it is not what the reader is looking at.
     pub(super) fn mark_open_read(&mut self, cx: &mut Context<Self>) {
         if self.page == MainPage::Unreads {
+            if self.right_pane != RightPane::None
+                || self.search_menu_open
+                || self.picker.is_some()
+                || self.remind_menu.is_some()
+                || self.image_viewer.is_some()
+                || self.user_menu_open
+            {
+                return;
+            }
             self.unreads.update(cx, |view, cx| {
                 view.handle_key("escape", cx);
             });

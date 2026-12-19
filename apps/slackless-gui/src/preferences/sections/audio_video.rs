@@ -570,6 +570,7 @@ impl Preferences {
         let (border, muted, card_bg) = (theme.border, theme.muted_foreground, theme.muted);
         let active_cam = self.settings.huddle_camera_device;
         let preview_on = self.camera_preview_on;
+        let preview_starting = self.camera_preview_starting;
 
         let picker = v_flex()
             .gap_2()
@@ -584,11 +585,13 @@ impl Preferences {
                             active_cam.is_none(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.huddle_camera_device = None;
-                            if this.camera_preview_on {
-                                this.start_camera_preview(cx);
+                            if this.settings.huddle_camera_device.is_some() {
+                                this.settings.huddle_camera_device = None;
+                                if this.camera_preview_on {
+                                    this.restart_camera_preview(cx);
+                                }
+                                this.changed(cx);
                             }
-                            this.changed(cx);
                         })),
                     )
                     .children(self.cameras.iter().enumerate().map(|(ix, cam)| {
@@ -596,11 +599,13 @@ impl Preferences {
                         let cam_idx = cam.index;
                         self.device_choice_button(("prefs-cam", ix), cam.name.clone(), selected)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.huddle_camera_device = Some(cam_idx);
-                                if this.camera_preview_on {
-                                    this.start_camera_preview(cx);
+                                if this.settings.huddle_camera_device != Some(cam_idx) {
+                                    this.settings.huddle_camera_device = Some(cam_idx);
+                                    if this.camera_preview_on {
+                                        this.restart_camera_preview(cx);
+                                    }
+                                    this.changed(cx);
                                 }
-                                this.changed(cx);
                             }))
                     })),
             )
@@ -615,18 +620,24 @@ impl Preferences {
                     self.btn(
                         Button::new("prefs-cam-preview-toggle")
                             .outline()
+                            .disabled(preview_starting)
                             .icon(if preview_on {
                                 IconName::VideoOff
                             } else {
                                 IconName::Video
                             })
-                            .label(if preview_on {
+                            .label(if preview_starting {
+                                "Starting camera…"
+                            } else if preview_on {
                                 "Stop camera preview"
                             } else {
                                 "Preview camera"
                             }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.camera_preview_starting {
+                            return;
+                        }
                         if this.camera_preview_on {
                             this.stop_camera_preview(cx);
                             cx.notify();

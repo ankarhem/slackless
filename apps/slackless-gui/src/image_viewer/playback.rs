@@ -209,6 +209,27 @@ impl PdfPlayback {
     }
 }
 
+/// Evict uniquely-owned PDF page and minimap-thumbnail textures from GPUI's window sprite atlas
+/// when tearing down a [`PdfPlayback`]. Textures still referenced elsewhere (such as
+/// `PdfRenderCache`) are left resident for instant cache hits; returns the number of textures
+/// evicted from `window`.
+fn evict_pdf_playback_textures(pb: &mut PdfPlayback, window: &mut Window) -> usize {
+    let mut evicted = 0;
+    for (_, (_, img)) in pb.pages.drain() {
+        if Arc::strong_count(&img) == 1 {
+            crate::media::evict_pdf_image(img, Some(window));
+            evicted += 1;
+        }
+    }
+    for (_, img) in pb.thumbs.drain() {
+        if Arc::strong_count(&img) == 1 {
+            crate::media::evict_pdf_image(img, Some(window));
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
 impl ImageViewer {
     /// The shown video's playback, if a video is shown.
     pub(super) fn video_playback(&self) -> Option<&VideoPlayback> {
@@ -229,7 +250,7 @@ impl ImageViewer {
     /// Sync playback to the shown item: stop whatever played before, then open a PDF document
     /// or start the video.
     pub(super) fn sync_current_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_playback();
+        self.stop_playback(Some(window));
         match self.current().media.clone() {
             ViewerMedia::Image => {}
             ViewerMedia::Pdf(_) => self.open_pdf_document(window, cx),
@@ -240,38 +261,33 @@ impl ImageViewer {
     /// Stop and drop any active video player and background tasks immediately.
     pub fn stop_video(&mut self) {
         if matches!(self.playback, Some(Playback::Video(_))) {
-            self.stop_playback();
+            self.stop_playback(None);
         }
     }
 
     /// Stop and drop any active PDF render tasks and page state immediately.
-    pub fn stop_pdf(&mut self) {
+    pub fn stop_pdf(&mut self, window: Option<&mut Window>) {
         if matches!(self.playback, Some(Playback::Pdf(_))) {
-            self.stop_playback();
+            self.stop_playback(window);
         }
     }
 
     /// Drop the playback and its tasks; a load still in flight lands on a newer generation.
-    pub(super) fn stop_playback(&mut self) {
+    /// When `window` is provided, evicts any uniquely-owned PDF page/thumbnail textures from
+    /// GPUI's sprite atlas immediately so stepping away from a PDF never leaks GPU memory.
+    pub(super) fn stop_playback(&mut self, window: Option<&mut Window>) {
         self.media_gen = self.media_gen.wrapping_add(1);
-        self.playback = None;
+        if let Some(Playback::Pdf(mut pb)) = self.playback.take()
+            && let Some(window) = window
+        {
+            evict_pdf_playback_textures(&mut pb, window);
+        }
     }
 
     /// Evict decoded full-resolution image and PDF page textures loaded by this viewer from GPUI's
     /// window & asset caches and immediately stop any active video playback or PDF render tasks.
     pub fn evict_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video();
-        let active_pdf_pages: Vec<Arc<RenderImage>> = self
-            .pdf_playback()
-            .map(|pb| {
-                pb.pages
-                    .values()
-                    .map(|(_, img)| img.clone())
-                    .chain(pb.thumbs.values().cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.stop_pdf();
         let pdf_ids: Vec<String> = self
             .images
             .iter()
@@ -283,10 +299,180 @@ impl ImageViewer {
         if !pdf_ids.is_empty() {
             crate::media::evict_viewer_pdf_pages(&pdf_ids, window, cx);
         }
-        for img in active_pdf_pages {
-            crate::media::evict_pdf_image(img, Some(window));
-        }
+        self.stop_pdf(Some(window));
         self.image_cache
             .update(cx, |cache, cx| cache.clear(Some(window), cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, IntoElement, Render};
+
+    use super::*;
+    use crate::image_viewer::item::{ViewerImage, ViewerPdf, empty_placeholder_source};
+
+    fn dummy_texture() -> Arc<RenderImage> {
+        let buf = image::RgbaImage::new(2, 2);
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            buf
+        )]))
+    }
+
+    fn empty_pdf_playback() -> PdfPlayback {
+        PdfPlayback {
+            loading_doc: false,
+            doc: None,
+            page_dims: Vec::new(),
+            cached_page_layout: None,
+            cached_minimap_layout: None,
+            page_index: 0,
+            page_count: None,
+            pages: HashMap::new(),
+            thumbs: HashMap::new(),
+            page_texts: HashMap::new(),
+            page_bounds: HashMap::new(),
+            selection: None,
+            rendering: HashSet::new(),
+            rendering_thumbs: HashSet::new(),
+            extracting_text: HashSet::new(),
+            error: None,
+            scroll: ScrollHandle::new(),
+            minimap_scroll: ScrollHandle::new(),
+            last_synced_minimap_page: None,
+            _doc_task: None,
+            render_tasks: HashMap::new(),
+            thumb_tasks: HashMap::new(),
+            text_tasks: HashMap::new(),
+        }
+    }
+
+    #[gpui::test]
+    fn evict_pdf_playback_textures_drops_only_uniquely_owned_pages_and_thumbs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, vcx) = cx.add_window_view(|_, _| gpui::Empty);
+        vcx.update(|window, _| {
+            let unique_page = dummy_texture();
+            let unique_page_weak = Arc::downgrade(&unique_page);
+            let shared_page = dummy_texture();
+            let shared_cache_hold = Arc::clone(&shared_page);
+            let thumb0 = dummy_texture();
+            let thumb0_weak = Arc::downgrade(&thumb0);
+            let thumb1 = dummy_texture();
+            let thumb1_weak = Arc::downgrade(&thumb1);
+
+            let mut pb = empty_pdf_playback();
+            pb.pages.insert(0, (1200, unique_page));
+            pb.pages.insert(1, (1200, shared_page));
+            pb.thumbs.insert(0, thumb0);
+            pb.thumbs.insert(1, thumb1);
+
+            let evicted = evict_pdf_playback_textures(&mut pb, window);
+            assert_eq!(
+                evicted, 3,
+                "only the 1 uniquely-owned page and 2 minimap thumbs should be evicted"
+            );
+            assert!(pb.pages.is_empty());
+            assert!(pb.thumbs.is_empty());
+            assert!(unique_page_weak.upgrade().is_none());
+            assert!(thumb0_weak.upgrade().is_none());
+            assert!(thumb1_weak.upgrade().is_none());
+            assert_eq!(
+                Arc::strong_count(&shared_cache_hold),
+                1,
+                "shared texture held by PdfRenderCache must remain alive"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn stepping_away_from_pdf_stops_playback_and_releases_unique_textures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let items = Rc::new(vec![
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "deck.pdf".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Pdf(ViewerPdf {
+                    file_id: "F_PDF_STEP_EVICT".into(),
+                    url: String::new(),
+                    local_path: None,
+                }),
+            },
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "photo.png".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Image,
+            },
+        ]);
+
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let iv = host.read(cx).0.clone();
+            let unique_page = dummy_texture();
+            let unique_page_weak = Arc::downgrade(&unique_page);
+            let shared_page = dummy_texture();
+            let shared_hold = Arc::clone(&shared_page);
+            let thumb = dummy_texture();
+            let thumb_weak = Arc::downgrade(&thumb);
+
+            let gen_before = iv.update(cx, |v, _| {
+                let mut pb = empty_pdf_playback();
+                pb.pages.insert(0, (1200, unique_page));
+                pb.pages.insert(1, (1200, shared_page));
+                pb.thumbs.insert(0, thumb);
+                v.playback = Some(Playback::Pdf(Box::new(pb)));
+                v.media_gen
+            });
+
+            // Stepping from PDF -> Image calls sync_current_media -> stop_playback(Some(window)).
+            iv.update(cx, |v, cx| v.step(1, window, cx));
+            assert!(!iv.read(cx).is_pdf());
+            assert!(iv.read(cx).pdf_playback().is_none());
+            assert!(iv.read(cx).media_gen > gen_before);
+            assert!(
+                unique_page_weak.upgrade().is_none(),
+                "uniquely-owned PDF page texture must be evicted on step away"
+            );
+            assert!(
+                thumb_weak.upgrade().is_none(),
+                "minimap thumbnail texture must be evicted on step away"
+            );
+            assert_eq!(
+                Arc::strong_count(&shared_hold),
+                1,
+                "externally cached PDF page texture must remain valid after stepping away"
+            );
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
     }
 }

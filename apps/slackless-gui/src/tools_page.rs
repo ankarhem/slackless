@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -47,7 +47,7 @@ pub struct ToolsPage {
     fixtures: Arc<Fixtures>,
     team_id: slackless_core::types::TeamId,
     tab: ToolsTab,
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
     connect_invites: Option<Result<Vec<slackless_core::api::ConnectInvite>, String>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -58,9 +58,8 @@ impl ToolsPage {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<ToolsPage> {
         cx.new(|cx| {
             let filter = cx.new(|cx| {
-                TextareaState::new(window, cx)
+                InputState::new(window, cx)
                     .placeholder("Filter apps, commands, or connected organizations\u{2026}")
-                    .auto_grow(1, 1)
             });
             let subscriptions = vec![
                 cx.subscribe(&filter, |_: &mut ToolsPage, _, _: &InputEvent, cx| {
@@ -931,7 +930,7 @@ impl Render for ToolsPage {
                     .children(tabs),
             )
             .child(
-                crate::preferences::search_input_box(&self.filter, cx)
+                crate::ui::forms::single_line_search_box(&self.filter, cx)
                     .flex_none()
                     .mx_4()
                     .mt_3(),

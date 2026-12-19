@@ -23,6 +23,45 @@ type DialogOptionGroup = (Option<String>, Vec<(String, String)>);
 /// Suggestion key prefix routed to the active [`LegacyDialogView`].
 pub(in crate::app) const LEGACY_DIALOG_SUGGEST_PREFIX: &str = "legacy-dialog-";
 
+/// Text field backing state for legacy Slack dialog elements: single-line `text` inputs use
+/// `InputState` (never inserting `\n` on Enter) while `textarea` elements use `TextareaState`.
+#[derive(Clone)]
+enum LegacyFieldState {
+    Single(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+
+impl LegacyFieldState {
+    fn value(&self, cx: &gpui::App) -> SharedString {
+        match self {
+            Self::Single(st) => st.read(cx).value(),
+            Self::Multi(st) => st.read(cx).value(),
+        }
+    }
+
+    fn focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        match self {
+            Self::Single(st) => st.read(cx).focus_handle(cx),
+            Self::Multi(st) => st.read(cx).focus_handle(cx),
+        }
+    }
+
+    fn render_box(&self, cx: &gpui::App) -> Div {
+        match self {
+            Self::Single(st) => crate::ui::forms::single_line_input_box(st, cx),
+            Self::Multi(st) => preferences::text_input_box(st, true, cx),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_value(&self, value: &str, window: &mut Window, cx: &mut gpui::App) {
+        match self {
+            Self::Single(st) => st.update(cx, |s, cx| s.set_value(value, window, cx)),
+            Self::Multi(st) => st.update(cx, |s, cx| s.set_value(value, window, cx)),
+        }
+    }
+}
+
 struct LegacyDialogView {
     app: WeakEntity<App>,
     /// The workspace whose app opened this dialog (`None`: the shown one); its connection carries
@@ -32,14 +71,14 @@ struct LegacyDialogView {
     dialog_id: String,
     dialog: LegacyDialog,
     /// Single-line / multi-line text inputs keyed by element `name`.
-    text_inputs: HashMap<String, Entity<TextareaState>>,
+    text_inputs: HashMap<String, LegacyFieldState>,
     /// Selected option value per `"select"` element `name`.
     select_values: HashMap<String, String>,
     /// Selected option display label per `"select"` element `name` (used when an external
     /// suggestion is chosen and later cleared or refreshed).
     select_labels: HashMap<String, String>,
     /// Inline search inputs for `data_source == "external"` select elements.
-    external_queries: HashMap<String, Entity<TextareaState>>,
+    external_queries: HashMap<String, Entity<InputState>>,
     /// Cached suggestions returned by `dialog.selectSuggestion` per element `name`.
     external_options: HashMap<String, Vec<(String, String)>>,
     /// External select element names currently awaiting suggestions.
@@ -67,7 +106,7 @@ impl LegacyDialogView {
         let mut select_labels = HashMap::new();
         let mut external_queries = HashMap::new();
         let mut subscriptions = Vec::new();
-        let mut first_input: Option<Entity<TextareaState>> = None;
+        let mut first_focus: Option<gpui::FocusHandle> = None;
 
         for el in &dialog.elements {
             match el.kind.as_str() {
@@ -89,11 +128,7 @@ impl LegacyDialogView {
                                 .clone()
                                 .unwrap_or_else(|| "Search options\u{2026}".to_owned())
                         };
-                        let q = cx.new(|cx| {
-                            TextareaState::new(window, cx)
-                                .placeholder(placeholder)
-                                .auto_grow(1, 1)
-                        });
+                        let q = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                         subscriptions.push(cx.subscribe(
                             &q,
                             |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
@@ -105,38 +140,54 @@ impl LegacyDialogView {
                     let is_textarea = el.kind == "textarea";
                     let placeholder = el.placeholder.clone().unwrap_or_default();
                     let initial = el.value.clone().unwrap_or_default();
-                    let state = cx.new(|cx| {
-                        let mut st = TextareaState::new(window, cx)
-                            .placeholder(placeholder)
-                            .auto_grow(
-                                if is_textarea { 3 } else { 1 },
-                                if is_textarea { 6 } else { 1 },
-                            );
-                        if !initial.is_empty() {
-                            st.set_value(initial, window, cx);
-                        }
-                        st
-                    });
-                    if first_input.is_none() {
-                        first_input = Some(state.clone());
-                    }
                     let field_name = el.name.clone();
-                    subscriptions.push(cx.subscribe(
-                        &state,
-                        move |this, _, _: &gpui_kit::component::input::InputEvent, cx| {
-                            if this.field_errors.remove(&field_name).is_some() {
-                                cx.notify();
+                    let state = if is_textarea {
+                        let st = cx.new(|cx| {
+                            let mut st = TextareaState::new(window, cx)
+                                .placeholder(placeholder)
+                                .auto_grow(3, 6);
+                            if !initial.is_empty() {
+                                st.set_value(initial, window, cx);
                             }
-                        },
-                    ));
+                            st
+                        });
+                        subscriptions.push(cx.subscribe(
+                            &st,
+                            move |this, _, _: &gpui_kit::component::input::InputEvent, cx| {
+                                if this.field_errors.remove(&field_name).is_some() {
+                                    cx.notify();
+                                }
+                            },
+                        ));
+                        LegacyFieldState::Multi(st)
+                    } else {
+                        let st = cx.new(|cx| {
+                            let mut st = InputState::new(window, cx).placeholder(placeholder);
+                            if !initial.is_empty() {
+                                st.set_value(initial, window, cx);
+                            }
+                            st
+                        });
+                        subscriptions.push(cx.subscribe(
+                            &st,
+                            move |this, _, _: &gpui_kit::component::input::InputEvent, cx| {
+                                if this.field_errors.remove(&field_name).is_some() {
+                                    cx.notify();
+                                }
+                            },
+                        ));
+                        LegacyFieldState::Single(st)
+                    };
+                    if first_focus.is_none() {
+                        first_focus = Some(state.focus_handle(cx));
+                    }
                     text_inputs.insert(el.name.clone(), state);
                 }
             }
         }
 
-        if let Some(first) = first_input {
+        if let Some(focus) = first_focus {
             // Focused once the dialog is up, so the dialog hands focus back on close.
-            let focus = first.read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
 
@@ -263,7 +314,7 @@ impl LegacyDialogView {
                 _ => self
                     .text_inputs
                     .get(&el.name)
-                    .map(|st| st.read(cx).value().to_string())
+                    .map(|st| st.value(cx).to_string())
                     .unwrap_or_default(),
             };
             let trimmed = val.trim();
@@ -512,7 +563,7 @@ impl LegacyDialogView {
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    preferences::text_input_box(query_state, false, cx)
+                                    crate::ui::forms::single_line_input_box(query_state, cx)
                                         .bg(bg)
                                         .flex_1()
                                         .min_w_0(),
@@ -567,9 +618,7 @@ impl LegacyDialogView {
             }
             _ => {
                 if let Some(st) = self.text_inputs.get(&el.name) {
-                    preferences::text_input_box(st, el.kind == "textarea", cx)
-                        .bg(bg)
-                        .into_any_element()
+                    st.render_box(cx).bg(bg).into_any_element()
                 } else {
                     div().into_any_element()
                 }
@@ -855,7 +904,7 @@ mod tests {
 
         // Value shorter than min_length fails local validation.
         vcx.update_window_entity(&view, |this, window, cx| {
-            this.text_inputs["reason"].update(cx, |st, cx| st.set_value("ab", window, cx));
+            this.text_inputs["reason"].set_value("ab", window, cx);
         });
         let errs = vcx
             .read(|cx| view.read(cx).collect_and_validate(cx))
@@ -864,7 +913,7 @@ mod tests {
 
         // Valid value + external suggestion selection produces expected submission JSON.
         vcx.update_window_entity(&view, |this, window, cx| {
-            this.text_inputs["reason"].update(cx, |st, cx| st.set_value("maintenance", window, cx));
+            this.text_inputs["reason"].set_value("maintenance", window, cx);
             let key = this.suggest_key("owner");
             this.apply_suggestions(&key, vec![("Alice".into(), "U_ALICE".into())], cx);
             assert_eq!(this.external_options.get("owner").map(Vec::len), Some(1));
@@ -1030,7 +1079,7 @@ mod tests {
 
             // Exceeding max_length triggers validation error on submit; editing input clears field error.
             view.update(cx, |this, cx| {
-                this.text_inputs["note"].update(cx, |st, cx| st.set_value("toolong", window, cx));
+                this.text_inputs["note"].set_value("toolong", window, cx);
                 this.submit(window, cx);
                 assert!(
                     this.field_errors
@@ -1043,10 +1092,8 @@ mod tests {
             });
             let _ = window.draw(cx);
             let note_input = view.read(cx).text_inputs["note"].clone();
-            note_input.update(cx, |st, cx| {
-                st.set_value("ok", window, cx);
-                st.focus_handle(cx).focus(window, cx);
-            });
+            note_input.set_value("ok", window, cx);
+            note_input.focus_handle(cx).focus(window, cx);
             let _ = window.draw(cx);
         });
         vcx.simulate_input("!");

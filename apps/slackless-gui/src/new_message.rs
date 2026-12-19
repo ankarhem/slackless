@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -77,7 +77,7 @@ fn is_global_slash_command(invocation: &Invocation) -> bool {
 
 pub struct NewMessageView {
     pub(super) fixtures: Arc<Fixtures>,
-    pub(super) to: Entity<TextareaState>,
+    pub(super) to: Entity<InputState>,
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) picked: Vec<Picked>,
@@ -95,9 +95,8 @@ impl NewMessageView {
     ) -> Entity<NewMessageView> {
         cx.new(|cx| {
             let to = cx.new(|cx| {
-                TextareaState::new(window, cx)
+                InputState::new(window, cx)
                     .placeholder("#a-channel, @somebody, or somebody@example.com")
-                    .auto_grow(1, 1)
             });
             let composer =
                 Composer::new("Start a new message".into(), fixtures.clone(), window, cx);
@@ -418,7 +417,7 @@ impl Render for NewMessageView {
                             .children(chips)
                             .child(
                                 div().flex_1().min_w(px(140.)).child(
-                                    Textarea::new(&self.to)
+                                    Input::new(&self.to)
                                         .with_size(m.input_size)
                                         .appearance(false)
                                         .bordered(false),

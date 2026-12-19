@@ -791,7 +791,7 @@ impl PopoutWindow {
                     }
                     _ => {
                         (self.send)(
-                            MessagingCommand::MarkRead {
+                            MessagingCommand::MarkUnread {
                                 channel,
                                 ts: cursor,
                             }

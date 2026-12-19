@@ -109,7 +109,7 @@ impl Preferences {
                 .map(theme::swatch_color);
             let ac_preview = theme::parse_hex_rgb(&self.custom_accent_hex.read(cx).value())
                 .map(theme::swatch_color);
-            let hex_box = |state: &Entity<TextareaState>,
+            let hex_box = |state: &Entity<InputState>,
                            preview: Option<gpui_kit::gpui::Hsla>,
                            swatch_selector: &'static str| {
                 h_flex()
@@ -136,7 +136,7 @@ impl Preferences {
                     })
                     .child(
                         div().flex_1().min_w_0().child(
-                            Textarea::new(state)
+                            Input::new(state)
                                 .with_size(m.input_size)
                                 .font_family(mono.clone())
                                 .text_xs()

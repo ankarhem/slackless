@@ -1659,7 +1659,7 @@ fn search_view_empty_states_files_tab_and_search_menu_filter_rows_work(cx: &mut 
     use super::state::SearchEvent;
     use crate::search_menu::{SearchMenu, SearchMenuEvent, Snapshot};
     use gpui::{AppContext as _, Keystroke};
-    use gpui_kit::component::input::TextareaState;
+    use gpui_kit::component::input::InputState;
     use slackless_core::types::{File, FileId};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1681,7 +1681,7 @@ fn search_view_empty_states_files_tab_and_search_menu_filter_rows_work(cx: &mut 
     let win_m = cx.open_window(
         gpui::size(gpui::px(640.), gpui::px(760.)),
         move |window, cx| {
-            let inp = cx.new(|cx| TextareaState::new(window, cx));
+            let inp = cx.new(|cx| InputState::new(window, cx));
             let menu = SearchMenu::new(fx_m, inp, cx);
             cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
                 let tag = match ev {
@@ -2445,4 +2445,145 @@ fn search_view_modifiers_stripped_for_channels_and_huddle_transcripts(cx: &mut T
         let cached: Vec<&str> = v.cached_channels.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(cached, vec!["C0ENG"]);
     });
+}
+
+#[gpui::test]
+fn search_view_remote_sort_tab_switch_and_pagination_errors_render(cx: &mut TestAppContext) {
+    use super::state::{SearchEvent, SearchSource};
+    use slackless_core::store::SearchSort;
+    use slackless_core::types::FileId;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx = Arc::new(fx);
+
+    let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let requests_sub = requests.clone();
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let view = SearchView::new(fx, None, cx);
+        cx.subscribe(&view, move |_, _, event, _| match event {
+            SearchEvent::RemoteMessages { page, .. } => {
+                requests_sub.borrow_mut().push(format!("msg:{page}"));
+            }
+            SearchEvent::RemoteFiles { page, .. } => {
+                requests_sub.borrow_mut().push(format!("file:{page}"));
+            }
+            _ => {}
+        })
+        .detach();
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = mounted.borrow_mut().take().expect("SearchView mounted");
+
+    // 1. In Remote source on Channels tab, changing sort must NOT fetch remote messages.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.run("deploy".into(), cx);
+            v.set_source(SearchSource::Remote, cx);
+            v.set_tab(SearchTab::Channels, cx);
+        });
+    });
+    vcx.run_until_parked();
+    requests.borrow_mut().clear();
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_sort(SearchSort::Recent, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        requests.borrow().is_empty(),
+        "changing sort on Channels tab must not fire remote message request; got {:?}",
+        requests.borrow()
+    );
+
+    // 2. Switching back to Messages tab in Remote mode with empty remote_messages refetches page 1.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_tab(SearchTab::Messages, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        requests.borrow().as_slice(),
+        &["msg:1"],
+        "switching back to Messages tab in Remote mode after sort reset must fetch page 1"
+    );
+
+    // 3. Pagination error on remote messages (page 2 fails after page 1 loaded) renders inline error row.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let q = v.remote_query_string();
+            let sort = v.api_sort();
+            v.set_remote_messages(
+                &q,
+                sort,
+                1,
+                Ok(RemoteMessagePage {
+                    total: 2,
+                    page: 1,
+                    page_count: 2,
+                    hits: vec![RemoteMessageHit {
+                        channel: ChannelId::from("C0ENG"),
+                        channel_name: Some("engineering".into()),
+                        message: Message {
+                            ts: Ts::from("1700000001.000100"),
+                            user: Some(UserId::from("U0ALICE")),
+                            text: "deploy succeeded".into(),
+                            ..Default::default()
+                        },
+                    }],
+                }),
+                cx,
+            );
+            v.set_remote_messages(&q, sort, 2, Err("rate_limited".into()), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("search-remote-messages-error").is_some(),
+        "pagination error must render inline above Load more for remote messages"
+    );
+
+    // 4. Pagination error on remote files (page 2 fails after page 1 loaded) renders inline error row.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_tab(SearchTab::Files, cx);
+            let q = v.remote_query_string();
+            let sort = v.api_sort();
+            v.set_remote_files(
+                &q,
+                sort,
+                1,
+                Ok(RemoteFilePage {
+                    total: 2,
+                    page: 1,
+                    page_count: 2,
+                    files: vec![File {
+                        id: FileId::from("F0PAGERR"),
+                        name: Some("deploy.pdf".into()),
+                        title: Some("Deploy Plan".into()),
+                        filetype: Some("pdf".into()),
+                        pretty_type: Some("PDF".into()),
+                        ..Default::default()
+                    }],
+                }),
+                cx,
+            );
+            v.set_remote_files(&q, sort, 2, Err("timeout".into()), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("search-remote-files-error").is_some(),
+        "pagination error must render inline above Load more for remote files"
+    );
 }

@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
@@ -609,7 +609,7 @@ impl Sidebar {
 
     /// One of the sidebar's slim find fields: the Home list's "Find a conversation…" or the
     /// DM list's "Find a DM…". Slack's field is a slim 28px box led by its text-search glyph.
-    pub(super) fn find_field(&self, field: &Entity<TextareaState>, cx: &Context<Self>) -> Div {
+    pub(super) fn find_field(&self, field: &Entity<InputState>, cx: &Context<Self>) -> Div {
         let fg = cx.theme().sidebar_foreground;
         let border = fg.opacity(0.22);
         let dim = fg.opacity(0.65);
@@ -656,7 +656,7 @@ impl Sidebar {
                                 .child(placeholder),
                         )
                     })
-                    .child(Textarea::new(field).appearance(false).bordered(false)),
+                    .child(Input::new(field).appearance(false).bordered(false)),
             )
     }
 

@@ -138,14 +138,15 @@ impl Sidebar {
         if self.fixtures.sample {
             let mut sections = self.section_set().to_vec();
             for section in sections.iter_mut() {
-                if section.kind == SectionKind::Standard {
+                if matches!(section.kind, SectionKind::Standard | SectionKind::Stars) {
                     section.channel_ids.retain(|id| *id != channel);
                 }
             }
             if let Some(target) = to.as_ref().and_then(|to| {
-                sections
-                    .iter_mut()
-                    .find(|section| section.id == *to && section.kind == SectionKind::Standard)
+                sections.iter_mut().find(|section| {
+                    section.id == *to
+                        && matches!(section.kind, SectionKind::Standard | SectionKind::Stars)
+                })
             }) {
                 target.channel_ids.push(channel);
             }
@@ -304,7 +305,8 @@ impl Sidebar {
                             .map(|message| message.ts.clone())
                     });
             if let Some(latest) = latest {
-                if self.read.insert(channel.clone()) {
+                let cleared_explicit = self.explicit_unread.remove(channel);
+                if self.read.insert(channel.clone()) || cleared_explicit {
                     self.bump_unread_rev();
                 }
                 cx.emit(SidebarEvent::MarkRead {

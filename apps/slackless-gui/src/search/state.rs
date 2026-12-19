@@ -593,7 +593,7 @@ impl SearchView {
         self.clear_remote();
         if self.tab == SearchTab::Files {
             self.request_remote_files(1, cx);
-        } else if self.source == SearchSource::Remote {
+        } else if self.tab == SearchTab::Messages && self.source == SearchSource::Remote {
             self.request_remote_messages(1, cx);
         } else {
             cx.notify();
@@ -611,6 +611,13 @@ impl SearchView {
             && self.has_active_query()
         {
             self.request_remote_files(1, cx);
+        } else if tab == SearchTab::Messages
+            && self.source == SearchSource::Remote
+            && self.remote_messages.is_empty()
+            && !self.remote_messages_loading
+            && self.has_active_query()
+        {
+            self.request_remote_messages(1, cx);
         } else {
             cx.notify();
         }

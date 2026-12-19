@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Bounds, Canvas, EntityId, Global, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement as _, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, WindowId, canvas, div, px,
-    relative, rgb,
+    AnyElement, App, AsyncApp, Bounds, Canvas, EntityId, Global, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement as _, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement as _, Pixels, SharedString, Styled as _, Window,
+    WindowId, canvas, div, px, relative, rgb,
 };
 use slackless_core::huddle::{
     NativeVideoPlayer, TranscriptionProvider, resolve_local_file_provider,
@@ -170,6 +170,32 @@ impl InlineVideoManager {
             rate: 1.0,
         });
         Some((active.file_id, handoff))
+    }
+
+    fn stop_for_window(&mut self, win_id: WindowId) -> bool {
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.owner_window == Some(win_id));
+        if !matches {
+            return false;
+        }
+        self.next_gen();
+        self.active = None;
+        true
+    }
+
+    fn clear_if_generation(&mut self, generation: u64) -> bool {
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.generation == generation);
+        if !matches {
+            return false;
+        }
+        self.next_gen();
+        self.active = None;
+        true
     }
 
     fn stash_handoff(&mut self, file_id: String, handoff: InlineVideoHandoff) {
@@ -434,12 +460,22 @@ pub fn inline_video_finish_paint(epoch: u64, window: &mut Window, cx: &mut App) 
 /// engaged while the user pauses inside the dock so they can resume, expand, jump to the message,
 /// or close it; automatically hides when the inline card returns into view or when
 /// [`crate::image_viewer::ImageViewer`] opens.
-pub fn active_pip_video(image_viewer_open: bool, cx: &mut App) -> Option<PipVideoSnapshot> {
+pub fn active_pip_video(
+    image_viewer_open: bool,
+    current_window: WindowId,
+    cx: &mut App,
+) -> Option<PipVideoSnapshot> {
     if !cx.has_global::<InlineVideoManager>() {
         return None;
     }
     let mgr = cx.global_mut::<InlineVideoManager>();
     let active = mgr.active.as_mut()?;
+    if active
+        .owner_window
+        .is_some_and(|owner| owner != current_window)
+    {
+        return None;
+    }
     if image_viewer_open {
         // Hide PiP while the full-screen viewer covers the window, without wiping `pip_engaged`
         // so a paused PiP dock is preserved if the user opens an unrelated image and closes it.
@@ -481,6 +517,17 @@ pub fn stop_active_inline_video(window: &mut Window, cx: &mut App) {
     if stop_inline_video_for_audio(cx) {
         window.refresh();
     }
+}
+
+/// Stop and clear any active inline video owned by `win_id` (e.g. when a pop-out window closes
+/// while a video is loading or playing so `NativeVideoPlayer` is dropped and `loading: true`
+/// can never remain stuck). Returns `true` if a video was stopped.
+pub fn stop_inline_video_for_window(win_id: WindowId, cx: &mut App) -> bool {
+    if !cx.has_global::<InlineVideoManager>() {
+        return false;
+    }
+    cx.global_mut::<InlineVideoManager>()
+        .stop_for_window(win_id)
 }
 
 /// Whether an inline clip (video or audio) is actively playing, loading/buffering, or settling
@@ -640,59 +687,71 @@ pub fn play_inline_video_with_meta(
                     Err(err) => Err(err),
                 }
             };
-            let started = cx
-                .update(|window, cx| {
-                    let mgr = cx.default_global::<InlineVideoManager>();
-                    let matches = mgr
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| a.generation == generation);
-                    if !matches {
-                        // Another video started or playback was stopped while loading; drop cleanly.
-                        drop(open_res);
-                        return None;
-                    }
-                    match open_res {
-                        Ok(player) => {
-                            if let Some(pos) = start_pos_secs
-                                && pos.is_finite()
-                                && pos > 0.05
-                            {
-                                player.seek(pos);
-                            }
-                            player.play();
-                            let initial_frame = copy_player_surface(&player);
-                            let mut tick_gen = 0;
-                            if let Some(active) = mgr.active.as_mut() {
-                                active.loading = false;
-                                active.last_frame = initial_frame;
-                                active.player = Some(player);
-                                active.tick_gen = active.tick_gen.wrapping_add(1);
-                                tick_gen = active.tick_gen;
-                            }
-                            if !hls && !file_id.starts_with("bk-video-") {
-                                transcribe_media(
-                                    FileId::from(file_id.clone()),
-                                    url,
-                                    ext,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            }
-                            refresh_media_views(window, cx);
-                            Some(tick_gen)
+            let update_res = cx.update(|window, cx| {
+                let mgr = cx.default_global::<InlineVideoManager>();
+                let matches = mgr
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.generation == generation);
+                if !matches {
+                    // Another video started or playback was stopped while loading; drop cleanly.
+                    drop(open_res);
+                    return None;
+                }
+                match open_res {
+                    Ok(player) => {
+                        if let Some(pos) = start_pos_secs
+                            && pos.is_finite()
+                            && pos > 0.05
+                        {
+                            player.seek(pos);
                         }
-                        Err(err) => {
-                            mgr.active = None;
-                            crate::actions::notify("Video playback failed", err, window, cx);
-                            refresh_media_views(window, cx);
-                            None
+                        player.play();
+                        let initial_frame = copy_player_surface(&player);
+                        let mut tick_gen = 0;
+                        if let Some(active) = mgr.active.as_mut() {
+                            active.loading = false;
+                            active.last_frame = initial_frame;
+                            active.player = Some(player);
+                            active.tick_gen = active.tick_gen.wrapping_add(1);
+                            tick_gen = active.tick_gen;
                         }
+                        if !hls && !file_id.starts_with("bk-video-") {
+                            transcribe_media(
+                                FileId::from(file_id.clone()),
+                                url,
+                                ext,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
+                        refresh_media_views(window, cx);
+                        Some(tick_gen)
                     }
-                })
-                .ok()
-                .flatten();
+                    Err(err) => {
+                        mgr.active = None;
+                        crate::actions::notify("Video playback failed", err, window, cx);
+                        refresh_media_views(window, cx);
+                        None
+                    }
+                }
+            });
+            let started = match update_res {
+                Ok(started) => started,
+                Err(_) => {
+                    // Owning window closed while loading: `open_res` was moved into the closure
+                    // above and already dropped; clear `InlineVideoManager.active` for this
+                    // generation so `loading: true` can never stay stuck.
+                    AsyncApp::update(cx, |cx| {
+                        if cx.has_global::<InlineVideoManager>() {
+                            cx.global_mut::<InlineVideoManager>()
+                                .clear_if_generation(generation);
+                        }
+                    });
+                    None
+                }
+            };
 
             if let Some(tick_gen) = started {
                 run_inline_refresh_loop(generation, tick_gen, cx).await;
@@ -1036,37 +1095,48 @@ async fn run_inline_refresh_loop(
     let mut idle_ticks = 0u32;
     loop {
         cx.background_executor().timer(VIDEO_FRAME_INTERVAL).await;
-        let keep_going = cx
-            .update(|window, cx| {
-                let mgr = cx.default_global::<InlineVideoManager>();
-                let Some(active) = mgr.active.as_mut() else {
-                    return false;
-                };
-                if active.generation != generation || active.tick_gen != tick_gen {
-                    return false;
-                }
-                let Some(player) = active.player.as_ref() else {
-                    return false;
-                };
-                if let Some(frame) = copy_player_surface(player) {
-                    active.last_frame = Some(frame);
-                }
-                let st = player.state();
-                refresh_media_views(window, cx);
-                if st.failed {
-                    return false;
-                }
-                if st.playing && !st.ended {
-                    idle_ticks = 0;
-                    true
-                } else {
-                    // Keep refreshing briefly after pause/seek/end so the final frame paints,
-                    // then stop ticking to stay at 0% idle CPU.
-                    idle_ticks += 1;
-                    idle_ticks < SETTLE_TICKS
-                }
-            })
-            .unwrap_or(false);
+        let keep_going = match cx.update(|window, cx| {
+            let mgr = cx.default_global::<InlineVideoManager>();
+            let Some(active) = mgr.active.as_mut() else {
+                return false;
+            };
+            if active.generation != generation || active.tick_gen != tick_gen {
+                return false;
+            }
+            let Some(player) = active.player.as_ref() else {
+                return false;
+            };
+            if let Some(frame) = copy_player_surface(player) {
+                active.last_frame = Some(frame);
+            }
+            let st = player.state();
+            refresh_media_views(window, cx);
+            if st.failed {
+                return false;
+            }
+            if st.playing && !st.ended {
+                idle_ticks = 0;
+                true
+            } else {
+                // Keep refreshing briefly after pause/seek/end so the final frame paints,
+                // then stop ticking to stay at 0% idle CPU.
+                idle_ticks += 1;
+                idle_ticks < SETTLE_TICKS
+            }
+        }) {
+            Ok(keep_going) => keep_going,
+            Err(_) => {
+                // Owning window closed while playback was active: drop the active player and
+                // decoded surface for this generation so `NativeVideoPlayer` cannot leak.
+                AsyncApp::update(cx, |cx| {
+                    if cx.has_global::<InlineVideoManager>() {
+                        cx.global_mut::<InlineVideoManager>()
+                            .clear_if_generation(generation);
+                    }
+                });
+                false
+            }
+        };
         if !keep_going {
             break;
         }
@@ -1314,10 +1384,11 @@ pub fn format_video_time(secs: f64) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn seed_inline_video_for_test(
+pub(crate) fn seed_inline_video_in_window_for_test(
     meta: InlineVideoMeta,
     loading: bool,
     in_viewport: bool,
+    owner_window: Option<WindowId>,
     cx: &mut App,
 ) {
     let mgr = cx.default_global::<InlineVideoManager>();
@@ -1326,7 +1397,7 @@ pub(crate) fn seed_inline_video_for_test(
     mgr.active = Some(ActiveInlineVideo {
         generation,
         tick_gen: 0,
-        owner_window: None,
+        owner_window,
         file_id: meta.file_id.clone(),
         meta: Rc::new(meta),
         loading,
@@ -1342,6 +1413,16 @@ pub(crate) fn seed_inline_video_for_test(
         pip_engaged: false,
         settle_until: None,
     });
+}
+
+#[cfg(test)]
+pub(crate) fn seed_inline_video_for_test(
+    meta: InlineVideoMeta,
+    loading: bool,
+    in_viewport: bool,
+    cx: &mut App,
+) {
+    seed_inline_video_in_window_for_test(meta, loading, in_viewport, None, cx);
 }
 
 #[cfg(test)]
@@ -1541,10 +1622,10 @@ mod tests {
             card_in_viewport: bool,
         }
         impl Render for PipLifecycleHost {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let mount = self.mount_card;
                 let in_vp = self.card_in_viewport;
-                let pip = active_pip_video(false, cx);
+                let pip = active_pip_video(false, window.window_handle().window_id(), cx);
                 div()
                     .size_full()
                     .child(
@@ -1586,7 +1667,7 @@ mod tests {
             cx.update(|window, cx| {
                 let _ = window.draw(cx);
                 assert!(
-                    active_pip_video(false, cx).is_none(),
+                    active_pip_video(false, window.window_handle().window_id(), cx).is_none(),
                     "PiP dock must stay hidden while inline video card is visible"
                 );
             });
@@ -1599,11 +1680,12 @@ mod tests {
         });
         cx.update(|window, cx| {
             let _ = window.draw(cx);
-            let pip = active_pip_video(false, cx)
+            let win_id = window.window_handle().window_id();
+            let pip = active_pip_video(false, win_id, cx)
                 .expect("PiP must engage when inline card scrolls out of viewport");
             assert_eq!(pip.meta.file_id, "F_PIP");
             // Opening ImageViewer suppresses PiP.
-            assert!(active_pip_video(true, cx).is_none());
+            assert!(active_pip_video(true, win_id, cx).is_none());
         });
 
         // Unmounting the card completely (virtualized scroll / channel switch) keeps PiP engaged.
@@ -1614,7 +1696,7 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
             assert!(
-                active_pip_video(false, cx).is_some(),
+                active_pip_video(false, window.window_handle().window_id(), cx).is_some(),
                 "PiP must remain engaged when inline card is unmounted"
             );
         });
@@ -1628,7 +1710,7 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
             assert!(
-                active_pip_video(false, cx).is_none(),
+                active_pip_video(false, window.window_handle().window_id(), cx).is_none(),
                 "PiP must dismiss when inline card returns into view"
             );
         });
@@ -1673,7 +1755,7 @@ mod tests {
                 "stopped video must not retain decoded surfaces"
             );
             assert!(inline_video_snapshot("F_STOP", cx).is_none());
-            assert!(active_pip_video(false, cx).is_none());
+            assert!(active_pip_video(false, window.window_handle().window_id(), cx).is_none());
             // Stopping again is a harmless no-op.
             stop_active_inline_video(window, cx);
             assert_eq!(stop_inline_video("F_STOP", window, cx), None);
@@ -1686,9 +1768,10 @@ mod tests {
             seed_inline_video_for_test(test_meta("F_PAUSED_PIP"), true, false, cx);
             gpui::Empty
         });
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
+            let win_id = window.window_handle().window_id();
             // Engage PiP when off-screen.
-            assert!(active_pip_video(false, cx).is_some());
+            assert!(active_pip_video(false, win_id, cx).is_some());
             assert!(
                 cx.global::<InlineVideoManager>()
                     .active
@@ -1697,7 +1780,7 @@ mod tests {
                     .pip_engaged
             );
             // Temporarily opening ImageViewer suppresses PiP without clearing `pip_engaged`.
-            assert!(active_pip_video(true, cx).is_none());
+            assert!(active_pip_video(true, win_id, cx).is_none());
             assert!(
                 cx.global::<InlineVideoManager>()
                     .active
@@ -1708,7 +1791,7 @@ mod tests {
             );
             // Closing ImageViewer brings the PiP dock right back.
             assert!(
-                active_pip_video(false, cx).is_some(),
+                active_pip_video(false, win_id, cx).is_some(),
                 "PiP must reappear after closing an unrelated ImageViewer"
             );
         });
@@ -2138,8 +2221,12 @@ mod tests {
                     "secondary window redraw must not corrupt primary window confirmed_inline_visible"
                 );
                 assert!(
-                    active_pip_video(false, cx).is_none(),
-                    "secondary window redraw must not falsely engage PiP"
+                    active_pip_video(false, window.window_handle().window_id(), cx).is_none(),
+                    "secondary window must not show primary window's PiP"
+                );
+                assert!(
+                    active_pip_video(false, win1_id, cx).is_none(),
+                    "secondary window redraw must not falsely engage primary window PiP"
                 );
             });
         }
@@ -2166,5 +2253,167 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn stop_inline_video_for_window_stops_only_matching_window(cx: &mut gpui::TestAppContext) {
+        let win1 = cx.add_window(|_, _| gpui::Empty);
+        let win2 = cx.add_window(|_, _| gpui::Empty);
+        let win1_id = win1.window_id();
+        let win2_id = win2.window_id();
+
+        cx.update(|cx| {
+            seed_inline_video_in_window_for_test(
+                test_meta("F_POPOUT_VID"),
+                true,
+                true,
+                Some(win2_id),
+                cx,
+            );
+            assert!(inline_media_active(cx));
+
+            // Stopping for a different window leaves the pop-out's active video untouched.
+            assert!(!stop_inline_video_for_window(win1_id, cx));
+            assert!(inline_video_snapshot("F_POPOUT_VID", cx).is_some());
+            assert!(inline_media_active(cx));
+
+            // Stopping for the owning window clears it cleanly.
+            assert!(stop_inline_video_for_window(win2_id, cx));
+            assert!(inline_video_snapshot("F_POPOUT_VID", cx).is_none());
+            assert!(!inline_media_active(cx));
+
+            // Stopping again is an idempotent no-op.
+            assert!(!stop_inline_video_for_window(win2_id, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn closing_owner_window_clears_ticking_inline_video_without_touching_newer_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let main_win = cx.add_window(|_, _| gpui::Empty);
+        let popout_win = cx.add_window(|_, _| gpui::Empty);
+        let main_id = main_win.window_id();
+        let popout_id = popout_win.window_id();
+
+        // 1. Closing the pop-out window while a refresh loop is active clears the stuck active
+        //    entry via the AsyncApp fallback even without an explicit close hook.
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(popout_win.into(), cx);
+            vcx.update(|window, cx| {
+                seed_inline_video_in_window_for_test(
+                    test_meta("F_CLOSED_WIN"),
+                    true,
+                    true,
+                    Some(popout_id),
+                    cx,
+                );
+                let generation = cx
+                    .global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("seeded active")
+                    .generation;
+                spawn_inline_refresh_loop(generation, 0, window, cx);
+                window.remove_window();
+            });
+            vcx.run_until_parked();
+            vcx.executor()
+                .advance_clock(VIDEO_FRAME_INTERVAL + Duration::from_millis(5));
+            vcx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert!(
+                cx.global::<InlineVideoManager>().active.is_none(),
+                "closed window tick fallback must clear stuck loading/playing inline video"
+            );
+            assert!(!inline_media_active(cx));
+        });
+
+        // 2. If the main window starts a newer video before the closed pop-out's tick fires,
+        //    the stale generation fallback must leave the main window's video intact.
+        let popout_win2 = cx.add_window(|_, _| gpui::Empty);
+        let popout_id2 = popout_win2.window_id();
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(popout_win2.into(), cx);
+            vcx.update(|window, cx| {
+                seed_inline_video_in_window_for_test(
+                    test_meta("F_OLD_POPOUT"),
+                    true,
+                    true,
+                    Some(popout_id2),
+                    cx,
+                );
+                let old_gen = cx
+                    .global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("seeded old active")
+                    .generation;
+                spawn_inline_refresh_loop(old_gen, 0, window, cx);
+                window.remove_window();
+                seed_inline_video_in_window_for_test(
+                    test_meta("F_NEW_MAIN"),
+                    true,
+                    true,
+                    Some(main_id),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            vcx.executor()
+                .advance_clock(VIDEO_FRAME_INTERVAL + Duration::from_millis(5));
+            vcx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert!(
+                inline_video_snapshot("F_NEW_MAIN", cx).is_some(),
+                "stale closed-window tick must not clear a newer video owned by the main window"
+            );
+            stop_inline_video_for_window(main_id, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn pip_dock_is_scoped_to_owner_window(cx: &mut gpui::TestAppContext) {
+        let main_win = cx.add_window(|_, _| gpui::Empty);
+        let popout_win = cx.add_window(|_, _| gpui::Empty);
+        let main_id = main_win.window_id();
+        let popout_id = popout_win.window_id();
+
+        cx.update(|cx| {
+            seed_inline_video_in_window_for_test(
+                test_meta("F_POPOUT_PIP"),
+                true,
+                false,
+                Some(popout_id),
+                cx,
+            );
+
+            // Main window must NOT show a PiP dock for a video owned by a pop-out window.
+            assert!(
+                active_pip_video(false, main_id, cx).is_none(),
+                "pop-out inline video must never trigger PiP in the main window"
+            );
+            assert!(
+                !cx.global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("active video")
+                    .pip_engaged,
+                "querying from a non-owner window must not engage pip_engaged"
+            );
+
+            // Querying from the owning pop-out window engages and returns PiP.
+            let pip = active_pip_video(false, popout_id, cx)
+                .expect("owner window must receive PiP snapshot when off-screen");
+            assert_eq!(pip.meta.file_id, "F_POPOUT_PIP");
+
+            // Even once pip_engaged is true, main window still sees None.
+            assert!(
+                active_pip_video(false, main_id, cx).is_none(),
+                "main window must still see None after owner window engaged PiP"
+            );
+        });
     }
 }

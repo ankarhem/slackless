@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Enter, Input};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
@@ -171,6 +171,7 @@ impl ChannelDetails {
             .bg(background)
             .border_1()
             .border_color(if find_focused { ring } else { input_border })
+            .on_action(|_: &Enter, _, _| {})
             .when(find_focused, |field| {
                 field.shadow(vec![BoxShadow {
                     color: ring.opacity(0.3),
@@ -188,7 +189,7 @@ impl ChannelDetails {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Textarea::new(&self.filter)
+                    Input::new(&self.filter)
                         .with_size(m.input_size)
                         .appearance(false)
                         .bordered(false),

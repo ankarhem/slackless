@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -299,7 +299,7 @@ pub(super) fn suggestion_rows(
 /// confirm that picks a suggestion, the send that routes by recipient, and the dropdown's
 /// Up/Down keys.
 impl NewMessageView {
-    pub(super) fn on_query_change(&mut self, to: &Entity<TextareaState>, cx: &mut Context<Self>) {
+    pub(super) fn on_query_change(&mut self, to: &Entity<InputState>, cx: &mut Context<Self>) {
         let value = to.read(cx).value().to_string();
         self.query = value.trim().to_lowercase();
         self.selected = 0;

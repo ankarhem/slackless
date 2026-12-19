@@ -3,9 +3,11 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex};
-use gpui_kit::gpui::{App, Div, Entity, ParentElement as _, Pixels, Styled as _, div, px};
+use gpui_kit::gpui::{
+    App, Div, Entity, InteractiveElement as _, ParentElement as _, Pixels, Styled as _, div, px,
+};
 
 use crate::preferences::display_prefs;
 
@@ -71,6 +73,40 @@ pub fn text_input_mono(state: &Entity<TextareaState>, multi_line: bool, cx: &App
     text_input_box_for(state, multi_line, true, control_metrics(cx), cx)
 }
 
+/// Single-line bordered input wrapper backed by `InputState` (`32px` Clean, `28px` Compact).
+///
+/// Unlike `TextareaState::auto_grow(1, 1)`, `InputState` never inserts `\n` on `Enter` and
+/// strips/replaces pasted line breaks automatically.
+pub fn single_line_input_box(state: &Entity<InputState>, cx: &App) -> Div {
+    single_line_input_box_for(state, false, control_metrics(cx), cx)
+}
+
+pub(crate) fn single_line_input_box_for(
+    state: &Entity<InputState>,
+    mono: bool,
+    m: ControlMetrics,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let border = theme.input;
+    let mut input = Input::new(state)
+        .with_size(m.input_size)
+        .appearance(false)
+        .bordered(false);
+    if mono {
+        input = input.font_family(theme.mono_font_family.clone()).text_xs();
+    }
+    h_flex()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .px_1()
+        .h(m.height)
+        .on_action(|_: &Enter, _, _| {})
+        .child(div().flex_1().min_w_0().child(input))
+}
+
 pub(crate) fn text_input_box_for(
     state: &Entity<TextareaState>,
     multi_line: bool,
@@ -105,8 +141,8 @@ pub(crate) fn text_input_box_for(
     }
 }
 
-/// Bordered search/filter input with leading search icon sized to `ControlMetrics`.
-pub fn search_input_box(state: &Entity<TextareaState>, cx: &App) -> Div {
+/// Single-line bordered search/filter input with leading search icon backed by `InputState`.
+pub fn single_line_search_box(state: &Entity<InputState>, cx: &App) -> Div {
     let m = control_metrics(cx);
     let theme = cx.theme();
     let border = theme.input;
@@ -120,6 +156,7 @@ pub fn search_input_box(state: &Entity<TextareaState>, cx: &App) -> Div {
         .rounded_md()
         .border_1()
         .border_color(border)
+        .on_action(|_: &Enter, _, _| {})
         .child(
             Icon::new(IconName::Search)
                 .size(px(14.))
@@ -128,7 +165,7 @@ pub fn search_input_box(state: &Entity<TextareaState>, cx: &App) -> Div {
         )
         .child(
             div().flex_1().min_w_0().child(
-                Textarea::new(state)
+                Input::new(state)
                     .with_size(m.input_size)
                     .appearance(false)
                     .bordered(false),

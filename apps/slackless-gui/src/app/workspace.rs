@@ -175,6 +175,9 @@ pub(super) fn subscribe_workspace(
                 }
                 SidebarEvent::OpenUserMenu => {
                     this.user_menu_open = !this.user_menu_open;
+                    if !this.user_menu_open {
+                        this.user_menu.update(cx, |menu, cx| menu.closed(cx));
+                    }
                     cx.notify();
                 }
             },
@@ -204,7 +207,8 @@ pub(super) fn subscribe_workspace(
             |this: &mut App, _, event: &SearchEvent, window, cx| match event {
                 SearchEvent::Close => {
                     if this.page == MainPage::Search {
-                        this.page = MainPage::Channel;
+                        this.close_full_column_views(cx);
+                        this.sync_window_title(cx);
                     }
                     cx.notify();
                 }
@@ -378,7 +382,10 @@ pub(super) fn subscribe_workspace(
                     }
                     ChannelBrowserEvent::Open(channel) => channel,
                 };
-                window.close_dialog(cx);
+                if let Some((ActiveModal::Browser, id)) = this.active_modal {
+                    this.active_modal = None;
+                    window.close_dialog_by_id(id, cx);
+                }
                 this.select(channel.clone(), cx);
             },
         ),
@@ -753,12 +760,18 @@ pub(super) fn subscribe_workspace(
             window,
             |this: &mut App, _, event: &SwitcherEvent, window, cx| match event {
                 SwitcherEvent::Open(channel) => {
-                    window.close_dialog(cx);
+                    if let Some((ActiveModal::Switcher, id)) = this.active_modal {
+                        this.active_modal = None;
+                        window.close_dialog_by_id(id, cx);
+                    }
                     this.select(channel.clone(), cx);
                     this.focus.focus(window, cx);
                 }
                 SwitcherEvent::OpenRemoteChannel(conv) => {
-                    window.close_dialog(cx);
+                    if let Some((ActiveModal::Switcher, id)) = this.active_modal {
+                        this.active_modal = None;
+                        window.close_dialog_by_id(id, cx);
+                    }
                     // The core's `conversations.info` (asked by `select`'s `OpenConversation`)
                     // stores the channel and its `Conversations` event lists it in the sidebar;
                     // the UI thread never writes to the core's store.
@@ -766,9 +779,18 @@ pub(super) fn subscribe_workspace(
                     this.focus.focus(window, cx);
                 }
                 SwitcherEvent::OpenUser(user) => {
-                    window.close_dialog(cx);
+                    if let Some((ActiveModal::Switcher, id)) = this.active_modal {
+                        this.active_modal = None;
+                        window.close_dialog_by_id(id, cx);
+                    }
                     this.message_user(user, window, cx);
                     this.focus.focus(window, cx);
+                }
+                SwitcherEvent::Close => {
+                    if let Some((ActiveModal::Switcher, id)) = this.active_modal {
+                        this.active_modal = None;
+                        window.close_dialog_by_id(id, cx);
+                    }
                 }
                 SwitcherEvent::SearchRemote(query) => {
                     this.bridge.send(CollabCommand::QuickSwitchSearch {

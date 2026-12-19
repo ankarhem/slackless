@@ -197,7 +197,9 @@ impl Render for Sidebar {
                 }
                 // The handle records the list's child bounds during prepaint, one frame
                 // behind this render; ask for that frame before the pills can trust it.
-                if self.scroll.bounds_for_item(children.len() - 1).is_none() {
+                if !unread_rows.is_empty()
+                    && self.scroll.bounds_for_item(children.len() - 1).is_none()
+                {
                     cx.notify();
                 }
                 (below, above) = hidden_unreads(&self.scroll, &unread_rows);

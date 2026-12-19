@@ -124,7 +124,7 @@ pub struct ImageViewer {
 
 impl Drop for ImageViewer {
     fn drop(&mut self) {
-        self.stop_playback();
+        self.stop_playback(None);
     }
 }
 

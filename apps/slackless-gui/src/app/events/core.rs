@@ -1630,6 +1630,10 @@ impl App {
                 cx.notify();
             }
             Event::FileDeleted { file_id } => {
+                let ws = self.workspace;
+                self.later.update(cx, |later, cx| {
+                    later.remove_saved_file(ws, file_id, cx);
+                });
                 self.files_page
                     .update(cx, |page, cx| page.remove_file(file_id, cx));
                 for list in self.ws.files.values_mut().flatten() {

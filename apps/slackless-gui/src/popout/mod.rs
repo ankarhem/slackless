@@ -380,6 +380,17 @@ impl PopoutWindow {
         let is_huddle = matches!(&kind, PopoutKind::Huddle { .. });
         let interactive = has_composer || is_huddle;
         let mut subscriptions = Vec::new();
+        let win_id = window.window_handle().window_id();
+        window.on_window_should_close(cx, move |_, cx| {
+            crate::media::stop_inline_video_for_window(win_id, cx);
+            crate::media::stop_inline_audio_for_window(win_id, cx);
+            true
+        });
+        cx.on_release(move |_, cx| {
+            crate::media::stop_inline_video_for_window(win_id, cx);
+            crate::media::stop_inline_audio_for_window(win_id, cx);
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -792,7 +803,10 @@ impl Render for PopoutWindow {
             let viewport: (f32, f32) = (viewport.width.into(), viewport.height.into());
             let root = self
                 .render_huddle_window(on_jump.clone(), on_open_canvas.clone(), viewport, cx)
-                .on_action(|_: &crate::menu_bar::CloseWindow, window, _| {
+                .on_action(|_: &crate::menu_bar::CloseWindow, window, cx| {
+                    let win_id = window.window_handle().window_id();
+                    crate::media::stop_inline_video_for_window(win_id, cx);
+                    crate::media::stop_inline_audio_for_window(win_id, cx);
                     window.remove_window();
                 })
                 .on_action(
@@ -866,7 +880,10 @@ impl Render for PopoutWindow {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .on_action(|_: &crate::menu_bar::CloseWindow, window, _| {
+            .on_action(|_: &crate::menu_bar::CloseWindow, window, cx| {
+                let win_id = window.window_handle().window_id();
+                crate::media::stop_inline_video_for_window(win_id, cx);
+                crate::media::stop_inline_audio_for_window(win_id, cx);
                 window.remove_window();
             })
             .on_action(|_: &crate::app::ToggleHuddleMute, _, cx| {
@@ -926,5 +943,125 @@ impl Render for PopoutWindow {
             })
             .child(overlayed)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod close_cleanup_tests {
+    use gpui_kit::gpui::{TestAppContext, gpui};
+
+    use super::*;
+
+    fn open_test_popout(
+        fixtures: Arc<Fixtures>,
+        cx: &mut TestAppContext,
+    ) -> gpui_kit::gpui::WindowHandle<PopoutWindow> {
+        cx.add_window(move |window, cx| {
+            let send: CommandForward = Arc::new(|_| {});
+            let on_jump: JumpHandler = Rc::new(|_, _, _, _| {});
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ChannelId::from("C0GENERAL"),
+                        on_jump,
+                    },
+                    title: "# general".to_owned(),
+                    fixtures,
+                    store: None,
+                    team: None,
+                    send,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn closing_popout_stops_its_inline_video_and_audio_without_affecting_main_window(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        let main_win = cx.add_window(|_, _| gpui::Empty);
+        let main_id = main_win.window_id();
+
+        // 1. Closing a pop-out stops an inline video owned by that pop-out.
+        let popout1 = open_test_popout(fixtures.clone(), cx);
+        let popout1_id = popout1.window_id();
+        cx.update(|cx| {
+            crate::media::seed_inline_video_in_window_for_test(
+                crate::media::InlineVideoMeta {
+                    file_id: "F_POP_CLOSE_VID".into(),
+                    title: "clip.mp4".into(),
+                    url: "https://files.slack.com/pri/clip.mp4".into(),
+                    ext: "mp4".into(),
+                    ..Default::default()
+                },
+                true,
+                true,
+                Some(popout1_id),
+                cx,
+            );
+            assert!(crate::media::inline_video_snapshot("F_POP_CLOSE_VID", cx).is_some());
+            let _ = popout1.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                crate::media::inline_video_snapshot("F_POP_CLOSE_VID", cx).is_none(),
+                "closing pop-out must stop inline video owned by that pop-out"
+            );
+        });
+
+        // 2. Closing a pop-out stops inline audio owned by that pop-out.
+        let popout2 = open_test_popout(fixtures.clone(), cx);
+        let popout2_id = popout2.window_id();
+        cx.update(|cx| {
+            crate::media::seed_inline_audio_in_window_for_test(
+                "F_POP_CLOSE_AUD",
+                true,
+                Some(popout2_id),
+                cx,
+            );
+            assert!(crate::media::audio_state("F_POP_CLOSE_AUD", cx).is_some());
+            let _ = popout2.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                crate::media::audio_state("F_POP_CLOSE_AUD", cx).is_none(),
+                "closing pop-out must stop inline audio owned by that pop-out"
+            );
+        });
+
+        // 3. Closing an unrelated pop-out leaves the main window's inline video running.
+        let popout3 = open_test_popout(fixtures, cx);
+        cx.update(|cx| {
+            crate::media::seed_inline_video_in_window_for_test(
+                crate::media::InlineVideoMeta {
+                    file_id: "F_MAIN_STAY".into(),
+                    title: "main.mp4".into(),
+                    url: "https://files.slack.com/pri/main.mp4".into(),
+                    ext: "mp4".into(),
+                    ..Default::default()
+                },
+                true,
+                true,
+                Some(main_id),
+                cx,
+            );
+            let _ = popout3.update(cx, |_, window, _| window.remove_window());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                crate::media::inline_video_snapshot("F_MAIN_STAY", cx).is_some(),
+                "closing a pop-out must not stop inline video owned by the main window"
+            );
+            crate::media::stop_inline_video_for_window(main_id, cx);
+        });
     }
 }

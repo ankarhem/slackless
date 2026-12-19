@@ -44,29 +44,72 @@ pub(super) enum SectionFormMode {
     CreateWithChannel(ChannelId),
 }
 
-/// Where a channel dropped on a section lands: `Some(target)` accepts the drop, with
-/// `target` the custom section's id or `None` for the default Channels bucket. The DMs
-/// bucket and the server-managed buckets take no drops.
+/// Which dragged rows a drop target accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DropAccepts {
+    /// Any channel or DM (`Standard`, `Stars`).
+    Any,
+    /// Public or private channels only (`Channels`, `"channels"`).
+    Channels,
+    /// Private channels only (`"private-channels"`).
+    PrivateChannels,
+    /// Direct messages only (`DirectMessages`, `"dms"`).
+    DmsOnly,
+}
+
+impl DropAccepts {
+    pub(super) fn allows(self, is_dm: bool, private: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Channels => !is_dm,
+            Self::PrivateChannels => !is_dm && private,
+            Self::DmsOnly => is_dm,
+        }
+    }
+}
+
+/// Where a conversation dropped on a section lands: `Some(target)` accepts the drop, with
+/// `target` the custom or Starred section's id or `None` for the default Channels / DMs bucket.
+/// Other server-managed buckets (Slack Connect, Apps, Agents) take no drops.
 pub(super) fn drop_target(
     section: Option<&ChannelSection>,
     key: &SharedString,
 ) -> Option<Option<String>> {
     match section {
         Some(section) => match section.kind {
-            SectionKind::Standard => Some(Some(section.id.clone())),
-            SectionKind::Channels => Some(None),
+            SectionKind::Standard | SectionKind::Stars => Some(Some(section.id.clone())),
+            SectionKind::Channels | SectionKind::DirectMessages => Some(None),
             _ => None,
         },
-        None => (key.as_ref() == "channels").then_some(None),
+        None => match key.as_ref() {
+            "channels" | "private-channels" | "dms" => Some(None),
+            _ => None,
+        },
     }
 }
 
-/// Whether a section takes DM drops (custom sections do; the Channels bucket does not).
-pub(super) fn accepts_dms(section: Option<&ChannelSection>, key: &SharedString) -> bool {
+/// Which dragged conversation kinds a section drop target accepts.
+pub(super) fn drop_accepts(section: Option<&ChannelSection>, key: &SharedString) -> DropAccepts {
     match section {
-        Some(section) => section.kind == SectionKind::Standard,
-        None => key.as_ref() != "channels",
+        Some(section) => match section.kind {
+            SectionKind::Standard | SectionKind::Stars => DropAccepts::Any,
+            SectionKind::DirectMessages => DropAccepts::DmsOnly,
+            SectionKind::Channels => DropAccepts::Channels,
+            _ => DropAccepts::Channels,
+        },
+        None => match key.as_ref() {
+            "dms" => DropAccepts::DmsOnly,
+            "private-channels" => DropAccepts::PrivateChannels,
+            "channels" => DropAccepts::Channels,
+            _ => DropAccepts::Any,
+        },
     }
+}
+
+/// Whether a section takes DM drops (custom, Starred, and DM sections do; channel buckets do not).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn accepts_dms(section: Option<&ChannelSection>, key: &SharedString) -> bool {
+    drop_accepts(section, key).allows(true, false)
 }
 
 pub(super) const SCROLL_ANIM: Duration = Duration::from_millis(300);

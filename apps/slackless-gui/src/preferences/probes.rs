@@ -85,32 +85,85 @@ impl Preferences {
 
     pub(super) fn stop_camera_preview(&mut self, cx: &mut Context<Self>) {
         self.camera_probe_gen = self.camera_probe_gen.wrapping_add(1);
+        self.camera_probe_latest_gen
+            .store(self.camera_probe_gen, std::sync::atomic::Ordering::SeqCst);
         self.camera_preview_on = false;
+        self.camera_preview_starting = false;
         if let Some(old) = self.camera_probe.take() {
-            std::thread::spawn(move || drop(old));
+            let lock = self.camera_probe_lock.clone();
+            std::thread::spawn(move || {
+                let _guard = lock.lock();
+                drop(old);
+            });
         }
         if let Some(old) = self.camera_frame.take() {
             cx.drop_image(old, None);
         }
     }
 
+    /// Start the live camera preview unless a preview is already starting or active.
     pub(super) fn start_camera_preview(&mut self, cx: &mut Context<Self>) {
-        self.stop_camera_preview(cx);
+        if self.camera_preview_on || self.camera_preview_starting || self.camera_probe.is_some() {
+            return;
+        }
+        self.launch_camera_preview(cx);
+    }
+
+    /// Switch camera device while preview is active, dropping any old probe before opening the
+    /// newly selected device so hardware handles never overlap.
+    pub(super) fn restart_camera_preview(&mut self, cx: &mut Context<Self>) {
+        self.launch_camera_preview(cx);
+    }
+
+    fn launch_camera_preview(&mut self, cx: &mut Context<Self>) {
+        let old_probe = self.camera_probe.take();
+        if let Some(old_frame) = self.camera_frame.take() {
+            cx.drop_image(old_frame, None);
+        }
+        self.camera_probe_gen = self.camera_probe_gen.wrapping_add(1);
+        let probe_gen = self.camera_probe_gen;
+        self.camera_probe_latest_gen
+            .store(probe_gen, std::sync::atomic::Ordering::SeqCst);
+        self.camera_preview_on = true;
+        self.camera_preview_starting = true;
+        cx.notify();
+
         #[cfg(test)]
         {
-            let _ = cx;
+            if let Some(old) = old_probe {
+                let lock = self.camera_probe_lock.clone();
+                std::thread::spawn(move || {
+                    let _guard = lock.lock();
+                    drop(old);
+                });
+            }
+            self.camera_preview_starting = false;
         }
         #[cfg(not(test))]
         {
-            self.camera_preview_on = true;
-            let probe_gen = self.camera_probe_gen;
             let device_index = self.settings.huddle_camera_device;
             let blur = self.settings.huddle_blur_background;
+            let lock = self.camera_probe_lock.clone();
+            let latest_gen = self.camera_probe_latest_gen.clone();
             cx.spawn(async move |this, cx| {
+                let start_lock = lock.clone();
+                let start_latest_gen = latest_gen.clone();
                 let probe = cx
                     .background_executor()
                     .spawn(async move {
-                        slackless_core::huddle::CameraPreviewProbe::start(device_index, blur).ok()
+                        let _guard = start_lock.lock();
+                        drop(old_probe);
+                        if start_latest_gen.load(std::sync::atomic::Ordering::SeqCst) != probe_gen {
+                            return None;
+                        }
+                        let probe =
+                            slackless_core::huddle::CameraPreviewProbe::start(device_index, blur)
+                                .ok();
+                        if start_latest_gen.load(std::sync::atomic::Ordering::SeqCst) != probe_gen {
+                            drop(probe);
+                            return None;
+                        }
+                        probe
                     })
                     .await;
 
@@ -119,11 +172,21 @@ impl Preferences {
                         if prefs.camera_probe_gen != probe_gen
                             || prefs.section != Section::AudioVideo
                         {
+                            if prefs.camera_probe_gen == probe_gen {
+                                prefs.camera_preview_starting = false;
+                                prefs.camera_preview_on = false;
+                                cx.notify();
+                            }
                             if let Some(stale) = probe {
-                                std::thread::spawn(move || drop(stale));
+                                let drop_lock = lock.clone();
+                                std::thread::spawn(move || {
+                                    let _guard = drop_lock.lock();
+                                    drop(stale);
+                                });
                             }
                             return false;
                         }
+                        prefs.camera_preview_starting = false;
                         prefs.camera_probe = probe;
                         if prefs.camera_probe.is_none() {
                             prefs.camera_preview_on = false;
@@ -156,17 +219,31 @@ impl Preferences {
                     else {
                         break;
                     };
-                    let (probe, image) = cx
+                    let frame_lock = lock.clone();
+                    let frame_latest_gen = latest_gen.clone();
+                    let (mut probe, image) = cx
                         .background_executor()
                         .spawn(async move {
+                            let _guard = frame_lock.lock();
+                            if frame_latest_gen.load(std::sync::atomic::Ordering::SeqCst)
+                                != probe_gen
+                            {
+                                drop(probe);
+                                return (None, None);
+                            }
                             probe.set_blur(blur);
                             let image = probe
                                 .latest_frame()
                                 .and_then(crate::huddle_video::frame_into_render_image);
-                            (probe, image)
+                            if frame_latest_gen.load(std::sync::atomic::Ordering::SeqCst)
+                                != probe_gen
+                            {
+                                drop(probe);
+                                return (None, None);
+                            }
+                            (Some(probe), image)
                         })
                         .await;
-                    let mut probe = Some(probe);
                     let keep = this
                         .update(cx, |prefs, cx| {
                             if prefs.camera_probe_gen != probe_gen {
@@ -179,12 +256,16 @@ impl Preferences {
                                 }
                                 cx.notify();
                             }
-                            true
+                            prefs.camera_probe.is_some()
                         })
                         .unwrap_or(false);
                     // Stopped meanwhile: release the camera off the UI thread, as stopping does.
                     if let Some(stale) = probe {
-                        std::thread::spawn(move || drop(stale));
+                        let drop_lock = lock.clone();
+                        std::thread::spawn(move || {
+                            let _guard = drop_lock.lock();
+                            drop(stale);
+                        });
                     }
                     if !keep {
                         break;

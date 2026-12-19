@@ -2934,7 +2934,7 @@ fn wired_unreads_mark_unread_cursor_explicit_pin_and_monotonic_threads(
     assert!(
         cmds.iter().any(|c| matches!(
             c,
-            Command::Messaging(MessagingCommand::MarkRead { channel, ts })
+            Command::Messaging(MessagingCommand::MarkUnread { channel, ts })
                 if *channel == rnd && *ts == expected_cursor
         )),
         "Unreads MarkUnread must send cursor strictly before ts ({expected_cursor}), got: {cmds:?}"
@@ -11486,8 +11486,8 @@ fn wired_root_message_shortcuts_overlays_and_pip_dock_work_end_to_end(
     );
     assert!(
         cmds.iter()
-            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
-        "FocusMarkMessageUnread must emit MarkRead: {cmds:?}"
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkUnread { .. }))),
+        "FocusMarkMessageUnread must emit MarkUnread: {cmds:?}"
     );
     assert!(
         app.read_with(cx, |a, _| a.picker.is_some()),
@@ -12050,8 +12050,8 @@ fn wired_handle_message_action_routes_every_surface_and_action(cx: &mut gpui::Te
     );
     assert!(
         cmds.iter()
-            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
-        "MarkUnread on Pins must emit MarkRead: {cmds:?}"
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkUnread { .. }))),
+        "MarkUnread on Pins must emit MarkUnread: {cmds:?}"
     );
     assert!(
         cmds.iter().any(|c| matches!(
@@ -18679,8 +18679,8 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
         );
         assert_eq!(
             act.unread_count(),
-            0,
-            "late continuation after A -> B -> A must not mutate A's active unread count"
+            1,
+            "late continuation after A -> B -> A must preserve A's active unread count without mutating it"
         );
         assert_eq!(
             a.slots[0].activity_unread, 1,

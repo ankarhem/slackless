@@ -20,7 +20,7 @@ pub(crate) fn should_hide_main_window_on_close(
 
 /// Shared feature views created once per window (shared across workspace switches).
 struct FeatureViews {
-    search: Entity<TextareaState>,
+    search: Entity<InputState>,
     search_menu: Entity<SearchMenu>,
     composer: Entity<Composer>,
     preferences: Entity<Preferences>,
@@ -277,6 +277,7 @@ fn wire_window_and_input_subscriptions(
     window: &mut Window,
     cx: &mut Context<App>,
 ) -> Vec<Subscription> {
+    let main_window = window.window_handle();
     let this = cx.weak_entity();
     let viewer_keys = cx.weak_entity();
     let menu_keys = cx.weak_entity();
@@ -328,7 +329,10 @@ fn wire_window_and_input_subscriptions(
         // through the conversation's images (ahead of any focused field, like the
         // search panel's keys above).
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.input_preference == InputPreference::CharacterInput {
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
+                || window.has_active_dialog(cx)
+            {
                 return;
             }
             let _ = viewer_keys.update(cx, |app, cx| {
@@ -349,9 +353,11 @@ fn wire_window_and_input_subscriptions(
         }),
         // While the profile menu is open, Escape closes it, submenu included —
         // Slack closes the whole menu, not just the open submenu.
-        cx.intercept_keystrokes(move |event, _, cx| {
-            if event.input_preference == InputPreference::CharacterInput
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
+                || window.has_active_dialog(cx)
             {
                 return;
             }
@@ -366,9 +372,11 @@ fn wire_window_and_input_subscriptions(
             });
         }),
         // While the member hover card is open, Escape closes it, like Slack's hovercard.
-        cx.intercept_keystrokes(move |event, _, cx| {
-            if event.input_preference == InputPreference::CharacterInput
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
+                || window.has_active_dialog(cx)
             {
                 return;
             }
@@ -385,7 +393,8 @@ fn wire_window_and_input_subscriptions(
         // for unrelated search inputs or dialogs outside Activity. When none of those are open and
         // the Activity split conversation or thread pane is showing, Escape closes the split pane.
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.input_preference == InputPreference::CharacterInput
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.key.as_str() != "escape"
             {
                 return;
@@ -427,13 +436,21 @@ fn wire_window_and_input_subscriptions(
         // Up/Down walk, Left/Right fold, Esc marks the focused group read - ahead of
         // the transcript's own arrow and Esc actions.
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.input_preference == InputPreference::CharacterInput
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
                 || event.keystroke.modifiers.modified()
             {
                 return;
             }
             let _ = unreads_keys.update(cx, |app, cx| {
                 if app.page != MainPage::Unreads
+                    || window.has_active_dialog(cx)
+                    || app.search_menu_open
+                    || app.picker.is_some()
+                    || app.remind_menu.is_some()
+                    || app.image_viewer.is_some()
+                    || app.user_menu_open
+                    || app.right_pane != RightPane::None
                     || !window
                         .focused(cx)
                         .is_none_or(|focused| focused == app.focus)
@@ -465,7 +482,7 @@ fn wire_feature_view_subscriptions(
             window,
             |this: &mut App, search, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    let query = search.read(cx).value().to_string();
+                    let query = search.read(cx).value().trim().to_owned();
                     this.run_message_search(query, cx);
                 }
                 // The pill's text changed while the dropdown is open: refilter it.
@@ -582,13 +599,27 @@ fn wire_feature_view_subscriptions(
                     }
                 }
                 EmojiPickerEvent::ToneChanged(tone) => {
+                    let skin_tone = usize::from(tone.saturating_sub(1)).min(5);
+                    this.preferences.update(cx, |prefs, cx| {
+                        let mut next = prefs.settings().clone();
+                        if next.skin_tone != skin_tone {
+                            next.skin_tone = skin_tone;
+                            prefs.load_settings(next, window, cx);
+                        }
+                    });
+                    if let Some(ref mut saved) = this.saved_settings {
+                        saved.skin_tone = skin_tone;
+                        if let Some(write) = this.bridge.remember(&SETTINGS, saved) {
+                            cx.background_executor().spawn(write).detach();
+                        }
+                    }
                     if let Some(write) = this.bridge.remember(&EMOJI_TONE, tone) {
                         cx.background_executor().spawn(write).detach();
                     }
                     if !this.fixtures.sample {
                         this.bridge.send(WorkspaceCommand::SetUserPref {
                             name: "preferred_skin_tone".to_owned(),
-                            value: (*tone).to_string(),
+                            value: dialogs::skin_tone_wire_value(skin_tone),
                         });
                     }
                 }
@@ -722,7 +753,8 @@ fn wire_feature_view_subscriptions(
             |this: &mut App, _, event: &DraftsEvent, window, cx| match event {
                 DraftsEvent::Close => {
                     if this.page == MainPage::Drafts {
-                        this.page = MainPage::Channel;
+                        this.close_full_column_views(cx);
+                        this.sync_window_title(cx);
                     }
                     cx.notify();
                 }
@@ -774,7 +806,8 @@ fn wire_feature_view_subscriptions(
                 LaterEvent::PopOut => this.pop_out_later(window, cx),
                 LaterEvent::Close => {
                     if this.page == MainPage::Later {
-                        this.page = MainPage::Channel;
+                        this.close_full_column_views(cx);
+                        this.sync_window_title(cx);
                     }
                     cx.notify();
                 }
@@ -2193,11 +2226,7 @@ impl App {
                 switcher,
             } = views;
             let composer = Composer::new("Message".into(), fixtures.clone(), window, cx);
-            let search = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder(SEARCH_PLACEHOLDER)
-                    .auto_grow(1, 1)
-            });
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
             let search_menu = SearchMenu::new(fixtures.clone(), search.clone(), cx);
             // The search panel's remembered state, restored at launch like Slack's: the
             // recent searches, both toggles and the recently visited conversations.
@@ -2372,9 +2401,11 @@ impl App {
             demo(&results, window, cx);
             // The fixture-derived feed lights the rail tile before any live fetch lands.
             let unread = feature_views.activity.read(cx).unread_count();
+            let draft_count = feature_views.drafts.read(cx).draft_count_for(0);
             let saved_section_prefs = bridge.section_prefs();
             sidebar.update(cx, |sidebar, cx| {
                 sidebar.set_activity_unread(unread, cx);
+                sidebar.set_draft_count(draft_count, cx);
                 if let Some(prefs) = saved_section_prefs {
                     sidebar.restore_section_prefs(prefs, cx);
                 }
@@ -2469,6 +2500,7 @@ impl App {
                 user_menu,
                 user_menu_open: false,
                 switcher,
+                active_modal: None,
                 emoji_picker,
                 picker: None,
                 profile_hover: hover_card::Lifecycle::default(),
@@ -2708,5 +2740,265 @@ mod close_behavior_tests {
             )),
             "DirectoryEvent::Join must send ChannelCommand::JoinConversation, got {cmds:?}"
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn closing_later_drafts_and_search_resets_rail_highlight_and_window_title(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. LaterEvent::Close must reset rail highlight (Todos -> Home) and window title.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.open_later(cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Later);
+            assert_eq!(a.sidebar.read(cx).active_nav(), NavItem::Todos);
+            assert!(a.window_title.starts_with("To-dos"));
+            let later = a.later.clone();
+            later.update(cx, |_, cx| cx.emit(LaterEvent::Close));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert_eq!(
+                a.sidebar.read(cx).active_nav(),
+                NavItem::Home,
+                "LaterEvent::Close must reset sidebar rail highlight to Home"
+            );
+            assert!(
+                !a.window_title.starts_with("To-dos"),
+                "LaterEvent::Close must restore conversation window title, got {:?}",
+                a.window_title
+            );
+        });
+
+        // 2. DraftsEvent::Close must reset page and window title.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_drafts(cx);
+                app.sync_window_title_in(window);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Drafts);
+            assert!(a.window_title.starts_with("Drafts & sent"));
+            let drafts = a.drafts.clone();
+            drafts.update(cx, |_, cx| cx.emit(DraftsEvent::Close));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert!(
+                !a.window_title.starts_with("Drafts & sent"),
+                "DraftsEvent::Close must restore conversation window title, got {:?}",
+                a.window_title
+            );
+        });
+
+        // 3. SearchEvent::Close must reset page and window title.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.run_message_search("deploy".into(), cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Search);
+            assert!(a.window_title.starts_with("Search Results"));
+            let results = a.results.clone();
+            results.update(cx, |_, cx| cx.emit(SearchEvent::Close));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert!(
+                !a.window_title.starts_with("Search Results"),
+                "SearchEvent::Close must restore conversation window title, got {:?}",
+                a.window_title
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn unreads_keys_and_viewer_keys_respect_dialogs_overlays_and_secondary_windows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        use super::*;
+
+        struct SecondaryWindow;
+        impl Render for SecondaryWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. unreads_keys must NOT mark a channel read on Escape when a dialog or right pane is open.
+        let unreads_before = vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_unreads(window, cx));
+            let unread = app.read(cx).sidebar.read(cx).unread_ids();
+            assert!(
+                !unread.is_empty(),
+                "fixture workspace must have at least one unread channel"
+            );
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Blocking dialog"));
+            unread
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert_eq!(
+                app.read(cx).sidebar.read(cx).unread_ids(),
+                unreads_before,
+                "unreads_keys must not swallow Escape over an active dialog"
+            );
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+            app.update(cx, |app, cx| {
+                app.set_right_pane(RightPane::Pins, cx);
+                app.focus.focus(window, cx);
+            });
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).sidebar.read(cx).unread_ids(),
+                unreads_before,
+                "unreads_keys must not mark unread group read while a right pane is open"
+            );
+            app.update(cx, |app, cx| app.set_right_pane(RightPane::None, cx));
+        });
+
+        // 2. viewer_keys must NOT hijack Escape when a modal dialog is stacked above the viewer.
+        let test_images = Rc::new(vec![ViewerImage {
+            source: gpui::ImageSource::from(SharedString::from("https://example.test/photo.png")),
+            name: "photo.png".to_owned(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: crate::image_viewer::ViewerMedia::Image,
+        }]);
+        vcx.update(|window, cx| {
+            let ch = app.read(cx).channel.clone();
+            app.update(cx, |app, cx| {
+                app.open_image_viewer(ch, test_images.clone(), 0, window, cx);
+            });
+            assert!(app.read(cx).image_viewer.is_some());
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Stacked modal"));
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                app.read(cx).image_viewer.is_some(),
+                "viewer_keys must not close ImageViewer while a modal dialog is active"
+            );
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+            app.update(cx, |app, _| {
+                app.user_menu_open = true;
+            });
+        });
+
+        // 3. Escape in a secondary window must NOT close main window's ImageViewer, UserMenu,
+        //    or Activity split pane.
+        let _ = vcx;
+        let (_secondary, secondary_vcx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| SecondaryWindow);
+            Root::new(view, window, cx)
+        });
+        secondary_vcx.simulate_keystrokes("escape");
+        secondary_vcx.run_until_parked();
+        secondary_vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                a.image_viewer.is_some(),
+                "viewer_keys must ignore Escape from secondary windows"
+            );
+            assert!(
+                a.user_menu_open,
+                "menu_keys must ignore Escape from secondary windows"
+            );
+        });
+
+        // Clear overlays and open Activity split so activity_keys would close it unless scoped
+        // to `main_window`.
+        secondary_vcx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.image_viewer = None;
+                app.user_menu_open = false;
+                app.page = MainPage::Activity;
+                app.activity_split = ActivitySplit::Channel;
+            });
+        });
+        secondary_vcx.simulate_keystrokes("escape");
+        secondary_vcx.run_until_parked();
+        secondary_vcx.read(|cx| {
+            assert_eq!(
+                app.read(cx).activity_split,
+                ActivitySplit::Channel,
+                "activity_keys must ignore Escape from secondary windows"
+            );
+        });
     }
 }

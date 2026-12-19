@@ -6,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -41,7 +41,7 @@ pub struct StatusPicker {
     emoji: String,
     /// An emoji was chosen (or loaded): until then the field shows Slack's smiley outline.
     emoji_set: bool,
-    text: Entity<TextareaState>,
+    text: Entity<InputState>,
     has_text: bool,
     /// Whether the dialog opened with an existing status so clearing it keeps Save enabled.
     had_initial_status: bool,
@@ -67,11 +67,7 @@ impl EventEmitter<StatusEvent> for StatusPicker {}
 impl StatusPicker {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<StatusPicker> {
         cx.new(|cx| {
-            let text = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("What's your status?")
-                    .auto_grow(1, 1)
-            });
+            let text = cx.new(|cx| InputState::new(window, cx).placeholder("What's your status?"));
             let subscriptions = vec![cx.subscribe_in(
                 &text,
                 window,
@@ -286,6 +282,7 @@ impl Render for StatusPicker {
             .rounded_md()
             .border_1()
             .border_color(if focused { ring } else { border })
+            .on_action(|_: &Enter, _, _| {})
             .child(
                 div()
                     .id("status-emoji")
@@ -325,7 +322,7 @@ impl Render for StatusPicker {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Textarea::new(&self.text)
+                    Input::new(&self.text)
                         .with_size(m.input_size)
                         .appearance(false)
                         .bordered(false),

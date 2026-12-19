@@ -1254,12 +1254,33 @@ impl SearchView {
         let has_more = self.remote_messages_page < self.remote_messages_pages;
         let next_page = self.remote_messages_page + 1;
         let loading = self.remote_messages_loading;
+        let error = self.remote_messages_error.clone();
+        let danger = cx.theme().danger;
         v_flex()
             .id(SharedString::from("search-results-remote"))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .children(hits)
+            .when_some(error, |list, err| {
+                list.child(
+                    h_flex()
+                        .debug_selector(|| "search-remote-messages-error".to_owned())
+                        .justify_center()
+                        .items_center()
+                        .gap_1p5()
+                        .px_4()
+                        .pt_3()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(danger),
+                        )
+                        .child(format!("Could not load more results: {err}")),
+                )
+            })
             .when(has_more, |list| {
                 list.child(
                     h_flex().justify_center().py_3().child(
@@ -1483,12 +1504,33 @@ impl SearchView {
         let has_more = self.remote_files_page < self.remote_files_pages;
         let next_page = self.remote_files_page + 1;
         let loading = self.remote_files_loading;
+        let error = self.remote_files_error.clone();
+        let danger = cx.theme().danger;
         v_flex()
             .id(SharedString::from("search-files-remote"))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .children(rows)
+            .when_some(error, |list, err| {
+                list.child(
+                    h_flex()
+                        .debug_selector(|| "search-remote-files-error".to_owned())
+                        .justify_center()
+                        .items_center()
+                        .gap_1p5()
+                        .px_4()
+                        .pt_3()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(danger),
+                        )
+                        .child(format!("Could not load more files: {err}")),
+                )
+            })
             .when(has_more, |list| {
                 list.child(
                     h_flex().justify_center().py_3().child(

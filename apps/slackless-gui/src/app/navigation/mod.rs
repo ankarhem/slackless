@@ -586,6 +586,7 @@ impl App {
     /// pill's Enter and the dropdown's rows both land here; the dropdown's filter chips
     /// (and only its non-empty query) narrow the run and join its history.
     pub(super) fn run_message_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_owned();
         self.sync_search_workspace_sources_inner(false, cx);
         let filters = self
             .search_menu
@@ -596,7 +597,7 @@ impl App {
         });
         self.close_full_column_views(cx);
         self.page = MainPage::Search;
-        if !query.trim().is_empty() {
+        if !query.is_empty() {
             self.search_menu
                 .update(cx, |menu, cx| menu.record_search(&query, cx));
             let history = self.search_menu.read(cx).history().to_vec();
@@ -604,6 +605,7 @@ impl App {
                 cx.background_executor().spawn(write).detach();
             }
         }
+        self.sync_window_title(cx);
         cx.notify();
     }
 
@@ -1216,6 +1218,7 @@ impl App {
         self.pending_dm = None;
         self.last_right_pane = None;
         self.user_menu_open = false;
+        self.user_menu.update(cx, |menu, cx| menu.closed(cx));
         self.canvas_query.clear();
         self.canvas_search
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1237,8 +1240,13 @@ impl App {
             view.clear_for_workspace(fixtures.clone(), cx)
         });
         let saved_activity_views = self.bridge.activity_views();
+        let preserved_activity_unread = self.slots[index].activity_unread;
+        let is_live = !fixtures.sample;
         self.activity.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), cx);
+            if is_live {
+                view.restore_unread_count(preserved_activity_unread as usize, cx);
+            }
             if let Some(views) = saved_activity_views {
                 view.restore_added_views(views, cx);
             }
@@ -1257,6 +1265,9 @@ impl App {
         });
         self.drafts
             .update(cx, |drafts, cx| drafts.set_workspace(index, cx));
+        let draft_count = self.drafts.read(cx).draft_count_for(index);
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_draft_count(draft_count, cx));
         self.later.update(cx, |later, cx| {
             later.set_workspace(index, cx);
             if fixtures.sample {
@@ -1267,6 +1278,9 @@ impl App {
         // Keep every shared view (Activity, Unreads, Huddles, Directory, Compose, Details,
         // SearchMenu, Files, Tools, Composer, HuddleDock) synced with the active workspace.
         self.sync_all_views_fixtures(fixtures, cx);
+        if !self.fixtures.sample {
+            self.fetch_activity(cx);
+        }
         self.sync_rail(cx);
         self.sync_saved(cx);
         self.sync_later_count(cx);
@@ -1358,7 +1372,7 @@ impl App {
                                 id: None,
                                 workspace,
                                 channel: row.channel,
-                                thread_ts: None,
+                                thread_ts: sent_entry_thread_ts(&row.message),
                                 label,
                                 text,
                                 at,
@@ -2078,6 +2092,16 @@ impl App {
     }
 }
 
+/// Extract the parent thread timestamp when hydrating a Sent tab entry from SQLite.
+/// Thread replies carry `thread_ts != ts`; top-level messages and thread roots (`thread_ts == ts`)
+/// return `None`.
+fn sent_entry_thread_ts(message: &Message) -> Option<Ts> {
+    message
+        .thread_ts
+        .clone()
+        .filter(|t| !t.as_str().is_empty() && *t != message.ts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2167,6 +2191,101 @@ mod tests {
                     app.status_picker.read(cx).recent_count(),
                     0,
                     "workspace switch must clear StatusPicker recent statuses"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn sent_entry_thread_ts_preserves_thread_replies_only() {
+        let top_level = Message {
+            ts: Ts::from("1700000100.000100"),
+            thread_ts: None,
+            ..Default::default()
+        };
+        assert_eq!(sent_entry_thread_ts(&top_level), None);
+
+        let root = Message {
+            ts: Ts::from("1700000100.000100"),
+            thread_ts: Some(Ts::from("1700000100.000100")),
+            ..Default::default()
+        };
+        assert_eq!(sent_entry_thread_ts(&root), None);
+
+        let empty = Message {
+            ts: Ts::from("1700000100.000100"),
+            thread_ts: Some(Ts::from("")),
+            ..Default::default()
+        };
+        assert_eq!(sent_entry_thread_ts(&empty), None);
+
+        let reply = Message {
+            ts: Ts::from("1700000200.000200"),
+            thread_ts: Some(Ts::from("1700000100.000100")),
+            ..Default::default()
+        };
+        assert_eq!(
+            sent_entry_thread_ts(&reply),
+            Some(Ts::from("1700000100.000100"))
+        );
+    }
+
+    #[::gpui::test]
+    fn run_message_search_trims_query_and_switch_workspace_resets_user_menu(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.run_message_search("  release notes \n ".into(), cx);
+                assert_eq!(app.page, MainPage::Search);
+                assert_eq!(
+                    app.search_menu.read(cx).history(),
+                    &["release notes".to_owned()],
+                    "run_message_search must trim query before recording search history"
+                );
+                assert!(
+                    app.window_title.starts_with("Search Results"),
+                    "run_message_search must sync window title, got {:?}",
+                    app.window_title
+                );
+
+                // Blank-only query must not pollute search history.
+                app.run_message_search("   ".into(), cx);
+                assert_eq!(
+                    app.search_menu.read(cx).history(),
+                    &["release notes".to_owned()]
+                );
+
+                // Workspace switch must close UserMenu cleanly and reset hover/submenu state.
+                app.user_menu_open = true;
+                app.switch_workspace(1, window, cx);
+                assert!(
+                    !app.user_menu_open,
+                    "workspace switch must close the user menu"
                 );
             });
         });

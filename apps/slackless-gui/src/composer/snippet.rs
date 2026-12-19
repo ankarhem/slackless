@@ -1,7 +1,7 @@
 //! `"Create a text snippet"` dialog for staging code/text snippets as attachments.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::gpui::{
     AppContext as _, Context, Focusable as _, FontWeight, InteractiveElement as _,
@@ -52,11 +52,7 @@ impl Composer {
         }
         let draft_gen = self.draft_gen;
         let this = cx.entity().downgrade();
-        let filename = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("snippet.txt")
-                .auto_grow(1, 1)
-        });
+        let filename = cx.new(|cx| InputState::new(window, cx).placeholder("snippet.txt"));
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Paste or type your snippet...")
@@ -123,7 +119,7 @@ impl Composer {
                                         .child("Filename"),
                                 )
                                 .child(
-                                    crate::preferences::text_input_box(&filename, false, cx).bg(bg),
+                                    crate::ui::forms::single_line_input_box(&filename, cx).bg(bg),
                                 )
                                 .child(lang_pills),
                         )

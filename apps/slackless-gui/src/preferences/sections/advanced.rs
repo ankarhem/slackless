@@ -309,7 +309,7 @@ impl Preferences {
             cx,
         );
         let protocol_input =
-            text_input_box_for(&self.protocol_allowlist_input, false, false, m, cx)
+            single_line_input_box_for(&self.protocol_allowlist_input, false, m, cx)
                 .w_full()
                 .max_w(px(420.));
         let semantic_search_card = self.semantic_search_card(cx);
@@ -400,11 +400,12 @@ impl Preferences {
         };
         let downloading = self.semantic_downloading || crate::search::semantic_download_in_flight();
         let indexing = self.semantic_indexing || crate::search::semantic_index_in_flight();
+        let deleting = self.semantic_deleting;
         let (link_color, success_color, warn_color) = {
             let theme = cx.theme();
             (theme.link, theme.success, theme.warning)
         };
-        let dot_color = if downloading || indexing {
+        let dot_color = if downloading || indexing || deleting {
             link_color
         } else if setup_ready {
             success_color
@@ -418,6 +419,14 @@ impl Preferences {
                 self.semantic_status_note
                     .clone()
                     .unwrap_or_else(|| "Fetching quantized ONNX weights (~23 MB)…".to_owned()),
+            )
+        } else if deleting {
+            (
+                "Removing local embedding model…".to_owned(),
+                Some("Removing"),
+                self.semantic_status_note
+                    .clone()
+                    .unwrap_or_else(|| "Cleaning up local model files…".to_owned()),
             )
         } else if indexing {
             (
@@ -464,7 +473,7 @@ impl Preferences {
                         Button::new("prefs-sem-download")
                             .primary()
                             .icon(IconName::Download)
-                            .disabled(downloading)
+                            .disabled(downloading || deleting)
                             .label(if downloading {
                                 "Downloading…".to_owned()
                             } else {
@@ -482,7 +491,7 @@ impl Preferences {
                         Button::new("prefs-sem-index")
                             .outline()
                             .icon(IconName::RefreshCw)
-                            .disabled(indexing)
+                            .disabled(indexing || deleting)
                             .label(if indexing {
                                 "Indexing…"
                             } else {
@@ -498,27 +507,15 @@ impl Preferences {
                         Button::new("prefs-sem-delete")
                             .ghost()
                             .icon(IconName::Trash)
-                            .disabled(indexing)
-                            .label("Remove model"),
+                            .disabled(indexing || deleting)
+                            .label(if deleting {
+                                "Removing…"
+                            } else {
+                                "Remove model"
+                            }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        crate::search::clear_cached_onnx_embedder();
-                        match slackless_core::embeddings::delete_embedding_model(
-                            slackless_core::embeddings::EmbeddingModel::default(),
-                        ) {
-                            Ok(freed) => {
-                                this.semantic_status_note = Some(format!(
-                                    "Removed local embedding model (reclaimed {}).",
-                                    format_bytes(freed)
-                                ));
-                            }
-                            Err(err) => {
-                                this.semantic_status_note =
-                                    Some(format!("Could not remove model: {err}"));
-                            }
-                        }
-                        this.refresh_semantic_snapshot(cx);
-                        cx.notify();
+                        this.start_semantic_model_delete(cx);
                     })),
                 )
             });
@@ -538,7 +535,7 @@ impl Preferences {
 
     fn start_semantic_model_download(&mut self, cx: &mut Context<Self>) {
         use crate::preferences::download::{ModelProgress, ModelUpdate, spawn_model_download};
-        if self.semantic_downloading {
+        if self.semantic_downloading || self.semantic_deleting {
             return;
         }
         let Some(task_guard) = crate::search::try_begin_semantic_download() else {
@@ -589,8 +586,50 @@ impl Preferences {
         }
     }
 
+    fn start_semantic_model_delete(&mut self, cx: &mut Context<Self>) {
+        if self.semantic_deleting
+            || self.semantic_downloading
+            || self.semantic_indexing
+            || crate::search::semantic_download_in_flight()
+            || crate::search::semantic_index_in_flight()
+        {
+            return;
+        }
+        self.semantic_deleting = true;
+        self.semantic_status_note = Some("Removing local embedding model…".to_owned());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::search::clear_cached_onnx_embedder();
+                    slackless_core::embeddings::delete_embedding_model(
+                        slackless_core::embeddings::EmbeddingModel::default(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |prefs, cx| {
+                prefs.semantic_deleting = false;
+                match outcome {
+                    Ok(freed) => {
+                        prefs.semantic_status_note = Some(format!(
+                            "Removed local embedding model (reclaimed {}).",
+                            format_bytes(freed)
+                        ));
+                    }
+                    Err(err) => {
+                        prefs.semantic_status_note = Some(format!("Could not remove model: {err}"));
+                    }
+                }
+                prefs.refresh_semantic_snapshot(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_semantic_archive_index(&mut self, cx: &mut Context<Self>) {
-        if self.semantic_indexing {
+        if self.semantic_indexing || self.semantic_deleting {
             return;
         }
         let Some(task_guard) = crate::search::try_begin_semantic_index() else {
@@ -655,7 +694,7 @@ impl Preferences {
         } else {
             theme.muted_foreground
         };
-        let proxy_field = text_input_box_for(&self.proxy_input, false, true, m, cx)
+        let proxy_field = single_line_input_box_for(&self.proxy_input, true, m, cx)
             .w_full()
             .max_w(px(420.));
         let net_log_toggle = self.checkbox(
@@ -789,10 +828,10 @@ impl Preferences {
             }),
         );
 
-        let url_field = text_input_box_for(&self.ai_base_url_input, false, true, m, cx)
+        let url_field = single_line_input_box_for(&self.ai_base_url_input, true, m, cx)
             .w_full()
             .max_w(px(460.));
-        let model_field = text_input_box_for(&self.ai_model_input, false, true, m, cx)
+        let model_field = single_line_input_box_for(&self.ai_model_input, true, m, cx)
             .w_full()
             .max_w(px(320.));
 
@@ -812,7 +851,7 @@ impl Preferences {
         } else {
             muted
         };
-        let key_input = text_input_box_for(&self.ai_api_key_input, false, true, m, cx)
+        let key_input = single_line_input_box_for(&self.ai_api_key_input, true, m, cx)
             .flex_1()
             .min_w_0();
         let save_key_btn = self

@@ -17,6 +17,18 @@ use slackless_core::types::{BotId, TeamId};
 /// giving its in-flight `auth.revoke` HTTP RPC time to complete.
 const SIGN_OUT_REVOKE_GRACE: Duration = Duration::from_millis(1500);
 
+/// Convert Preferences `Settings::skin_tone` (`0..=5`) to Slack's `preferred_skin_tone` wire
+/// value (`""` for default yellow, `"2"`..`"6"` for Fitzpatrick modifiers, matching
+/// [`crate::emoji::skin_tone_from_prefs`]).
+pub(super) fn skin_tone_wire_value(skin_tone: usize) -> String {
+    let clamped = skin_tone.min(5);
+    if clamped == 0 {
+        String::new()
+    } else {
+        (clamped + 1).to_string()
+    }
+}
+
 impl App {
     /// The "+" menu's Link item and the bar's "Add a bookmark": the add-link dialog for the
     /// open conversation.
@@ -214,6 +226,18 @@ impl App {
         self.activity.update(cx, |activity, cx| {
             activity.set_vip_users(vip_users, cx);
         });
+        if self
+            .saved_settings
+            .as_ref()
+            .is_none_or(|prev| prev.skin_tone != settings.skin_tone)
+        {
+            let picker_tone = u8::try_from(settings.skin_tone.min(5) + 1).unwrap_or(1);
+            self.emoji_picker
+                .update(cx, |picker, cx| picker.restore(None, Some(picker_tone), cx));
+            if let Some(write) = self.bridge.remember(&EMOJI_TONE, &picker_tone) {
+                cx.background_executor().spawn(write).detach();
+            }
+        }
         if let Some(prev) = self.saved_settings.as_ref()
             && *prev != settings
         {
@@ -294,7 +318,7 @@ impl App {
                 if prev.skin_tone != settings.skin_tone {
                     sync_pref(
                         "preferred_skin_tone",
-                        format!("skin-tone-{}", settings.skin_tone + 1),
+                        skin_tone_wire_value(settings.skin_tone),
                     );
                 }
                 let sync_global_notif = |name: &str, value: String, sync: bool| {
@@ -530,7 +554,7 @@ impl App {
                 } else {
                     format!("https://{domain}.slack.com/account/settings")
                 };
-                cx.open_url(&url);
+                self.open_external_url(&url, window, cx);
             }
             UserMenuEvent::OpenDownloads => {
                 self.user_menu_open = false;
@@ -755,7 +779,18 @@ impl App {
     }
 
     /// The Cmd+K switcher in a dialog; the filter is focused once the dialog is up.
+    /// Pressing `Cmd+K` while already open toggles the switcher closed instead of stacking a
+    /// duplicate dialog mounting the same `QuickSwitcher` entity.
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) {
+            self.active_modal = None;
+        }
+        if let Some((kind, id)) = self.active_modal.take() {
+            window.close_dialog_by_id(id, cx);
+            if kind == ActiveModal::Switcher {
+                return;
+            }
+        }
         let mut recent = Vec::with_capacity(self.recent.len() + 1);
         if !self.channel.as_str().is_empty() {
             recent.push(self.channel.clone());
@@ -766,20 +801,40 @@ impl App {
             .update(cx, |switcher, cx| switcher.set_frecency(recent, visits, cx));
         let switcher = self.switcher.clone();
         let switcher_close = self.switcher.downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let app_close = cx.weak_entity();
+        let id_cell = Rc::new(Cell::new(None::<DialogId>));
+        let id_close = id_cell.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let switcher_close = switcher_close.clone();
+            let app_close = app_close.clone();
+            let id_close = id_close.clone();
             dialog
                 .w(px(560.))
                 .close_button(false)
                 .overlay_closable(true)
                 .on_close(move |_, _, cx| {
                     let _ = switcher_close.update(cx, |s, _| s.cancel_pending());
+                    let _ = app_close.update(cx, |app, _| {
+                        if let Some((ActiveModal::Switcher, active_id)) = app.active_modal
+                            && Some(active_id) == id_close.get()
+                        {
+                            app.active_modal = None;
+                        }
+                    });
                 })
                 .child(switcher.clone())
         });
+        id_cell.set(Some(dialog_id));
+        self.active_modal = Some((ActiveModal::Switcher, dialog_id));
+        let app_open = cx.weak_entity();
         let switcher = self.switcher.clone();
         window.defer(cx, move |window, cx| {
-            switcher.update(cx, |switcher, cx| switcher.open(window, cx));
+            let still_open = app_open.upgrade().is_some_and(|app| {
+                app.read(cx).active_modal == Some((ActiveModal::Switcher, dialog_id))
+            });
+            if still_open {
+                switcher.update(cx, |switcher, cx| switcher.open(window, cx));
+            }
         });
     }
 
@@ -826,6 +881,7 @@ impl App {
         if images.is_empty() {
             return;
         }
+        self.close_image_viewer(window, cx);
         let viewer = ImageViewer::new(self.fixtures.clone(), label, images, index, window, cx);
         let subscription = cx.subscribe_in(
             &viewer,
@@ -1168,14 +1224,43 @@ impl App {
     }
 
     /// The channel browser in a gpui-kit dialog (gpui-kit-guide section 7).
+    /// Pressing `Cmd+Shift+L` while already open toggles the browser closed instead of stacking a
+    /// duplicate dialog mounting the same `ChannelBrowser` entity.
     pub(super) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) {
+            self.active_modal = None;
+        }
+        if let Some((kind, id)) = self.active_modal.take() {
+            window.close_dialog_by_id(id, cx);
+            if kind == ActiveModal::Browser {
+                return;
+            }
+        }
         let browser = self.browser.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let app_close = cx.weak_entity();
+        let id_cell = Rc::new(Cell::new(None::<DialogId>));
+        let id_close = id_cell.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let app_close = app_close.clone();
+            let id_close = id_close.clone();
             dialog
                 .title("Browse channels")
                 .w(px(640.))
+                .on_close(move |_, _, cx| {
+                    let _ = app_close.update(cx, |app, _| {
+                        if let Some((ActiveModal::Browser, active_id)) = app.active_modal
+                            && Some(active_id) == id_close.get()
+                        {
+                            app.active_modal = None;
+                        }
+                    });
+                })
                 .child(browser.clone())
         });
+        id_cell.set(Some(dialog_id));
+        self.active_modal = Some((ActiveModal::Browser, dialog_id));
+        self.browser
+            .update(cx, |browser, cx| browser.reset_for_open(window, cx));
     }
 }
 
@@ -1500,5 +1585,249 @@ mod tests {
                 .any(|c| matches!(c, Command::Huddle(HuddleCommand::Join { .. }))),
             "workspace 0 must not receive HuddleCommand::Join for evicted workspace 1: {cmds0:?}"
         );
+    }
+
+    #[test]
+    fn skin_tone_wire_value_matches_slack_format_and_round_trips() {
+        let expected = ["", "2", "3", "4", "5", "6"];
+        for (idx, wire) in expected.iter().enumerate() {
+            assert_eq!(skin_tone_wire_value(idx), *wire);
+            let parsed = crate::emoji::skin_tone_from_prefs(&serde_json::json!({
+                "preferred_skin_tone": wire,
+            }));
+            assert_eq!(parsed, u8::try_from(idx + 1).expect("tone fits in u8"));
+        }
+        assert_eq!(skin_tone_wire_value(99), "6");
+    }
+
+    #[::gpui::test]
+    fn skin_tone_preferences_and_emoji_picker_sync_bidirectionally(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (bridge, core) = cx.update(|cx| make_live_ws("T0TONE", "ToneCo", "C0TONE", cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // 1. Preferences -> Slack wire pref ("4", not "skin-tone-4") + EMOJI_TONE persistence.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.skin_tone = 3;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetUserPref { name, value })
+                    if name == "preferred_skin_tone" && value == "4"
+            )),
+            "Preferences skin_tone=3 must send Slack wire value \"4\", got {cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            let local = app.read(cx).bridge.all_local();
+            assert_eq!(EMOJI_TONE.read(&local), Some(4));
+        });
+
+        // 2. Preferences default skin_tone=0 -> Slack wire pref "" + EMOJI_TONE=1.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.skin_tone = 0;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetUserPref { name, value })
+                    if name == "preferred_skin_tone" && value.is_empty()
+            )),
+            "Preferences skin_tone=0 must send empty Slack wire value \"\", got {cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            let local = app.read(cx).bridge.all_local();
+            assert_eq!(EMOJI_TONE.read(&local), Some(1));
+        });
+
+        // 3. EmojiPickerEvent::ToneChanged -> mirrors back into Preferences & saved_settings.
+        vcx.update(|_, cx| {
+            let picker = app.read(cx).emoji_picker.clone();
+            picker.update(cx, |_, cx| cx.emit(EmojiPickerEvent::ToneChanged(5)));
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetUserPref { name, value })
+                    if name == "preferred_skin_tone" && value == "5"
+            )),
+            "ToneChanged(5) must send wire value \"5\", got {cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.preferences.read(cx).settings().skin_tone, 4);
+            assert_eq!(a.saved_settings.as_ref().map(|s| s.skin_tone), Some(4));
+        });
+
+        // 4. EmojiPickerEvent::ToneChanged(1) -> mirrors back to skin_tone=0 & sends "".
+        vcx.update(|_, cx| {
+            let picker = app.read(cx).emoji_picker.clone();
+            picker.update(cx, |_, cx| cx.emit(EmojiPickerEvent::ToneChanged(1)));
+        });
+        vcx.run_until_parked();
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetUserPref { name, value })
+                    if name == "preferred_skin_tone" && value.is_empty()
+            )),
+            "ToneChanged(1) must send empty wire value \"\", got {cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.preferences.read(cx).settings().skin_tone, 0);
+            assert_eq!(a.saved_settings.as_ref().map(|s| s.skin_tone), Some(0));
+        });
+    }
+
+    #[::gpui::test]
+    fn open_switcher_and_open_browser_toggle_closed_instead_of_stacking(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                app.read(cx).active_modal.map(|(k, _)| k),
+                Some(ActiveModal::Switcher)
+            );
+
+            // Pressing Cmd+K again toggles Switcher closed instead of stacking a duplicate dialog.
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(app.read(cx).active_modal, None);
+
+            // Pressing Cmd+Shift+L opens Browser, and pressing it again toggles closed.
+            app.update(cx, |app, cx| app.open_browser(window, cx));
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(
+                app.read(cx).active_modal.map(|(k, _)| k),
+                Some(ActiveModal::Browser)
+            );
+
+            app.update(cx, |app, cx| app.open_browser(window, cx));
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(app.read(cx).active_modal, None);
+        });
+
+        // Pressing Escape in QuickSwitcher clears `active_modal` via SwitcherEvent::Close.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Escape must dismiss QuickSwitcher dialog"
+            );
+            assert_eq!(
+                app.read(cx).active_modal,
+                None,
+                "Escape in QuickSwitcher must clear active_modal"
+            );
+        });
+
+        // Toggling Switcher closed via DialogId never closes an unrelated dialog stacked above it.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            let _ = window.draw(cx);
+            let unrelated = window.open_dialog(cx, |dialog, _, _| dialog.title("Unrelated"));
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            assert_eq!(app.read(cx).active_modal, None);
+            assert!(
+                window.has_active_dialog(cx),
+                "closing QuickSwitcher by DialogId must leave unrelated stacked dialog open"
+            );
+            window.close_dialog_by_id(unrelated, cx);
+            assert!(!window.has_active_dialog(cx));
+        });
+
+        // Reopening ChannelBrowser clears any stale filter query typed during a previous open.
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_browser(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("stale-query");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                window.focused_input(cx).map(|i| i.value(cx)),
+                Some(SharedString::from("stale-query"))
+            );
+            app.update(cx, |app, cx| app.open_browser(window, cx));
+            assert!(!window.has_active_dialog(cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_browser(window, cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                window.focused_input(cx).map(|i| i.value(cx)),
+                Some(SharedString::from("")),
+                "reopening ChannelBrowser must clear stale filter query"
+            );
+        });
     }
 }

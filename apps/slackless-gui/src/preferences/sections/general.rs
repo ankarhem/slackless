@@ -260,7 +260,7 @@ impl Preferences {
                         )
                         .child(
                             div().w(px(130.)).child(
-                                Textarea::new(&self.quick_reaction_inputs[ix])
+                                Input::new(&self.quick_reaction_inputs[ix])
                                     .with_size(m.input_size)
                                     .appearance(false)
                                     .bordered(false),

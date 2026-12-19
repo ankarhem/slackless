@@ -1345,10 +1345,13 @@ fn preferences_inputs_and_advanced_actions_update_settings_and_emit_events(
         prefs.update(cx, |p, _| {
             p.ai_test_status = Some((true, "previous".into()));
         });
+        excl_in.update(cx, |s, cx| {
+            s.set_value("#noisy, #bots", window, cx);
+            cx.emit(InputEvent::Change);
+        });
         for (field, val) in [
             (&catchup_in, "09:30"),
-            (&excl_in, "#noisy, #bots"),
-            (&proto_in, "zoommtg, figma"),
+            (&proto_in, "  zoommtg, figma  "),
             (&proxy_in, "http://127.0.0.1:8080"),
             (&ai_url_in, "http://localhost:11434/v1"),
             (&ai_model_in, "qwen3:8b"),
@@ -1915,5 +1918,121 @@ fn advanced_ai_connection_test_ignores_stale_completions_after_edits_or_provider
             assert!(!p.ai_test_running);
             assert_eq!(p.ai_test_status, Some((true, "connected".to_owned())));
         });
+    });
+}
+
+#[gpui::test]
+fn camera_preview_guards_double_start_and_bumps_gen_on_restart(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Preferences>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(900.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| {
+            let gen0 = p.camera_probe_gen;
+            p.start_camera_preview(cx);
+            assert!(
+                p.camera_preview_on,
+                "start_camera_preview must turn preview on immediately"
+            );
+            let gen1 = p.camera_probe_gen;
+            assert_eq!(gen1, gen0.wrapping_add(1));
+
+            // Calling start_camera_preview again while already active must be a no-op.
+            p.start_camera_preview(cx);
+            assert_eq!(
+                p.camera_probe_gen, gen1,
+                "overlapping start_camera_preview must be ignored while already active"
+            );
+
+            // Guard also holds while a start is still in flight.
+            p.camera_preview_on = false;
+            p.camera_preview_starting = true;
+            p.start_camera_preview(cx);
+            assert_eq!(
+                p.camera_probe_gen, gen1,
+                "overlapping start_camera_preview must be ignored while starting"
+            );
+
+            // Switching camera devices restarts cleanly with a bumped generation.
+            p.camera_preview_on = true;
+            p.camera_preview_starting = false;
+            p.restart_camera_preview(cx);
+            assert_eq!(
+                p.camera_probe_gen,
+                gen1.wrapping_add(1),
+                "restart_camera_preview must bump camera_probe_gen for serialized device switch"
+            );
+            assert!(p.camera_preview_on);
+
+            p.stop_camera_preview(cx);
+            assert!(!p.camera_preview_on);
+            assert!(!p.camera_preview_starting);
+        });
+    });
+}
+
+#[gpui::test]
+fn single_line_preferences_inputs_do_not_insert_newline_on_enter(cx: &mut gpui::TestAppContext) {
+    use gpui_kit::gpui::Focusable as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Preferences>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(900.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let proxy_in = vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| p.show(Section::Advanced, cx));
+        let _ = window.draw(cx);
+        let proxy = prefs.read(cx).proxy_input.clone();
+        proxy.update(cx, |s, cx| {
+            s.set_value("http://127.0.0.1:8080", window, cx);
+            s.focus_handle(cx).focus(window, cx);
+        });
+        let _ = window.draw(cx);
+        proxy
+    });
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let val = proxy_in.read(cx).value();
+        assert!(
+            !val.contains('\n'),
+            "pressing Enter in single-line Preferences InputState must not insert a newline; got {val:?}"
+        );
+        assert_eq!(val, "http://127.0.0.1:8080");
     });
 }

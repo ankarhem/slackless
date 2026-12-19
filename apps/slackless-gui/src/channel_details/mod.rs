@@ -9,7 +9,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
     Subscription, Task, Window,
@@ -145,7 +145,7 @@ pub struct ChannelDetails {
     /// The Members tab's filter, Slack's select beside "Find people".
     member_filter: MemberFilter,
     /// The Members tab's filter.
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
     /// Window this dialog belongs to, used to reset the member filter textarea on reopen.
     window_handle: AnyWindowHandle,
     /// Suppresses stale filter text immediately on `open` until the deferred clear runs.
@@ -168,11 +168,7 @@ impl ChannelDetails {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let window_handle = window.window_handle();
-            let filter = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Find people")
-                    .auto_grow(1, 1)
-            });
+            let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find people"));
             let subscriptions =
                 vec![
                     cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {

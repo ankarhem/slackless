@@ -15,7 +15,7 @@ mod settings;
 mod tests;
 mod window;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
@@ -26,9 +26,9 @@ use gpui_kit::gpui::{
 use crate::theme::{self, Palette};
 
 pub use crate::ui::forms::{
-    ControlMetrics, control_metrics, form_button, search_input_box, text_input_box, text_input_mono,
+    ControlMetrics, control_metrics, form_button, text_input_box, text_input_mono,
 };
-pub(crate) use crate::ui::forms::{form_button_for, text_input_box_for};
+pub(crate) use crate::ui::forms::{form_button_for, single_line_input_box_for, text_input_box_for};
 #[cfg(test)]
 pub use prefs_globals::applied_net_log_enabled;
 pub use prefs_globals::{
@@ -186,14 +186,14 @@ pub(super) struct RuleEditorState {
     pub(super) only_threads: bool,
     pub(super) mentions_me: bool,
     pub(super) semantic_threshold_idx: usize,
-    pub(super) name: Entity<TextareaState>,
-    pub(super) from_users: Entity<TextareaState>,
-    pub(super) in_channels: Entity<TextareaState>,
-    pub(super) keywords: Entity<TextareaState>,
-    pub(super) regex_pattern: Entity<TextareaState>,
-    pub(super) semantic_topic: Entity<TextareaState>,
-    pub(super) test_sender: Entity<TextareaState>,
-    pub(super) test_channel: Entity<TextareaState>,
+    pub(super) name: Entity<InputState>,
+    pub(super) from_users: Entity<InputState>,
+    pub(super) in_channels: Entity<InputState>,
+    pub(super) keywords: Entity<InputState>,
+    pub(super) regex_pattern: Entity<InputState>,
+    pub(super) semantic_topic: Entity<InputState>,
+    pub(super) test_sender: Entity<InputState>,
+    pub(super) test_channel: Entity<InputState>,
     pub(super) test_message: Entity<TextareaState>,
     pub(super) test_is_thread: bool,
     pub(super) test_mentions_me: bool,
@@ -313,14 +313,14 @@ pub struct Preferences {
     pub(super) open_select: Option<&'static str>,
     pub(super) keywords: Entity<TextareaState>,
     pub(super) vip_input: Entity<TextareaState>,
-    pub(super) catchup_time_input: Entity<TextareaState>,
+    pub(super) catchup_time_input: Entity<InputState>,
     pub(super) rule_editor: RuleEditorState,
     pub(super) excluded_channels: Entity<TextareaState>,
-    pub(super) protocol_allowlist_input: Entity<TextareaState>,
-    pub(super) proxy_input: Entity<TextareaState>,
-    pub(super) quick_reaction_inputs: [Entity<TextareaState>; 3],
-    pub(super) custom_sidebar_hex: Entity<TextareaState>,
-    pub(super) custom_accent_hex: Entity<TextareaState>,
+    pub(super) protocol_allowlist_input: Entity<InputState>,
+    pub(super) proxy_input: Entity<InputState>,
+    pub(super) quick_reaction_inputs: [Entity<InputState>; 3],
+    pub(super) custom_sidebar_hex: Entity<InputState>,
+    pub(super) custom_accent_hex: Entity<InputState>,
     pub(super) slack_theme_import: Entity<TextareaState>,
     pub(super) storage_stats: Option<StorageInfo>,
     pub(super) backfill_progress: Option<slackless_core::WorkspaceBackfillProgress>,
@@ -334,7 +334,10 @@ pub struct Preferences {
     pub(super) mic_probe: Option<slackless_core::huddle::MicLevelProbe>,
     pub(super) mic_level: f32,
     pub(super) camera_preview_on: bool,
+    pub(super) camera_preview_starting: bool,
     pub(super) camera_probe_gen: u64,
+    pub(super) camera_probe_latest_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(super) camera_probe_lock: std::sync::Arc<std::sync::Mutex<()>>,
     pub(super) camera_probe: Option<slackless_core::huddle::CameraPreviewProbe>,
     pub(super) camera_frame: Option<std::sync::Arc<gpui_kit::gpui::RenderImage>>,
     pub(super) stt_downloading: Option<slackless_core::huddle::TranscriptionProvider>,
@@ -345,12 +348,13 @@ pub struct Preferences {
     pub(super) stt_probed_provider: Option<slackless_core::huddle::TranscriptionProvider>,
     pub(super) stt_setup_gen: u64,
     pub(super) semantic_downloading: bool,
+    pub(super) semantic_deleting: bool,
     pub(super) semantic_indexing: bool,
     pub(super) semantic_status_note: Option<String>,
     pub(super) semantic_snapshot: Option<SemanticStorageSnapshot>,
-    pub(super) ai_base_url_input: Entity<TextareaState>,
-    pub(super) ai_model_input: Entity<TextareaState>,
-    pub(super) ai_api_key_input: Entity<TextareaState>,
+    pub(super) ai_base_url_input: Entity<InputState>,
+    pub(super) ai_model_input: Entity<InputState>,
+    pub(super) ai_api_key_input: Entity<InputState>,
     /// Whether an AI API key is currently stored in the OS Keychain (`None` until probed off-thread).
     pub(super) ai_api_key_stored: Option<bool>,
     pub(super) ai_key_status_note: Option<String>,
@@ -392,53 +396,35 @@ impl Preferences {
                 state
             });
             let catchup_time_input = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("09:00")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("09:00");
                 state.set_value(settings.catchup_reminder_time.clone(), window, cx);
                 state
             });
             let rule_name_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("e.g. Escalate SEV-1 in #incidents")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("e.g. Escalate SEV-1 in #incidents")
             });
             let rule_users_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("@alice, U0123ABC (comma-separated)")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("@alice, U0123ABC (comma-separated)")
             });
             let rule_channels_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("#incidents, C0123ABC (comma-separated)")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("#incidents, C0123ABC (comma-separated)")
             });
             let rule_keywords_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("sev-1, outage, rollback (comma-separated)")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("sev-1, outage, rollback (comma-separated)")
             });
             let rule_regex_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder(r"Optional regex, e.g. prod.*(down|500)")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder(r"Optional regex, e.g. prod.*(down|500)")
             });
             let rule_topic_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Optional topic, e.g. database outage")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("Optional topic, e.g. database outage")
             });
             let rule_test_sender = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("@alice")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("@alice");
                 state.set_value("@alice".to_owned(), window, cx);
                 state
             });
             let rule_test_channel = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("#incidents")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("#incidents");
                 state.set_value("#incidents".to_owned(), window, cx);
                 state
             });
@@ -484,41 +470,33 @@ impl Preferences {
                 state
             });
             let protocol_allowlist_input = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("https, http, mailto, slack")
-                    .auto_grow(1, 1);
+                let mut state =
+                    InputState::new(window, cx).placeholder("https, http, mailto, slack");
                 state.set_value(settings.protocol_allowlist.clone(), window, cx);
                 state
             });
             let proxy_input = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("http://127.0.0.1:8080 or socks5://127.0.0.1:1080")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx)
+                    .placeholder("http://127.0.0.1:8080 or socks5://127.0.0.1:1080");
                 state.set_value(settings.proxy_url.clone(), window, cx);
                 state
             });
-            let quick_reaction_inputs: [Entity<TextareaState>; 3] = std::array::from_fn(|ix| {
+            let quick_reaction_inputs: [Entity<InputState>; 3] = std::array::from_fn(|ix| {
                 let initial = settings.quick_reaction_emojis[ix].clone();
                 let placeholder = crate::actions::DEFAULT_QUICK_REACTIONS[ix];
                 cx.new(|cx| {
-                    let mut state = TextareaState::new(window, cx)
-                        .placeholder(placeholder)
-                        .auto_grow(1, 1);
+                    let mut state = InputState::new(window, cx).placeholder(placeholder);
                     state.set_value(initial, window, cx);
                     state
                 })
             });
             let custom_sidebar_hex = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("#3F0E40")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("#3F0E40");
                 state.set_value("#3F0E40".to_owned(), window, cx);
                 state
             });
             let custom_accent_hex = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("#1164A3")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("#1164A3");
                 state.set_value("#1164A3".to_owned(), window, cx);
                 state
             });
@@ -528,26 +506,23 @@ impl Preferences {
                     .auto_grow(1, 2)
             });
             let ai_base_url_input = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("http://localhost:11434/v1")
-                    .auto_grow(1, 1);
+                let mut state =
+                    InputState::new(window, cx).placeholder("http://localhost:11434/v1");
                 state.set_value(settings.ai_summary.base_url.clone(), window, cx);
                 state
             });
             let ai_model_input = cx.new(|cx| {
-                let mut state = TextareaState::new(window, cx)
-                    .placeholder("llama3.2")
-                    .auto_grow(1, 1);
+                let mut state = InputState::new(window, cx).placeholder("llama3.2");
                 state.set_value(settings.ai_summary.model.clone(), window, cx);
                 state
             });
             let ai_api_key_input = cx.new(|cx| {
-                TextareaState::new(window, cx)
+                InputState::new(window, cx)
                     .placeholder(format!(
                         "Paste API key to store in {} (optional for Ollama/LM Studio)",
                         slackless_core::auth::SecretStore::storage_label()
                     ))
-                    .auto_grow(1, 1)
+                    .masked(true)
             });
             let mut subscriptions = vec![
                 cx.subscribe_in(
@@ -597,7 +572,8 @@ impl Preferences {
                     window,
                     |this: &mut Preferences, field, event: &InputEvent, _, cx| {
                         if let InputEvent::Change = event {
-                            this.settings.protocol_allowlist = field.read(cx).value().to_string();
+                            this.settings.protocol_allowlist =
+                                field.read(cx).value().trim().to_owned();
                             cx.emit(PreferencesEvent::Changed);
                         }
                     },
@@ -685,18 +661,26 @@ impl Preferences {
                     },
                 ));
             }
-            for semantic_field in [&rule_editor.semantic_topic, &rule_editor.test_message] {
-                subscriptions.push(cx.subscribe_in(
-                    semantic_field,
-                    window,
-                    |this: &mut Preferences, _, event: &InputEvent, _, cx| {
-                        if let InputEvent::Change = event {
-                            this.refresh_rule_editor_semantic_preview(cx);
-                            cx.notify();
-                        }
-                    },
-                ));
-            }
+            subscriptions.push(cx.subscribe_in(
+                &rule_editor.semantic_topic,
+                window,
+                |this: &mut Preferences, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.refresh_rule_editor_semantic_preview(cx);
+                        cx.notify();
+                    }
+                },
+            ));
+            subscriptions.push(cx.subscribe_in(
+                &rule_editor.test_message,
+                window,
+                |this: &mut Preferences, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.refresh_rule_editor_semantic_preview(cx);
+                        cx.notify();
+                    }
+                },
+            ));
             Preferences {
                 section: Section::Notifications,
                 settings,
@@ -725,7 +709,10 @@ impl Preferences {
                 mic_probe: None,
                 mic_level: 0.0,
                 camera_preview_on: false,
+                camera_preview_starting: false,
                 camera_probe_gen: 0,
+                camera_probe_latest_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                camera_probe_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 camera_probe: None,
                 camera_frame: None,
                 stt_downloading: None,
@@ -736,6 +723,7 @@ impl Preferences {
                 stt_probed_provider: None,
                 stt_setup_gen: 0,
                 semantic_downloading: false,
+                semantic_deleting: false,
                 semantic_indexing: false,
                 semantic_status_note: None,
                 semantic_snapshot: None,

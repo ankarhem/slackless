@@ -38,35 +38,71 @@ fn nav_prefs_shows_respects_toggles() {
 
 #[test]
 fn drop_target_and_dm_acceptance_follow_section_kinds() {
-    let dm_section = ChannelSection {
-        id: "S_DM".into(),
-        name: "Direct messages".into(),
-        kind: SectionKind::DirectMessages,
+    let make_section = |id: &str, name: &str, kind: SectionKind| ChannelSection {
+        id: id.into(),
+        name: name.into(),
+        kind,
         emoji: String::new(),
         next_id: None,
         channel_ids: Vec::new(),
     };
-    let custom_section = ChannelSection {
-        id: "S_CUSTOM".into(),
-        name: "Priority".into(),
-        kind: SectionKind::Standard,
-        emoji: String::new(),
-        next_id: None,
-        channel_ids: Vec::new(),
-    };
+    let channels_section = make_section("S_CH", "Channels", SectionKind::Channels);
+    let dm_section = make_section("S_DM", "Direct messages", SectionKind::DirectMessages);
+    let custom_section = make_section("S_CUSTOM", "Priority", SectionKind::Standard);
+    let stars_section = make_section("S_STARS", "Starred", SectionKind::Stars);
+    let connect_section = make_section("S_CONNECT", "Slack Connect", SectionKind::SlackConnect);
+
     let channels_key = SharedString::from("channels");
+    let private_key = SharedString::from("private-channels");
     let dms_key = SharedString::from("dms");
     let custom_key = SharedString::from("S_CUSTOM");
+    let stars_key = SharedString::from("S_STARS");
+    let connect_key = SharedString::from("S_CONNECT");
 
+    // Channels / Private channels / DMs default buckets.
     assert_eq!(drop_target(None, &channels_key), Some(None));
-    assert_eq!(drop_target(None, &dms_key), None);
-    assert_eq!(drop_target(Some(&dm_section), &dms_key), None);
+    assert_eq!(drop_target(None, &private_key), Some(None));
+    assert_eq!(drop_target(None, &dms_key), Some(None));
+    assert_eq!(
+        drop_target(Some(&channels_section), &channels_key),
+        Some(None)
+    );
+    assert_eq!(drop_target(Some(&dm_section), &dms_key), Some(None));
+
+    // Custom and Starred sections return their own section IDs; Slack Connect takes no drops.
     assert_eq!(
         drop_target(Some(&custom_section), &custom_key),
         Some(Some("S_CUSTOM".into()))
     );
+    assert_eq!(
+        drop_target(Some(&stars_section), &stars_key),
+        Some(Some("S_STARS".into()))
+    );
+    assert_eq!(drop_target(Some(&connect_section), &connect_key), None);
+
+    // Per-target drag filtering: channels vs private channels vs DMs vs any.
     assert!(accepts_dms(Some(&custom_section), &custom_key));
+    assert!(accepts_dms(Some(&stars_section), &stars_key));
+    assert!(accepts_dms(Some(&dm_section), &dms_key));
+    assert!(accepts_dms(None, &dms_key));
     assert!(!accepts_dms(None, &channels_key));
+    assert!(!accepts_dms(None, &private_key));
+    assert!(!accepts_dms(Some(&channels_section), &channels_key));
+
+    let dm_accepts = drop_accepts(Some(&dm_section), &dms_key);
+    assert!(dm_accepts.allows(true, false));
+    assert!(!dm_accepts.allows(false, false));
+    assert!(!dm_accepts.allows(false, true));
+
+    let priv_accepts = drop_accepts(None, &private_key);
+    assert!(priv_accepts.allows(false, true));
+    assert!(!priv_accepts.allows(false, false));
+    assert!(!priv_accepts.allows(true, false));
+
+    let stars_accepts = drop_accepts(Some(&stars_section), &stars_key);
+    assert!(stars_accepts.allows(false, false));
+    assert!(stars_accepts.allows(false, true));
+    assert!(stars_accepts.allows(true, false));
 }
 
 /// The DM list previews the raw mrkdwn, never a plain-text preview parsed again: a link typed
@@ -2030,16 +2066,26 @@ fn sidebar_vip_unreads_local_starred_and_separate_private_sections_render(
             ..Default::default()
         },
     );
-    let vip_handle = fx
+    let (vip_dm_id, vip_handle) = fx
         .dms
         .iter()
         .find_map(|d| {
             d.user
                 .as_ref()
                 .and_then(|u| fx.user(u))
-                .map(|u| u.name.clone())
+                .map(|u| (d.id.clone(), u.name.clone()))
         })
         .expect("DM user handle");
+    // Keep the VIP DM read so it stays in the VIPs section rather than moving to Unreads.
+    fx.counts.insert(
+        vip_dm_id.clone(),
+        slackless_core::api::ConversationCounts {
+            id: vip_dm_id,
+            has_unreads: false,
+            mention_count: 0,
+            ..Default::default()
+        },
+    );
     let fx = Arc::new(fx);
 
     let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -3026,5 +3072,362 @@ fn step_section_follows_rendered_visual_order_across_starred_custom_private_and_
             Some(c_custom_a.id.clone()),
             "backward from non-head custom row jumps to current section's visually first row"
         );
+    });
+}
+
+#[gpui::test]
+fn explicit_mark_unread_and_non_conversation_views_do_not_suppress_selected(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    let ch0 = fx.channels[0].id.clone();
+    fx.counts.insert(
+        ch0.clone(),
+        ConversationCounts {
+            id: ch0.clone(),
+            has_unreads: true,
+            mention_count: 2,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_fx = fx.clone();
+    let init_sel = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(init_fx, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    // While actively showing `ch0`, its unread count is suppressed.
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None), Unread::default());
+        assert!(!s.unread_ids().contains(&ch0));
+    });
+
+    // (a) Explicitly marking the currently open channel unread turns it unread & adds it to `unread_ids()`.
+    sidebar.update(vcx, |s, cx| s.mark_unread(&ch0, cx));
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(
+            s.unread_in(conv, None),
+            Unread {
+                count: 1,
+                mentions: 2,
+            }
+        );
+        assert!(s.unread_ids().contains(&ch0));
+    });
+
+    // Re-selecting clears `explicit_unread` and suppresses `ch0` again.
+    sidebar.update(vcx, |s, cx| s.select_row(ch0.clone(), cx));
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None), Unread::default());
+        assert!(!s.unread_ids().contains(&ch0));
+    });
+
+    // Marking unread then switching workspaces clears `explicit_unread`.
+    sidebar.update(vcx, |s, cx| {
+        s.mark_unread(&ch0, cx);
+        s.set_workspace(1, cx);
+    });
+    sidebar.read_with(vcx, |s, _| {
+        assert!(!s.explicit_unread.contains(&ch0));
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None), Unread::default());
+    });
+
+    // (b) While viewing `HomePage::Unreads` or `NavItem::Activity`, `self.selected` is NOT suppressed.
+    sidebar.update(vcx, |s, cx| s.set_home_page(Some(HomePage::Unreads), cx));
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None).count, 1);
+        assert!(s.unread_ids().contains(&ch0));
+    });
+
+    sidebar.update(vcx, |s, cx| {
+        s.set_home_page(None, cx);
+        s.show_nav(NavItem::Activity, cx);
+    });
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None).count, 1);
+        assert!(s.unread_ids().contains(&ch0));
+    });
+
+    // Returning to Home with no HomePage active suppresses `self.selected` again.
+    sidebar.update(vcx, |s, cx| s.show_nav(NavItem::Home, cx));
+    sidebar.read_with(vcx, |s, _| {
+        let conv = fx.conversation(&ch0).unwrap();
+        assert_eq!(s.unread_in(conv, None), Unread::default());
+    });
+}
+
+#[gpui::test]
+fn unreads_section_renders_unread_conversations_once_without_duplicate_unread_markers(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let base = crate::fixtures::load();
+    let ch_selected = base.channels[0].id.clone();
+    let ch_unread_custom = base.channels[1].id.clone();
+    let ch_unread_plain = base.channels[2].id.clone();
+    let dm_unread = base.dms[0].id.clone();
+    let vip_handle = base.dms[0]
+        .user
+        .as_ref()
+        .and_then(|u| base.user(u))
+        .map(|u| u.name.clone())
+        .expect("vip handle");
+    drop(base);
+
+    let build_fx = |with_sections: bool| {
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        fx.messages.clear();
+        fx.counts.clear();
+        fx.notify_levels.clear();
+        for id in [&ch_unread_custom, &ch_unread_plain, &dm_unread] {
+            fx.counts.insert(
+                id.clone(),
+                ConversationCounts {
+                    id: id.clone(),
+                    has_unreads: true,
+                    mention_count: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        fx.sections = if with_sections {
+            vec![
+                ChannelSection {
+                    id: "S_STARS".into(),
+                    name: "Starred".into(),
+                    kind: SectionKind::Stars,
+                    emoji: String::new(),
+                    next_id: None,
+                    channel_ids: vec![ch_unread_plain.clone()],
+                },
+                ChannelSection {
+                    id: "S_CUSTOM".into(),
+                    name: "Custom".into(),
+                    kind: SectionKind::Standard,
+                    emoji: String::new(),
+                    next_id: None,
+                    channel_ids: vec![ch_unread_custom.clone()],
+                },
+                ChannelSection {
+                    id: "S_CHANNELS".into(),
+                    name: "Channels".into(),
+                    kind: SectionKind::Channels,
+                    emoji: String::new(),
+                    next_id: None,
+                    channel_ids: Vec::new(),
+                },
+                ChannelSection {
+                    id: "S_DMS".into(),
+                    name: "Direct messages".into(),
+                    kind: SectionKind::DirectMessages,
+                    emoji: String::new(),
+                    next_id: None,
+                    channel_ids: Vec::new(),
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        Arc::new(fx)
+    };
+    let fx = build_fx(true);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_fx = fx.clone();
+    let init_sel = ch_selected.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(init_fx, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    // 1. Server-sections path + VIPs + Stars + Custom: each unread appears once (only in Unreads).
+    sidebar.update(vcx, |s, cx| {
+        s.set_vip_users(vip_handle.clone(), cx);
+        s.set_home_prefs(
+            HomePrefs {
+                unreads_section: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let children = s.section_list(None, cx);
+        let unread_child_count = children
+            .iter()
+            .filter(|(_, kind)| matches!(kind, ListChild::Unread(_)))
+            .count();
+        assert_eq!(
+            unread_child_count, 3,
+            "each of the 3 unread conversations must emit ListChild::Unread exactly once"
+        );
+        // Starred section had only `ch_unread_plain` so it is omitted; VIPs had only `dm_unread` so it is omitted.
+        let heads = s.section_heads.borrow();
+        assert_eq!(heads.first(), Some(&ch_unread_custom));
+        assert!(
+            !heads.iter().skip(1).any(|id| {
+                *id == ch_unread_custom || *id == ch_unread_plain || *id == dm_unread
+            }),
+            "unread conversations must not appear as heads of lower sections"
+        );
+    });
+
+    // 2. Default (`sections.is_empty()`) path: same guarantee with `local_starred` + Channels + DMs.
+    let fx_no_sections = build_fx(false);
+    sidebar.update(vcx, |s, cx| {
+        s.set_fixtures(fx_no_sections, cx);
+        s.local_starred.insert(ch_unread_plain.clone());
+        let children = s.section_list(None, cx);
+        let unread_child_count = children
+            .iter()
+            .filter(|(_, kind)| matches!(kind, ListChild::Unread(_)))
+            .count();
+        assert_eq!(
+            unread_child_count, 3,
+            "default sections path must emit ListChild::Unread once per unread conversation"
+        );
+    });
+}
+
+#[gpui::test]
+fn pending_star_optimistic_move_and_external_connect_section_routing(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::types::TeamId;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.notify_levels.clear();
+    let ch_selected = fx.channels[0].id.clone();
+    let ch_to_star = fx.channels[1].id.clone();
+    let ch_already_starred = fx.channels[2].id.clone();
+
+    // A Slack Connect channel where `is_ext_shared` is false but `connected_team_ids` is non-empty.
+    let ch_connect_id = ChannelId::from("C0EXT_CONNECT_TEST");
+    let ch_connect = Conversation {
+        id: ch_connect_id.clone(),
+        name: Some("partner-bridge".into()),
+        is_channel: true,
+        is_ext_shared: false,
+        connected_team_ids: vec![TeamId::from("T0PARTNER")],
+        ..Default::default()
+    };
+    assert!(ch_connect.is_external_connect());
+    fx.channels = vec![
+        fx.channels[0].clone(),
+        fx.channels[1].clone(),
+        fx.channels[2].clone(),
+        ch_connect,
+    ];
+    fx.dms.clear();
+    fx.sections = vec![
+        ChannelSection {
+            id: "S_STARS".into(),
+            name: "Starred".into(),
+            kind: SectionKind::Stars,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![ch_already_starred.clone()],
+        },
+        ChannelSection {
+            id: "S_CHANNELS".into(),
+            name: "Channels".into(),
+            kind: SectionKind::Channels,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: "S_CONNECT".into(),
+            name: "Slack Connect".into(),
+            kind: SectionKind::SlackConnect,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+    ];
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_fx = fx.clone();
+    let init_sel = ch_selected.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(init_fx, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.update(vcx, |s, cx| {
+        // Channel in server Stars section exposes `from = Some(("S_STARS", "Starred"))`.
+        let menu_input = s
+            .channel_menu_input(&ch_already_starred, Some("S_STARS"))
+            .expect("menu input for starred channel");
+        assert_eq!(
+            menu_input.from,
+            Some(("S_STARS".to_owned(), "Starred".to_owned()))
+        );
+
+        // Before toggling: Stars has `ch_already_starred`, SlackConnect has `ch_connect_id`.
+        let _ = s.section_list(None, cx);
+        let heads = s.section_heads.borrow().clone();
+        assert_eq!(
+            heads.last(),
+            Some(&ch_connect_id),
+            "is_external_connect() channel must route into SectionKind::SlackConnect"
+        );
+        assert_eq!(heads.first(), Some(&ch_already_starred));
+
+        // Optimistically unstar `ch_already_starred` and star `ch_to_star` before Slack answers.
+        s.toggle_star(ch_already_starred.clone(), cx);
+        s.toggle_star(ch_to_star.clone(), cx);
+        let _ = s.section_list(None, cx);
+        let heads_after = s.section_heads.borrow().clone();
+        assert_eq!(
+            heads_after.first(),
+            Some(&ch_to_star),
+            "pending_star(true) must optimistically place channel into server Stars section"
+        );
+        // `ch_already_starred` moved back out of Stars into Channels (no longer the Stars head).
+        let rows_after: Vec<ChannelId> = s.rows.borrow().iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(rows_after[0], ch_to_star);
+        assert!(rows_after[1..].contains(&ch_already_starred));
+        assert_eq!(heads_after.last(), Some(&ch_connect_id));
     });
 }

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape as InputEscape, InputEvent, TextareaState};
+use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::input::{Escape as InputEscape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, TitleBar, WindowExt as _, h_flex,
@@ -760,6 +761,14 @@ impl ActivitySplit {
     }
 }
 
+/// Which reusable entity-backed modal dialog is currently mounted, so pressing its shortcut a
+/// second time toggles it closed instead of stacking a duplicate dialog mounting the same `Entity`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActiveModal {
+    Switcher,
+    Browser,
+}
+
 pub struct App {
     /// The shown workspace's fixtures.
     fixtures: Arc<Fixtures>,
@@ -782,7 +791,7 @@ pub struct App {
     composer: Entity<Composer>,
     thread: Entity<ThreadPanel>,
     /// The global search field in the title bar.
-    search: Entity<TextareaState>,
+    search: Entity<InputState>,
     /// The search pill's dropdown; open while `search_menu_open`.
     search_menu: Entity<SearchMenu>,
     search_menu_open: bool,
@@ -854,6 +863,9 @@ pub struct App {
     user_menu: Entity<UserMenu>,
     user_menu_open: bool,
     switcher: Entity<QuickSwitcher>,
+    /// Currently mounted reusable modal dialog (`QuickSwitcher` or `ChannelBrowser`) and its
+    /// `DialogId`, so toggling or replacing only closes that exact dialog instance.
+    active_modal: Option<(ActiveModal, DialogId)>,
     /// The emoji picker overlay and, while it is open, its target and anchor point.
     emoji_picker: Entity<EmojiPicker>,
     picker: Option<(PickerTarget, Point<Pixels>)>,

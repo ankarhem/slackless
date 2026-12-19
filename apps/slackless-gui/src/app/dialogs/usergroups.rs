@@ -27,7 +27,7 @@ struct UsergroupMembersModal {
     members: Vec<UserId>,
     loading: bool,
     dirty: bool,
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -42,9 +42,7 @@ impl UsergroupMembersModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Search workspace members to add or remove…")
-                .auto_grow(1, 1)
+            InputState::new(window, cx).placeholder("Search workspace members to add or remove…")
         });
         // Focused once the dialog is up, so the dialog hands focus back on close.
         let focus = filter.read(cx).focus_handle(cx);
@@ -319,7 +317,7 @@ impl Render for UsergroupMembersModal {
                             }),
                     ),
             )
-            .child(preferences::search_input_box(&self.filter, cx).bg(bg))
+            .child(crate::ui::forms::single_line_search_box(&self.filter, cx).bg(bg))
             .child(
                 v_flex()
                     .id("ug-modal-picker-list")
@@ -435,13 +433,13 @@ struct UsergroupFormModal {
     app: gpui::WeakEntity<App>,
     fixtures: Arc<Fixtures>,
     editing_id: Option<UsergroupId>,
-    name_in: Entity<TextareaState>,
-    handle_in: Entity<TextareaState>,
+    name_in: Entity<InputState>,
+    handle_in: Entity<InputState>,
     desc_in: Entity<TextareaState>,
-    channel_filter: Entity<TextareaState>,
+    channel_filter: Entity<InputState>,
     initial_channels: Vec<ChannelId>,
     channels: Vec<ChannelId>,
-    member_filter: Option<Entity<TextareaState>>,
+    member_filter: Option<Entity<InputState>>,
     members: Vec<UserId>,
     _subscriptions: Vec<Subscription>,
 }
@@ -455,18 +453,16 @@ impl UsergroupFormModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let name_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("Group name (e.g. Checkout Engineers)")
-                .auto_grow(1, 1);
+            let mut st =
+                InputState::new(window, cx).placeholder("Group name (e.g. Checkout Engineers)");
             if let Some(g) = &editing {
                 st.set_value(g.name.clone(), window, cx);
             }
             st
         });
         let handle_in = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .placeholder("Handle without @ (e.g. checkout-eng)")
-                .auto_grow(1, 1);
+            let mut st =
+                InputState::new(window, cx).placeholder("Handle without @ (e.g. checkout-eng)");
             if let Some(g) = &editing {
                 st.set_value(g.handle.clone(), window, cx);
             }
@@ -482,9 +478,7 @@ impl UsergroupFormModal {
             st
         });
         let channel_filter = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Search default channels to add\u{2026}")
-                .auto_grow(1, 1)
+            InputState::new(window, cx).placeholder("Search default channels to add\u{2026}")
         });
         let mut subscriptions = vec![cx.subscribe(
             &channel_filter,
@@ -492,9 +486,7 @@ impl UsergroupFormModal {
         )];
         let member_filter = if editing.is_none() {
             let mf = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Search initial members (optional)\u{2026}")
-                    .auto_grow(1, 1)
+                InputState::new(window, cx).placeholder("Search initial members (optional)\u{2026}")
             });
             subscriptions.push(cx.subscribe(
                 &mf,
@@ -559,7 +551,7 @@ impl Render for UsergroupFormModal {
             theme.secondary_hover,
         );
         let is_edit = self.editing_id.is_some();
-        let field = |label: String, st: &Entity<TextareaState>, multi_line: bool| {
+        let labeled_field = |label: String, input: Div| {
             v_flex()
                 .gap_1()
                 .child(
@@ -569,7 +561,7 @@ impl Render for UsergroupFormModal {
                         .text_color(muted)
                         .child(label),
                 )
-                .child(preferences::text_input_box(st, multi_line, cx).bg(bg))
+                .child(input.bg(bg))
         };
 
         let ch_needle = self.channel_filter.read(cx).value().to_string();
@@ -743,7 +735,7 @@ impl Render for UsergroupFormModal {
                 .when(!chips.is_empty(), |col| {
                     col.child(div().flex().flex_wrap().gap_1().children(chips))
                 })
-                .child(preferences::text_input_box(mf, false, cx).bg(bg))
+                .child(crate::ui::forms::single_line_input_box(mf, cx).bg(bg))
                 .child(
                     v_flex()
                         .id("ug-create-mem-list")
@@ -768,9 +760,18 @@ impl Render for UsergroupFormModal {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap_3()
-                    .child(field("Name".to_owned(), &self.name_in, false))
-                    .child(field("Handle (@handle)".to_owned(), &self.handle_in, false))
-                    .child(field("Description".to_owned(), &self.desc_in, true))
+                    .child(labeled_field(
+                        "Name".to_owned(),
+                        crate::ui::forms::single_line_input_box(&self.name_in, cx),
+                    ))
+                    .child(labeled_field(
+                        "Handle (@handle)".to_owned(),
+                        crate::ui::forms::single_line_input_box(&self.handle_in, cx),
+                    ))
+                    .child(labeled_field(
+                        "Description".to_owned(),
+                        preferences::text_input_box(&self.desc_in, true, cx),
+                    ))
                     .child(
                         v_flex()
                             .gap_1p5()
@@ -788,7 +789,8 @@ impl Render for UsergroupFormModal {
                                 col.child(div().flex().flex_wrap().gap_1().children(ch_chips))
                             })
                             .child(
-                                preferences::text_input_box(&self.channel_filter, false, cx).bg(bg),
+                                crate::ui::forms::single_line_input_box(&self.channel_filter, cx)
+                                    .bg(bg),
                             )
                             .child(
                                 v_flex()
@@ -874,7 +876,7 @@ struct AddUsergroupToChannelModal {
     app: gpui::WeakEntity<App>,
     fixtures: Arc<Fixtures>,
     group: Usergroup,
-    filter: Entity<TextareaState>,
+    filter: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -886,11 +888,8 @@ impl AddUsergroupToChannelModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Search channels\u{2026}")
-                .auto_grow(1, 1)
-        });
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search channels\u{2026}"));
         // Focused once the dialog is up, so the dialog hands focus back on close.
         let focus = filter.read(cx).focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
@@ -976,7 +975,7 @@ impl Render for AddUsergroupToChannelModal {
                     .text_color(muted)
                     .child("Pick a channel to invite all members of this user group into."),
             )
-            .child(preferences::text_input_box(&self.filter, false, cx).bg(bg))
+            .child(crate::ui::forms::single_line_input_box(&self.filter, cx).bg(bg))
             .child(
                 v_flex()
                     .id("ug-invite-ch-list")
