@@ -246,34 +246,18 @@ impl Store {
         match read_history_floor_in_tx(&tx, workspace, channel)? {
             Some(cur) => {
                 if span_newest >= &cur.floor && span_oldest <= &cur.tail {
-                    let raw_floor = if span_oldest < &cur.floor {
-                        span_oldest.clone()
-                    } else {
-                        cur.floor.clone()
-                    };
+                    let raw_floor = std::cmp::min(span_oldest, &cur.floor).clone();
                     let (next_floor, next_prev) = merge_prev_run(raw_floor, cur.prev.clone());
-                    let next_tail = if span_newest > &cur.tail {
-                        span_newest.clone()
-                    } else {
-                        cur.tail.clone()
-                    };
+                    let next_tail = std::cmp::max(span_newest, &cur.tail).clone();
                     let next_tail_verified = cur.tail_verified && span_newest <= &cur.tail;
-                    if next_floor != cur.floor
-                        || next_tail != cur.tail
-                        || next_prev != cur.prev
-                        || next_tail_verified != cur.tail_verified
-                    {
-                        write_history_floor_in_tx(
-                            &tx,
-                            workspace,
-                            channel,
-                            &HistoryFloorRow {
-                                floor: next_floor,
-                                tail: next_tail,
-                                prev: next_prev,
-                                tail_verified: next_tail_verified,
-                            },
-                        )?;
+                    let next = HistoryFloorRow {
+                        floor: next_floor,
+                        tail: next_tail,
+                        prev: next_prev,
+                        tail_verified: next_tail_verified,
+                    };
+                    if next != cur {
+                        write_history_floor_in_tx(&tx, workspace, channel, &next)?;
                     }
                 }
             }
@@ -1687,6 +1671,7 @@ fn is_channel_level(m: &Message) -> bool {
         )
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct HistoryFloorRow {
     floor: Ts,
     tail: Ts,
@@ -2448,5 +2433,360 @@ mod tests {
                 .is_none(),
             "span strictly below existing newest channel-level message must not seed floor"
         );
+    }
+
+    #[test]
+    fn extend_history_floor_with_span_rejects_reversed_spans_and_persists_all_field_updates() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000000", 1_700_000_000 + i));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // 1. Valid reversed span (span_oldest > span_newest) is ignored on an empty channel
+        //    and leaves an existing floor untouched.
+        let ch_rev_empty = ChannelId::from("C_REV_EMPTY");
+        store
+            .extend_history_floor_with_span(&ws, &ch_rev_empty, &t(200), &t(100))
+            .expect("reversed valid span on empty channel");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_rev_empty)
+                .expect("read empty floor"),
+            None,
+            "reversed valid span must not seed a floor row"
+        );
+        // Malformed span_newest (`+` prefix fails `parse_ts_key`'s ASCII-digit check while
+        // `Ts::cmp` still parses `u64` and sorts it after `span_oldest`) must also be ignored.
+        store
+            .extend_history_floor_with_span(
+                &ws,
+                &ch_rev_empty,
+                &t(100),
+                &Ts::from("+1700009999.000000"),
+            )
+            .expect("malformed span_newest sorting after span_oldest");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_rev_empty)
+                .expect("read empty floor"),
+            None
+        );
+
+        let ch_rev_existing = ChannelId::from("C_REV_EXISTING");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_rev_existing,
+                &[mk(&ch_rev_existing, 300), mk(&ch_rev_existing, 200)],
+                10,
+            )
+            .expect("seed floor");
+        store
+            .extend_history_floor_with_span(&ws, &ch_rev_existing, &t(350), &t(250))
+            .expect("reversed valid span on existing floor");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_rev_existing)
+                .expect("read existing floor"),
+            Some(HistoryFloorState {
+                floor: t(200),
+                tail: t(300),
+                tail_verified: true,
+            })
+        );
+
+        // 2a. Existing verified floor [200, 300] (prev = None), span [250, 400] extends ONLY
+        //     tail upward and flips tail_verified from true to false (floor unchanged).
+        let ch_ver_tail = ChannelId::from("C_VER_TAIL_ONLY");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_ver_tail,
+                &[mk(&ch_ver_tail, 300), mk(&ch_ver_tail, 200)],
+                10,
+            )
+            .expect("seed verified floor");
+        store
+            .extend_history_floor_with_span(&ws, &ch_ver_tail, &t(250), &t(400))
+            .expect("extend verified floor upward");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_ver_tail)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(200),
+                tail: t(400),
+                tail_verified: false,
+            })
+        );
+
+        // 2b. Existing unverified floor [200, 300] (prev = None), span [250, 400] changes ONLY
+        //     tail (floor, prev, and tail_verified stay unchanged), and a subsequent downward
+        //     span [150, 250] keeps tail_verified = false.
+        let ch_unver_tail = ChannelId::from("C_UNVER_TAIL_ONLY");
+        store
+            .upsert_history_page_with_verification(
+                &ws,
+                &ch_unver_tail,
+                &[mk(&ch_unver_tail, 300), mk(&ch_unver_tail, 200)],
+                10,
+                false,
+            )
+            .expect("seed unverified floor");
+        store
+            .extend_history_floor_with_span(&ws, &ch_unver_tail, &t(250), &t(400))
+            .expect("extend unverified floor upward");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_unver_tail)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(200),
+                tail: t(400),
+                tail_verified: false,
+            })
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_unver_tail, &t(150), &t(250))
+            .expect("extend unverified floor downward");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_unver_tail)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(150),
+                tail: t(400),
+                tail_verified: false,
+            })
+        );
+
+        // 2c. Exact tail boundary checks: span_newest == cur.tail preserves tail_verified = true;
+        //     span_oldest == cur.tail adjoins and extends tail; disjoint span above tail is ignored.
+        let ch_bounds = ChannelId::from("C_SPAN_BOUNDS");
+        store
+            .upsert_history_page(
+                &ws,
+                &ch_bounds,
+                &[mk(&ch_bounds, 300), mk(&ch_bounds, 200)],
+                10,
+            )
+            .expect("seed verified floor");
+        store
+            .extend_history_floor_with_span(&ws, &ch_bounds, &t(150), &t(300))
+            .expect("extend downward with span_newest == cur.tail");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_bounds)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(150),
+                tail: t(300),
+                tail_verified: true,
+            })
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_bounds, &t(300), &t(400))
+            .expect("extend upward with span_oldest == cur.tail");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_bounds)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(150),
+                tail: t(400),
+                tail_verified: false,
+            })
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_bounds, &t(500), &t(600))
+            .expect("disjoint span strictly above tail");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_bounds)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(150),
+                tail: t(400),
+                tail_verified: false,
+            })
+        );
+
+        // 2d. Existing floor [300, 400] with remembered pre-gap prev = Some((100, 200)):
+        //     a span starting at cur.floor (300) keeps prev intact, while extending downward
+        //     to 200 merges prev into floor == 100 and clears prev == None.
+        let ch_prev = ChannelId::from("C_SPAN_PREV");
+        store
+            .upsert_history_page(&ws, &ch_prev, &[mk(&ch_prev, 200), mk(&ch_prev, 100)], 10)
+            .expect("seed older run");
+        store
+            .upsert_history_page(&ws, &ch_prev, &[mk(&ch_prev, 400), mk(&ch_prev, 300)], 20)
+            .expect("seed newer gapped run");
+        assert_eq!(
+            read_history_floor_in_tx(&store.conn, &ws, &ch_prev).expect("read row"),
+            Some(HistoryFloorRow {
+                floor: t(300),
+                tail: t(400),
+                prev: Some((t(100), t(200))),
+                tail_verified: true,
+            })
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_prev, &t(300), &t(350))
+            .expect("span with span_oldest == cur.floor");
+        assert_eq!(
+            read_history_floor_in_tx(&store.conn, &ws, &ch_prev).expect("read row"),
+            Some(HistoryFloorRow {
+                floor: t(300),
+                tail: t(400),
+                prev: Some((t(100), t(200))),
+                tail_verified: true,
+            })
+        );
+        store
+            .extend_history_floor_with_span(&ws, &ch_prev, &t(200), &t(300))
+            .expect("span bridging to prev_tail");
+        assert_eq!(
+            read_history_floor_in_tx(&store.conn, &ws, &ch_prev).expect("read row"),
+            Some(HistoryFloorRow {
+                floor: t(100),
+                tail: t(400),
+                prev: None,
+                tail_verified: true,
+            })
+        );
+
+        // 3. Seeding into None succeeds when span_newest == existing newest channel message.
+        let ch_eq_newest = ChannelId::from("C_SPAN_EQ_NEWEST");
+        store
+            .upsert_message(&ws, &ch_eq_newest, &mk(&ch_eq_newest, 200))
+            .expect("seed channel message");
+        store
+            .conn
+            .execute(
+                "DELETE FROM channel_history_floor WHERE workspace_id = ?1 AND channel_id = ?2",
+                params![ws.as_str(), ch_eq_newest.as_str()],
+            )
+            .expect("clear floor row");
+        store
+            .extend_history_floor_with_span(&ws, &ch_eq_newest, &t(100), &t(200))
+            .expect("seed span reaching newest message");
+        assert_eq!(
+            store
+                .history_floor_state(&ws, &ch_eq_newest)
+                .expect("read floor"),
+            Some(HistoryFloorState {
+                floor: t(100),
+                tail: t(200),
+                tail_verified: false,
+            })
+        );
+    }
+
+    #[test]
+    fn mark_history_tail_verified_scopes_to_channel_and_rejects_readonly() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws1 = TeamId::from("T1");
+        let ws2 = TeamId::from("T2");
+        let ch1 = ChannelId::from("C1");
+        let ch2 = ChannelId::from("C2");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        for (ws, ch) in [(&ws1, &ch1), (&ws1, &ch2), (&ws2, &ch1)] {
+            store
+                .upsert_history_page_with_verification(ws, ch, &[mk(ch, 20), mk(ch, 10)], 10, false)
+                .expect("seed unverified floor");
+        }
+
+        store
+            .mark_history_tail_verified(&ws1, &ch1)
+            .expect("mark (T1, C1) tail verified");
+
+        assert_eq!(
+            store
+                .history_floor_state(&ws1, &ch1)
+                .expect("read (T1, C1)"),
+            Some(HistoryFloorState {
+                floor: t(10),
+                tail: t(20),
+                tail_verified: true,
+            })
+        );
+        assert_eq!(
+            store
+                .history_floor_state(&ws1, &ch2)
+                .expect("read (T1, C2)"),
+            Some(HistoryFloorState {
+                floor: t(10),
+                tail: t(20),
+                tail_verified: false,
+            }),
+            "sibling channel in same workspace must remain unverified"
+        );
+        assert_eq!(
+            store
+                .history_floor_state(&ws2, &ch1)
+                .expect("read (T2, C1)"),
+            Some(HistoryFloorState {
+                floor: t(10),
+                tail: t(20),
+                tail_verified: false,
+            }),
+            "same channel id in another workspace must remain unverified"
+        );
+
+        // Once verified, a live message advances the channel's tail.
+        store
+            .upsert_message(&ws1, &ch1, &mk(&ch1, 25))
+            .expect("live append after verification");
+        assert_eq!(
+            store.history_tail(&ws1, &ch1).expect("read updated tail"),
+            Some(t(25))
+        );
+
+        // A read-only handle must reject `mark_history_tail_verified` without modifying the row.
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-store-mark-tail-verified-ro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("store.sqlite");
+        {
+            let mut rw = Store::open(&path).expect("open rw store");
+            rw.upsert_history_page_with_verification(
+                &ws1,
+                &ch1,
+                &[mk(&ch1, 20), mk(&ch1, 10)],
+                10,
+                false,
+            )
+            .expect("seed unverified floor on disk");
+            let mut ro = Store::open_read_only(&path).expect("open read-only store");
+            assert!(
+                matches!(
+                    ro.mark_history_tail_verified(&ws1, &ch1),
+                    Err(StoreError::ReadOnly)
+                ),
+                "read-only store must reject mark_history_tail_verified"
+            );
+            assert!(
+                !ro.history_floor_state(&ws1, &ch1)
+                    .expect("read floor on ro")
+                    .expect("floor present")
+                    .tail_verified
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

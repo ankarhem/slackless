@@ -846,6 +846,19 @@ pub(crate) async fn connect_tcp_happy_eyeballs(
     }
 }
 
+/// Resolves the TCP port for a WebSocket URI, defaulting to 443 for `wss` and 80 for `ws`.
+fn resolve_ws_port(uri: &http::Uri) -> Result<u16, tungstenite::Error> {
+    uri.port_u16()
+        .or_else(|| match uri.scheme_str() {
+            Some("wss") => Some(443),
+            Some("ws") => Some(80),
+            _ => None,
+        })
+        .ok_or(tungstenite::Error::Url(
+            tungstenite::error::UrlError::UnsupportedUrlScheme,
+        ))
+}
+
 /// Resolves the WebSocket target, connects TCP via Happy Eyeballs across all resolved IPs, and
 /// upgrades to TLS + WebSocket.
 async fn connect_ws_happy_eyeballs(
@@ -861,16 +874,7 @@ async fn connect_ws_happy_eyeballs(
         // Strip IPv6 brackets if present (`[::1]` -> `::1`) for `lookup_host`.
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let port = uri
-        .port_u16()
-        .or_else(|| match uri.scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
-        .ok_or(tungstenite::Error::Url(
-            tungstenite::error::UrlError::UnsupportedUrlScheme,
-        ))?;
+    let port = resolve_ws_port(uri)?;
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(tungstenite::Error::Io)?
@@ -1302,5 +1306,159 @@ mod wake_probe_tests {
             let _rx = wake_trigger.await.expect("wake trigger join");
             server.await.expect("server join");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use crate::backoff::Backoff;
+    use crate::client::RtmClient;
+    use crate::url::ConnectParams;
+
+    use super::*;
+
+    async fn next_ev(rx: &mut mpsc::Receiver<RtmEvent>) -> RtmEvent {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for RTM event")
+            .expect("RTM event stream ended unexpectedly")
+    }
+
+    #[test]
+    fn resolve_ws_port_uses_explicit_port_or_scheme_defaults() {
+        let explicit_wss: http::Uri = "wss://wss-primary.slack.com:8443/link/"
+            .parse()
+            .expect("valid explicit wss uri");
+        assert_eq!(
+            resolve_ws_port(&explicit_wss).expect("explicit wss port"),
+            8443
+        );
+
+        let explicit_ws: http::Uri = "ws://127.0.0.1:9001/link/"
+            .parse()
+            .expect("valid explicit ws uri");
+        assert_eq!(
+            resolve_ws_port(&explicit_ws).expect("explicit ws port"),
+            9001
+        );
+
+        let default_wss: http::Uri = "wss://wss-primary.slack.com/link/"
+            .parse()
+            .expect("valid default wss uri");
+        assert_eq!(
+            resolve_ws_port(&default_wss).expect("default wss port"),
+            443
+        );
+
+        let default_ws: http::Uri = "ws://example.com/link/"
+            .parse()
+            .expect("valid default ws uri");
+        assert_eq!(resolve_ws_port(&default_ws).expect("default ws port"), 80);
+
+        let http_uri: http::Uri = "http://example.com/link/".parse().expect("valid http uri");
+        assert!(matches!(
+            resolve_ws_port(&http_uri),
+            Err(tungstenite::Error::Url(
+                tungstenite::error::UrlError::UnsupportedUrlScheme
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn idle_healthy_session_without_extra_frames_resets_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (drop_s2_tx, drop_s2_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Session 1: drop immediately before hello so backoff attempt increments to 1.
+            let (s1, _) = listener.accept().await.expect("accept s1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1)
+                .await
+                .expect("ws accept s1");
+            let _ = ws1.close(None).await;
+            drop(ws1);
+
+            // Session 2: send only `hello` and no further frames, stay idle past `healthy_after`
+            // with zero pings sent (`unanswered == 0`), then drop the socket.
+            let (s2, _) = listener.accept().await.expect("accept s2");
+            let mut ws2 = tokio_tungstenite::accept_async(s2)
+                .await
+                .expect("ws accept s2");
+            ws2.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello s2");
+            let _ = drop_s2_rx.await;
+            drop(ws2);
+
+            // Session 3: confirm client reconnects cleanly after backoff reset.
+            let (s3, _) = listener.accept().await.expect("accept s3");
+            let mut ws3 = tokio_tungstenite::accept_async(s3)
+                .await
+                .expect("ws accept s3");
+            ws3.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello s3");
+            let _ = ws3.next().await;
+        });
+
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-idle-healthy"));
+        cfg.base_url = format!("ws://{addr}/link/");
+        cfg.healthy_after = Duration::from_millis(50);
+        // Keep ping_interval long so no ping is sent during session 2 (`unanswered == 0`).
+        cfg.ping_interval = Duration::from_secs(30);
+        cfg.backoff = Backoff {
+            initial: Duration::from_millis(10),
+            max: Duration::from_millis(20),
+        };
+        let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+        let drv = tokio::spawn(driver);
+
+        // Wait for session 1's unhealthy drop (attempt 1) and session 2's `Connected`.
+        let mut attempts = Vec::new();
+        for _ in 0..10 {
+            match next_ev(&mut rx).await {
+                RtmEvent::State(ConnectionState::Reconnecting { attempt, .. }) => {
+                    attempts.push(attempt);
+                }
+                RtmEvent::State(ConnectionState::Connected { .. }) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(attempts, vec![1], "session 1 drop must record attempt 1");
+
+        // Stay completely idle past `healthy_after` with no incoming frames and no pings.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        drop_s2_tx.send(()).expect("signal server to drop s2");
+
+        // Session 2's drop must classify the idle connection as healthy and reset backoff to attempt 1.
+        let mut reconnected = false;
+        for _ in 0..10 {
+            match next_ev(&mut rx).await {
+                RtmEvent::State(ConnectionState::Reconnecting { attempt, .. }) => {
+                    attempts.push(attempt);
+                }
+                RtmEvent::State(ConnectionState::Connected { .. }) => {
+                    reconnected = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            attempts,
+            vec![1, 1],
+            "idle session open >= healthy_after with unanswered == 0 must reset backoff attempt"
+        );
+        assert!(reconnected, "expected reconnect to session 3");
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+        server.await.expect("server join");
     }
 }

@@ -591,4 +591,21 @@ mod tests {
         assert_eq!(q.excluded_terms, vec!["skip phrase"]);
         assert!(q.filters.in_channels.is_empty());
     }
+
+    #[test]
+    fn mid_token_quotes_preserve_modifiers_and_positive_terms() {
+        let in_only = SearchQuery::parse(r#"in:"general""#);
+        assert_eq!(in_only.filters.in_channels, vec!["general"]);
+        assert!(in_only.terms.is_empty());
+        assert!(in_only.excluded_terms.is_empty());
+
+        let q = SearchQuery::parse(
+            r#"in:"general" from:"alice" "exact phrase" -"excluded phrase" -"in:alerts" foo"bar""#,
+        );
+        assert_eq!(q.filters.in_channels, vec!["general"]);
+        assert_eq!(q.filters.from_users, vec!["alice"]);
+        assert!(q.filters.exclude_channels.is_empty());
+        assert_eq!(q.terms, vec!["exact phrase", "foobar"]);
+        assert_eq!(q.excluded_terms, vec!["excluded phrase", "in:alerts"]);
+    }
 }

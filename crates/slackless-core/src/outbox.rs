@@ -130,12 +130,19 @@ pub fn is_transient_send_error(err: &ApiError) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use crate::store::OutboxStatus;
+    use crate::types::{Attachment, ChannelId, TeamId};
+
     use super::*;
 
     #[test]
     fn transient_error_classification_rejects_permanent_slack_and_auth_errors() {
         assert!(is_transient_send_error(&ApiError::RateLimited {
             retry_after: Duration::from_secs(2),
+        }));
+        assert!(is_transient_send_error(&ApiError::Status {
+            status: 500,
+            body: "internal".into(),
         }));
         assert!(is_transient_send_error(&ApiError::Status {
             status: 503,
@@ -150,10 +157,19 @@ mod tests {
             body: "too many".into(),
         }));
         assert!(is_transient_send_error(&ApiError::Slack(
+            "ratelimited".into()
+        )));
+        assert!(is_transient_send_error(&ApiError::Slack(
             "service_unavailable".into()
         )));
         assert!(is_transient_send_error(&ApiError::Slack(
             "internal_error".into()
+        )));
+        assert!(is_transient_send_error(&ApiError::Slack(
+            "request_timeout".into()
+        )));
+        assert!(is_transient_send_error(&ApiError::Slack(
+            "fatal_error".into()
         )));
 
         // Permanent errors must NOT be queued in the outbox.
@@ -176,6 +192,10 @@ mod tests {
         assert!(!is_transient_send_error(&ApiError::Status {
             status: 403,
             body: "forbidden".into(),
+        }));
+        assert!(!is_transient_send_error(&ApiError::Status {
+            status: 499,
+            body: "client closed".into(),
         }));
     }
 
@@ -230,5 +250,156 @@ mod tests {
             client_msg_id: None,
         };
         assert_eq!(blank_msg.preview_text(), "Message");
+    }
+
+    #[test]
+    fn outbox_payload_content_covers_all_variants() {
+        let mut msg_content = MessageContent::plain("hello channel");
+        msg_content.attachments.push(Attachment {
+            fallback: Some("gif preview".into()),
+            ..Attachment::default()
+        });
+        let msg = OutboxPayload::Message {
+            content: msg_content.clone(),
+            client_msg_id: Some("msg-1".into()),
+        };
+        let got_msg = msg.content().expect("message payload carries content");
+        assert_eq!(got_msg, &msg_content);
+        assert_eq!(got_msg.text, "hello channel");
+        assert_eq!(got_msg.blocks.len(), 1);
+        assert_eq!(got_msg.attachments.len(), 1);
+        assert_eq!(
+            got_msg.attachments[0].fallback.as_deref(),
+            Some("gif preview")
+        );
+        assert_eq!(msg.kind(), OutboxKind::Message);
+
+        let mut reply_content = MessageContent::plain("thread reply");
+        reply_content.attachments.push(Attachment {
+            fallback: Some("reply attachment".into()),
+            ..Attachment::default()
+        });
+        let reply = OutboxPayload::Reply {
+            content: reply_content.clone(),
+            broadcast: true,
+            client_msg_id: Some("reply-1".into()),
+        };
+        let got_reply = reply.content().expect("reply payload carries content");
+        assert_eq!(got_reply, &reply_content);
+        assert_eq!(got_reply.text, "thread reply");
+        assert_eq!(got_reply.blocks.len(), 1);
+        assert_eq!(got_reply.attachments.len(), 1);
+        assert_eq!(
+            got_reply.attachments[0].fallback.as_deref(),
+            Some("reply attachment")
+        );
+        assert_eq!(reply.kind(), OutboxKind::Reply);
+        assert_eq!(OutboxPayload::decode(&reply.encode()), Some(reply));
+
+        let rx_add = OutboxPayload::ReactionAdd {
+            ts: Ts::from("1700000001.000100"),
+            name: "thumbsup".into(),
+        };
+        assert_eq!(rx_add.content(), None);
+        assert_eq!(rx_add.kind(), OutboxKind::ReactionAdd);
+
+        let rx_rm = OutboxPayload::ReactionRemove {
+            ts: Ts::from("1700000001.000100"),
+            name: "thumbsup".into(),
+        };
+        assert_eq!(rx_rm.content(), None);
+        assert_eq!(rx_rm.kind(), OutboxKind::ReactionRemove);
+    }
+
+    #[test]
+    fn outbox_payload_preview_text_and_decode_edge_cases() {
+        let trimmed_msg = OutboxPayload::Message {
+            content: MessageContent::plain("  hello world \n"),
+            client_msg_id: None,
+        };
+        assert_eq!(trimmed_msg.preview_text(), "hello world");
+        assert_eq!(trimmed_msg.summary(), "hello world");
+
+        let trimmed_reply = OutboxPayload::Reply {
+            content: MessageContent::plain("  thread answer  "),
+            broadcast: false,
+            client_msg_id: None,
+        };
+        assert_eq!(trimmed_reply.preview_text(), "thread answer");
+
+        let with_fallback = OutboxPayload::Message {
+            content: MessageContent {
+                text: "   ".into(),
+                blocks: Vec::new(),
+                attachments: vec![Attachment {
+                    fallback: Some("  GIF fallback  ".into()),
+                    ..Attachment::default()
+                }],
+            },
+            client_msg_id: None,
+        };
+        assert_eq!(with_fallback.preview_text(), "GIF fallback");
+
+        let reply_with_fallback = OutboxPayload::Reply {
+            content: MessageContent {
+                text: String::new(),
+                blocks: Vec::new(),
+                attachments: vec![Attachment {
+                    fallback: Some("Attachment summary".into()),
+                    ..Attachment::default()
+                }],
+            },
+            broadcast: false,
+            client_msg_id: None,
+        };
+        assert_eq!(reply_with_fallback.preview_text(), "Attachment summary");
+
+        let blank_fallback = OutboxPayload::Message {
+            content: MessageContent {
+                text: String::new(),
+                blocks: Vec::new(),
+                attachments: vec![Attachment {
+                    fallback: Some("   ".into()),
+                    ..Attachment::default()
+                }],
+            },
+            client_msg_id: None,
+        };
+        assert_eq!(blank_fallback.preview_text(), "Message");
+
+        let missing_fallback = OutboxPayload::Message {
+            content: MessageContent {
+                text: String::new(),
+                blocks: Vec::new(),
+                attachments: vec![Attachment::default()],
+            },
+            client_msg_id: None,
+        };
+        assert_eq!(missing_fallback.preview_text(), "Message");
+
+        assert_eq!(OutboxPayload::decode(""), None);
+        assert_eq!(OutboxPayload::decode("{not json"), None);
+        assert_eq!(OutboxPayload::decode(r#"{"type":"unknown"}"#), None);
+
+        let item = OutboxItem {
+            id: 7,
+            workspace_id: TeamId::from("T1"),
+            channel_id: ChannelId::from("C1"),
+            thread_ts: Some(Ts::from("1700000000.000100")),
+            kind: OutboxKind::Reply,
+            payload_json: trimmed_reply.encode(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            last_error: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+        assert_eq!(decode_outbox_payload(&item), Some(trimmed_reply));
+
+        let corrupt_item = OutboxItem {
+            payload_json: "corrupt".into(),
+            ..item
+        };
+        assert_eq!(decode_outbox_payload(&corrupt_item), None);
     }
 }

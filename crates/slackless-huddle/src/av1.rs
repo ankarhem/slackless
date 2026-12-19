@@ -233,15 +233,11 @@ impl Av1Frames {
                 return None;
             }
 
-            let is_first = idx == 1;
             let is_last = rest.is_empty();
-
-            if is_first && z_continues_prev {
-                self.partial.extend_from_slice(elem);
-            } else {
-                self.flush_partial();
-                self.partial.extend_from_slice(elem);
-            }
+            // The header check above ensures `self.partial` is only non-empty for the first
+            // element when `z_continues_prev` is set; every non-final element in this packet is
+            // flushed below, so `self.partial` is already empty at the start of each new OBU.
+            self.partial.extend_from_slice(elem);
 
             if !(is_last && y_continues_next) {
                 self.flush_partial();
@@ -1443,5 +1439,227 @@ mod tests {
         assert!(f_w1.push(11, false, &empty_w1).is_none());
         assert!(f_w1.broken);
         assert!(f_w1.take_needs_keyframe());
+    }
+
+    #[test]
+    fn av1_empty_contiguous_packet_only_resets_when_both_marker_and_broken() {
+        // Test A: non-broken + contiguous empty packet with `marker = true` must NOT wipe
+        // an in-progress frame; packet 2 still completes the temporal unit.
+        let mut f_ok = Av1Frames::default();
+        let mut obu = make_obu(6, b"two_part");
+        let tail = obu.split_off(4);
+        assert!(
+            f_ok.push(10, false, &make_rtp_packet(false, true, &[&obu]))
+                .is_none()
+        );
+        assert!(!f_ok.broken);
+        assert!(f_ok.push(11, true, &[]).is_none());
+        assert!(!f_ok.partial.is_empty());
+        let unit = f_ok
+            .push(12, true, &make_rtp_packet(true, false, &[&tail]))
+            .expect("empty marker=true packet while not broken must not wipe in-progress frame");
+        let mut expected = Vec::new();
+        append_sized_obu(&mut expected, &make_obu(6, b"two_part"));
+        assert_eq!(unit, expected);
+
+        // Test B: broken + contiguous empty packet with `marker = false` must keep `broken = true`
+        // so subsequent non-keyframe packets remain dropped until a `marker = true` packet arrives.
+        let mut f_broken = Av1Frames::default();
+        let mut mid = make_obu(6, b"broken_frame");
+        let _mid_tail = mid.split_off(4);
+        assert!(
+            f_broken
+                .push(20, false, &make_rtp_packet(false, true, &[&mid]))
+                .is_none()
+        );
+        // Sequence gap mid-frame puts depacketizer into `broken = true`.
+        assert!(f_broken.push(22, false, &[]).is_none());
+        assert!(f_broken.broken);
+        assert!(f_broken.take_needs_keyframe());
+
+        // Contiguous empty packet with `marker = false` must NOT clear `broken`.
+        assert!(f_broken.push(23, false, &[]).is_none());
+        assert!(
+            f_broken.broken,
+            "empty packet with marker=false must keep broken=true"
+        );
+
+        // Normal non-keyframe packet (Z=0, N=0, marker=false) is still dropped while broken.
+        let non_kf = make_obu(6, b"dropped");
+        assert!(
+            f_broken
+                .push(24, false, &make_rtp_packet(false, false, &[&non_kf]))
+                .is_none()
+        );
+        assert!(f_broken.broken);
+        assert!(f_broken.unit.is_empty());
+
+        // A `marker = true` packet closes the broken unit (dropped) and clears `broken`.
+        assert!(
+            f_broken
+                .push(25, true, &make_rtp_packet(false, false, &[&non_kf]))
+                .is_none()
+        );
+        assert!(!f_broken.broken);
+
+        // Next clean frame decodes normally.
+        let ok = make_obu(6, b"ok");
+        let recovered = f_broken
+            .push(26, true, &make_rtp_packet(false, false, &[&ok]))
+            .expect("clean frame after marker closes broken unit must decode");
+        assert_eq!(recovered, vec![(6 << 3) | 0b10, 2, b'o', b'k']);
+
+        // Test C: broken + contiguous empty packet with `marker = true` DOES reset `broken = false`.
+        let mut f_reset = Av1Frames::default();
+        assert!(
+            f_reset
+                .push(30, false, &make_rtp_packet(false, true, &[&mid]))
+                .is_none()
+        );
+        assert!(f_reset.push(32, false, &[]).is_none());
+        assert!(f_reset.broken);
+        assert!(f_reset.take_needs_keyframe());
+        assert!(f_reset.push(33, true, &[]).is_none());
+        assert!(
+            !f_reset.broken,
+            "contiguous empty packet with marker=true while broken must reset broken=false"
+        );
+        let after_reset = f_reset
+            .push(34, true, &make_rtp_packet(false, false, &[&ok]))
+            .expect("frame after empty marker=true reset must decode");
+        assert_eq!(after_reset, vec![(6 << 3) | 0b10, 2, b'o', b'k']);
+    }
+
+    #[test]
+    fn av1_seq_gap_marks_broken_for_each_in_progress_condition_individually() {
+        let obu_a = make_obu(6, b"alpha");
+        let obu_b = make_obu(6, b"beta");
+
+        // (a) `unit` non-empty, `partial` empty (`Y=0, marker=false`), then seq gap + `Z=0, N=0, marker=true`.
+        let mut f_unit = Av1Frames::default();
+        assert!(
+            f_unit
+                .push(10, false, &make_rtp_packet(false, false, &[&obu_a]))
+                .is_none()
+        );
+        assert!(!f_unit.unit.is_empty());
+        assert!(f_unit.partial.is_empty());
+        assert!(
+            f_unit
+                .push(12, true, &make_rtp_packet(false, false, &[&obu_b]))
+                .is_none()
+        );
+        assert!(
+            f_unit.take_needs_keyframe(),
+            "seq gap with non-empty unit must drop frame and request keyframe"
+        );
+        assert_eq!(f_unit.seq_gaps(), 1);
+        assert!(!f_unit.broken);
+
+        // (b) `unit` empty, `partial` non-empty (`Y=1, marker=false`), then seq gap + `Z=0, N=0, marker=true`.
+        let mut f_partial = Av1Frames::default();
+        assert!(
+            f_partial
+                .push(20, false, &make_rtp_packet(false, true, &[&obu_a]))
+                .is_none()
+        );
+        assert!(f_partial.unit.is_empty());
+        assert!(!f_partial.partial.is_empty());
+        assert!(
+            f_partial
+                .push(22, true, &make_rtp_packet(false, false, &[&obu_b]))
+                .is_none()
+        );
+        assert!(
+            f_partial.take_needs_keyframe(),
+            "seq gap with non-empty partial must drop frame and request keyframe"
+        );
+        assert_eq!(f_partial.seq_gaps(), 1);
+        assert!(!f_partial.broken);
+
+        // (c) `unit` empty, `partial` empty (clean idle state), then seq gap + `Z=1, N=0, marker=true`.
+        let mut f_z_cont = Av1Frames::default();
+        assert!(
+            f_z_cont
+                .push(30, true, &make_rtp_packet(false, false, &[&obu_a]))
+                .is_some()
+        );
+        assert!(f_z_cont.unit.is_empty());
+        assert!(f_z_cont.partial.is_empty());
+        assert!(!f_z_cont.take_needs_keyframe());
+        assert!(
+            f_z_cont
+                .push(32, true, &make_rtp_packet(true, false, &[&obu_b]))
+                .is_none()
+        );
+        assert!(
+            f_z_cont.take_needs_keyframe(),
+            "seq gap arriving on Z=1 continuation must drop frame and request keyframe"
+        );
+        assert_eq!(f_z_cont.seq_gaps(), 1);
+        assert!(!f_z_cont.broken);
+    }
+
+    #[test]
+    fn av1_z_continuation_packet_with_following_obu_emits_two_separate_sized_obus() {
+        let mut f = Av1Frames::default();
+        let obu_a_full = make_obu(1, b"seqhdr");
+        let mut obu_a_head = obu_a_full.clone();
+        let obu_a_tail = obu_a_head.split_off(3);
+        let obu_b = make_obu(6, b"frame");
+
+        // Packet 1 leaves `partial` holding the first fragment of OBU A (`Y=1, Z=0`).
+        assert!(
+            f.push(10, false, &make_rtp_packet(false, true, &[&obu_a_head]))
+                .is_none()
+        );
+        // Packet 2 finishes OBU A as element 1 (`Z=1`) and carries a separate OBU B as element 2.
+        let unit = f
+            .push(
+                11,
+                true,
+                &make_rtp_packet(true, false, &[&obu_a_tail, &obu_b]),
+            )
+            .expect("Z=1 continuation followed by a second OBU must emit a temporal unit");
+
+        let mut expected = Vec::new();
+        append_sized_obu(&mut expected, &obu_a_full);
+        append_sized_obu(&mut expected, &obu_b);
+        assert_eq!(unit, expected);
+    }
+
+    #[test]
+    fn av1_w0_header_only_zero_element_packet_is_rejected_and_requests_keyframe() {
+        // 1. Fresh state: 1-byte header-only packet (`W=0`, zero OBU elements, `marker=true`)
+        //    must be rejected (`None`) and set `needs_keyframe = true`.
+        let mut f = Av1Frames::default();
+        assert!(f.push(1, true, &[0x00]).is_none());
+        assert!(
+            f.take_needs_keyframe(),
+            "W=0 header-only packet with zero OBU elements must request a PLI keyframe"
+        );
+        assert!(!f.broken);
+
+        // 2. Same 1-byte `W=0` packet with `marker = false` must mark `broken = true` and request PLI.
+        assert!(f.push(2, false, &[0x00]).is_none());
+        assert!(f.broken);
+        assert!(f.take_needs_keyframe());
+
+        // 3. Mid-frame (non-empty `unit`) + 1-byte `W=0` header-only packet (`marker = true`)
+        //    must reject and clear the partial frame instead of emitting it.
+        let mut f_mid = Av1Frames::default();
+        let obu = make_obu(6, b"part1");
+        assert!(
+            f_mid
+                .push(10, false, &make_rtp_packet(false, false, &[&obu]))
+                .is_none()
+        );
+        assert!(!f_mid.unit.is_empty());
+        assert!(f_mid.push(11, true, &[0x00]).is_none());
+        assert!(f_mid.unit.is_empty());
+        assert!(
+            f_mid.take_needs_keyframe(),
+            "mid-frame W=0 header-only packet must reject unit and request keyframe"
+        );
     }
 }
