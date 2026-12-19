@@ -12,6 +12,10 @@ use gpui_kit::gpui::{Hsla, ImageSource, SharedString};
 use linkify::{LinkFinder, LinkKind};
 use slackless_core::domain::mrkdwn::{MrkdwnSpan, Style};
 
+use super::super::time::{
+    CivilTime, date_label_absolute, format_clock_civil, now_secs, ordinal_suffix, short_date_at,
+    slack_time_ago, weekday_name,
+};
 use super::super::{APP_ICON_SLOT, LinkTarget};
 use super::inline::{DEFAULT_FLAGS, RunFlags, mention_flags};
 use crate::emoji;
@@ -358,17 +362,216 @@ fn paragraph_break_split(
     pieces
 }
 
+const FULL_MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn relative_day_name(time: &CivilTime, now: &CivilTime) -> Option<&'static str> {
+    match time.day_index - now.day_index {
+        0 => Some("Today"),
+        -1 => Some("Yesterday"),
+        1 => Some("Tomorrow"),
+        _ => None,
+    }
+}
+
+fn format_clock_secs_civil(time: &CivilTime, second: u32, clock_24h: bool) -> String {
+    if clock_24h {
+        format!("{:02}:{:02}:{:02}", time.hour, time.minute, second)
+    } else {
+        let hour12 = match time.hour % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        let meridiem = if time.hour < 12 { "AM" } else { "PM" };
+        format!("{hour12}:{:02}:{:02} {meridiem}", time.minute, second)
+    }
+}
+
+fn format_date_medium(time: &CivilTime) -> String {
+    let month = FULL_MONTHS[(time.month.saturating_sub(1) as usize).min(11)];
+    format!(
+        "{month} {}{}, {}",
+        time.day,
+        ordinal_suffix(time.day),
+        time.year
+    )
+}
+
+fn format_date_long(time: &CivilTime) -> String {
+    format!(
+        "{}, {}",
+        weekday_name(time.day_index),
+        format_date_medium(time)
+    )
+}
+
+fn format_ago(now_unix: i64, timestamp: i64) -> String {
+    let elapsed = now_unix.saturating_sub(timestamp);
+    if elapsed >= 0 {
+        slack_time_ago(elapsed)
+    } else {
+        let ahead = elapsed.saturating_neg();
+        let phrase = slack_time_ago(ahead);
+        format!("in {}", phrase.strip_suffix(" ago").unwrap_or(&phrase))
+    }
+}
+
+/// Format a Slack `<!date^ts^fmt>` / `RichTextElement::Date` token string against explicit
+/// local civil times `time` and `now`. Returns `None` when `timestamp <= 0`, `format` is empty,
+/// or `format` contains no recognized Slack date token.
+pub(super) fn format_slack_date_at(
+    timestamp: i64,
+    time: &CivilTime,
+    now_unix: i64,
+    now: &CivilTime,
+    format: &str,
+    clock_24h: bool,
+) -> Option<String> {
+    if timestamp <= 0 || format.is_empty() {
+        return None;
+    }
+    let second = u32::try_from(timestamp.rem_euclid(60)).unwrap_or(0);
+    let mut out = String::with_capacity(format.len() + 16);
+    let mut matched = false;
+    let mut rest = format;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(close) = rest.find('}') else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+        let token = &rest[1..close];
+        let replacement = match token {
+            "date_num" => Some(format!(
+                "{:04}-{:02}-{:02}",
+                time.year, time.month, time.day
+            )),
+            "date" => Some(format_date_medium(time)),
+            "date_short" => Some(short_date_at(time, now)),
+            "date_long" => Some(format_date_long(time)),
+            "date_pretty" => Some(
+                relative_day_name(time, now)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_date_medium(time)),
+            ),
+            "date_short_pretty" => Some(
+                relative_day_name(time, now)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| short_date_at(time, now)),
+            ),
+            "date_long_pretty" => Some(
+                relative_day_name(time, now)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_date_long(time)),
+            ),
+            "time" => Some(format_clock_civil(time, clock_24h)),
+            "time_secs" => Some(format_clock_secs_civil(time, second, clock_24h)),
+            "ago" => Some(format_ago(now_unix, timestamp)),
+            _ => None,
+        };
+        if let Some(formatted) = replacement {
+            out.push_str(&formatted);
+            matched = true;
+            rest = &rest[close + 1..];
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    matched.then_some(out)
+}
+
+/// Format a Slack `<!date^ts^fmt>` / `RichTextElement::Date` token string in the display
+/// timezone, honoring `clock_24h`. Returns `None` if `timestamp <= 0`, `format` is empty, or
+/// no recognized Slack date token is present.
+pub(in crate::messages) fn format_slack_date(
+    timestamp: i64,
+    format: &str,
+    clock_24h: bool,
+) -> Option<String> {
+    if timestamp <= 0 || format.is_empty() {
+        return None;
+    }
+    let now_unix = now_secs();
+    let time = CivilTime::from_unix(timestamp);
+    let now = CivilTime::from_unix(now_unix);
+    format_slack_date_at(timestamp, &time, now_unix, &now, format, clock_24h)
+}
+
+/// Render a Slack `<!date^ts^fmt^link|fallback>` span or `RichTextElement::Date` element,
+/// wrapping the formatted date in a clickable link when `url` is present and non-empty.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_date(
+    builder: &mut ParagraphBuilder,
+    timestamp: i64,
+    format: &str,
+    url: Option<&str>,
+    fallback: Option<&str>,
+    fixtures: &Fixtures,
+    opts: TextOpts,
+    clock_24h: bool,
+) {
+    let text = format_slack_date(timestamp, format, clock_24h).unwrap_or_else(|| {
+        if let Some(fb) = fallback.filter(|s| !s.is_empty()) {
+            fb.to_owned()
+        } else if timestamp > 0 {
+            date_label_absolute(&CivilTime::from_unix(timestamp))
+        } else {
+            format.to_owned()
+        }
+    });
+    if let Some(link) = url.filter(|u| !u.is_empty()) {
+        push_link(
+            builder,
+            link.to_owned(),
+            text,
+            DEFAULT_FLAGS,
+            fixtures,
+            opts,
+        );
+    } else {
+        builder.push_text(&text, RunStyle::plain());
+    }
+}
+
 /// One line of mrkdwn as paragraph segments: core's spans resolved against the workspace,
 /// with `edited` adding Slack's edit marker at the end.
+#[cfg(test)]
 pub(in crate::messages) fn line_segments(
     spans: &[MrkdwnSpan],
     fixtures: &Fixtures,
     opts: TextOpts,
     edited: bool,
 ) -> Vec<Segment> {
+    line_segments_with_clock(spans, fixtures, opts, false, edited)
+}
+
+/// One line of mrkdwn as paragraph segments, honoring `clock_24h` for `<!date^...>` tokens.
+pub(in crate::messages) fn line_segments_with_clock(
+    spans: &[MrkdwnSpan],
+    fixtures: &Fixtures,
+    opts: TextOpts,
+    clock_24h: bool,
+    edited: bool,
+) -> Vec<Segment> {
     let mut builder = ParagraphBuilder::new();
     for span in spans {
-        push_span(&mut builder, span, fixtures, opts);
+        push_span(&mut builder, span, fixtures, opts, clock_24h);
     }
     if edited {
         builder.push_edited();
@@ -381,6 +584,7 @@ fn push_span(
     span: &MrkdwnSpan,
     fixtures: &Fixtures,
     opts: TextOpts,
+    clock_24h: bool,
 ) {
     match span {
         MrkdwnSpan::Text { text, style } => push_words(builder, text, *style, fixtures, opts),
@@ -445,7 +649,21 @@ fn push_span(
         MrkdwnSpan::Emoji { shortcode, style } => {
             push_emoji(builder, shortcode, fixtures, opts, flags_of(*style));
         }
-        MrkdwnSpan::Date { fallback, .. } => builder.push_text(fallback, RunStyle::plain()),
+        MrkdwnSpan::Date {
+            timestamp,
+            format,
+            link,
+            fallback,
+        } => push_date(
+            builder,
+            *timestamp,
+            format,
+            link.as_deref(),
+            Some(fallback.as_str()),
+            fixtures,
+            opts,
+            clock_24h,
+        ),
     }
 }
 
@@ -667,5 +885,231 @@ mod tests {
             "edited marker range must cover \"(edited)\" without overlapping the link"
         );
         assert!(matches!(piece.links[1].1, LinkTarget::EditHistory { .. }));
+    }
+
+    #[test]
+    fn format_slack_date_at_supports_all_tokens_12h_24h_relative_days_and_fallbacks() {
+        // 2023-11-14 22:13:20 UTC (Tuesday).
+        let ts = 1_700_000_000i64;
+        let time = CivilTime::from_unix_with_offset(ts, 0);
+        // Same day, 5 minutes later.
+        let now_same = ts + 300;
+        let now_same_civil = CivilTime::from_unix_with_offset(now_same, 0);
+        // One day later (so `time` is Yesterday).
+        let now_next = ts + 86_400;
+        let now_next_civil = CivilTime::from_unix_with_offset(now_next, 0);
+        // One day earlier (so `time` is Tomorrow and 2 hours in the future).
+        let now_prev = ts - 86_400;
+        let now_prev_civil = CivilTime::from_unix_with_offset(now_prev, 0);
+        // Different year (2026-06-01 UTC).
+        let now_2026 = 1_780_272_000i64;
+        let now_2026_civil = CivilTime::from_unix_with_offset(now_2026, 0);
+
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "{date_num}", false)
+                .as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "{date}", false).as_deref(),
+            Some("November 14th, 2023")
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "{date_short}", false)
+                .as_deref(),
+            Some("Nov 14th")
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_2026, &now_2026_civil, "{date_short}", false)
+                .as_deref(),
+            Some("Nov 14th, 2023")
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "{date_long}", false)
+                .as_deref(),
+            Some("Tuesday, November 14th, 2023")
+        );
+
+        // Pretty tokens: Today / Yesterday / Tomorrow / distant date.
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_same,
+                &now_same_civil,
+                "{date_short_pretty} at {time}",
+                false
+            )
+            .as_deref(),
+            Some("Today at 10:13 PM")
+        );
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_same,
+                &now_same_civil,
+                "{date_short_pretty} at {time}",
+                true
+            )
+            .as_deref(),
+            Some("Today at 22:13")
+        );
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_next,
+                &now_next_civil,
+                "{date_pretty} / {date_long_pretty}",
+                false
+            )
+            .as_deref(),
+            Some("Yesterday / Yesterday")
+        );
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_prev,
+                &now_prev_civil,
+                "{date_short_pretty}",
+                false
+            )
+            .as_deref(),
+            Some("Tomorrow")
+        );
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_2026,
+                &now_2026_civil,
+                "{date_short_pretty} ({date_long_pretty})",
+                false
+            )
+            .as_deref(),
+            Some("Nov 14th, 2023 (Tuesday, November 14th, 2023)")
+        );
+
+        // `{time_secs}` in 12h and 24h, plus `{ago}` for past and future.
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_same,
+                &now_same_civil,
+                "at {time_secs} ({ago})",
+                false
+            )
+            .as_deref(),
+            Some("at 10:13:20 PM (5 minutes ago)")
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "at {time_secs}", true)
+                .as_deref(),
+            Some("at 22:13:20")
+        );
+        let now_future = ts - 7_200;
+        let now_future_civil = CivilTime::from_unix_with_offset(now_future, 0);
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_future, &now_future_civil, "{ago}", false)
+                .as_deref(),
+            Some("in 2 hours")
+        );
+
+        // Unknown tokens stay literal around valid tokens; invalid timestamp / empty format -> None.
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_same,
+                &now_same_civil,
+                "{custom} {time}",
+                true
+            )
+            .as_deref(),
+            Some("{custom} 22:13")
+        );
+        assert_eq!(
+            format_slack_date_at(0, &time, now_same, &now_same_civil, "{date_short}", false),
+            None
+        );
+        assert_eq!(
+            format_slack_date_at(-5, &time, now_same, &now_same_civil, "{date_short}", false),
+            None
+        );
+        assert_eq!(
+            format_slack_date_at(ts, &time, now_same, &now_same_civil, "", false),
+            None
+        );
+        assert_eq!(
+            format_slack_date_at(
+                ts,
+                &time,
+                now_same,
+                &now_same_civil,
+                "no tokens here",
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mrkdwn_date_span_formats_with_clock_24h_wraps_link_and_falls_back_on_invalid_ts() {
+        use slackless_core::domain::mrkdwn::parse_mrkdwn_spans;
+
+        crate::messages::set_timezone_override(Some("UTC"));
+        let fixtures = crate::fixtures::load();
+        let opts = TextOpts {
+            emoji_text: false,
+            verbatim: false,
+        };
+
+        let raw =
+            "Deploy <!date^1700000000^{date_num} at {time}^https://example.com/deploy|Nov 14>";
+        let spans = parse_mrkdwn_spans(raw);
+
+        let segs_12h = line_segments_with_clock(&spans, &fixtures, opts, false, false);
+        let Segment::Text { pieces, .. } = &segs_12h[0] else {
+            panic!("expected single text segment");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "Deploy 2023-11-14 at 10:13 PM");
+        assert_eq!(pieces[0].links.len(), 1);
+        assert_eq!(
+            pieces[0].links[0],
+            (
+                7..pieces[0].text.len(),
+                LinkTarget::Url("https://example.com/deploy".into())
+            )
+        );
+        assert_eq!(pieces[0].runs.last().map(|(_, s)| s.tone), Some(Tone::Link));
+
+        let segs_24h = line_segments_with_clock(&spans, &fixtures, opts, true, false);
+        let Segment::Text { pieces, .. } = &segs_24h[0] else {
+            panic!("expected single text segment");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "Deploy 2023-11-14 at 22:13");
+        assert_eq!(pieces[0].links.len(), 1);
+
+        // Invalid timestamp (0) falls back to the fallback label while keeping link wrapping.
+        let invalid_spans = parse_mrkdwn_spans(
+            "When: <!date^0^{date_short}^https://example.com/fallback|Fallback Date>",
+        );
+        let segs_fb = line_segments_with_clock(&invalid_spans, &fixtures, opts, false, false);
+        let Segment::Text { pieces, .. } = &segs_fb[0] else {
+            panic!("expected single text segment");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "When: Fallback Date");
+        assert_eq!(
+            pieces[0].links,
+            vec![(
+                6..19,
+                LinkTarget::Url("https://example.com/fallback".into())
+            )]
+        );
+
+        crate::messages::set_timezone_override(None);
     }
 }

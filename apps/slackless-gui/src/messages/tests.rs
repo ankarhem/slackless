@@ -1668,9 +1668,11 @@ fn mrkdwn_lines_model_references_links_styles_and_emoji() {
         "<@U0ME> and <@U0NOPE|zoe> in <#C0ENG|eng> or <#C0ENG>, <!here>, <!subteam^S1|@eng>, <!date^1700000000^{date_short}|Nov 14>:",
         plain(),
     );
+    let expected_date = render::format_slack_date(1_700_000_000, "{date_short}", false)
+        .expect("format {date_short}");
     assert_eq!(
         line.text,
-        format!("{me_name} and @zoe in #eng or #engineering, @here, @eng, Nov 14:"),
+        format!("{me_name} and @zoe in #eng or #engineering, @here, @eng, {expected_date}:"),
         "a user the workspace does not know goes by the label the text carries"
     );
     let link = |label: &str, target: LinkTarget| (label.to_owned(), target);

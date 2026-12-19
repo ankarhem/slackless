@@ -4,7 +4,7 @@ use jiff::ToSpan as _;
 use jiff::civil::Date;
 
 use super::super::*;
-use super::selects::{DropdownSpec, dropdown};
+use super::selects::{DropdownSpec, SelectOptions, dropdown};
 use super::{action_base, dispatch_action, maybe_confirm};
 
 /// Slack `datetimepicker` element (`F-COLLAB-746`): displays the chosen date & time (formatted
@@ -119,7 +119,7 @@ pub(in crate::blockkit) fn datepicker(
         .unwrap_or(default_month);
     let label = selected
         .clone()
-        .or_else(|| text_of(&element["placeholder"]).map(str::to_owned))
+        .or_else(|| text_of(&element["placeholder"]).map(|s| plain_label(s, cx)))
         .unwrap_or_else(|| "Select a date".to_owned());
 
     let theme = cx.theme();
@@ -166,6 +166,7 @@ pub(in crate::blockkit) fn datepicker(
     let next_month = view_month.checked_add(1.month()).unwrap_or(view_month);
     let (view_y, view_m) = (view_month.year(), view_month.month());
     let base = action_base(element, block);
+    let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     let mut cells: Vec<Option<u32>> = vec![None; first_dow];
     cells.extend((1..=total_days as u32).map(Some));
     while !cells.len().is_multiple_of(7) {
@@ -248,12 +249,13 @@ pub(in crate::blockkit) fn datepicker(
                 let iso = format!("{view_y:04}-{view_m:02}-{day:02}");
                 let is_selected = selected.as_deref() == Some(iso.as_str());
                 let is_today = iso == today_iso;
-                let (kit, key_c, base, on_action, attachment) = (
+                let (kit, key_c, base, on_action, attachment, confirm) = (
                     kcx.kit.cloned(),
                     key.clone(),
                     base.clone(),
                     kcx.on_action.clone(),
                     kcx.attachment,
+                    confirm.clone(),
                 );
                 let iso_click = iso.clone();
                 row = row.child(
@@ -279,27 +281,36 @@ pub(in crate::blockkit) fn datepicker(
                         .when(!is_selected, |el| el.hover(|h| h.bg(hover)))
                         .child(day.to_string())
                         .on_click(move |_, window, cx| {
-                            if let Some(kit) = &kit {
-                                kit.update(cx, |state, cx| {
-                                    state.choices.insert(key_c.clone(), iso_click.clone());
-                                    state.open_calendars.remove(&key_c);
-                                    if let Some(block_id) = key_c.split('/').nth(1) {
-                                        state.clear_block_error(block_id);
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                            let mut payload = base.clone();
-                            payload["selected_date"] = iso_click.clone().into();
-                            dispatch_action(
-                                payload,
-                                on_action.as_ref(),
-                                attachment,
-                                &key_c,
-                                &format!("selected \u{201C}{iso_click}\u{201D}"),
-                                window,
-                                cx,
+                            let (kit, key_c, base, on_action, iso_click) = (
+                                kit.clone(),
+                                key_c.clone(),
+                                base.clone(),
+                                on_action.clone(),
+                                iso_click.clone(),
                             );
+                            maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
+                                if let Some(kit) = &kit {
+                                    kit.update(cx, |state, cx| {
+                                        state.choices.insert(key_c.clone(), iso_click.clone());
+                                        state.open_calendars.remove(&key_c);
+                                        if let Some(block_id) = key_c.split('/').nth(1) {
+                                            state.clear_block_error(block_id);
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                                let mut payload = base.clone();
+                                payload["selected_date"] = iso_click.clone().into();
+                                dispatch_action(
+                                    payload,
+                                    on_action.as_ref(),
+                                    attachment,
+                                    &key_c,
+                                    &format!("selected \u{201C}{iso_click}\u{201D}"),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 );
             } else {
@@ -324,7 +335,7 @@ pub(in crate::blockkit) struct PickerSpec<'a> {
     pub(in crate::blockkit) initial_field: &'a str,
     pub(in crate::blockkit) selected_field: &'static str,
     pub(in crate::blockkit) icon: IconName,
-    pub(in crate::blockkit) options: Vec<(String, String)>,
+    pub(in crate::blockkit) options: SelectOptions,
 }
 
 /// Date / time pickers: the chosen value (or `initial_field`) on a button with `icon`, the
@@ -334,9 +345,14 @@ pub(in crate::blockkit) fn picker(spec: PickerSpec<'_>, kcx: &KitCx, cx: &App) -
         .or_else(|| spec.element[spec.initial_field].as_str().map(str::to_owned));
     let label = selected
         .clone()
-        .or_else(|| text_of(&spec.element["placeholder"]).map(str::to_owned))
+        .or_else(|| text_of(&spec.element["placeholder"]).map(|s| plain_label(s, cx)))
         .unwrap_or_else(|| "Select".to_owned());
     let base = action_base(spec.element, spec.block);
+    let confirm = spec
+        .element
+        .get("confirm")
+        .filter(|v| v.is_object())
+        .cloned();
     let selected_field = spec.selected_field;
     dropdown(
         DropdownSpec {
@@ -345,6 +361,7 @@ pub(in crate::blockkit) fn picker(spec: PickerSpec<'_>, kcx: &KitCx, cx: &App) -
             icon: Some(spec.icon),
             options: spec.options,
             selected,
+            confirm,
             kit: kcx.kit.cloned(),
             on_action: kcx.on_action.clone(),
             attachment: kcx.attachment,

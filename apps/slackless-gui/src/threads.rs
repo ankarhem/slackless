@@ -244,6 +244,20 @@ impl ThreadListItem {
     }
 }
 
+/// Payload forwarded when a Block Kit `external_select` / legacy external attachment menu inside
+/// [`ThreadPanel`] requests live `blocks.suggestions` / `chat.attachmentSuggestion` options.
+pub struct ThreadBlockSuggestions {
+    pub channel: ChannelId,
+    pub message_ts: Ts,
+    pub bot: slackless_core::types::BotId,
+    pub app_id: String,
+    pub team: Option<slackless_core::types::TeamId>,
+    pub is_ephemeral: bool,
+    pub request: crate::blockkit::SuggestRequest,
+}
+
+pub type ThreadSuggestHandler = Rc<dyn Fn(ThreadBlockSuggestions, &mut App)>;
+
 pub struct ThreadPanel {
     fixtures: Arc<Fixtures>,
     /// `(channel, root ts)` of the open thread.
@@ -295,6 +309,12 @@ pub struct ThreadPanel {
     /// Synthetic `(channel, thread_ts, optimistic_ts)` replies pushed locally by `reply()`, so
     /// `rollback_pending_reply` only removes an optimistic echo that was actually inserted.
     pending_optimistic: Vec<(ChannelId, Ts, Ts)>,
+    /// Optional Block Kit callback for live `external_select` suggestions in threads.
+    on_block_suggestions: Option<ThreadSuggestHandler>,
+    /// Optional Block Kit callback for opening the Workflow Details dialog from threads.
+    on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    /// Optional Block Kit callback for hydrating `call` blocks via `calls.info` in threads.
+    on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -414,11 +434,59 @@ impl ThreadPanel {
                 outbox: Vec::new(),
                 offline: false,
                 pending_optimistic: Vec::new(),
+                on_block_suggestions: None,
+                on_workflow_details: None,
+                on_call_refresh: None,
                 _subscriptions: subscriptions,
             };
             panel.sync_list(false, true);
             panel
         })
+    }
+
+    /// Wire live `blocks.suggestions` / `chat.attachmentSuggestion` fetching for Block Kit
+    /// `external_select` elements rendered inside the thread panel.
+    pub fn set_block_suggestions_handler(&mut self, handler: ThreadSuggestHandler) {
+        self.on_block_suggestions = Some(handler);
+    }
+
+    /// Deliver fetched `blocks.suggestions` options into the thread panel's Block Kit state.
+    pub fn set_block_suggestions(
+        &mut self,
+        key: String,
+        options: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_suggestions(key, options);
+            cx.notify();
+        });
+    }
+
+    /// Wire the Workflow Details dialog callback for workflow buttons and chips in threads.
+    pub fn set_workflow_details_handler(
+        &mut self,
+        handler: crate::blockkit::WorkflowDetailsHandler,
+    ) {
+        self.on_workflow_details = Some(handler);
+    }
+
+    /// Wire live `calls.info` hydration for `call` blocks rendered inside threads.
+    pub fn set_call_refresh_handler(&mut self, handler: crate::blockkit::CallRefreshHandler) {
+        self.on_call_refresh = Some(handler);
+    }
+
+    /// Store a hydrated `calls.info` payload in the thread panel's Block Kit state.
+    pub fn set_call_info(
+        &mut self,
+        call_id: String,
+        info: slackless_core::api::CallInfo,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_call_info(call_id, info);
+            cx.notify();
+        });
     }
 
     /// Update the workspace's durable V13 outbox snapshot shown inline at the bottom of the thread.
@@ -485,6 +553,16 @@ impl ThreadPanel {
         cx: &mut Context<Self>,
     ) {
         self.run_action(ts, action, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_kit_for_test(&self) -> Entity<BlockKitState> {
+        self.kit.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_suggestions_handler_for_test(&self) -> Option<ThreadSuggestHandler> {
+        self.on_block_suggestions.clone()
     }
 
     /// Live refresh: the open thread stays open, drawn from `fixtures`.
@@ -586,10 +664,23 @@ impl ThreadPanel {
             self.list_items = new_items;
             return;
         }
-        let splices = diff_thread_list_splices(&self.list_items, &new_items);
-        self.list_items = new_items;
-        for (range, count) in splices {
-            self.list_state.splice(range, count);
+        if !same_identities {
+            let splices = diff_thread_list_splices(&self.list_items, &new_items);
+            self.list_items = new_items;
+            for (range, count) in splices {
+                self.list_state.splice(range, count);
+            }
+        } else {
+            self.list_items = new_items;
+        }
+        // When `show_deleted_messages` toggles, rows that kept the same logical identity (e.g. a
+        // deleted ghost root or off-screen deleted row) still change height between collapsed and
+        // expanded forms, so drop stale cached heights across the list.
+        if prefs_changed {
+            let count = self.list_state.item_count();
+            if count > 0 {
+                self.list_state.remeasure_items(0..count);
+            }
         }
     }
 
@@ -770,6 +861,9 @@ impl ThreadPanel {
         if self.thread.as_ref() != Some(&key) {
             return;
         }
+        let same_thread = self.root.as_ref().is_none_or(|root| {
+            root.ts == thread_ts && root.channel.as_ref().is_none_or(|c| c == &key.0)
+        });
         let loaded_root = messages
             .first()
             .filter(|message| message.ts == thread_ts)
@@ -791,13 +885,40 @@ impl ThreadPanel {
                 }
             }
         }
-        if !loaded_replies.is_empty() || !self.loading {
+        let was_loading = self.loading;
+        if !loaded_replies.is_empty() || !was_loading {
+            let pending_for_thread: HashSet<Ts> = self
+                .pending_optimistic
+                .iter()
+                .filter(|(c, t, _)| c == &key.0 && t == &key.1)
+                .map(|(_, _, opt_ts)| opt_ts.clone())
+                .collect();
             let old_by_ts: std::collections::HashMap<Ts, Rc<Message>> = self
                 .replies
                 .iter()
                 .map(|m| (m.ts.clone(), m.clone()))
                 .collect();
-            self.replies = loaded_replies
+            // Ephemeral / slash responses live only in memory; preserve them across same-thread
+            // store reloads while dropping them on thread switches.
+            let preserved_ephemerals: Vec<Rc<Message>> = if same_thread {
+                self.replies
+                    .iter()
+                    .filter(|m| m.is_ephemeral)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Authoritative timestamps already in the thread before this reload, so an in-flight
+            // optimistic reply with repeated text (e.g. "ok") cannot match an older reply.
+            let preexisting_ts: HashSet<&Ts> = self
+                .replies
+                .iter()
+                .filter(|m| !m.is_ephemeral && !pending_for_thread.contains(&m.ts))
+                .map(|m| &m.ts)
+                .collect();
+
+            let mut next_replies: Vec<Rc<Message>> = loaded_replies
                 .into_iter()
                 .map(|msg| match old_by_ts.get(&msg.ts) {
                     Some(existing) if existing.as_ref() == &msg => existing.clone(),
@@ -808,8 +929,86 @@ impl ThreadPanel {
                     None => Rc::new(msg),
                 })
                 .collect();
-            self.pending_optimistic
-                .retain(|(c, t, _)| !(c == &key.0 && t == &key.1));
+
+            // Reconcile pending optimistic replies for this thread: clear only those confirmed by
+            // an echoed reply (or superseded by a durable outbox card) and preserve in-flight ones.
+            let mut matched_loaded_ix: HashSet<usize> = HashSet::new();
+            let mut preserved_optimistic: Vec<Rc<Message>> = Vec::new();
+            let self_user = &self.fixtures.self_user;
+            let mut remaining_pending = Vec::with_capacity(self.pending_optimistic.len());
+            for (c, t, opt_ts) in std::mem::take(&mut self.pending_optimistic) {
+                if c != key.0 || t != key.1 {
+                    remaining_pending.push((c, t, opt_ts));
+                    continue;
+                }
+                if !same_thread {
+                    continue;
+                }
+                let Some(opt_msg) = old_by_ts.get(&opt_ts) else {
+                    continue;
+                };
+                let superseded_by_outbox = self.outbox.iter().any(|item| {
+                    item.channel_id == key.0
+                        && item.thread_ts.as_ref() == Some(&key.1)
+                        && matches!(
+                            slackless_core::outbox::decode_outbox_payload(item),
+                            Some(slackless_core::outbox::OutboxPayload::Reply { content, .. })
+                                if content.text == opt_msg.text
+                        )
+                });
+                if superseded_by_outbox {
+                    continue;
+                }
+                let matched_ix = next_replies.iter().enumerate().position(|(ix, loaded)| {
+                    if matched_loaded_ix.contains(&ix) {
+                        return false;
+                    }
+                    if loaded.ts == opt_msg.ts {
+                        return true;
+                    }
+                    if let (Some(opt_id), Some(loaded_id)) = (
+                        opt_msg.client_msg_id.as_deref(),
+                        loaded.client_msg_id.as_deref(),
+                    ) && !opt_id.is_empty()
+                        && opt_id == loaded_id
+                    {
+                        return true;
+                    }
+                    if loaded.user.as_ref() != Some(self_user) {
+                        return false;
+                    }
+                    let text_matches = loaded.text == opt_msg.text
+                        || slackless_core::domain::mrkdwn::mrkdwn_to_plain(&loaded.text)
+                            == slackless_core::domain::mrkdwn::mrkdwn_to_plain(&opt_msg.text);
+                    if !text_matches {
+                        return false;
+                    }
+                    if was_loading {
+                        loaded
+                            .ts
+                            .secs()
+                            .zip(opt_msg.ts.secs())
+                            .is_some_and(|(l, o)| l.saturating_add(60) >= o)
+                    } else {
+                        !preexisting_ts.contains(&loaded.ts)
+                    }
+                });
+                if let Some(ix) = matched_ix {
+                    matched_loaded_ix.insert(ix);
+                } else {
+                    preserved_optimistic.push(opt_msg.clone());
+                    remaining_pending.push((c, t, opt_ts));
+                }
+            }
+            self.pending_optimistic = remaining_pending;
+
+            for msg in preserved_ephemerals.into_iter().chain(preserved_optimistic) {
+                if !next_replies.iter().any(|existing| existing.ts == msg.ts) {
+                    let pos = next_replies.partition_point(|existing| existing.ts <= msg.ts);
+                    next_replies.insert(pos, msg);
+                }
+            }
+            self.replies = next_replies;
         }
         self.loading = false;
         self.cache_put(key, self.root.clone(), self.replies.clone());
@@ -951,6 +1150,9 @@ impl ThreadPanel {
             self.sync_cache();
             let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
             self.sync_list(show_deleted, false);
+            if !self.list_items.is_empty() {
+                self.list_state.scroll_to_end();
+            }
         }
         self.reply_hint = false;
         let broadcast = self
@@ -1469,6 +1671,7 @@ impl ThreadPanel {
         message: &Rc<Message>,
         is_root: bool,
         grouped: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ts = message.ts.clone();
@@ -1573,14 +1776,58 @@ impl ThreadPanel {
         let highlighted = self.highlighted.as_ref() == Some(&ts);
         let thread_bg = crate::theme::thread_root(cx);
 
+        if crate::blockkit::needs_prepare_inputs(message) {
+            crate::blockkit::prepare_inputs(&self.kit, message, window, cx);
+        }
+
+        let on_suggest: Option<crate::blockkit::SuggestHandler> =
+            self.on_block_suggestions.as_ref().and_then(|cb| {
+                let (channel, _) = self.thread.as_ref()?;
+                let cb = cb.clone();
+                let channel = channel.clone();
+                let message_ts = message.ts.clone();
+                let bot = message
+                    .bot_id
+                    .clone()
+                    .unwrap_or_else(|| slackless_core::types::BotId::from("B01"));
+                let app_id = message
+                    .bot_profile
+                    .as_ref()
+                    .and_then(|p| p.app_id.clone())
+                    .unwrap_or_default();
+                let team = message.bot_profile.as_ref().and_then(|p| p.team_id.clone());
+                let is_ephemeral = message.is_ephemeral;
+                Some(Rc::new(
+                    move |request: crate::blockkit::SuggestRequest, cx: &mut App| {
+                        cb(
+                            ThreadBlockSuggestions {
+                                channel: channel.clone(),
+                                message_ts: message_ts.clone(),
+                                bot: bot.clone(),
+                                app_id: app_id.clone(),
+                                team: team.clone(),
+                                is_ephemeral,
+                                request,
+                            },
+                            cx,
+                        );
+                    },
+                ) as crate::blockkit::SuggestHandler)
+            });
+        let channel = self.thread.as_ref().map(|(ch, _)| ch);
+
         // Like Slack, a reply continuing the previous author's run drops its avatar and name.
         let card = message_row_in_thread_cached(
             &self.fixtures,
+            channel,
             message,
             &self.bodies,
             Some(&self.kit),
             Some(&handler),
             Some(&links),
+            on_suggest,
+            self.on_workflow_details.clone(),
+            self.on_call_refresh.clone(),
             grouped.then(|| row_group.clone()),
             cx,
         );
@@ -1663,7 +1910,12 @@ impl ThreadPanel {
     }
 
     /// Render a single virtualized row for `self.list_state`.
-    fn render_list_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list_item(
+        &self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let start = std::time::Instant::now();
         let element = match self.list_items.get(ix) {
             None => div().id(("thread-item-missing", ix)).into_any_element(),
@@ -1689,7 +1941,7 @@ impl ThreadPanel {
                             .w_full()
                             .pt_5()
                             .pb_1()
-                            .child(self.thread_message_row(root, true, false, cx))
+                            .child(self.thread_message_row(root, true, false, window, cx))
                             .into_any_element(),
                         None => div()
                             .id(SharedString::from(format!(
@@ -1738,7 +1990,9 @@ impl ThreadPanel {
                     }
                     ThreadListItem::Reply { index, ts, grouped } => {
                         match self.replies.get(*index) {
-                            Some(message) => self.thread_message_row(message, false, *grouped, cx),
+                            Some(message) => {
+                                self.thread_message_row(message, false, *grouped, window, cx)
+                            }
                             None => div()
                                 .id(SharedString::from(format!(
                                     "thread-item-reply-empty-{}",
@@ -1763,7 +2017,9 @@ impl ThreadPanel {
 impl Render for ThreadPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
-        self.sync_list(show_deleted, false);
+        if self.list_show_deleted != show_deleted {
+            self.sync_list(show_deleted, false);
+        }
         if let Some(reveal_ts) = self.reveal.clone()
             && let Some(ix) = self.item_index_for_ts(&reveal_ts)
         {
@@ -1990,7 +2246,7 @@ impl Render for ThreadPanel {
             .child(
                 list(
                     self.list_state.clone(),
-                    cx.processor(|this, ix, _window, cx| this.render_list_item(ix, cx)),
+                    cx.processor(|this, ix, window, cx| this.render_list_item(ix, window, cx)),
                 )
                 .flex_1()
                 .min_h_0()
@@ -3279,19 +3535,40 @@ mod tests {
                 p.open(ch.clone(), ts_b.clone(), Some(root_b.clone()), cx);
                 assert_eq!(p.composer.read(cx).text(), "draft for B");
 
-                // Optimistic replies are pruned when authoritative thread replies arrive.
+                // Optimistic replies survive unrelated reloads before echo arrives and are pruned
+                // cleanly once the authoritative echoed reply appears in `set_thread`.
                 p.reply(MessageContent::plain("optimistic B"), cx);
                 assert!(
                     p.pending_optimistic
                         .iter()
                         .any(|(c, t, _)| *c == ch && *t == ts_b)
                 );
-                p.set_thread(ch.clone(), ts_b.clone(), vec![root_b], cx);
+                p.set_thread(ch.clone(), ts_b.clone(), vec![root_b.clone()], cx);
+                assert!(
+                    p.pending_optimistic
+                        .iter()
+                        .any(|(c, t, _)| *c == ch && *t == ts_b),
+                    "set_thread without echo must preserve in-flight pending_optimistic entries"
+                );
+                assert_eq!(p.replies.len(), 1);
+                let echoed_b = Message {
+                    ts: Ts::from("1700030001.000500"),
+                    thread_ts: Some(ts_b.clone()),
+                    user: root_b.user.clone(),
+                    text: "optimistic B".into(),
+                    ..Default::default()
+                };
+                p.set_thread(ch.clone(), ts_b.clone(), vec![root_b, echoed_b], cx);
                 assert!(
                     !p.pending_optimistic
                         .iter()
                         .any(|(c, t, _)| *c == ch && *t == ts_b),
-                    "set_thread must prune pending_optimistic entries for the loaded thread"
+                    "set_thread with echoed reply must prune pending_optimistic entries for the loaded thread"
+                );
+                assert_eq!(
+                    p.replies.len(),
+                    1,
+                    "echoed reply must replace the optimistic copy without duplicating"
                 );
             });
         });
@@ -3625,7 +3902,8 @@ mod tests {
                 "reveal must scroll the virtualized list down to the target reply"
             );
 
-            // Pin scroll at item 8, then append a reply: count grows without resetting scroll.
+            // Pin scroll at item 8, then receive an incoming reply via set_thread: count grows
+            // without resetting the reader's scroll anchor.
             panel.update(cx, |p, _| {
                 p.list_state.scroll_to(ListOffset {
                     item_ix: 8,
@@ -3635,8 +3913,16 @@ mod tests {
             let _ = window.draw(cx);
             assert_eq!(panel.read(cx).list_state.logical_scroll_top().item_ix, 8);
 
+            let mut with_incoming = msgs.clone();
+            with_incoming.push(Message {
+                ts: Ts::from("1700050026.000100"),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0OTHER")),
+                text: "incoming reply while scrolled up".into(),
+                ..Default::default()
+            });
             panel.update(cx, |p, cx| {
-                p.reply(MessageContent::plain("appended reply"), cx);
+                p.set_thread(ch.clone(), root_ts.clone(), with_incoming, cx);
                 assert_eq!(p.list_items.len(), 28);
                 assert_eq!(p.list_state.item_count(), 28);
             });
@@ -3644,7 +3930,20 @@ mod tests {
             assert_eq!(
                 panel.read(cx).list_state.logical_scroll_top().item_ix,
                 8,
-                "appending a reply must preserve the current scroll anchor"
+                "incoming reply via set_thread must preserve the current scroll anchor"
+            );
+
+            // Sending our own reply scrolls to reveal the newly appended reply at the bottom.
+            panel.update(cx, |p, cx| {
+                p.reply(MessageContent::plain("appended reply"), cx);
+                assert_eq!(p.list_items.len(), 29);
+                assert_eq!(p.list_state.item_count(), 29);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            assert!(
+                panel.read(cx).list_state.logical_scroll_top().item_ix > 8,
+                "sending a reply must scroll down to reveal the newly appended reply"
             );
 
             // Rc::make_mut on reaction/edit updates the Rc allocation (for BodyCache invalidation)
@@ -3678,6 +3977,588 @@ mod tests {
                 assert_eq!(p.replies[0].text, "edited via rc make_mut");
                 let cached_r0 = &p.cache.get(&(ch.clone(), root_ts.clone())).unwrap().1[0];
                 assert!(Rc::ptr_eq(&p.replies[0], cached_r0));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn set_thread_preserves_ephemerals_and_inflight_optimistic_replies_until_echo(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+
+        let root_a_ts = Ts::from("1700060000.000100");
+        let root_b_ts = Ts::from("1700061000.000100");
+        let root_a = Message {
+            ts: root_a_ts.clone(),
+            channel: Some(ch.clone()),
+            user: Some(me.clone()),
+            text: "thread A root".into(),
+            ..Default::default()
+        };
+        let root_b = Message {
+            ts: root_b_ts.clone(),
+            channel: Some(ch.clone()),
+            user: Some(me.clone()),
+            text: "thread B root".into(),
+            ..Default::default()
+        };
+        let older_same_text = Message {
+            ts: Ts::from("1700060001.000100"),
+            thread_ts: Some(root_a_ts.clone()),
+            user: Some(me.clone()),
+            text: "ok".into(),
+            ..Default::default()
+        };
+        let other_reply = Message {
+            ts: Ts::from("1700060005.000100"),
+            thread_ts: Some(root_a_ts.clone()),
+            user: Some(UserId::from("U0OTHER")),
+            text: "unrelated update".into(),
+            ..Default::default()
+        };
+        let eph_ts = Ts::from("1700060003.000100");
+        let eph_notice = Message {
+            ts: eph_ts.clone(),
+            thread_ts: Some(root_a_ts.clone()),
+            text: "Only visible to you".into(),
+            is_ephemeral: true,
+            ..Default::default()
+        };
+
+        cx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                // Load thread A with an existing "ok" reply from self.
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                p.set_thread(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    vec![root_a.clone(), older_same_text.clone()],
+                    cx,
+                );
+
+                // (a) Append an ephemeral notice and trigger a same-thread store reload.
+                assert!(p.append_ephemeral(&ch, &root_a_ts, eph_notice, cx));
+                p.set_thread(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    vec![root_a.clone(), older_same_text.clone(), other_reply.clone()],
+                    cx,
+                );
+                let ts_order: Vec<&str> = p.replies.iter().map(|m| m.ts.as_str()).collect();
+                assert_eq!(
+                    ts_order,
+                    vec![
+                        older_same_text.ts.as_str(),
+                        eph_ts.as_str(),
+                        other_reply.ts.as_str(),
+                    ],
+                    "ephemeral reply must survive same-thread set_thread in timestamp order"
+                );
+
+                // Repeated reload must not duplicate the preserved ephemeral reply.
+                p.set_thread(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    vec![root_a.clone(), older_same_text.clone(), other_reply.clone()],
+                    cx,
+                );
+                assert_eq!(
+                    p.replies.iter().filter(|m| m.ts == eph_ts).count(),
+                    1,
+                    "preserved ephemeral reply must not duplicate across reloads"
+                );
+
+                // (b) Send an optimistic reply with repeated text "ok". An unrelated set_thread
+                // reload before echo arrives must preserve BOTH the ephemeral and the optimistic
+                // reply (without falsely matching `older_same_text`).
+                p.reply(MessageContent::plain("ok"), cx);
+                assert_eq!(p.replies.len(), 4);
+                assert_eq!(p.pending_optimistic.len(), 1);
+                let opt_ts = p.pending_optimistic[0].2.clone();
+
+                p.set_thread(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    vec![root_a.clone(), older_same_text.clone(), other_reply.clone()],
+                    cx,
+                );
+                assert!(
+                    p.replies.iter().any(|m| m.ts == opt_ts),
+                    "in-flight optimistic reply must survive unrelated set_thread before echo"
+                );
+                assert_eq!(
+                    p.pending_optimistic.len(),
+                    1,
+                    "unconfirmed optimistic entry must remain in pending_optimistic"
+                );
+                assert!(p.replies.iter().any(|m| m.ts == eph_ts));
+
+                // Once the echoed reply arrives in loaded_replies, deduplicate cleanly and clear
+                // the confirmed entry from `pending_optimistic`.
+                let echoed_ts = Ts::from("1700060010.000100");
+                let echoed = Message {
+                    ts: echoed_ts.clone(),
+                    thread_ts: Some(root_a_ts.clone()),
+                    user: Some(me.clone()),
+                    text: "ok".into(),
+                    ..Default::default()
+                };
+                p.set_thread(
+                    ch.clone(),
+                    root_a_ts.clone(),
+                    vec![
+                        root_a.clone(),
+                        older_same_text.clone(),
+                        other_reply.clone(),
+                        echoed,
+                    ],
+                    cx,
+                );
+                assert!(
+                    p.pending_optimistic.is_empty(),
+                    "confirmed optimistic reply must be pruned from pending_optimistic"
+                );
+                assert!(
+                    !p.replies.iter().any(|m| m.ts == opt_ts),
+                    "synthetic optimistic ts must be replaced by echoed reply"
+                );
+                assert!(p.replies.iter().any(|m| m.ts == echoed_ts));
+                assert_eq!(
+                    p.replies.iter().filter(|m| m.text == "ok").count(),
+                    2,
+                    "older 'ok' + echoed 'ok' must leave exactly 2 replies with no duplicate"
+                );
+                assert!(
+                    p.replies.iter().any(|m| m.ts == eph_ts),
+                    "ephemeral reply must still survive when optimistic echo arrives"
+                );
+
+                // Opening a DIFFERENT thread must NOT carry over thread A's ephemeral reply.
+                p.open(ch.clone(), root_b_ts.clone(), Some(root_b.clone()), cx);
+                p.set_thread(ch.clone(), root_b_ts.clone(), vec![root_b], cx);
+                assert!(
+                    !p.replies.iter().any(|m| m.is_ephemeral),
+                    "switching to a different thread must clear the previous thread's ephemerals"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn reply_scrolls_to_reveal_last_item_in_tall_thread(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(440.), px(360.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_ts = Ts::from("1700070000.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "tall thread root".into(),
+            ..Default::default()
+        };
+        let mut msgs = vec![root.clone()];
+        for i in 1..=30_u32 {
+            msgs.push(Message {
+                ts: Ts::from(format!("1700070{i:03}.000100")),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(if i % 2 == 0 {
+                    me.clone()
+                } else {
+                    UserId::from("U0OTHER")
+                }),
+                text: format!("tall thread reply #{i}"),
+                ..Default::default()
+            });
+        }
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root), cx);
+                p.set_thread(ch.clone(), root_ts.clone(), msgs, cx);
+                p.list_state.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            });
+            let _ = window.draw(cx);
+            assert_eq!(panel.read(cx).list_state.logical_scroll_top().item_ix, 0);
+
+            panel.update(cx, |p, cx| {
+                p.reply(MessageContent::plain("fresh bottom reply"), cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+
+            let top_after = panel.read(cx).list_state.logical_scroll_top().item_ix;
+            assert!(
+                top_after > 0,
+                "sending a reply in a tall thread scrolled to top must scroll to reveal the last item (top={top_after})"
+            );
+            let last_ix = panel.read(cx).list_items.len() - 1;
+            assert!(
+                panel.read(cx).list_state.bounds_for_item(last_ix).is_some(),
+                "newly sent last reply (ix={last_ix}) must be painted inside the visible viewport"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn sync_list_remeasures_deleted_ghost_when_show_deleted_toggles_with_same_identities(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(440.), px(420.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_ts = Ts::from("1700080000.000100");
+        let mut deleted_root = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "line 1 of deleted root\nline 2 of deleted root\nline 3 of deleted root\nline 4 of deleted root\nline 5 of deleted root".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        };
+        deleted_root.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        let normal_reply = Message {
+            ts: Ts::from("1700080001.000100"),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me),
+            text: "still visible reply".into(),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    show_deleted_messages: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(deleted_root.clone()), cx);
+                p.set_thread(
+                    ch.clone(),
+                    root_ts.clone(),
+                    vec![deleted_root, normal_reply],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+
+            let items_before = panel.read(cx).list_items.clone();
+            let collapsed_h = panel
+                .read(cx)
+                .list_state
+                .bounds_for_item(0)
+                .expect("deleted root bounds when collapsed")
+                .size
+                .height;
+
+            // Toggle `show_deleted_messages` ON: item identities stay identical (Root + Divider + Reply),
+            // but `sync_list` must remeasure item 0 so its expanded multi-line height takes effect.
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    show_deleted_messages: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+
+            let items_after = panel.read(cx).list_items.clone();
+            assert_eq!(
+                items_before, items_after,
+                "list item identities must stay identical when only the deleted root expands"
+            );
+            assert!(panel.read(cx).list_show_deleted);
+            let expanded_h = panel
+                .read(cx)
+                .list_state
+                .bounds_for_item(0)
+                .expect("deleted root bounds when expanded")
+                .size
+                .height;
+            assert!(
+                expanded_h > collapsed_h,
+                "sync_list must refresh measured height on prefs toggle with same identities (collapsed={collapsed_h:?}, expanded={expanded_h:?})"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn thread_panel_prepares_blockkit_inputs_and_wires_callbacks(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        use serde_json::json;
+        use slackless_core::types::Block;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let suggestions_seen: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let wf_seen: Rc<RefCell<Vec<crate::blockkit::WorkflowDetailsRequest>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let sugg_cb = suggestions_seen.clone();
+        let wf_cb = wf_seen.clone();
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(520.), px(640.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            panel.update(cx, |p, _| {
+                p.set_block_suggestions_handler(Rc::new(move |ev, _| {
+                    sugg_cb
+                        .borrow_mut()
+                        .push((ev.channel, ev.message_ts, ev.request.action_id));
+                }));
+                p.set_workflow_details_handler(Rc::new(move |req, _, _| {
+                    wf_cb.borrow_mut().push(req);
+                }));
+            });
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_ts = Ts::from("1700090000.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "interactive thread root".into(),
+            blocks: vec![
+                Block::Unknown {
+                    r#type: "input".into(),
+                    raw: json!({
+                        "type": "input",
+                        "block_id": "b_ext",
+                        "label": { "type": "plain_text", "text": "Issue" },
+                        "element": {
+                            "type": "external_select",
+                            "action_id": "a_ext",
+                            "placeholder": { "type": "plain_text", "text": "Pick issue" }
+                        }
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "context".into(),
+                    raw: json!({
+                        "type": "context",
+                        "elements": [{
+                            "type": "workflow",
+                            "title": "Deploy",
+                            "trigger": {
+                                "id": "Ft09THREAD",
+                                "url": "https://slack.com/shortcuts/Ft09THREAD/xyz"
+                            }
+                        }]
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                p.set_thread(ch.clone(), root_ts.clone(), vec![root], cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let ext_btn = vcx
+            .debug_bounds("bk-ext-load-1700090000.000100/b_ext/a_ext")
+            .expect("external_select search button must render in ThreadPanel")
+            .center();
+        vcx.simulate_click(ext_btn, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            suggestions_seen.borrow().len(),
+            1,
+            "clicking external_select search in ThreadPanel must invoke on_block_suggestions"
+        );
+        assert_eq!(suggestions_seen.borrow()[0].0, ch);
+        assert_eq!(suggestions_seen.borrow()[0].1, root_ts);
+        assert_eq!(suggestions_seen.borrow()[0].2, "a_ext");
+
+        let wf_btn = vcx
+            .debug_bounds("bk-wf-info-1700090000.000100-19")
+            .expect("workflow details button must render in ThreadPanel")
+            .center();
+        vcx.simulate_click(wf_btn, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            wf_seen.borrow().len(),
+            1,
+            "clicking workflow details in ThreadPanel must invoke on_workflow_details"
+        );
+        assert_eq!(
+            wf_seen.borrow()[0].trigger_id.as_deref(),
+            Some("Ft09THREAD")
+        );
+        assert_eq!(
+            wf_seen.borrow()[0].url.as_deref(),
+            Some("https://slack.com/shortcuts/Ft09THREAD/xyz")
+        );
+    }
+
+    #[gpui::test]
+    fn set_thread_deduplicates_normalized_optimistic_reply_with_clock_skew(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(440.), px(420.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_ts = Ts::from("1700095000.000100");
+        let root = Message {
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "clock skew root".into(),
+            ..Default::default()
+        };
+
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                // Open thread (p.loading == true) and send optimistic reply before initial load completes.
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                assert!(p.loading, "thread must be loading before first set_thread");
+
+                p.reply(MessageContent::plain("Check https://example.com & more"), cx);
+                assert_eq!(p.pending_optimistic.len(), 1);
+                let opt_ts = p.pending_optimistic[0].2.clone();
+                let opt_secs = opt_ts.secs().expect("optimistic ts must parse as seconds");
+
+                // An older reply (120s earlier) with identical normalized text must NOT match.
+                let old_reply = Message {
+                    ts: Ts::from(format!("{}.000100", opt_secs - 120)),
+                    thread_ts: Some(root_ts.clone()),
+                    user: Some(me.clone()),
+                    text: "Check <https://example.com> &amp; more".into(),
+                    ..Default::default()
+                };
+                // Slack's normalized echo arrives with a timestamp 2 seconds earlier than our local clock.
+                let echoed_ts = Ts::from(format!("{}.000100", opt_secs - 2));
+                let echoed = Message {
+                    ts: echoed_ts.clone(),
+                    thread_ts: Some(root_ts.clone()),
+                    user: Some(me.clone()),
+                    text: "Check <https://example.com> &amp; more".into(),
+                    ..Default::default()
+                };
+
+                p.set_thread(
+                    ch.clone(),
+                    root_ts.clone(),
+                    vec![root, old_reply.clone(), echoed],
+                    cx,
+                );
+                assert!(
+                    p.pending_optimistic.is_empty(),
+                    "normalized echo within clock-skew slack must reconcile optimistic reply"
+                );
+                assert!(
+                    !p.replies.iter().any(|m| m.ts == opt_ts),
+                    "synthetic optimistic ts must be replaced by Slack's normalized echo"
+                );
+                assert_eq!(
+                    p.replies.len(),
+                    2,
+                    "must keep older reply + single echoed reply without duplicating optimistic copy"
+                );
+                assert!(p.replies.iter().any(|m| m.ts == old_reply.ts));
+                assert!(p.replies.iter().any(|m| m.ts == echoed_ts));
             });
         });
     }

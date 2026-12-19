@@ -16,9 +16,11 @@ pub(super) use inputs::{
     file_input_element, rich_text_input_value, text_input, validate_text_input,
 };
 pub(super) use pickers::{PickerSpec, datepicker, datetimepicker, picker, timepicker_slots};
+pub(super) use selects::{
+    SelectOptions, checkboxes, external_select, filtered_conversations, radios, select,
+};
 #[cfg(test)]
-pub(super) use selects::rich_options;
-pub(super) use selects::{checkboxes, external_select, filtered_conversations, radios, select};
+pub(super) use selects::{rich_options, select_button_label};
 
 /// Fixture mode has no app to receive `block_actions`: log the interaction and toast it.
 pub(super) fn log_action(key: &str, detail: &str, window: &mut Window, cx: &mut App) {
@@ -28,7 +30,7 @@ pub(super) fn log_action(key: &str, detail: &str, window: &mut Window, cx: &mut 
 
 /// A button press nothing dispatches (fixture mode, or a message naming no app): log it.
 pub(crate) fn log_button(action: &Json, window: &mut Window, cx: &mut App) {
-    let label = emoji::replace_shortcodes(text_of(&action["text"]).unwrap_or("Button"));
+    let label = plain_label(text_of(&action["text"]).unwrap_or("Button"), cx);
     let value = action["value"].as_str().unwrap_or_default();
     log_action(
         action["action_id"].as_str().unwrap_or_default(),
@@ -40,11 +42,12 @@ pub(crate) fn log_button(action: &Json, window: &mut Window, cx: &mut App) {
 
 /// A legacy attachment action in fixture mode: log it with a toast.
 pub(crate) fn log_attachment_action(action: &Json, window: &mut Window, cx: &mut App) {
-    let label = emoji::replace_shortcodes(
+    let label = plain_label(
         action["text"]
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("Action"),
+        cx,
     );
     let key = action["name"].as_str().unwrap_or_default();
     let detail = if let Some(val) = action["selected_options"]
@@ -162,27 +165,31 @@ pub(in crate::blockkit) fn maybe_confirm(
         proceed(window, cx);
         return;
     };
-    let title = emoji::replace_shortcodes(
+    let title = plain_label(
         text_of(&obj["title"])
             .or_else(|| obj["title"].as_str())
             .unwrap_or("Are you sure?"),
+        cx,
     );
-    let body = emoji::replace_shortcodes(
+    let body = plain_label(
         text_of(&obj["text"])
             .or_else(|| obj["text"].as_str())
             .unwrap_or_default(),
+        cx,
     );
-    let ok_label = emoji::replace_shortcodes(
+    let ok_label = plain_label(
         text_of(&obj["confirm"])
             .or_else(|| obj["confirm"].as_str())
             .or_else(|| obj["ok_text"].as_str())
             .unwrap_or("Confirm"),
+        cx,
     );
-    let cancel_label = emoji::replace_shortcodes(
+    let cancel_label = plain_label(
         text_of(&obj["deny"])
             .or_else(|| obj["deny"].as_str())
             .or_else(|| obj["dismiss_text"].as_str())
             .unwrap_or("Cancel"),
+        cx,
     );
     let ok_variant = match obj["style"].as_str() {
         Some("danger") => ButtonVariant::Danger,
@@ -247,24 +254,42 @@ pub(super) fn block_element(
 ) -> AnyElement {
     let kind = element["type"].as_str().unwrap_or_default();
     match kind {
-        "button" => button(element, block, key, kcx).into_any_element(),
+        "button" => button(element, block, key, kcx, cx).into_any_element(),
         "workflow_button" => workflow_button(element, block, key, kcx, cx).into_any_element(),
-        "static_select" | "multi_static_select" => {
-            select(element, block, key, options(element), kcx, cx)
-        }
+        "static_select" | "multi_static_select" => select(
+            element,
+            block,
+            key,
+            SelectOptions::Static(options(element)),
+            kcx,
+            cx,
+        ),
         "external_select" | "multi_external_select" => {
             external_select(element, block, key, kcx, cx)
         }
-        "users_select" | "multi_users_select" => {
-            select(element, block, key, selectable_users(kcx.fixtures), kcx, cx)
-        }
+        "users_select" | "multi_users_select" => select(
+            element,
+            block,
+            key,
+            SelectOptions::Users(Arc::clone(kcx.fixtures)),
+            kcx,
+            cx,
+        ),
         "conversations_select"
         | "channels_select"
         | "multi_conversations_select"
-        | "multi_channels_select" => {
-            let channels = filtered_conversations(element, kind, kcx.fixtures);
-            select(element, block, key, channels, kcx, cx)
-        }
+        | "multi_channels_select" => select(
+            element,
+            block,
+            key,
+            SelectOptions::Conversations {
+                filter: element.get("filter").filter(|v| v.is_object()).cloned(),
+                public_only: matches!(kind, "channels_select" | "multi_channels_select"),
+                fixtures: Arc::clone(kcx.fixtures),
+            },
+            kcx,
+            cx,
+        ),
         "feedback_buttons" => {
             let mut row = h_flex().items_center().gap_1p5();
             for (sub_ix, field) in ["positive_button", "negative_button"].iter().enumerate() {
@@ -274,7 +299,13 @@ pub(super) fn block_element(
                     if synthetic["action_id"].is_null() {
                         synthetic["action_id"] = element["action_id"].clone();
                     }
-                    row = row.child(button(&synthetic, block, format!("{key}-fb{sub_ix}"), kcx));
+                    row = row.child(button(
+                        &synthetic,
+                        block,
+                        format!("{key}-fb{sub_ix}"),
+                        kcx,
+                        cx,
+                    ));
                 }
             }
             row.into_any_element()
@@ -289,7 +320,7 @@ pub(super) fn block_element(
                     .unwrap_or("Action");
                 synthetic["text"] = serde_json::json!({ "type": "plain_text", "text": lbl });
             }
-            button(&synthetic, block, key, kcx).into_any_element()
+            button(&synthetic, block, key, kcx, cx).into_any_element()
         }
         "file_input" => file_input_element(element, &key, kcx, cx),
         "overflow" => overflow(element, block, key, kcx).into_any_element(),
@@ -303,7 +334,7 @@ pub(super) fn block_element(
                 initial_field: "initial_time",
                 selected_field: "selected_time",
                 icon: IconName::Clock,
-                options: timepicker_slots(),
+                options: SelectOptions::TimeSlots,
             },
             kcx,
             cx,
@@ -487,7 +518,7 @@ pub(super) fn image_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 .items_center()
                 .text_size(px(13.))
                 .text_color(theme.muted_foreground)
-                .child(emoji::replace_shortcodes(title))
+                .child(plain_label(title, cx))
                 .child(div().text_xs().text_color(theme.link).child(if collapsed {
                     "\u{25B8}"
                 } else {

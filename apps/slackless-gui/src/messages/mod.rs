@@ -39,7 +39,7 @@ use gpui_kit::gpui::{
     div, px, size,
 };
 use slackless_core::api::MessageContent;
-use slackless_core::types::{Block, ChannelId, Message, MessageSubtype, Ts, UserId};
+use slackless_core::types::{ChannelId, Message, MessageSubtype, Ts, UserId};
 
 use crate::actions::{self, ActionHandler, ActionSet, MessageAction, MessageChange};
 use crate::blockkit::{self, BlockKitState, KitCx};
@@ -59,10 +59,9 @@ mod time;
 pub(crate) use render::{BodyCache, is_deleted_ghost};
 use render::{CivilTime, card_stamp, date_label, day_index, message_body, message_body_cached};
 pub(crate) use render::{
-    Preview, activity_stamp, clock, day_and_time, day_label, file_day, format_clock_with,
-    hex_color, iso_date, list_stamp, local_offset_now, memoized_preview, mrkdwn,
-    mrkdwn_with_verbatim, now_secs, plain_text, render_block, render_preview, selectable_code,
-    selectable_text, short_date,
+    Preview, activity_stamp, clock, day_label, file_day, format_clock_with, hex_color, iso_date,
+    list_stamp, local_offset_now, memoized_preview, mrkdwn, mrkdwn_with_verbatim, now_secs,
+    plain_text, render_block, render_preview, selectable_code, selectable_text, short_date,
 };
 use rows::transcript_row;
 #[cfg(test)]
@@ -1754,6 +1753,31 @@ impl MessageList {
             .map(Rc::make_mut)
     }
 
+    /// Slack permalink for `ts` in `channel`: emits `?thread_ts=...&cid=...` when the message is a
+    /// thread reply (e.g. `thread_broadcast`) whose `thread_ts` differs from `ts`.
+    fn message_permalink(&self, channel: &ChannelId, ts: &Ts, cx: &App) -> String {
+        let thread_ts = self
+            .current(ts)
+            .and_then(|message| message.thread_ts.as_ref())
+            .cloned()
+            .or_else(|| {
+                self.data
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .find(|message| &message.ts == ts)
+                    .and_then(|message| message.thread_ts.clone())
+            })
+            .filter(|thread_ts| thread_ts != ts);
+        if let Some(thread_ts) = thread_ts {
+            let fallback = slackless_core::types::Team::default();
+            let team = self.fixtures.own_team().unwrap_or(&fallback);
+            actions::thread_permalink(team, channel, &thread_ts, ts)
+        } else {
+            actions::permalink(&self.fixtures, channel, ts)
+        }
+    }
+
     pub fn run_action(
         &mut self,
         ts: &Ts,
@@ -1793,7 +1817,10 @@ impl MessageList {
                     .unwrap_or_else(|| ts.clone());
                 cx.emit(MessageListEvent::OpenThread { channel, thread_ts });
             }
-            MessageAction::CopyLink => actions::copy_link(&self.fixtures, &channel, ts, window, cx),
+            MessageAction::CopyLink => {
+                let link = self.message_permalink(&channel, ts, cx);
+                actions::copy_url(&link, window, cx);
+            }
             MessageAction::CopyText => {
                 let message = self
                     .data
@@ -1806,11 +1833,10 @@ impl MessageList {
                     actions::copy_message_text(&self.fixtures, &message, window, cx);
                 }
             }
-            MessageAction::Forward => cx.emit(MessageListEvent::Forward(actions::permalink(
-                &self.fixtures,
-                &self.channel,
-                ts,
-            ))),
+            MessageAction::Forward => {
+                let link = self.message_permalink(&channel, ts, cx);
+                cx.emit(MessageListEvent::Forward(link));
+            }
             MessageAction::SaveForLater => {
                 let saved = !self.data.read(cx).saved.contains(ts);
                 let title = if saved {
@@ -1924,14 +1950,18 @@ impl MessageList {
                 if let Some(history) = self.messages.get_mut(&self.channel) {
                     history.retain(|m| &m.ts != ts);
                 }
-                self.data.update(cx, |data, cx| {
+                let new_len = self.data.update(cx, |data, cx| {
                     data.messages.retain(|m| &m.ts != ts);
                     data.recompute_first_unread();
                     cx.notify();
+                    data.messages.len()
                 });
                 if let Some(row) = row {
                     self.scroller.update(cx, |scroller, cx| {
                         scroller.splice(row..row + 1, 0, cx);
+                        if row < new_len {
+                            scroller.remeasure_items(row..row + 1, cx);
+                        }
                     });
                 }
                 cx.notify();
@@ -2724,17 +2754,21 @@ impl MessageList {
             .iter()
             .position(|message| &message.ts == ts);
         let history = history_of(&self.messages, &self.channel);
-        self.data.update(cx, |data, _| {
+        let new_len = self.data.update(cx, |data, _| {
             data.messages = history;
             data.recompute_first_unread();
             data.saved.remove(ts);
             if data.editing.as_ref() == Some(ts) {
                 data.editing = None;
             }
+            data.messages.len()
         });
         if let Some(row) = row {
             self.scroller.update(cx, |scroller, cx| {
                 scroller.splice(row..row + 1, 0, cx);
+                if row < new_len {
+                    scroller.remeasure_items(row..row + 1, cx);
+                }
             });
         }
         cx.notify();
@@ -3033,9 +3067,7 @@ impl Render for MessageList {
                     return div().id(("transcript-empty", ix)).into_any_element();
                 }
                 let message = &store.messages[ix];
-                let has_inputs = message.blocks.iter().any(
-                    |block| matches!(block, Block::Unknown { r#type, .. } if r#type == "input"),
-                );
+                let has_inputs = crate::blockkit::needs_prepare_inputs(message);
                 (store.kit.clone(), has_inputs.then(|| message.clone()), len)
             };
             rendered_range.set(Some(match rendered_range.get() {
@@ -3098,5 +3130,255 @@ impl Render for MessageList {
                 .child(scroller_el)
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::gpui::TestAppContext;
+
+    #[gpui_kit::gpui::test]
+    fn thread_broadcast_copy_link_and_forward_emit_thread_permalink(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let domain = fixtures
+            .own_team()
+            .map(|t| t.domain.as_str())
+            .filter(|d| !d.is_empty())
+            .unwrap_or("app")
+            .to_owned();
+        let channel = ChannelId::from("C0GENERAL");
+        let root_ts = Ts::from("1700000000.000100");
+        let broadcast_ts = Ts::from("1700000100.000200");
+        let plain_ts = Ts::from("1700000200.000300");
+
+        let forwarded: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let forwarded_sub = forwarded.clone();
+        let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+
+        let (_root, vcx) = cx.add_window_view({
+            let fixtures = fixtures.clone();
+            let channel = channel.clone();
+            let slot = slot.clone();
+            move |window, cx| {
+                let list = MessageList::new(fixtures, channel, window, cx);
+                cx.subscribe(&list, move |_, _, event: &MessageListEvent, _| {
+                    if let MessageListEvent::Forward(url) = event {
+                        forwarded_sub.borrow_mut().push(url.clone());
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(list.clone());
+                Root::new(list, window, cx)
+            }
+        });
+        let list = slot.borrow().clone().expect("MessageList must mount");
+
+        let root_msg = Message {
+            ts: root_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(UserId::from("U0ALICE")),
+            text: "thread root".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        };
+        let broadcast_msg = Message {
+            ts: broadcast_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            subtype: Some(MessageSubtype::ThreadBroadcast),
+            root: Some(Box::new(root_msg.clone())),
+            user: Some(UserId::from("U0ALICE")),
+            text: "also sent to channel".into(),
+            ..Default::default()
+        };
+        let plain_msg = Message {
+            ts: plain_ts.clone(),
+            user: Some(UserId::from("U0ALICE")),
+            text: "normal message".into(),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(
+                    channel.clone(),
+                    vec![root_msg, broadcast_msg, plain_msg],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        let expected_broadcast = format!(
+            "https://{domain}.slack.com/archives/{channel}/p1700000100000200?thread_ts={root_ts}&cid={channel}"
+        );
+        let expected_root =
+            format!("https://{domain}.slack.com/archives/{channel}/p1700000000000100");
+        let expected_plain =
+            format!("https://{domain}.slack.com/archives/{channel}/p1700000200000300");
+
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.run_action(&broadcast_ts, MessageAction::CopyLink, window, cx);
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected_broadcast.as_str()),
+                "CopyLink on ThreadBroadcast must emit thread_permalink with thread_ts & cid"
+            );
+            list.update(cx, |list, cx| {
+                list.run_action(&broadcast_ts, MessageAction::Forward, window, cx);
+                list.run_action(&root_ts, MessageAction::CopyLink, window, cx);
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected_root.as_str()),
+                "CopyLink on thread root must emit plain channel permalink"
+            );
+            list.update(cx, |list, cx| {
+                list.run_action(&root_ts, MessageAction::Forward, window, cx);
+                list.run_action(&plain_ts, MessageAction::Forward, window, cx);
+            });
+        });
+
+        assert_eq!(
+            *forwarded.borrow(),
+            vec![expected_broadcast, expected_root, expected_plain]
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn delete_and_dismiss_ephemeral_remeasure_surviving_successor_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let channel = ChannelId::from("C0GENERAL");
+        let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+        let (_root, vcx) = cx.add_window_view({
+            let fixtures = fixtures.clone();
+            let channel = channel.clone();
+            let slot = slot.clone();
+            move |window, cx| {
+                let list = MessageList::new(fixtures, channel, window, cx);
+                *slot.borrow_mut() = Some(list.clone());
+                Root::new(list, window, cx)
+            }
+        });
+        let list = slot.borrow().clone().expect("MessageList must mount");
+
+        // Three messages: row 0 (`t0`) + grouped successor row 1 (`t1`, same author 10s later) +
+        // next-day row 2 (`t2`) whose `day-` divider sits at the very top of row 2.
+        let t0 = Ts::from("1700000000.000100");
+        let t1 = Ts::from("1700000010.000100");
+        let t2 = Ts::from("1700100000.000100");
+        let mk_group_msgs = || {
+            vec![
+                Message {
+                    ts: t0.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "first message in group".into(),
+                    ..Default::default()
+                },
+                Message {
+                    ts: t1.clone(),
+                    user: Some(UserId::from("U0ALICE")),
+                    text: "grouped successor that becomes head".into(),
+                    reply_count: Some(1),
+                    ..Default::default()
+                },
+                Message {
+                    ts: t2.clone(),
+                    user: Some(UserId::from("U0BOB")),
+                    text: "next day message".into(),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // 1. Delete head row 0 -> surviving successor row 0 (`t1`) gains date divider + author
+        //    header and must be remeasured so it never overlaps `t2`'s date divider.
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(channel.clone(), mk_group_msgs(), cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            list.update(cx, |list, cx| {
+                list.delete(&t0, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let day_1 = vcx
+            .debug_bounds("day-1700000010.000100")
+            .expect("successor must gain day divider after head deletion");
+        let replies_1 = vcx
+            .debug_bounds("replies-1700000010.000100")
+            .expect("successor reply bar must paint");
+        let day_2 = vcx
+            .debug_bounds("day-1700100000.000100")
+            .expect("following row day divider must paint");
+        assert!(day_1.top() < replies_1.top());
+        assert!(
+            day_2.top() >= replies_1.bottom(),
+            "deleting row 0 must remeasure surviving successor so it does not overlap row 1 \
+             (replies_1.bottom={:?}, day_2.top={:?})",
+            replies_1.bottom(),
+            day_2.top()
+        );
+
+        // Deleting the final row (`row == new_len`) must not panic or pass an out-of-bounds range.
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.delete(&t2, cx);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(list.read(cx).data.read(cx).messages.len(), 1);
+        });
+
+        // 2. DismissEphemeral on head row 0 -> surviving successor row 0 (`t1`) gains date divider
+        //    and author header and must be remeasured cleanly without overlapping `t2`.
+        let mut eph_msgs = mk_group_msgs();
+        eph_msgs[0].is_ephemeral = true;
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(channel.clone(), eph_msgs, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            list.update(cx, |list, cx| {
+                list.run_action(&t0, MessageAction::DismissEphemeral, window, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let replies_1_eph = vcx
+            .debug_bounds("replies-1700000010.000100")
+            .expect("successor reply bar must paint after ephemeral dismissal");
+        let day_2_eph = vcx
+            .debug_bounds("day-1700100000.000100")
+            .expect("following row day divider must paint after ephemeral dismissal");
+        assert!(
+            day_2_eph.top() >= replies_1_eph.bottom(),
+            "DismissEphemeral on row 0 must remeasure surviving successor without overlap \
+             (replies_1.bottom={:?}, day_2.top={:?})",
+            replies_1_eph.bottom(),
+            day_2_eph.top()
+        );
     }
 }

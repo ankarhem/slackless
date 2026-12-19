@@ -10,8 +10,9 @@ pub(in crate::blockkit) fn button(
     block: &Json,
     key: String,
     kcx: &KitCx,
+    cx: &App,
 ) -> Button {
-    let label = emoji::replace_shortcodes(text_of(&element["text"]).unwrap_or("Button"));
+    let label = plain_label(text_of(&element["text"]).unwrap_or("Button"), cx);
     let url = element["url"]
         .as_str()
         .map(str::trim)
@@ -85,7 +86,7 @@ pub(in crate::blockkit) fn workflow_button(
     {
         return div().into_any_element();
     }
-    let label = emoji::replace_shortcodes(text_of(&element["text"]).unwrap_or("Run workflow"));
+    let label = plain_label(text_of(&element["text"]).unwrap_or("Run workflow"), cx);
     let trigger_url = element["workflow"]["trigger"]["url"]
         .as_str()
         .or_else(|| element["url"].as_str())
@@ -218,7 +219,6 @@ pub(in crate::blockkit) fn workflow_button(
             menu
         });
 
-    let _ = cx;
     h_flex()
         .items_center()
         .gap_0p5()

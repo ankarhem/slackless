@@ -15,7 +15,9 @@ use gpui_kit::gpui::{
 };
 use slackless_core::types::rich_text::{RichTextElement, RichTextPreformatted};
 
-use super::render::{DEFAULT_FLAGS, RunFlags, RunTheme, paragraph_id, text_hash};
+use super::render::{
+    DEFAULT_FLAGS, RunFlags, RunTheme, format_slack_date, paragraph_id, text_hash, unicode_glyph,
+};
 use super::selectable::SelectableParagraph;
 use crate::syntax::{Lang, TokenKind};
 
@@ -36,17 +38,84 @@ impl CodeModel {
         Self::highlighted(code, lang, language)
     }
 
-    /// A Block Kit `rich_text_preformatted` block: its text elements joined, trailing line
-    /// breaks dropped, with its language.
+    /// A Block Kit `rich_text_preformatted` block: all inline elements mapped to their literal
+    /// or display text, trailing line breaks dropped, with its language.
     pub(super) fn preformatted(block: &RichTextPreformatted) -> Self {
-        let code = block
-            .elements
-            .iter()
-            .filter_map(|element| match element {
-                RichTextElement::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
+        let mut code = String::new();
+        for element in &block.elements {
+            match element {
+                RichTextElement::Text(text) => code.push_str(&text.text),
+                RichTextElement::Link(link) => {
+                    code.push_str(
+                        link.text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&link.url),
+                    );
+                }
+                RichTextElement::User(user) => {
+                    code.push('@');
+                    code.push_str(user.user_id.as_str());
+                }
+                RichTextElement::Usergroup(group) => {
+                    code.push('@');
+                    code.push_str(group.usergroup_id.as_str());
+                }
+                RichTextElement::Channel(channel) => {
+                    code.push('#');
+                    code.push_str(channel.channel_id.as_str());
+                }
+                RichTextElement::Team(team) => {
+                    code.push('@');
+                    code.push_str(team.team_id.as_str());
+                }
+                RichTextElement::Broadcast(broadcast) => {
+                    code.push('@');
+                    code.push_str(broadcast.range.as_str());
+                }
+                RichTextElement::Emoji(emoji) => {
+                    if let Some(glyph) = emoji.unicode.as_deref().and_then(unicode_glyph) {
+                        code.push_str(&glyph);
+                    } else if !emoji.name.is_empty() {
+                        code.push(':');
+                        code.push_str(&emoji.name);
+                        code.push(':');
+                    }
+                }
+                RichTextElement::Date(date) => {
+                    if let Some(fb) = date.fallback.as_deref().filter(|s| !s.is_empty()) {
+                        code.push_str(fb);
+                    } else if let Some(formatted) =
+                        format_slack_date(date.timestamp, &date.format, false)
+                    {
+                        code.push_str(&formatted);
+                    } else {
+                        code.push_str(&date.format);
+                    }
+                }
+                RichTextElement::Color(color) => code.push_str(&color.value),
+                RichTextElement::MessageMention(mention) => {
+                    if let Some(text) = mention
+                        .text
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(mention.url.as_deref())
+                    {
+                        code.push_str(text);
+                    }
+                }
+                RichTextElement::AttachmentMention(mention) => {
+                    code.push_str(
+                        mention
+                            .text
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&mention.url),
+                    );
+                }
+                RichTextElement::Canvas(_) | RichTextElement::Unknown { .. } => {}
+            }
+        }
         Self::new(
             code.trim_end_matches('\n').to_owned(),
             block
@@ -650,5 +719,206 @@ mod tests {
         let (entries_len, order_len, _, _) = stats();
         assert_eq!(entries_len, MAX_HIGHLIGHT_CACHE);
         assert_eq!(order_len, MAX_HIGHLIGHT_CACHE);
+    }
+
+    #[test]
+    fn preformatted_preserves_links_mentions_channels_emoji_dates_and_colors() {
+        use slackless_core::types::rich_text::{
+            BroadcastElement, BroadcastRange, ChannelElement, ColorElement, DateElement,
+            EmojiElement, LinkElement, RichTextElement, RichTextPreformatted, TextElement,
+            UserElement, UsergroupElement,
+        };
+        use slackless_core::types::{ChannelId, UserId, UsergroupId};
+
+        let curl_block = RichTextPreformatted {
+            elements: vec![
+                RichTextElement::Text(TextElement {
+                    text: "curl ".into(),
+                    style: None,
+                }),
+                RichTextElement::Link(LinkElement {
+                    url: "https://api.example.com/v1".into(),
+                    text: None,
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " # ".into(),
+                    style: None,
+                }),
+                RichTextElement::Link(LinkElement {
+                    url: "https://docs.example.com".into(),
+                    text: Some("docs".into()),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: "\n".into(),
+                    style: None,
+                }),
+            ],
+            border: None,
+            language: Some("bash".into()),
+        };
+        let curl_model = CodeModel::preformatted(&curl_block);
+        assert_eq!(
+            curl_model.code.as_ref(),
+            "curl https://api.example.com/v1 # docs"
+        );
+        let theme = dummy_theme();
+        let runs = curl_model.runs(&theme);
+        assert_eq!(
+            runs.iter().map(|r| r.len).sum::<usize>(),
+            curl_model.code.len()
+        );
+
+        let mixed_block = RichTextPreformatted {
+            elements: vec![
+                RichTextElement::Text(TextElement {
+                    text: "owner=".into(),
+                    style: None,
+                }),
+                RichTextElement::User(UserElement {
+                    user_id: UserId::from("U123"),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " group=".into(),
+                    style: None,
+                }),
+                RichTextElement::Usergroup(UsergroupElement {
+                    usergroup_id: UsergroupId::from("S456"),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " chan=".into(),
+                    style: None,
+                }),
+                RichTextElement::Channel(ChannelElement {
+                    channel_id: ChannelId::from("C789"),
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Broadcast(BroadcastElement {
+                    range: BroadcastRange::Here,
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Emoji(EmojiElement {
+                    name: "rocket".into(),
+                    unicode: Some("1f680".into()),
+                    skin_tone: None,
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Emoji(EmojiElement {
+                    name: "party_parrot".into(),
+                    unicode: None,
+                    skin_tone: None,
+                    style: None,
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Date(DateElement {
+                    timestamp: 1_700_000_000,
+                    format: "{date_short}".into(),
+                    url: None,
+                    fallback: Some("Nov 14".into()),
+                }),
+                RichTextElement::Text(TextElement {
+                    text: " ".into(),
+                    style: None,
+                }),
+                RichTextElement::Color(ColorElement {
+                    value: "#FF00AA".into(),
+                }),
+                RichTextElement::Unknown {
+                    r#type: "future_widget".into(),
+                    raw: serde_json::json!({}),
+                },
+            ],
+            border: None,
+            language: None,
+        };
+        let mixed_model = CodeModel::preformatted(&mixed_block);
+        assert_eq!(
+            mixed_model.code.as_ref(),
+            "owner=@U123 group=@S456 chan=#C789 @here 🚀 :party_parrot: Nov 14 #FF00AA"
+        );
+        let mixed_runs = mixed_model.runs(&theme);
+        assert_eq!(
+            mixed_runs.iter().map(|r| r.len).sum::<usize>(),
+            mixed_model.code.len()
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn preformatted_code_block_copy_button_copies_link_tokens(cx: &mut gpui_kit::TestAppContext) {
+        use ::gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, Window};
+        use gpui_kit::base::Root;
+        use slackless_core::types::rich_text::{
+            LinkElement, RichTextElement, RichTextPreformatted, TextElement,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct Host {
+            model: CodeModel,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = RunTheme::body(cx, SharedString::from("pre-copy"), 0, None);
+                super::code_block(&self.model, &theme)
+            }
+        }
+
+        let block = RichTextPreformatted {
+            elements: vec![
+                RichTextElement::Text(TextElement {
+                    text: "curl ".into(),
+                    style: None,
+                }),
+                RichTextElement::Link(LinkElement {
+                    url: "https://api.example.com/v1".into(),
+                    text: None,
+                    style: None,
+                }),
+            ],
+            border: None,
+            language: Some("bash".into()),
+        };
+        let model = CodeModel::preformatted(&block);
+
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host { model });
+            Root::new(host, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let copy_pt = vcx
+            .debug_bounds("copy-code-pre-copy-0")
+            .expect("copy button must render")
+            .center();
+        vcx.simulate_click(copy_pt, Modifiers::default());
+        vcx.run_until_parked();
+        let copied = vcx.read(|cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        });
+        assert_eq!(copied, "curl https://api.example.com/v1");
     }
 }

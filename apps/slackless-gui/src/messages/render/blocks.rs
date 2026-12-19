@@ -229,22 +229,25 @@ pub(in crate::messages) fn message_body_cached(
     kcx: &KitCx,
     cx: &App,
 ) -> Div {
+    let prefs = display_prefs(cx);
     let model =
         cache
             .borrow_mut()
-            .get_or_insert(message, fixtures, display_prefs(cx).emoji_text_mode);
+            .get_or_insert(message, fixtures, prefs.emoji_text_mode, prefs.clock_24h);
     render_body(message, &model, kcx, cx)
 }
 
 /// The body of `message` outside the transcript (cards, pop-outs): modeled for this render.
 pub(in crate::messages) fn message_body(message: &Message, kcx: &KitCx, cx: &App) -> Div {
-    let model = BodyModel::new(
+    let prefs = display_prefs(cx);
+    let model = BodyModel::new_with_clock(
         message,
         kcx.fixtures,
         TextOpts {
-            emoji_text: display_prefs(cx).emoji_text_mode,
+            emoji_text: prefs.emoji_text_mode,
             verbatim: false,
         },
+        prefs.clock_24h,
     );
     render_body(message, &model, kcx, cx)
 }
@@ -341,10 +344,12 @@ pub(crate) fn render_block(
     match block {
         Block::RichText(rich) => {
             let (key, order) = kcx.text_theme();
+            let prefs = display_prefs(cx);
             let modeled = memoized_containers(
                 &rich.elements,
                 kcx.fixtures,
-                display_prefs(cx).emoji_text_mode,
+                prefs.emoji_text_mode,
+                prefs.clock_24h,
                 edited,
             );
             render_containers(
@@ -382,11 +387,13 @@ pub(crate) fn mrkdwn_with_verbatim(
     if muted {
         theme.foreground = theme.muted;
     }
+    let prefs = display_prefs(cx);
     let blocks = memoized_mrkdwn(
         text,
         verbatim,
         kcx.fixtures,
-        display_prefs(cx).emoji_text_mode,
+        prefs.emoji_text_mode,
+        prefs.clock_24h,
     );
     render_mrkdwn(&blocks, &theme)
 }

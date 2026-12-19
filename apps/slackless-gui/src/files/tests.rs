@@ -1795,6 +1795,7 @@ fn letterboxed_image_shrinks_inside_narrow_container_without_clipping(cx: &mut T
                 &self.msg,
                 ImageSurface::Channel,
                 None,
+                None,
                 cx,
             ))
         }
@@ -1827,5 +1828,113 @@ fn letterboxed_image_shrinks_inside_narrow_container_without_clipping(cx: &mut T
         "letterboxed inner wrapper must shrink with frame instead of clipping at 714px; inner={:?} frame={:?}",
         inner_bounds.size.width,
         frame_bounds.size.width
+    );
+}
+
+#[gpui::test]
+fn external_file_card_in_attachments_for_surface_routes_through_link_handler(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, Modifiers, VisualTestContext, div};
+    use slackless_core::types::{Message, Ts};
+
+    use super::attachments_for_surface;
+    use crate::fixtures::Fixtures;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let routed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let routed_cb = routed.clone();
+    let links: crate::messages::LinkHandler = Rc::new(move |target, _, _| {
+        if let crate::messages::LinkTarget::Url(url) = target {
+            routed_cb.borrow_mut().push(url.to_string());
+        }
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let msg = Message {
+        ts: Ts::from("1700000011.000100"),
+        files: vec![
+            File {
+                id: FileId::from("F_SURF_GDOC"),
+                name: Some("Q4 Plan.gdoc".into()),
+                is_external: true,
+                external_type: Some("gdrive".into()),
+                permalink: Some("https://docs.google.com/document/d/q4plan".into()),
+                ..Default::default()
+            },
+            File {
+                id: FileId::from("F_SURF_FIGMA"),
+                name: Some("Design System".into()),
+                is_external: true,
+                external_type: Some("figma".into()),
+                permalink: Some("figma://file/design-system".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    struct SurfaceHost {
+        fixtures: Arc<Fixtures>,
+        msg: Message,
+        links: crate::messages::LinkHandler,
+    }
+    impl Render for SurfaceHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().p_2().children(attachments_for_surface(
+                &self.fixtures,
+                None,
+                &self.msg,
+                ImageSurface::Channel,
+                None,
+                Some(&self.links),
+                cx,
+            ))
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(500.), gpui::px(300.)),
+        move |window, cx| {
+            let host = cx.new(|_| SurfaceHost {
+                fixtures,
+                msg,
+                links,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    for id in ["ext-file-card-F_SURF_GDOC", "ext-file-card-F_SURF_FIGMA"] {
+        let pt = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} must render"))
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+    }
+    vcx.run_until_parked();
+
+    assert_eq!(
+        routed.borrow().as_slice(),
+        &[
+            "https://docs.google.com/document/d/q4plan",
+            "figma://file/design-system",
+        ]
     );
 }

@@ -1,7 +1,10 @@
 //! Local-time & civil-calendar formatting (jiff time zones; no chrono/time dependency).
 
 #[cfg(not(test))]
-use std::sync::{PoisonError, RwLock};
+use std::sync::{
+    PoisonError, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use jiff::{Timestamp, tz::TimeZone};
 use slackless_core::types::Ts;
@@ -380,6 +383,7 @@ pub(crate) fn day_and_time_with(ts: &Ts, clock_24h: bool) -> String {
 
 /// Slack's long stamp (attachment footers, thread replies from other days):
 /// `Yesterday at 9:25 AM`, `Today at 3:01 PM`, `Tuesday, November 10th at 8:00 AM`.
+#[cfg(test)]
 pub(crate) fn day_and_time(ts: &Ts) -> String {
     day_and_time_with(ts, false)
 }
@@ -469,10 +473,36 @@ pub(super) fn date_label_absolute(time: &CivilTime) -> String {
 #[cfg(not(test))]
 static DISPLAY_ZONE: RwLock<Option<TimeZone>> = RwLock::new(None);
 
+#[cfg(not(test))]
+static TIMEZONE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(test)]
 thread_local! {
     static DISPLAY_ZONE: std::cell::RefCell<Option<TimeZone>> =
         const { std::cell::RefCell::new(None) };
+    static TIMEZONE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Monotonic counter incremented whenever [`set_timezone_override`] updates the display zone,
+/// allowing memoized message and Block Kit date caches to invalidate immediately.
+#[cfg(not(test))]
+pub(crate) fn timezone_generation() -> u64 {
+    TIMEZONE_GENERATION.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn timezone_generation() -> u64 {
+    TIMEZONE_GENERATION.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn bump_timezone_generation() {
+    TIMEZONE_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(test)]
+fn bump_timezone_generation() {
+    TIMEZONE_GENERATION.with(|slot| slot.set(slot.get().wrapping_add(1)));
 }
 
 /// The stored override, if any.
@@ -515,6 +545,7 @@ pub fn set_timezone_override(name: Option<&str>) {
         Some(name) => TimeZone::get(name).unwrap_or(TimeZone::UTC),
         None => TimeZone::system(),
     });
+    bump_timezone_generation();
 }
 
 /// Offset from UTC in seconds at `unix_secs` in the display zone.

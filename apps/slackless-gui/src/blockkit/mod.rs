@@ -28,7 +28,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{
@@ -58,6 +58,31 @@ use crate::messages::{self, LinkHandler, LinkTarget, THEME_ORDER_STRIDE};
 pub(crate) use ::serde_json;
 pub(crate) type Json = serde_json::Value;
 
+/// Text input state for Block Kit `input` elements: single-line fields use [`InputState`]
+/// (so `Enter` never inserts a newline), while multiline and `rich_text_input` fields use
+/// [`TextareaState`].
+#[derive(Clone)]
+pub(super) enum BlockInputState {
+    Single(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+
+impl BlockInputState {
+    pub(super) fn value(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Single(st) => st.read(cx).value(),
+            Self::Multi(st) => st.read(cx).value(),
+        }
+    }
+
+    pub(super) fn render_box(&self, cx: &App) -> Div {
+        match self {
+            Self::Single(st) => crate::ui::forms::single_line_input_box(st, cx),
+            Self::Multi(st) => crate::preferences::text_input_box(st, true, cx),
+        }
+    }
+}
+
 /// Local state of interactive Block Kit controls, keyed by [`control_key`].
 #[derive(Default)]
 pub struct BlockKitState {
@@ -65,8 +90,8 @@ pub struct BlockKitState {
     choices: HashMap<String, String>,
     /// Checked option values of checkbox groups (absent: the block's `initial_options`).
     checked: HashMap<String, HashSet<String>>,
-    /// Drafts of text inputs; created on first render because a textarea needs the window.
-    inputs: HashMap<String, Entity<TextareaState>>,
+    /// Drafts of text inputs; created on first render because inputs need the window.
+    inputs: HashMap<String, BlockInputState>,
     /// Attachments whose long text the user expanded ("Show more"), by message and index.
     expanded: HashSet<String>,
     /// Image blocks the user collapsed with their title's caret, by message and block.
@@ -79,8 +104,8 @@ pub struct BlockKitState {
     calendar_months: HashMap<String, jiff::civil::Date>,
     /// Live option suggestions fetched via `blocks.suggestions` for `external_select` (`F-COLLAB-786`).
     suggestions: HashMap<String, Vec<(String, String)>>,
-    /// Query inputs for `external_select` / `multi_external_select` elements.
-    suggestion_queries: HashMap<String, Entity<TextareaState>>,
+    /// Single-line query inputs for `external_select` / `multi_external_select` elements.
+    suggestion_queries: HashMap<String, Entity<InputState>>,
     /// Keys currently waiting on an in-flight `blocks.suggestions` request.
     suggestions_loading: HashSet<String>,
     /// Monotonic per-control sequence number for `blocks.suggestions` requests so stale
@@ -397,7 +422,48 @@ fn extract_rich_text_plain(value: &Json) -> String {
     out
 }
 
-/// Give each text input and `external_select` query input of `message` its textarea state
+fn is_external_select_type(kind: Option<&str>) -> bool {
+    matches!(kind, Some("external_select" | "multi_external_select"))
+}
+
+/// Returns `true` when `message` contains any Block Kit block or legacy attachment action
+/// that [`prepare_inputs`] initializes widget state for, allowing transcript rendering to
+/// skip [`prepare_inputs`] on plain messages.
+pub fn needs_prepare_inputs(message: &Message) -> bool {
+    for block in &message.blocks {
+        let Block::Unknown { r#type, raw } = block else {
+            continue;
+        };
+        match r#type.as_str() {
+            "input" => return true,
+            "section" => {
+                if raw
+                    .get("accessory")
+                    .filter(|v| v.is_object())
+                    .is_some_and(|acc| is_external_select_type(acc["type"].as_str()))
+                {
+                    return true;
+                }
+            }
+            "actions"
+                if raw["elements"].as_array().is_some_and(|els| {
+                    els.iter()
+                        .any(|el| is_external_select_type(el["type"].as_str()))
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    message.attachments.iter().any(|att| {
+        att.actions.iter().any(|action| {
+            action.kind == "select" && action.data_source.as_deref() == Some("external")
+        })
+    })
+}
+
+/// Give each text input and `external_select` query input of `message` its input state
 /// (needs the window, so the transcript / modal calls this before painting).
 pub fn prepare_inputs(
     kit: &Entity<BlockKitState>,
@@ -422,11 +488,7 @@ pub fn prepare_inputs(
                 .unwrap_or_else(|| "Search options\u{2026}".to_owned())
         };
         kit.update(cx, |state, cx| {
-            let query = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder(placeholder)
-                    .auto_grow(1, 1)
-            });
+            let query = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             state.suggestion_queries.insert(key, query);
         });
     };
@@ -437,10 +499,7 @@ pub fn prepare_inputs(
         };
         if r#type == "section"
             && let Some(acc) = raw.get("accessory").filter(|v| v.is_object())
-            && matches!(
-                acc["type"].as_str(),
-                Some("external_select" | "multi_external_select")
-            )
+            && is_external_select_type(acc["type"].as_str())
         {
             let key = control_key(&message.ts, raw, ix, acc, 0);
             ensure_suggest_query(kit, key, acc, window, cx);
@@ -450,10 +509,7 @@ pub fn prepare_inputs(
             && let Some(elements) = raw["elements"].as_array()
         {
             for (n, el) in elements.iter().enumerate() {
-                if matches!(
-                    el["type"].as_str(),
-                    Some("external_select" | "multi_external_select")
-                ) {
+                if is_external_select_type(el["type"].as_str()) {
                     let key = control_key(&message.ts, raw, ix, el, n);
                     ensure_suggest_query(kit, key, el, window, cx);
                 }
@@ -465,7 +521,7 @@ pub fn prepare_inputs(
         if r#type != "input" {
             continue;
         }
-        if matches!(kind, "external_select" | "multi_external_select") {
+        if is_external_select_type(Some(kind)) {
             let key = control_key(&message.ts, raw, ix, element, 0);
             ensure_suggest_query(kit, key, element, window, cx);
             continue;
@@ -488,19 +544,24 @@ pub fn prepare_inputs(
                 .unwrap_or_default()
                 .to_owned()
         };
-        let rows = if kind == "rich_text_input" || element["multiline"].as_bool().unwrap_or(false) {
-            3
-        } else {
-            1
-        };
+        let multi_line =
+            kind == "rich_text_input" || element["multiline"].as_bool().unwrap_or(false);
         kit.update(cx, |state, cx| {
-            let input = cx.new(|cx| {
-                let mut input = TextareaState::new(window, cx)
-                    .placeholder(placeholder)
-                    .auto_grow(rows, 8);
-                input.set_value(initial, window, cx);
-                input
-            });
+            let input = if multi_line {
+                BlockInputState::Multi(cx.new(|cx| {
+                    let mut input = TextareaState::new(window, cx)
+                        .placeholder(placeholder)
+                        .auto_grow(3, 8);
+                    input.set_value(initial, window, cx);
+                    input
+                }))
+            } else {
+                BlockInputState::Single(cx.new(|cx| {
+                    let mut input = InputState::new(window, cx).placeholder(placeholder);
+                    input.set_value(initial, window, cx);
+                    input
+                }))
+            };
             state.inputs.insert(key, input);
         });
     }
@@ -522,11 +583,7 @@ pub fn prepare_inputs(
                     "Search options\u{2026}".to_owned()
                 };
                 kit.update(cx, |state, cx| {
-                    let query = cx.new(|cx| {
-                        TextareaState::new(window, cx)
-                            .placeholder(placeholder)
-                            .auto_grow(1, 1)
-                    });
+                    let query = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                     state.suggestion_queries.insert(key, query);
                 });
             }
@@ -1074,7 +1131,7 @@ pub fn collect_modal_state_errors(
             let val = state
                 .inputs
                 .get(&key)
-                .map(|i| i.read(cx).value().to_string())
+                .map(|i| i.value(cx).to_string())
                 .or_else(|| {
                     if kind == "rich_text_input" {
                         Some(extract_rich_text_plain(&element["initial_value"]))

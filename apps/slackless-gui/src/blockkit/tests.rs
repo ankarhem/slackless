@@ -4581,3 +4581,868 @@ fn selectable_users_excludes_deleted_users() {
         "deleted users must be excluded from users_select / multi_users_select"
     );
 }
+
+#[test]
+fn needs_prepare_inputs_matches_prepare_inputs_surfaces() {
+    use slackless_core::types::AttachmentAction;
+
+    // Plain messages and non-external interactive blocks do not need prepare_inputs.
+    let plain = Message {
+        ts: Ts::from("1700020001.000100"),
+        text: "Just a plain message".into(),
+        ..Default::default()
+    };
+    assert!(!needs_prepare_inputs(&plain));
+
+    let non_input_blocks = Message {
+        ts: Ts::from("1700020002.000100"),
+        blocks: vec![
+            Block::Unknown {
+                r#type: "header".into(),
+                raw: json!({ "type": "header", "text": { "type": "plain_text", "text": "Hi" } }),
+            },
+            Block::Unknown {
+                r#type: "section".into(),
+                raw: json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": "Body" },
+                    "accessory": { "type": "button", "action_id": "b1", "text": { "type": "plain_text", "text": "Go" } }
+                }),
+            },
+            Block::Unknown {
+                r#type: "actions".into(),
+                raw: json!({
+                    "type": "actions",
+                    "elements": [
+                        { "type": "static_select", "action_id": "s1", "options": [] }
+                    ]
+                }),
+            },
+        ],
+        attachments: vec![Attachment {
+            actions: vec![
+                AttachmentAction {
+                    kind: "button".into(),
+                    name: "ok".into(),
+                    text: "OK".into(),
+                    ..Default::default()
+                },
+                AttachmentAction {
+                    kind: "select".into(),
+                    name: "pick".into(),
+                    text: "Pick".into(),
+                    data_source: Some("static".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!needs_prepare_inputs(&non_input_blocks));
+
+    // 1. `input` block -> true.
+    let with_input = Message {
+        ts: Ts::from("1700020003.000100"),
+        blocks: vec![Block::Unknown {
+            r#type: "input".into(),
+            raw: json!({
+                "type": "input",
+                "block_id": "b1",
+                "label": { "type": "plain_text", "text": "Title" },
+                "element": { "type": "plain_text_input", "action_id": "a1" }
+            }),
+        }],
+        ..Default::default()
+    };
+    assert!(needs_prepare_inputs(&with_input));
+
+    // 2. `section.accessory` with `external_select` / `multi_external_select` -> true.
+    for kind in ["external_select", "multi_external_select"] {
+        let with_section_ext = Message {
+            ts: Ts::from("1700020004.000100"),
+            blocks: vec![Block::Unknown {
+                r#type: "section".into(),
+                raw: json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": "Pick" },
+                    "accessory": { "type": kind, "action_id": "ext_acc" }
+                }),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            needs_prepare_inputs(&with_section_ext),
+            "section.accessory {kind} must require prepare_inputs"
+        );
+    }
+
+    // 3. `actions` block containing `external_select` / `multi_external_select` -> true.
+    for kind in ["external_select", "multi_external_select"] {
+        let with_actions_ext = Message {
+            ts: Ts::from("1700020005.000100"),
+            blocks: vec![Block::Unknown {
+                r#type: "actions".into(),
+                raw: json!({
+                    "type": "actions",
+                    "elements": [
+                        { "type": "button", "action_id": "btn" },
+                        { "type": kind, "action_id": "ext_act" }
+                    ]
+                }),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            needs_prepare_inputs(&with_actions_ext),
+            "actions.{kind} must require prepare_inputs"
+        );
+    }
+
+    // 4. Legacy `attachments[].actions` external select -> true.
+    let with_legacy_ext = Message {
+        ts: Ts::from("1700020006.000100"),
+        attachments: vec![Attachment {
+            actions: vec![AttachmentAction {
+                kind: "select".into(),
+                name: "assignee".into(),
+                text: "Assignee".into(),
+                data_source: Some("external".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(needs_prepare_inputs(&with_legacy_ext));
+}
+
+#[gpui::test]
+fn single_line_blockkit_inputs_and_suggestion_queries_use_input_state_and_ignore_enter(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Focusable as _, Render};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let ts = Ts::from("1700020010.000100");
+    let blocks = vec![
+        json!({
+            "type": "input",
+            "block_id": "b_single",
+            "label": { "type": "plain_text", "text": "Single" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "a_single",
+                "initial_value": "hello"
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_multi",
+            "label": { "type": "plain_text", "text": "Multi" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "a_multi",
+                "multiline": true
+            }
+        }),
+        json!({
+            "type": "actions",
+            "block_id": "b_ext",
+            "elements": [{
+                "type": "external_select",
+                "action_id": "a_ext"
+            }]
+        }),
+    ];
+
+    struct InputHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for InputHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts)
+                .with_suggestions(Rc::new(|_, _| {}));
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit_slot: Rc<RefCell<Option<Entity<BlockKitState>>>> = Rc::new(RefCell::new(None));
+    let kit_in = kit_slot.clone();
+    let win = cx.open_window(gpui::size(px(640.), px(480.)), move |window, cx| {
+        let kit = cx.new(|_| BlockKitState::default());
+        prepare_raw_inputs(&kit, &ts, &blocks, window, cx);
+        *kit_in.borrow_mut() = Some(kit.clone());
+        let host = cx.new(|_| InputHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let kit = kit_slot.borrow_mut().take().expect("BlockKitState");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let (single_state, query_state) = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = kit.read(cx);
+        let single = match st.inputs.get("1700020010.000100/b_single/a_single") {
+            Some(BlockInputState::Single(s)) => s.clone(),
+            _ => panic!("single-line plain_text_input must use BlockInputState::Single"),
+        };
+        assert!(
+            matches!(
+                st.inputs.get("1700020010.000100/b_multi/a_multi"),
+                Some(BlockInputState::Multi(_))
+            ),
+            "multiline plain_text_input must use BlockInputState::Multi"
+        );
+        let query = st
+            .suggestion_queries
+            .get("1700020010.000100/b_ext/a_ext")
+            .cloned()
+            .expect("external_select suggestion query must be prepared");
+        single.update(cx, |s, cx| s.focus_handle(cx).focus(window, cx));
+        let _ = window.draw(cx);
+        (single, query)
+    });
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let val = single_state.read(cx).value();
+        assert!(
+            !val.contains('\n'),
+            "pressing Enter in single-line plain_text_input must not insert a newline; got {val:?}"
+        );
+        query_state.update(cx, |s, cx| {
+            s.set_value("query", window, cx);
+            s.focus_handle(cx).focus(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let val = query_state.read(cx).value();
+        assert!(
+            !val.contains('\n'),
+            "pressing Enter in external_select suggestion query must not insert a newline; got {val:?}"
+        );
+        assert_eq!(val, "query");
+    });
+}
+
+#[gpui::test]
+fn closed_users_channels_and_multi_users_selects_render_selected_labels_lazily(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render};
+    use slackless_core::types::User;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fixtures = crate::fixtures::load();
+    for (id, name) in [
+        ("U_LAZY_1", "Ada"),
+        ("U_LAZY_2", "Babbage"),
+        ("U_LAZY_3", "Curie"),
+    ] {
+        fixtures.users_mut().push(User {
+            id: UserId::from(id),
+            name: name.to_lowercase(),
+            real_name: Some(name.to_owned()),
+            deleted: false,
+            ..Default::default()
+        });
+    }
+    let ch = fixtures
+        .channels
+        .iter()
+        .find(|c| c.is_channel && !c.is_private)
+        .expect("sample fixtures have at least one public channel")
+        .clone();
+    let expected_ch_label = fixtures.conversation_label(&ch);
+    let fixtures = Arc::new(fixtures);
+    let ts = Ts::from("1700020020.000100");
+    let kit = cx.new(|_| BlockKitState::default());
+
+    let user_sel = json!({
+        "type": "users_select",
+        "action_id": "u_sel",
+        "placeholder": { "type": "plain_text", "text": "Pick user" },
+        "initial_user": "U_LAZY_1"
+    });
+    let ch_sel = json!({
+        "type": "channels_select",
+        "action_id": "c_sel",
+        "placeholder": { "type": "plain_text", "text": "Pick channel" },
+        "initial_channel": ch.id.as_str()
+    });
+    let multi_user_sel_2 = json!({
+        "type": "multi_users_select",
+        "action_id": "mu_sel_2",
+        "placeholder": { "type": "plain_text", "text": "Pick people" },
+        "initial_users": ["U_LAZY_2", "U_LAZY_1"]
+    });
+    let multi_user_sel_3 = json!({
+        "type": "multi_users_select",
+        "action_id": "mu_sel_3",
+        "placeholder": { "type": "plain_text", "text": "Pick people" },
+        "initial_users": ["U_LAZY_3", "U_LAZY_2", "U_LAZY_1"]
+    });
+
+    cx.update(|cx| {
+        let kcx = KitCx::new(&fixtures, Some(&kit), &ts);
+        let user_opts = elements::SelectOptions::Users(Arc::clone(&fixtures));
+        let ch_opts = elements::SelectOptions::Conversations {
+            filter: None,
+            public_only: true,
+            fixtures: Arc::clone(&fixtures),
+        };
+        assert_eq!(
+            elements::select_button_label(&user_sel, "k/u", &user_opts, &kcx, cx),
+            "Ada"
+        );
+        assert_eq!(
+            elements::select_button_label(&ch_sel, "k/c", &ch_opts, &kcx, cx),
+            expected_ch_label
+        );
+        assert_eq!(
+            elements::select_button_label(&multi_user_sel_2, "k/mu2", &user_opts, &kcx, cx),
+            "Ada, Babbage"
+        );
+        assert_eq!(
+            elements::select_button_label(&multi_user_sel_3, "k/mu3", &user_opts, &kcx, cx),
+            "Ada, +2 more"
+        );
+
+        // Selecting a different user in BlockKitState overrides initial_user in O(1).
+        kit.update(cx, |st, _| {
+            st.choices.insert("k/u".into(), "U_LAZY_3".into());
+        });
+        assert_eq!(
+            elements::select_button_label(&user_sel, "k/u", &user_opts, &kcx, cx),
+            "Curie"
+        );
+    });
+
+    // Render closed selects in a GPUI window and verify opening users_select lazily populates menu.
+    let blocks = vec![json!({
+        "type": "actions",
+        "block_id": "b_lazy",
+        "elements": [user_sel, ch_sel, multi_user_sel_2]
+    })];
+    let dispatched: Rc<RefCell<Vec<Json>>> = Rc::new(RefCell::new(Vec::new()));
+    let dispatched_cb = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        if let actions::MessageAction::BlockAction { action, .. } = act {
+            dispatched_cb.borrow_mut().push(action);
+        }
+    });
+
+    struct LazyHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        on_action: actions::ActionHandler,
+    }
+    impl Render for LazyHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts)
+                .dispatching_actions(self.on_action.clone());
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(px(800.), px(400.)), move |window, cx| {
+        let host = cx.new(|_| LazyHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+            on_action,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    for sel in [
+        "bk-1700020020.000100/b_lazy/u_sel",
+        "bk-1700020020.000100/b_lazy/c_sel",
+        "bk-1700020020.000100/b_lazy/mu_sel_2",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "closed select {sel} must render"
+        );
+    }
+
+    // Open users_select dropdown and select first option via keyboard to prove lazy menu works.
+    let u_pt = vcx
+        .debug_bounds("bk-1700020020.000100/b_lazy/u_sel")
+        .expect("users_select button")
+        .center();
+    vcx.simulate_click(u_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert_eq!(dispatched.borrow().len(), 1);
+    assert!(
+        dispatched.borrow()[0]["selected_user"].is_string(),
+        "lazy users_select menu pick must dispatch selected_user"
+    );
+}
+
+#[gpui::test]
+fn confirm_dialog_gates_select_checkboxes_radios_datepicker_and_timepicker(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let confirm_obj = json!({
+        "title": { "type": "plain_text", "text": "Confirm &amp; proceed :rocket:" },
+        "text": { "type": "plain_text", "text": "Apply this change?" },
+        "confirm": { "type": "plain_text", "text": "Yes" },
+        "deny": { "type": "plain_text", "text": "No" },
+        "style": "danger"
+    });
+    let ts = Ts::from("1700020030.000100");
+    let blocks = vec![
+        json!({
+            "type": "actions",
+            "block_id": "b_conf",
+            "elements": [
+                {
+                    "type": "static_select",
+                    "action_id": "sel_c",
+                    "confirm": confirm_obj,
+                    "options": [
+                        { "text": { "type": "plain_text", "text": "Alpha" }, "value": "a" },
+                        { "text": { "type": "plain_text", "text": "Beta" }, "value": "b" }
+                    ]
+                },
+                {
+                    "type": "multi_static_select",
+                    "action_id": "msel_c",
+                    "confirm": confirm_obj,
+                    "options": [
+                        { "text": { "type": "plain_text", "text": "One" }, "value": "1" }
+                    ]
+                },
+                {
+                    "type": "timepicker",
+                    "action_id": "tp_c",
+                    "confirm": confirm_obj
+                },
+                {
+                    "type": "datepicker",
+                    "action_id": "dp_c",
+                    "initial_date": "2026-12-01",
+                    "confirm": confirm_obj
+                }
+            ]
+        }),
+        json!({
+            "type": "actions",
+            "block_id": "b_conf2",
+            "elements": [
+                {
+                    "type": "checkboxes",
+                    "action_id": "chk_c",
+                    "confirm": confirm_obj,
+                    "options": [
+                        { "text": { "type": "plain_text", "text": "Enable" }, "value": "en" }
+                    ]
+                },
+                {
+                    "type": "radio_buttons",
+                    "action_id": "rad_c",
+                    "confirm": confirm_obj,
+                    "options": [
+                        { "text": { "type": "plain_text", "text": "Option X" }, "value": "x" }
+                    ]
+                }
+            ]
+        }),
+    ];
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let kit_check = kit.clone();
+    let dispatched: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let dispatched_cb = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        if let actions::MessageAction::BlockAction { action, .. } = act {
+            dispatched_cb
+                .borrow_mut()
+                .push(action["action_id"].as_str().unwrap_or_default().to_owned());
+        }
+    });
+
+    struct ConfirmHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+        on_action: actions::ActionHandler,
+    }
+    impl Render for ConfirmHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts)
+                .dispatching_actions(self.on_action.clone());
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(px(800.), px(900.)), move |window, cx| {
+        let host = cx.new(|_| ConfirmHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+            on_action,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. static_select with confirm opens alert dialog and does not mutate state on cancel.
+    let sel_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf/sel_c")
+        .expect("static_select")
+        .center();
+    vcx.simulate_click(sel_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "static_select with confirm must open confirmation dialog"
+        );
+        assert!(
+            !kit_check
+                .read(cx)
+                .choices
+                .contains_key("1700020030.000100/b_conf/sel_c"),
+            "static_select must not mutate state before confirmation"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 2. multi_static_select with confirm opens alert dialog.
+    let msel_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf/msel_c")
+        .expect("multi_static_select")
+        .center();
+    vcx.simulate_click(msel_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "multi_static_select with confirm must open confirmation dialog"
+        );
+        assert!(
+            !kit_check
+                .read(cx)
+                .checked
+                .contains_key("1700020030.000100/b_conf/msel_c"),
+            "multi_static_select must not mutate state before confirmation"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 3. timepicker with confirm opens alert dialog.
+    let tp_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf/tp_c")
+        .expect("timepicker")
+        .center();
+    vcx.simulate_click(tp_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "timepicker with confirm must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 4. checkboxes with confirm opens alert dialog.
+    let chk_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf2/chk_c-en")
+        .expect("checkbox")
+        .center();
+    vcx.simulate_click(chk_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "checkboxes with confirm must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 5. radio_buttons with confirm opens alert dialog.
+    let rad_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf2/rad_c-x")
+        .expect("radio")
+        .center();
+    vcx.simulate_click(rad_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "radio_buttons with confirm must open confirmation dialog"
+        );
+        window.close_dialog(cx);
+        let _ = window.draw(cx);
+    });
+
+    // 6. datepicker with confirm opens alert dialog and does not update date on cancel.
+    let dp_pt = vcx
+        .debug_bounds("bk-1700020030.000100/b_conf/dp_c")
+        .expect("datepicker")
+        .center();
+    vcx.simulate_click(dp_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let day15 = vcx
+        .debug_bounds("bk-cal-1700020030.000100/b_conf/dp_c-2026-12-15")
+        .expect("datepicker day 15")
+        .center();
+    vcx.simulate_click(day15, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "datepicker with confirm must open confirmation dialog"
+        );
+        assert!(
+            !kit_check
+                .read(cx)
+                .choices
+                .contains_key("1700020030.000100/b_conf/dp_c"),
+            "datepicker must not mutate state before confirmation"
+        );
+        window.close_dialog(cx);
+    });
+
+    assert!(
+        dispatched.borrow().is_empty(),
+        "dismissed confirm dialogs must never dispatch actions; got {:?}",
+        dispatched.borrow()
+    );
+}
+
+#[gpui::test]
+fn plain_label_and_attachment_footer_honor_html_entities_emoji_text_mode_and_clock_24h(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Render};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    // 1. plain_label decodes HTML entities and honors DisplayPrefs::emoji_text_mode.
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::DisplayPrefs {
+            emoji_text_mode: false,
+            clock_24h: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            plain_label("Ship &amp; deploy :rocket: &lt;prod&gt;", cx),
+            "Ship & deploy \u{1F680} <prod>"
+        );
+
+        cx.set_global(crate::preferences::DisplayPrefs {
+            emoji_text_mode: true,
+            clock_24h: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            plain_label("Ship &amp; deploy :rocket: &lt;prod&gt;", cx),
+            "Ship & deploy :rocket: <prod>"
+        );
+    });
+
+    // 2. Attachment footer timestamp respects DisplayPrefs::clock_24h and HTML/emoji prefs.
+    let ts_secs: i64 = 1_700_000_000;
+    let ts_str = Ts::new(ts_secs.to_string());
+    let att = Attachment {
+        footer: Some("Ops &amp; Alerts :rocket:".into()),
+        ts: Some(json!(ts_secs)),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::DisplayPrefs {
+            emoji_text_mode: false,
+            clock_24h: false,
+            ..Default::default()
+        });
+        let footer_12h =
+            attachments::attachment_footer_text(&att, cx).expect("12h attachment footer");
+        let expected_12h = format!(
+            "Ops & Alerts \u{1F680} | {}",
+            messages::day_and_time_with(&ts_str, false)
+        );
+        assert_eq!(footer_12h, expected_12h);
+        assert!(
+            footer_12h.contains("AM") || footer_12h.contains("PM"),
+            "12h attachment footer must contain AM/PM; got {footer_12h:?}"
+        );
+
+        cx.set_global(crate::preferences::DisplayPrefs {
+            emoji_text_mode: true,
+            clock_24h: true,
+            ..Default::default()
+        });
+        let footer_24h =
+            attachments::attachment_footer_text(&att, cx).expect("24h attachment footer");
+        let expected_24h = format!(
+            "Ops & Alerts :rocket: | {}",
+            messages::day_and_time_with(&ts_str, true)
+        );
+        assert_eq!(footer_24h, expected_24h);
+        assert!(
+            !footer_24h.contains("AM") && !footer_24h.contains("PM"),
+            "24h attachment footer must omit AM/PM; got {footer_24h:?}"
+        );
+    });
+
+    // 3. Render button, workflow_button, image title, and input label with entities & emoji_text_mode.
+    let blocks = vec![
+        json!({
+            "type": "actions",
+            "block_id": "b_lbl",
+            "elements": [
+                {
+                    "type": "button",
+                    "action_id": "b1",
+                    "text": { "type": "plain_text", "text": "Build &amp; Ship :rocket:" }
+                },
+                {
+                    "type": "workflow_button",
+                    "action_id": "wf1",
+                    "text": { "type": "plain_text", "text": "Run &lt;CI&gt; :rocket:" },
+                    "workflow": { "trigger": { "url": "https://slack.com/shortcuts/Ft999" } }
+                }
+            ]
+        }),
+        json!({
+            "type": "image",
+            "block_id": "img_lbl",
+            "title": { "type": "plain_text", "text": "Q1 &amp; Q2 :rocket:" },
+            "alt_text": "chart",
+            "image_url": "https://example.com/chart.png"
+        }),
+        json!({
+            "type": "input",
+            "block_id": "in_lbl",
+            "label": { "type": "plain_text", "text": "Owner &amp; Team :rocket:" },
+            "hint": { "type": "plain_text", "text": "Use &lt;handle&gt; :rocket:" },
+            "element": { "type": "plain_text_input", "action_id": "a_in" }
+        }),
+    ];
+
+    struct LabelHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for LabelHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("1700020040.000100");
+    let win = cx.open_window(gpui::size(px(700.), px(600.)), move |window, cx| {
+        let kit = cx.new(|_| BlockKitState::default());
+        prepare_raw_inputs(&kit, &ts, &blocks, window, cx);
+        let host = cx.new(|_| LabelHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        cx.set_global(crate::preferences::DisplayPrefs {
+            emoji_text_mode: false,
+            clock_24h: false,
+            ..Default::default()
+        });
+        let _ = window.draw(cx);
+    });
+}

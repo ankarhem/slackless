@@ -39,13 +39,8 @@ fn external_file_open_url(file: &File, has_link_router: bool) -> Option<String> 
 }
 
 /// Compact external file title preview card (`F-COLLAB-586`): shows provider badge, clickable
-/// title, and an open-in-browser affordance routed through [`crate::messages::route_link`].
-pub(super) fn external_file_card(file: &File, cx: &App) -> Div {
-    external_file_card_with_links(file, None, cx)
-}
-
-/// Variant of [`external_file_card`] that routes URL clicks through `links` when provided so
-/// Slack permalinks, `slack://` deep links, `protocol_allowlist`, and `warn_external` apply.
+/// title, and an open-in-browser affordance that routes URL clicks through `links` when provided
+/// so Slack permalinks, `slack://` deep links, `protocol_allowlist`, and `warn_external` apply.
 pub(super) fn external_file_card_with_links(
     file: &File,
     links: Option<&crate::messages::LinkHandler>,

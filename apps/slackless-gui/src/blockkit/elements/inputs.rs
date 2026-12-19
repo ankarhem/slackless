@@ -215,7 +215,7 @@ pub(in crate::blockkit) fn text_input(
         .kit
         .and_then(|kit| kit.read(cx).inputs.get(key).cloned())
     {
-        let value = input.read(cx).value();
+        let value = input.value(cx);
         let block_id = block["block_id"]
             .as_str()
             .or_else(|| key.split('/').nth(1))
@@ -230,8 +230,6 @@ pub(in crate::blockkit) fn text_input(
             || element["dispatch_action_config"]["trigger_actions_on"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty());
-        let multi_line = element["multiline"].as_bool().unwrap_or(false)
-            || element["type"].as_str() == Some("rich_text_input");
         let apply_btn = dispatch_enabled.then(|| {
             let input_c = input.clone();
             let base = action_base(element, block);
@@ -250,7 +248,7 @@ pub(in crate::blockkit) fn text_input(
                 cx,
             )
             .on_click(move |_, window, cx| {
-                let val = input_c.read(cx).value().to_string();
+                let val = input_c.value(cx).to_string();
                 if validate_text_input(&element_c, &val).is_some() {
                     return;
                 }
@@ -280,7 +278,8 @@ pub(in crate::blockkit) fn text_input(
                     .items_start()
                     .gap_1p5()
                     .child(
-                        crate::preferences::text_input_box(&input, multi_line, cx)
+                        input
+                            .render_box(cx)
                             .flex_1()
                             .min_w_0()
                             .when(error.is_some() || has_block_error, |el| {

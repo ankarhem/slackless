@@ -18,13 +18,14 @@ use slackless_core::types::rich_text::{
 use slackless_core::types::{Block, Edited, Message};
 
 use super::super::LinkTarget;
-use super::super::time::date_label_absolute;
-use super::CivilTime;
 use super::CodeModel;
 use super::inline::{flags, hex_color, unicode_glyph};
+#[cfg(test)]
+use super::model::line_segments;
 use super::model::{
-    ParagraphBuilder, RunStyle, Segment, TextOpts, Tone, line_segments, mention_style,
-    mrkdwn_fences, push_link, self_mention_style, strip_quote_prefix, usergroup_mention_style,
+    ParagraphBuilder, RunStyle, Segment, TextOpts, Tone, line_segments_with_clock, mention_style,
+    mrkdwn_fences, push_date, push_link, self_mention_style, strip_quote_prefix,
+    usergroup_mention_style,
 };
 use crate::fixtures::Fixtures;
 
@@ -42,10 +43,22 @@ pub(in crate::messages) enum MrkdwnBlock {
 
 /// mrkdwn `text` as the blocks Slack lays out. With `edited`, the marker rides the last line
 /// that renders text, or its own line after a closing code block.
+#[cfg(test)]
 pub(in crate::messages) fn mrkdwn_blocks(
     text: &str,
     fixtures: &Fixtures,
     opts: TextOpts,
+    edited: bool,
+) -> Vec<MrkdwnBlock> {
+    mrkdwn_blocks_with_clock(text, fixtures, opts, false, edited)
+}
+
+/// mrkdwn `text` as the blocks Slack lays out, honoring `clock_24h` for `<!date^...>` tokens.
+pub(in crate::messages) fn mrkdwn_blocks_with_clock(
+    text: &str,
+    fixtures: &Fixtures,
+    opts: TextOpts,
+    clock_24h: bool,
     edited: bool,
 ) -> Vec<MrkdwnBlock> {
     let pieces = mrkdwn_fences(text);
@@ -62,6 +75,7 @@ pub(in crate::messages) fn mrkdwn_blocks(
                 piece,
                 fixtures,
                 opts,
+                clock_24h,
                 edited && n + 1 == pieces.len(),
             );
         }
@@ -77,6 +91,7 @@ fn mrkdwn_lines(
     text: &str,
     fixtures: &Fixtures,
     opts: TextOpts,
+    clock_24h: bool,
     edited: bool,
 ) {
     let lines: Vec<&str> = text.split('\n').collect();
@@ -86,8 +101,9 @@ fn mrkdwn_lines(
             Some(inner) => !inner.is_empty(),
             None => !line.is_empty(),
         });
-    let line =
-        |line: &str, edited: bool| line_segments(&parse_mrkdwn_spans(line), fixtures, opts, edited);
+    let line = |line: &str, edited: bool| {
+        line_segments_with_clock(&parse_mrkdwn_spans(line), fixtures, opts, clock_24h, edited)
+    };
     let mut blank = false;
     let mut placed_edited = false;
     let mut i = 0;
@@ -156,10 +172,22 @@ pub(in crate::messages) enum Container {
 /// The containers of a `rich_text` block. With `edited`, the final container's plain text (a
 /// section, or a list's last item) carries the edit marker inline at its end; boxed text
 /// (quotes) and code blocks leave it to the body's own trailing line.
+#[cfg(test)]
 pub(in crate::messages) fn containers(
     elements: &[RichTextContainer],
     fixtures: &Fixtures,
     opts: TextOpts,
+    edited: bool,
+) -> Vec<Container> {
+    containers_with_clock(elements, fixtures, opts, false, edited)
+}
+
+/// The containers of a `rich_text` block, honoring `clock_24h` for `RichTextElement::Date`.
+pub(in crate::messages) fn containers_with_clock(
+    elements: &[RichTextContainer],
+    fixtures: &Fixtures,
+    opts: TextOpts,
+    clock_24h: bool,
     edited: bool,
 ) -> Vec<Container> {
     elements
@@ -169,11 +197,11 @@ pub(in crate::messages) fn containers(
             let edited = edited && n + 1 == elements.len();
             match container {
                 RichTextContainer::Section(section) => {
-                    let segments = paragraph(&section.elements, fixtures, opts, edited)?;
+                    let segments = paragraph(&section.elements, fixtures, opts, clock_24h, edited)?;
                     Some(Container::Paragraph(segments))
                 }
                 RichTextContainer::List(list) => {
-                    let items = list_items(list, fixtures, opts, edited);
+                    let items = list_items(list, fixtures, opts, clock_24h, edited);
                     (!items.is_empty()).then_some(Container::List {
                         indent: list.indent.unwrap_or(0),
                         ordered: matches!(list.style, ListStyle::Ordered),
@@ -181,14 +209,14 @@ pub(in crate::messages) fn containers(
                     })
                 }
                 RichTextContainer::Quote(quote) => {
-                    let segments = paragraph(&quote.elements, fixtures, opts, false)?;
+                    let segments = paragraph(&quote.elements, fixtures, opts, clock_24h, false)?;
                     Some(Container::Quote(segments))
                 }
                 RichTextContainer::Preformatted(preformatted) => {
                     Some(Container::Code(CodeModel::preformatted(preformatted)))
                 }
                 RichTextContainer::Header(header) => {
-                    let segments = paragraph(&header.elements, fixtures, opts, false)?;
+                    let segments = paragraph(&header.elements, fixtures, opts, clock_24h, false)?;
                     Some(Container::Header {
                         level: header.level.unwrap_or(2).clamp(1, 3),
                         space_above: n > 0,
@@ -207,11 +235,12 @@ fn paragraph(
     elements: &[RichTextElement],
     fixtures: &Fixtures,
     opts: TextOpts,
+    clock_24h: bool,
     edited: bool,
 ) -> Option<Vec<Segment>> {
     let mut builder = ParagraphBuilder::new();
     for element in elements {
-        push_element(&mut builder, element, fixtures, opts);
+        push_element(&mut builder, element, fixtures, opts, clock_24h);
     }
     builder.trim_trailing_breaks();
     if edited {
@@ -225,6 +254,7 @@ fn list_items(
     list: &RichTextList,
     fixtures: &Fixtures,
     opts: TextOpts,
+    clock_24h: bool,
     edited: bool,
 ) -> Vec<(SharedString, Vec<Segment>)> {
     let ordered = matches!(list.style, ListStyle::Ordered);
@@ -237,7 +267,13 @@ fn list_items(
             let RichTextContainer::Section(section) = item else {
                 return None;
             };
-            let paragraph = paragraph(&section.elements, fixtures, opts, edited && n + 1 == last)?;
+            let paragraph = paragraph(
+                &section.elements,
+                fixtures,
+                opts,
+                clock_24h,
+                edited && n + 1 == last,
+            )?;
             let marker = if ordered {
                 format!("{}.", offset.saturating_add(n).saturating_add(1))
             } else {
@@ -253,6 +289,7 @@ fn push_element(
     element: &RichTextElement,
     fixtures: &Fixtures,
     opts: TextOpts,
+    clock_24h: bool,
 ) {
     let style = |style: Option<&slackless_core::types::TextStyle>| {
         RunStyle::plain().with_flags(flags(style))
@@ -334,16 +371,16 @@ fn push_element(
                 }
             }
         }
-        RichTextElement::Date(el) => {
-            let text = el.fallback.clone().unwrap_or_else(|| {
-                if el.timestamp > 0 {
-                    date_label_absolute(&CivilTime::from_unix(el.timestamp))
-                } else {
-                    el.format.clone()
-                }
-            });
-            builder.push_text(&text, RunStyle::plain());
-        }
+        RichTextElement::Date(el) => push_date(
+            builder,
+            el.timestamp,
+            &el.format,
+            el.url.as_deref(),
+            el.fallback.as_deref(),
+            fixtures,
+            opts,
+            clock_24h,
+        ),
         RichTextElement::Color(el) => match hex_color(&el.value) {
             Some(color) => builder.push_color_swatch(el.value.clone(), color),
             None => builder.push_text(&el.value, RunStyle::plain()),
@@ -434,12 +471,23 @@ pub(in crate::messages) struct BodyModel {
     pub(in crate::messages) edited_inline: bool,
     /// The message was edited (the marker rides inline or on its own line).
     pub(in crate::messages) edited: bool,
+    clock_24h: bool,
     fallback: RefCell<Option<Rc<Vec<MrkdwnBlock>>>>,
     text: String,
 }
 
 impl BodyModel {
+    #[cfg(test)]
     pub(in crate::messages) fn new(message: &Message, fixtures: &Fixtures, opts: TextOpts) -> Self {
+        Self::new_with_clock(message, fixtures, opts, false)
+    }
+
+    pub(in crate::messages) fn new_with_clock(
+        message: &Message,
+        fixtures: &Fixtures,
+        opts: TextOpts,
+        clock_24h: bool,
+    ) -> Self {
         let edited = message.edited.is_some();
         let edited_inline = edited && body_ends_in_text(message);
         let last_block = message.blocks.len().saturating_sub(1);
@@ -449,16 +497,18 @@ impl BodyModel {
                 .iter()
                 .enumerate()
                 .map(|(ix, block)| match block {
-                    Block::RichText(rich) => BodyPart::Rich(containers(
+                    Block::RichText(rich) => BodyPart::Rich(containers_with_clock(
                         &rich.elements,
                         fixtures,
                         opts,
+                        clock_24h,
                         edited_inline && ix == last_block,
                     )),
                     Block::Unknown { .. } => BodyPart::Kit,
                 })
                 .collect(),
             edited_inline,
+            clock_24h,
             fallback: RefCell::new(None),
             text: message.text.clone(),
             edited,
@@ -475,10 +525,11 @@ impl BodyModel {
         self.fallback
             .borrow_mut()
             .get_or_insert_with(|| {
-                Rc::new(mrkdwn_blocks(
+                Rc::new(mrkdwn_blocks_with_clock(
                     &self.text,
                     fixtures,
                     opts,
+                    self.clock_24h,
                     self.edited_inline,
                 ))
             })
@@ -529,6 +580,8 @@ struct CachedMrkdwn {
 struct MrkdwnMemo {
     fixtures: Arc<Fixtures>,
     emoji_text: bool,
+    clock_24h: bool,
+    tz_gen: u64,
     /// Modeled blocks by text, one table per `verbatim` value.
     blocks: [HashMap<String, CachedMrkdwn>; 2],
     tick: u64,
@@ -538,19 +591,25 @@ struct MrkdwnMemo {
 const MRKDWN_MEMO_CAP: usize = 512;
 
 /// Block Kit text objects (sections, contexts, attachment text) re-render every frame: their
-/// mrkdwn is modeled once per text (and `verbatim`) while the workspace data and the emoji
-/// preference hold, the way [`BodyCache`] models a message body once.
+/// mrkdwn is modeled once per text (and `verbatim`) while the workspace data, emoji mode, clock
+/// preference, and display timezone hold, the way [`BodyCache`] models a message body once.
 pub(in crate::messages) fn memoized_mrkdwn(
     text: &str,
     verbatim: bool,
     fixtures: &Arc<Fixtures>,
     emoji_text: bool,
+    clock_24h: bool,
 ) -> Rc<Vec<MrkdwnBlock>> {
+    let tz_gen = super::super::time::timezone_generation();
     MRKDWN.with(|memo| {
         let mut memo = memo.borrow_mut();
-        // Names and custom emoji resolve through the workspace data and the preference.
+        // Names, custom emoji, and date spans resolve through the workspace data, preferences,
+        // and display timezone.
         let stale = memo.as_ref().is_some_and(|known| {
-            !known.fixtures.shares_data(fixtures) || known.emoji_text != emoji_text
+            !known.fixtures.shares_data(fixtures)
+                || known.emoji_text != emoji_text
+                || known.clock_24h != clock_24h
+                || known.tz_gen != tz_gen
         });
         if stale {
             *memo = None;
@@ -558,6 +617,8 @@ pub(in crate::messages) fn memoized_mrkdwn(
         let known = memo.get_or_insert_with(|| MrkdwnMemo {
             fixtures: fixtures.clone(),
             emoji_text,
+            clock_24h,
+            tz_gen,
             blocks: Default::default(),
             tick: 0,
         });
@@ -568,13 +629,14 @@ pub(in crate::messages) fn memoized_mrkdwn(
             entry.last_used = now;
             return entry.blocks.clone();
         }
-        let blocks = Rc::new(mrkdwn_blocks(
+        let blocks = Rc::new(mrkdwn_blocks_with_clock(
             text,
             fixtures,
             TextOpts {
                 emoji_text,
                 verbatim,
             },
+            clock_24h,
             false,
         ));
         evict_lru(texts, MRKDWN_MEMO_CAP, |entry| entry.last_used);
@@ -600,6 +662,8 @@ struct CachedRichContainers {
 struct RichTextMemo {
     fixtures: Arc<Fixtures>,
     emoji_text: bool,
+    clock_24h: bool,
+    tz_gen: u64,
     /// Modeled containers by structural hash of `elements`, one table per `edited` value.
     entries: [HashMap<u64, CachedRichContainers>; 2],
     tick: u64,
@@ -736,19 +800,25 @@ fn rich_text_containers_hash(elements: &[RichTextContainer]) -> u64 {
     hasher.finish()
 }
 
-/// Modeled [`containers`] for a nested or attachment `rich_text` block, cached by structural
-/// hash (verified by exact equality on hit) while workspace data and emoji preference hold.
+/// Modeled [`containers_with_clock`] for a nested or attachment `rich_text` block, cached by
+/// structural hash (verified by exact equality on hit) while workspace data, emoji mode, and
+/// clock preference hold.
 pub(in crate::messages) fn memoized_containers(
     elements: &[RichTextContainer],
     fixtures: &Arc<Fixtures>,
     emoji_text: bool,
+    clock_24h: bool,
     edited: bool,
 ) -> Rc<Vec<Container>> {
     let key = rich_text_containers_hash(elements);
+    let tz_gen = super::super::time::timezone_generation();
     RICH_TEXT_CONTAINERS.with(|memo| {
         let mut memo = memo.borrow_mut();
         let stale = memo.as_ref().is_some_and(|known| {
-            !known.fixtures.shares_data(fixtures) || known.emoji_text != emoji_text
+            !known.fixtures.shares_data(fixtures)
+                || known.emoji_text != emoji_text
+                || known.clock_24h != clock_24h
+                || known.tz_gen != tz_gen
         });
         if stale {
             *memo = None;
@@ -756,6 +826,8 @@ pub(in crate::messages) fn memoized_containers(
         let known = memo.get_or_insert_with(|| RichTextMemo {
             fixtures: fixtures.clone(),
             emoji_text,
+            clock_24h,
+            tz_gen,
             entries: Default::default(),
             tick: 0,
         });
@@ -768,13 +840,14 @@ pub(in crate::messages) fn memoized_containers(
             entry.last_used = now;
             return entry.containers.clone();
         }
-        let built = Rc::new(containers(
+        let built = Rc::new(containers_with_clock(
             elements,
             fixtures,
             TextOpts {
                 emoji_text,
                 verbatim: false,
             },
+            clock_24h,
             edited,
         ));
         if !table.contains_key(&key) {
@@ -793,11 +866,13 @@ pub(in crate::messages) fn memoized_containers(
 }
 
 /// Bodies modeled so far, by message allocation: a hit is the same `Rc<Message>` with the
-/// same edit, modeled against the same workspace data and emoji preference.
+/// same edit, modeled against the same workspace data, emoji mode, and clock preference.
 #[derive(Default)]
 pub(crate) struct BodyCache {
     fixtures: Option<Arc<Fixtures>>,
     emoji_text: Option<bool>,
+    clock_24h: Option<bool>,
+    tz_gen: Option<u64>,
     entries: HashMap<usize, CachedBody>,
     tick: u64,
 }
@@ -820,26 +895,34 @@ impl BodyCache {
         self.entries.clear();
         self.fixtures = None;
         self.emoji_text = None;
+        self.clock_24h = None;
+        self.tz_gen = None;
         self.tick = 0;
     }
 
     /// The message's body model, modeled on a miss. Every entry is dropped when the
-    /// workspace data or the emoji preference changes, since names and emoji resolve through
-    /// them.
+    /// workspace data, emoji mode, clock preference, or display timezone changes, since names,
+    /// emoji, and date spans resolve through them.
     pub(in crate::messages) fn get_or_insert(
         &mut self,
         message: &Rc<Message>,
         fixtures: &Arc<Fixtures>,
         emoji_text: bool,
+        clock_24h: bool,
     ) -> Rc<BodyModel> {
+        let tz_gen = super::super::time::timezone_generation();
         if !self
             .fixtures
             .as_ref()
             .is_some_and(|known| known.shares_data(fixtures))
             || self.emoji_text != Some(emoji_text)
+            || self.clock_24h != Some(clock_24h)
+            || self.tz_gen != Some(tz_gen)
         {
             self.fixtures = Some(fixtures.clone());
             self.emoji_text = Some(emoji_text);
+            self.clock_24h = Some(clock_24h);
+            self.tz_gen = Some(tz_gen);
             self.entries.clear();
             self.tick = 0;
         }
@@ -856,13 +939,14 @@ impl BodyCache {
         if !self.entries.contains_key(&key) {
             evict_lru(&mut self.entries, MAX_BODIES, |entry| entry.last_used);
         }
-        let model = Rc::new(BodyModel::new(
+        let model = Rc::new(BodyModel::new_with_clock(
             message,
             fixtures,
             TextOpts {
                 emoji_text,
                 verbatim: false,
             },
+            clock_24h,
         ));
         self.entries.insert(
             key,
@@ -1202,16 +1286,16 @@ mod tests {
         // Populate to exact capacity.
         let mut models = Vec::with_capacity(MAX_BODIES);
         for msg in &messages[..MAX_BODIES] {
-            models.push(cache.get_or_insert(msg, &fixtures, false));
+            models.push(cache.get_or_insert(msg, &fixtures, false, false));
         }
         assert_eq!(cache.entries.len(), MAX_BODIES);
 
         // Touch the very first message so it becomes most-recently-used.
-        let refreshed_first = cache.get_or_insert(&messages[0], &fixtures, false);
+        let refreshed_first = cache.get_or_insert(&messages[0], &fixtures, false, false);
         assert!(Rc::ptr_eq(&models[0], &refreshed_first));
 
         // Insert one more message past MAX_BODIES to trigger incremental LRU eviction.
-        let extra = cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false);
+        let extra = cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false, false);
         assert!(
             cache.entries.len() > MAX_BODIES / 2 && cache.entries.len() < MAX_BODIES,
             "LRU eviction should keep ~75% of recent entries, got {}",
@@ -1221,20 +1305,24 @@ mod tests {
         // Recently touched entry 0, newest prior entry, and extra entry must all remain hits.
         assert!(Rc::ptr_eq(
             &models[0],
-            &cache.get_or_insert(&messages[0], &fixtures, false)
+            &cache.get_or_insert(&messages[0], &fixtures, false, false)
         ));
         assert!(Rc::ptr_eq(
             &models[MAX_BODIES - 1],
-            &cache.get_or_insert(&messages[MAX_BODIES - 1], &fixtures, false)
+            &cache.get_or_insert(&messages[MAX_BODIES - 1], &fixtures, false, false)
         ));
         assert!(Rc::ptr_eq(
             &extra,
-            &cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false)
+            &cache.get_or_insert(&messages[MAX_BODIES], &fixtures, false, false)
         ));
 
         // Oldest untouched entry (index 1) was evicted and rebuilds a fresh Rc<BodyModel>.
-        let rebuilt_old = cache.get_or_insert(&messages[1], &fixtures, false);
+        let rebuilt_old = cache.get_or_insert(&messages[1], &fixtures, false, false);
         assert!(!Rc::ptr_eq(&models[1], &rebuilt_old));
+
+        // Toggling clock_24h invalidates cached bodies.
+        let clock_24h_model = cache.get_or_insert(&messages[0], &fixtures, false, true);
+        assert!(!Rc::ptr_eq(&models[0], &clock_24h_model));
 
         // Explicit clear() empties the cache cleanly.
         cache.clear();
@@ -1250,8 +1338,8 @@ mod tests {
                 style: None,
             })],
         })];
-        let first = memoized_containers(&elems, &fixtures, false, false);
-        let second = memoized_containers(&elems, &fixtures, false, false);
+        let first = memoized_containers(&elems, &fixtures, false, false, false);
+        let second = memoized_containers(&elems, &fixtures, false, false, false);
         assert!(Rc::ptr_eq(&first, &second));
     }
 
@@ -1340,29 +1428,33 @@ mod tests {
         };
 
         let sample = make_section("invalidation-probe".to_owned());
-        let unedited = memoized_containers(&sample, &fixtures, false, false);
-        let edited = memoized_containers(&sample, &fixtures, false, true);
+        let unedited = memoized_containers(&sample, &fixtures, false, false, false);
+        let edited = memoized_containers(&sample, &fixtures, false, false, true);
         assert!(
             !Rc::ptr_eq(&unedited, &edited),
             "edited=false and edited=true must occupy separate cache tables"
         );
         assert!(Rc::ptr_eq(
             &unedited,
-            &memoized_containers(&sample, &fixtures, false, false)
+            &memoized_containers(&sample, &fixtures, false, false, false)
         ));
         assert!(Rc::ptr_eq(
             &edited,
-            &memoized_containers(&sample, &fixtures, false, true)
+            &memoized_containers(&sample, &fixtures, false, false, true)
         ));
 
         // Toggling emoji_text invalidates the memoized containers.
-        let emoji_mode = memoized_containers(&sample, &fixtures, true, false);
+        let emoji_mode = memoized_containers(&sample, &fixtures, true, false, false);
         assert!(!Rc::ptr_eq(&unedited, &emoji_mode));
+
+        // Toggling clock_24h invalidates the memoized containers.
+        let clock_24h_mode = memoized_containers(&sample, &fixtures, true, true, false);
+        assert!(!Rc::ptr_eq(&emoji_mode, &clock_24h_mode));
 
         // Switching to a fresh workspace snapshot invalidates the memoized containers.
         let other_fixtures = Arc::new(crate::fixtures::load());
-        let rebuilt = memoized_containers(&sample, &other_fixtures, true, false);
-        assert!(!Rc::ptr_eq(&emoji_mode, &rebuilt));
+        let rebuilt = memoized_containers(&sample, &other_fixtures, true, true, false);
+        assert!(!Rc::ptr_eq(&clock_24h_mode, &rebuilt));
 
         // Fill past RICH_TEXT_MEMO_CAP and verify incremental LRU eviction keeps recent entries.
         let fresh_fixtures = Arc::new(crate::fixtures::load());
@@ -1371,18 +1463,30 @@ mod tests {
             .collect();
         let mut cached = Vec::with_capacity(RICH_TEXT_MEMO_CAP);
         for item in &items[..RICH_TEXT_MEMO_CAP] {
-            cached.push(memoized_containers(item, &fresh_fixtures, false, false));
+            cached.push(memoized_containers(
+                item,
+                &fresh_fixtures,
+                false,
+                false,
+                false,
+            ));
         }
         // Touch item 0 so it becomes MRU; item 1 is now the oldest untouched entry.
         assert!(Rc::ptr_eq(
             &cached[0],
-            &memoized_containers(&items[0], &fresh_fixtures, false, false)
+            &memoized_containers(&items[0], &fresh_fixtures, false, false, false)
         ));
         // Insert one more entry past RICH_TEXT_MEMO_CAP to trigger LRU eviction.
-        let extra = memoized_containers(&items[RICH_TEXT_MEMO_CAP], &fresh_fixtures, false, false);
+        let extra = memoized_containers(
+            &items[RICH_TEXT_MEMO_CAP],
+            &fresh_fixtures,
+            false,
+            false,
+            false,
+        );
         assert!(Rc::ptr_eq(
             &cached[0],
-            &memoized_containers(&items[0], &fresh_fixtures, false, false)
+            &memoized_containers(&items[0], &fresh_fixtures, false, false, false)
         ));
         assert!(Rc::ptr_eq(
             &cached[RICH_TEXT_MEMO_CAP - 1],
@@ -1391,18 +1495,182 @@ mod tests {
                 &fresh_fixtures,
                 false,
                 false,
+                false,
             )
         ));
         assert!(Rc::ptr_eq(
             &extra,
-            &memoized_containers(&items[RICH_TEXT_MEMO_CAP], &fresh_fixtures, false, false)
+            &memoized_containers(
+                &items[RICH_TEXT_MEMO_CAP],
+                &fresh_fixtures,
+                false,
+                false,
+                false,
+            )
         ));
         assert!(
             !Rc::ptr_eq(
                 &cached[1],
-                &memoized_containers(&items[1], &fresh_fixtures, false, false)
+                &memoized_containers(&items[1], &fresh_fixtures, false, false, false)
             ),
             "oldest untouched entry must be evicted past RICH_TEXT_MEMO_CAP"
         );
+    }
+
+    #[test]
+    fn rich_text_date_element_formats_tokens_wraps_url_and_falls_back() {
+        use slackless_core::types::rich_text::DateElement;
+
+        crate::messages::set_timezone_override(Some("UTC"));
+        let fixtures = crate::fixtures::load();
+        let opts = TextOpts {
+            emoji_text: false,
+            verbatim: false,
+        };
+        let section = |date: DateElement| {
+            vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![RichTextElement::Date(date)],
+            })]
+        };
+
+        let linked = section(DateElement {
+            timestamp: 1_700_000_000,
+            format: "{date_num} at {time}".into(),
+            url: Some("https://example.com/cal/42".into()),
+            fallback: Some("Nov 14".into()),
+        });
+        let built_12h = containers_with_clock(&linked, &fixtures, opts, false, false);
+        let Container::Paragraph(segs_12h) = &built_12h[0] else {
+            panic!("expected Paragraph");
+        };
+        let Segment::Text { pieces, .. } = &segs_12h[0] else {
+            panic!("expected Segment::Text");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "2023-11-14 at 10:13 PM");
+        assert_eq!(
+            pieces[0].links,
+            vec![(
+                0..pieces[0].text.len(),
+                LinkTarget::Url("https://example.com/cal/42".into())
+            )]
+        );
+
+        let built_24h = containers_with_clock(&linked, &fixtures, opts, true, false);
+        let Container::Paragraph(segs_24h) = &built_24h[0] else {
+            panic!("expected Paragraph");
+        };
+        let Segment::Text { pieces, .. } = &segs_24h[0] else {
+            panic!("expected Segment::Text");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "2023-11-14 at 22:13");
+
+        // Invalid timestamp (0) falls back to `fallback` text and leaves no link when url is None.
+        let invalid = section(DateElement {
+            timestamp: 0,
+            format: "{date_short}".into(),
+            url: None,
+            fallback: Some("TBD".into()),
+        });
+        let built_fb = containers_with_clock(&invalid, &fixtures, opts, false, false);
+        let Container::Paragraph(segs_fb) = &built_fb[0] else {
+            panic!("expected Paragraph");
+        };
+        let Segment::Text { pieces, .. } = &segs_fb[0] else {
+            panic!("expected Segment::Text");
+        };
+        assert_eq!(pieces[0].text.as_ref(), "TBD");
+        assert!(pieces[0].links.is_empty());
+
+        crate::messages::set_timezone_override(None);
+    }
+
+    #[test]
+    fn timezone_override_invalidates_mrkdwn_rich_text_and_body_caches() {
+        use slackless_core::types::RichTextBlock;
+        use slackless_core::types::rich_text::DateElement;
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let date_mrkdwn = "Deploy at <!date^1700000000^{time}|fallback>";
+        let date_containers = vec![RichTextContainer::Section(RichTextSection {
+            elements: vec![RichTextElement::Date(DateElement {
+                timestamp: 1_700_000_000,
+                format: "{time}".into(),
+                url: None,
+                fallback: Some("fallback".into()),
+            })],
+        })];
+        let msg = Rc::new(Message {
+            text: date_mrkdwn.to_owned(),
+            blocks: vec![Block::RichText(RichTextBlock {
+                block_id: None,
+                elements: date_containers.clone(),
+            })],
+            ..Default::default()
+        });
+
+        let mrkdwn_text = |blocks: &[MrkdwnBlock]| -> String {
+            let MrkdwnBlock::Line(segs) = &blocks[0] else {
+                panic!("expected MrkdwnBlock::Line");
+            };
+            let Segment::Text { pieces, .. } = &segs[0] else {
+                panic!("expected Segment::Text");
+            };
+            pieces[0].text.to_string()
+        };
+        let container_text = |containers: &[Container]| -> String {
+            let Container::Paragraph(segs) = &containers[0] else {
+                panic!("expected Container::Paragraph");
+            };
+            let Segment::Text { pieces, .. } = &segs[0] else {
+                panic!("expected Segment::Text");
+            };
+            pieces[0].text.to_string()
+        };
+
+        let mut body_cache = BodyCache::default();
+
+        crate::messages::set_timezone_override(Some("UTC"));
+        let utc_mrkdwn = memoized_mrkdwn(date_mrkdwn, false, &fixtures, false, true);
+        let utc_rt = memoized_containers(&date_containers, &fixtures, false, true, false);
+        let utc_body = body_cache.get_or_insert(&msg, &fixtures, false, true);
+
+        assert_eq!(mrkdwn_text(&utc_mrkdwn), "Deploy at 22:13");
+        assert_eq!(container_text(&utc_rt), "22:13");
+        let BodyPart::Rich(utc_body_rt) = &utc_body.parts[0] else {
+            panic!("expected BodyPart::Rich");
+        };
+        assert_eq!(container_text(utc_body_rt), "22:13");
+
+        // Repeat calls in the same timezone hit each cache.
+        assert!(Rc::ptr_eq(
+            &utc_mrkdwn,
+            &memoized_mrkdwn(date_mrkdwn, false, &fixtures, false, true)
+        ));
+        assert!(Rc::ptr_eq(
+            &utc_rt,
+            &memoized_containers(&date_containers, &fixtures, false, true, false)
+        ));
+        assert!(Rc::ptr_eq(
+            &utc_body,
+            &body_cache.get_or_insert(&msg, &fixtures, false, true)
+        ));
+
+        // Switching timezone must invalidate all three caches and reformat for the new zone.
+        crate::messages::set_timezone_override(Some("America/New_York"));
+        let ny_mrkdwn = memoized_mrkdwn(date_mrkdwn, false, &fixtures, false, true);
+        let ny_rt = memoized_containers(&date_containers, &fixtures, false, true, false);
+        let ny_body = body_cache.get_or_insert(&msg, &fixtures, false, true);
+
+        assert!(!Rc::ptr_eq(&utc_mrkdwn, &ny_mrkdwn));
+        assert!(!Rc::ptr_eq(&utc_rt, &ny_rt));
+        assert!(!Rc::ptr_eq(&utc_body, &ny_body));
+        assert_eq!(mrkdwn_text(&ny_mrkdwn), "Deploy at 17:13");
+        assert_eq!(container_text(&ny_rt), "17:13");
+        let BodyPart::Rich(ny_body_rt) = &ny_body.parts[0] else {
+            panic!("expected BodyPart::Rich");
+        };
+        assert_eq!(container_text(ny_body_rt), "17:13");
+
+        crate::messages::set_timezone_override(None);
     }
 }

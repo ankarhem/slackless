@@ -328,17 +328,13 @@ pub(super) fn transcript_row(
                 Some(&store.channel),
                 message,
                 kcx.image_open.as_ref(),
+                kcx.links.as_ref(),
                 cx,
             ) {
                 body = body.child(files);
             }
         } else if !message.files.is_empty() {
-            let muted = cx.theme().muted_foreground;
-            body = body.child(div().text_xs().text_color(muted).child(format!(
-                "{} file{} hidden (inline media off)",
-                message.files.len(),
-                if message.files.len() == 1 { "" } else { "s" }
-            )));
+            body = body.child(hidden_files_placeholder(message, cx));
         }
         body = body.children(actions::reaction_chips(
             &key,
@@ -727,11 +723,15 @@ pub fn message_row_linked(
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
+            channel: None,
             message,
             cached: None,
             kit: None,
             handler,
             links,
+            on_suggest: None,
+            on_workflow_details: None,
+            on_call_refresh: None,
             grouped,
             surface: crate::files::ImageSurface::Channel,
         },
@@ -752,11 +752,15 @@ pub fn message_row_in_thread(
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
+            channel: None,
             message,
             cached: None,
             kit: None,
             handler,
             links,
+            on_suggest: None,
+            on_workflow_details: None,
+            on_call_refresh: None,
             grouped,
             surface: crate::files::ImageSurface::Thread,
         },
@@ -764,27 +768,36 @@ pub fn message_row_in_thread(
     )
 }
 
-/// [`message_row_in_thread`] backed by a caller-owned [`BodyCache`] and optional interactive
-/// [`BlockKitState`] so thread scrolling reuses modeled message bodies across frames.
+/// [`message_row_in_thread`] backed by a caller-owned [`BodyCache`], source `channel`, and
+/// optional interactive [`BlockKitState`] + Block Kit callbacks so thread scrolling reuses
+/// modeled message bodies across frames while supporting interactive Block Kit surfaces.
 #[allow(clippy::too_many_arguments)]
 pub fn message_row_in_thread_cached(
     fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
     message: &Rc<Message>,
     bodies: &RefCell<BodyCache>,
     kit: Option<&Entity<BlockKitState>>,
     handler: Option<&actions::ActionHandler>,
     links: Option<&LinkHandler>,
+    on_suggest: Option<crate::blockkit::SuggestHandler>,
+    on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
     grouped: Option<SharedString>,
     cx: &App,
 ) -> Div {
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
+            channel,
             message,
             cached: Some((message, bodies)),
             kit,
             handler,
             links,
+            on_suggest,
+            on_workflow_details,
+            on_call_refresh,
             grouped,
             surface: crate::files::ImageSurface::Thread,
         },
@@ -794,44 +807,73 @@ pub fn message_row_in_thread_cached(
 
 struct RowSurfaceSpec<'a> {
     fixtures: &'a Arc<Fixtures>,
+    channel: Option<&'a ChannelId>,
     message: &'a Message,
     cached: Option<(&'a Rc<Message>, &'a RefCell<BodyCache>)>,
     kit: Option<&'a Entity<BlockKitState>>,
     handler: Option<&'a actions::ActionHandler>,
     links: Option<&'a LinkHandler>,
+    on_suggest: Option<crate::blockkit::SuggestHandler>,
+    on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
     grouped: Option<SharedString>,
     surface: crate::files::ImageSurface,
+}
+
+fn hidden_files_placeholder(message: &Message, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let ts = message.ts.clone();
+    div()
+        .debug_selector(move || format!("inline-media-hidden-{}", ts.as_str()))
+        .text_xs()
+        .text_color(muted)
+        .child(format!(
+            "{} file{} hidden (inline media off)",
+            message.files.len(),
+            if message.files.len() == 1 { "" } else { "s" }
+        ))
 }
 
 fn message_row_for_surface(spec: RowSurfaceSpec<'_>, cx: &App) -> Div {
     let RowSurfaceSpec {
         fixtures,
+        channel,
         message,
         cached,
         kit,
         handler,
         links,
+        on_suggest,
+        on_workflow_details,
+        on_call_refresh,
         grouped,
         surface,
     } = spec;
     let prefs = crate::preferences::display_prefs(cx);
     let author_key = author_key(message);
     let author = author_name_with(message, fixtures, prefs.display_names_only);
-    let kcx = match links.cloned() {
-        Some(links) => KitCx::new(fixtures, kit, &message.ts).with_links(links),
-        None => KitCx::new(fixtures, kit, &message.ts),
-    };
+    let mut kcx = KitCx::new(fixtures, kit, &message.ts);
+    if let Some(links) = links.cloned() {
+        kcx = kcx.with_links(links);
+    }
     // A row with a handler (the thread panel) opens its images through it too.
-    let kcx = match handler {
-        Some(handler) => {
-            let open = handler.clone();
-            kcx.dispatching_actions(handler.clone())
-                .opening_images(Rc::new(move |origin, window, cx| {
-                    open(MessageAction::OpenImage(origin), window, cx)
-                }))
-        }
-        None => kcx,
-    };
+    if let Some(handler) = handler {
+        let open = handler.clone();
+        kcx = kcx
+            .dispatching_actions(handler.clone())
+            .opening_images(Rc::new(move |origin, window, cx| {
+                open(MessageAction::OpenImage(origin), window, cx)
+            }));
+    }
+    if let Some(on_suggest) = on_suggest {
+        kcx = kcx.with_suggestions(on_suggest);
+    }
+    if let Some(on_workflow_details) = on_workflow_details {
+        kcx = kcx.with_workflow_details(on_workflow_details);
+    }
+    if let Some(on_call_refresh) = on_call_refresh {
+        kcx = kcx.with_call_refresh(on_call_refresh);
+    }
     let rendered_body = match cached {
         Some((rc_message, bodies)) => message_body_cached(rc_message, bodies, fixtures, &kcx, cx),
         None => message_body(message, &kcx, cx),
@@ -852,15 +894,20 @@ fn message_row_for_surface(spec: RowSurfaceSpec<'_>, cx: &App) -> Div {
             ))
         })
         .child(rendered_body);
-    if let Some(files) = crate::files::attachments_for_surface(
-        fixtures,
-        None,
-        message,
-        surface,
-        kcx.image_open.as_ref(),
-        cx,
-    ) {
-        body = body.child(files);
+    if prefs.inline_media {
+        if let Some(files) = crate::files::attachments_for_surface(
+            fixtures,
+            channel,
+            message,
+            surface,
+            kcx.image_open.as_ref(),
+            kcx.links.as_ref(),
+            cx,
+        ) {
+            body = body.child(files);
+        }
+    } else if !message.files.is_empty() {
+        body = body.child(hidden_files_placeholder(message, cx));
     }
     let key = format!("row-{}", message.ts.as_str());
     body = body.children(actions::reaction_chips(
@@ -1360,3 +1407,102 @@ fn membership_link(
 // `TextRun`s; links are runs made clickable through `InteractiveText` ranges, so a
 // paragraph flows as a single block of text. Only inline images split it.
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::TestAppContext;
+    use slackless_core::types::{File, FileId};
+
+    #[gpui::test]
+    fn message_row_for_surface_suppresses_attachments_when_inline_media_is_off(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let me = fixtures.self_user.clone();
+        let message = Message {
+            ts: Ts::from("1700099001.000100"),
+            user: Some(me),
+            text: "attachment test".into(),
+            files: vec![File {
+                id: FileId::from("F_INLINE_OFF_TEST"),
+                name: Some("archive.zip".into()),
+                mimetype: Some("application/zip".into()),
+                size: Some(2048),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        struct RowHost {
+            fixtures: Arc<Fixtures>,
+            message: Message,
+        }
+        impl Render for RowHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(message_row_in_thread(
+                    &self.fixtures,
+                    &self.message,
+                    None,
+                    None,
+                    None,
+                    cx,
+                ))
+            }
+        }
+
+        let win = cx.open_window(gpui::size(px(480.), px(320.)), move |window, cx| {
+            let host = cx.new(|_| RowHost { fixtures, message });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // With inline_media = true (default), the file card renders and no hidden placeholder appears.
+        vcx.update(|window, cx| {
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    inline_media: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("file-card-F_INLINE_OFF_TEST").is_some(),
+            "file attachment card must render when prefs.inline_media is true"
+        );
+        assert!(
+            vcx.debug_bounds("inline-media-hidden-1700099001.000100")
+                .is_none(),
+            "hidden placeholder must not render when prefs.inline_media is true"
+        );
+
+        // With inline_media = false, attachments are suppressed and replaced by the hidden notice.
+        vcx.update(|window, cx| {
+            crate::preferences::set_display_prefs(
+                &crate::preferences::Settings {
+                    inline_media: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("file-card-F_INLINE_OFF_TEST").is_none(),
+            "file attachment card must be suppressed when prefs.inline_media is false"
+        );
+        assert!(
+            vcx.debug_bounds("inline-media-hidden-1700099001.000100")
+                .is_some(),
+            "hidden placeholder must render when prefs.inline_media is false"
+        );
+    }
+}

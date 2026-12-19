@@ -948,6 +948,10 @@ impl App {
                         kit.set_suggestions(key.clone(), options.clone());
                         cx.notify();
                     });
+                } else if let Some(stripped) = key.strip_prefix("thread-") {
+                    self.thread.update(cx, |panel, cx| {
+                        panel.set_block_suggestions(stripped.to_owned(), options.clone(), cx);
+                    });
                 } else {
                     self.messages.update(cx, |list, cx| {
                         list.set_block_suggestions(key.clone(), options.clone(), cx);
@@ -1063,6 +1067,9 @@ impl App {
                     let call_info = (**info).clone();
                     self.messages.update(cx, |list, cx| {
                         list.set_call_info(call_id.clone(), call_info.clone(), cx);
+                    });
+                    self.thread.update(cx, |panel, cx| {
+                        panel.set_call_info(call_id.clone(), call_info.clone(), cx);
                     });
                     self.app_home_kit.update(cx, |kit, cx| {
                         kit.set_call_info(call_id.clone(), call_info);
@@ -2207,6 +2214,231 @@ mod tests {
             assert_eq!(
                 crate::lists::resolve_record_comment_target("F0LIST9", "Rec42", cx),
                 (ChannelId::from("C_REAL"), Ts::from("1700.1"))
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn block_suggestions_routes_thread_prefix_and_unprefixed_exclusively(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{BotId, ChannelId, Conversation, Team, TeamId, Ts, UserId};
+        use slackless_core::{CollabCommand, Command, Event, SharedStore};
+
+        use super::{App, CoreBridge};
+        use crate::blockkit::{LegacySuggestTarget, SuggestRequest};
+        use crate::threads::ThreadBlockSuggestions;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0SUGG");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Suggest".into(),
+                        domain: "suggest".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://suggest.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        // 1. Outgoing thread block & legacy attachment suggestions must carry the "thread-" prefix.
+        vcx.update(|_, cx| {
+            let cb = app
+                .read(cx)
+                .thread
+                .read(cx)
+                .block_suggestions_handler_for_test()
+                .expect("ThreadPanel suggestions handler must be wired");
+            cb(
+                ThreadBlockSuggestions {
+                    channel: ChannelId::from("C0GEN"),
+                    message_ts: Ts::from("1700090000.000100"),
+                    bot: BotId::from("B0APP"),
+                    app_id: "A0APP".into(),
+                    team: Some(TeamId::from("T0SUGG")),
+                    is_ephemeral: false,
+                    request: SuggestRequest {
+                        key: "k_shared#seq=1".into(),
+                        action_id: "a_ext".into(),
+                        block_id: "b_ext".into(),
+                        value: "iss".into(),
+                        attachment: None,
+                        legacy_attachment: None,
+                    },
+                },
+                cx,
+            );
+            cb(
+                ThreadBlockSuggestions {
+                    channel: ChannelId::from("C0GEN"),
+                    message_ts: Ts::from("1700090000.000100"),
+                    bot: BotId::from("B0APP"),
+                    app_id: "A0APP".into(),
+                    team: Some(TeamId::from("T0SUGG")),
+                    is_ephemeral: false,
+                    request: SuggestRequest {
+                        key: "k_legacy#seq=1".into(),
+                        action_id: "a_leg".into(),
+                        block_id: "b_leg".into(),
+                        value: "leg".into(),
+                        attachment: Some(1),
+                        legacy_attachment: Some(LegacySuggestTarget {
+                            attachment_id: "1".into(),
+                            callback_id: "cb_1".into(),
+                        }),
+                    },
+                },
+                cx,
+            );
+        });
+        let cmds = handle.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Collab(CollabCommand::BlockSuggestions { key, .. })
+                    if key == "thread-k_shared#seq=1"
+            )),
+            "thread BlockSuggestions must prefix key with 'thread-'; cmds={cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Collab(CollabCommand::AttachmentSuggestions { key, .. })
+                    if key == "thread-k_legacy#seq=1"
+            )),
+            "thread AttachmentSuggestions must prefix key with 'thread-'; cmds={cmds:?}"
+        );
+
+        // 2. Incoming Event::BlockSuggestions routes "thread-..." exclusively to ThreadPanel
+        //    (stripping the prefix) and unprefixed keys exclusively to MessageList.
+        let thread_notifies = Rc::new(Cell::new(0usize));
+        let messages_notifies = Rc::new(Cell::new(0usize));
+        let (thread_kit, _subs) = vcx.update(|_, cx| {
+            let thread = app.read(cx).thread.clone();
+            let messages = app.read(cx).messages.clone();
+            let kit = thread.read(cx).block_kit_for_test();
+            // Arm a sequenced request on ThreadPanel's kit so we prove "thread-" is stripped.
+            let seq_key = kit.update(cx, |k, _| k.begin_suggestion_request("k_shared", "q"));
+            assert_eq!(seq_key.as_deref(), Some("k_shared#seq=1"));
+
+            let t_cnt = thread_notifies.clone();
+            let m_cnt = messages_notifies.clone();
+            let s1 = cx.observe(&thread, move |_, _| t_cnt.set(t_cnt.get() + 1));
+            let s2 = cx.observe(&messages, move |_, _| m_cnt.set(m_cnt.get() + 1));
+            (kit, (s1, s2))
+        });
+
+        // Unprefixed key must route ONLY to MessageList, leaving ThreadPanel untouched and still loading.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::BlockSuggestions {
+                    key: "k_shared#seq=1".into(),
+                    options: vec![("Message Option".into(), "m1".into())],
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            messages_notifies.get(),
+            1,
+            "unprefixed Event::BlockSuggestions must route to MessageList"
+        );
+        assert_eq!(
+            thread_notifies.get(),
+            0,
+            "unprefixed Event::BlockSuggestions must NOT route to ThreadPanel"
+        );
+        vcx.update(|_, cx| {
+            // Same query is still deduplicated as in-flight on ThreadPanel's kit.
+            let still_loading =
+                thread_kit.update(cx, |k, _| k.begin_suggestion_request("k_shared", "q"));
+            assert_eq!(
+                still_loading, None,
+                "unprefixed response must not clear ThreadPanel's pending suggestion request"
+            );
+        });
+
+        // Prefixed "thread-" key must route ONLY to ThreadPanel and strip "thread-" so #seq=1 resolves.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::BlockSuggestions {
+                    key: "thread-k_shared#seq=1".into(),
+                    options: vec![("Thread Option".into(), "t1".into())],
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            thread_notifies.get(),
+            1,
+            "'thread-' Event::BlockSuggestions must route to ThreadPanel"
+        );
+        assert_eq!(
+            messages_notifies.get(),
+            1,
+            "'thread-' Event::BlockSuggestions must NOT route to MessageList"
+        );
+        vcx.update(|_, cx| {
+            // Loading flag was cleared by stripped "k_shared#seq=1", so the same query can start #seq=2.
+            let next_seq =
+                thread_kit.update(cx, |k, _| k.begin_suggestion_request("k_shared", "q"));
+            assert_eq!(
+                next_seq.as_deref(),
+                Some("k_shared#seq=2"),
+                "stripping 'thread-' must match ThreadPanel's sequenced suggestion key"
             );
         });
     }

@@ -602,21 +602,9 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
     {
         body = body.child(messages::mrkdwn(fallback, kcx, false, cx));
     }
-    // Slack's footer line: the footer icon, then "<footer> | Yesterday at 9:25 AM", its
-    // links shown as their labels.
-    let stamp = attachment_secs(attachment);
-    if attachment.footer.is_some() || stamp.is_some() {
-        let footer = [
-            attachment
-                .footer
-                .as_deref()
-                .map(|f| plain_label(&link_labels(f), cx)),
-            stamp.map(|secs| messages::day_and_time(&Ts::new(secs.to_string()))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" | ");
+    // Slack's footer line: the footer icon, then "<footer> | Yesterday at 9:25 AM" (or 24h),
+    // its links shown as their labels.
+    if let Some(footer) = attachment_footer_text(attachment, cx) {
         body = body.child(
             h_flex()
                 .gap_1()
@@ -668,6 +656,29 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         } else {
             body.into_any_element()
         })
+}
+
+/// Formatted attachment footer line (`<footer> | <day and time>`), honoring `clock_24h` and
+/// `emoji_text_mode` preferences.
+pub(super) fn attachment_footer_text(attachment: &Attachment, cx: &App) -> Option<String> {
+    let stamp = attachment_secs(attachment);
+    if attachment.footer.is_none() && stamp.is_none() {
+        return None;
+    }
+    let clock_24h = crate::preferences::display_prefs(cx).clock_24h;
+    Some(
+        [
+            attachment
+                .footer
+                .as_deref()
+                .map(|f| plain_label(&link_labels(f), cx)),
+            stamp.map(|secs| messages::day_and_time_with(&Ts::new(secs.to_string()), clock_24h)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" | "),
+    )
 }
 
 /// 1-based string attachment ID required by `chat.attachmentAction`.
@@ -922,6 +933,7 @@ fn render_attachment_actions(
                     att_id.clone(),
                     callback_id.clone(),
                     kcx,
+                    cx,
                 )),
                 _ => None,
             }
@@ -946,14 +958,18 @@ fn render_legacy_button(
     attachment_id: String,
     callback_id: String,
     kcx: &KitCx,
+    cx: &App,
 ) -> AnyElement {
     use gpui_kit::component::Disableable as _;
 
-    let label = emoji::replace_shortcodes(if action.text.is_empty() {
-        "Button"
-    } else {
-        action.text.as_str()
-    });
+    let label = plain_label(
+        if action.text.is_empty() {
+            "Button"
+        } else {
+            action.text.as_str()
+        },
+        cx,
+    );
     let url = action
         .url
         .as_deref()
@@ -1310,7 +1326,7 @@ fn render_legacy_external_select(
             .items_center()
             .flex_wrap()
             .gap_1p5()
-            .child(crate::preferences::text_input_box(&query, false, cx).w(px(160.)))
+            .child(crate::ui::forms::single_line_input_box(&query, cx).w(px(160.)))
             .child(fetch_btn)
             .child(dropdown)
             .into_any_element()

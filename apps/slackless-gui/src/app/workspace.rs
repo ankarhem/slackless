@@ -45,6 +45,66 @@ pub(super) fn subscribe_workspace(
     window: &mut Window,
     cx: &mut Context<App>,
 ) -> Vec<Subscription> {
+    let weak_suggest = cx.weak_entity();
+    let weak_workflow = cx.weak_entity();
+    let weak_call = cx.weak_entity();
+    views.thread.update(cx, |thread, _| {
+        thread.set_block_suggestions_handler(Rc::new(move |req, cx| {
+            let _ = weak_suggest.update(cx, |this, cx| {
+                if this.fixtures.sample {
+                    let options =
+                        crate::app::dialogs::sample_external_suggestions(&req.request.value);
+                    this.thread.update(cx, |panel, cx| {
+                        panel.set_block_suggestions(req.request.key.clone(), options, cx);
+                    });
+                } else if let Some(legacy) = &req.request.legacy_attachment {
+                    this.bridge.send(CollabCommand::AttachmentSuggestions {
+                        key: format!("thread-{}", req.request.key),
+                        service_id: req.bot.clone(),
+                        payload: slackless_core::api::AttachmentSuggestionPayload {
+                            channel: req.channel.clone(),
+                            message_ts: req.message_ts.clone(),
+                            attachment_id: legacy.attachment_id.clone(),
+                            callback_id: legacy.callback_id.clone(),
+                            is_ephemeral: req.is_ephemeral,
+                            name: req.request.action_id.clone(),
+                            value: req.request.value.clone(),
+                        },
+                    });
+                } else {
+                    let team = req.team.clone().unwrap_or_else(|| this.workspace_team_id());
+                    this.bridge.send(CollabCommand::BlockSuggestions {
+                        key: format!("thread-{}", req.request.key),
+                        bot: req.bot.clone(),
+                        app_id: req.app_id.clone(),
+                        team,
+                        action_id: req.request.action_id.clone(),
+                        block_id: req.request.block_id.clone(),
+                        value: req.request.value.clone(),
+                        container: slackless_core::api::ActionContainer {
+                            channel: req.channel.clone(),
+                            message_ts: req.message_ts.clone(),
+                            attachment_id: req.request.attachment,
+                            is_ephemeral: req.is_ephemeral,
+                            view_id: None,
+                        },
+                    });
+                }
+            });
+        }));
+        thread.set_workflow_details_handler(Rc::new(move |req, window, cx| {
+            let _ = weak_workflow.update(cx, |this, cx| {
+                this.open_workflow_details(req, window, cx);
+            });
+        }));
+        thread.set_call_refresh_handler(Rc::new(move |call_id, cx| {
+            let _ = weak_call.update(cx, |this, _| {
+                if !this.fixtures.sample {
+                    this.bridge.send(CollabCommand::FetchCallInfo { call_id });
+                }
+            });
+        }));
+    });
     let subscriptions = vec![
         cx.subscribe_in(
             &views.sidebar,

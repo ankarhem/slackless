@@ -2,16 +2,14 @@
 //! plus instant `thumb_tiny` base64 blur placeholders while remote images load.
 
 use std::cell::RefCell;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, AnyImageCache, App, Corners, ElementId, Entity, EntityId, Global, Image,
-    ImageCache, ImageSource, ImgResourceLoader, InteractiveElement as _, IntoElement, ObjectFit,
-    Pixels, RenderImage, RenderOnce, Resource, Styled as _, StyledImage as _, Window, canvas, div,
-    img, px,
+    AnyElement, AnyImageCache, App, Corners, Entity, EntityId, Global, Image, ImageCache,
+    ImageSource, ImgResourceLoader, IntoElement, ObjectFit, Pixels, RenderImage, RenderOnce,
+    Resource, Styled as _, StyledImage as _, Window, canvas, div, img, px,
 };
 
 /// Decode a standard or URL-safe Base64 string (ignoring ASCII whitespace, tolerant of optional
@@ -204,22 +202,6 @@ impl Picture {
     }
 }
 
-fn copy_object_fit(fit: &ObjectFit) -> ObjectFit {
-    match fit {
-        ObjectFit::Fill => ObjectFit::Fill,
-        ObjectFit::Contain => ObjectFit::Contain,
-        ObjectFit::Cover => ObjectFit::Cover,
-        ObjectFit::ScaleDown => ObjectFit::ScaleDown,
-        ObjectFit::None => ObjectFit::None,
-    }
-}
-
-fn hash_resource(resource: &Resource) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    resource.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Returns `false` when `resource` has a static-only image extension (GPUI only decodes
 /// multi-frame animations for GIF and WebP). Static images skip `window.use_asset` completely so
 /// `img(...)` loads them exclusively through the active ancestor [`crate::media::BoundedImageCache`].
@@ -334,7 +316,7 @@ impl RenderOnce for Picture {
                         fallback,
                     );
                 }
-                if resource_might_be_animated(&resource) {
+                if resource_might_be_animated(&resource) || placeholder.is_some() {
                     if let Some(default_cache) = super::default_image_cache(cx) {
                         let loaded =
                             default_cache.update(cx, |c, cx| c.load(&resource, window, cx));
@@ -347,30 +329,6 @@ impl RenderOnce for Picture {
                         placeholder,
                         fallback,
                     );
-                }
-                if let Some(placeholder) = placeholder {
-                    let resource_hash = hash_resource(&resource);
-                    let placeholder_fit = copy_object_fit(&fit);
-                    return img(ImageSource::Resource(resource))
-                        .id(ElementId::from(("picture-img", resource_hash)))
-                        .size_full()
-                        .object_fit(fit)
-                        .rounded_tl(corners.top_left)
-                        .rounded_tr(corners.top_right)
-                        .rounded_bl(corners.bottom_left)
-                        .rounded_br(corners.bottom_right)
-                        .with_loading(move || {
-                            img(placeholder.clone())
-                                .size_full()
-                                .object_fit(copy_object_fit(&placeholder_fit))
-                                .rounded_tl(corners.top_left)
-                                .rounded_tr(corners.top_right)
-                                .rounded_bl(corners.bottom_left)
-                                .rounded_br(corners.bottom_right)
-                                .into_any_element()
-                        })
-                        .when_some(fallback, |image, fallback| image.with_fallback(fallback))
-                        .into_any_element();
                 }
                 static_img(ImageSource::Resource(resource), fit, corners, fallback)
             }
@@ -738,6 +696,80 @@ mod tests {
             cache.update(cx, |c, cx| c.clear(Some(window), cx));
             assert!(!cache.read(cx).contains(&gif_res));
             assert!(!cache.read(cx).contains(&no_ext_res));
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn duplicate_placeholder_pictures_render_without_element_id_collision(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{
+            AppContext as _, Context, IntoElement, ObjectFit, ParentElement as _, Render, Resource,
+            Styled as _, Window, div, px,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let placeholder_img = Arc::new(RenderImage::new(vec![Frame::new(
+            RgbaImage::from_raw(1, 1, vec![0, 0, 0, 255]).unwrap(),
+        )]));
+        let shared_url = Resource::Uri("https://example.invalid/duplicate.png".into());
+
+        struct DupHost {
+            url: Resource,
+            placeholder: Arc<RenderImage>,
+        }
+        impl Render for DupHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                // Render the exact same static URL with `thumb_tiny` placeholder twice as siblings
+                // without outer IDs: must not trigger duplicate ElementId collisions in GPUI.
+                div()
+                    .size_full()
+                    .child(
+                        div().size(px(80.)).child(
+                            Picture::new(ImageSource::Resource(self.url.clone()))
+                                .placeholder(Some(ImageSource::Render(self.placeholder.clone())))
+                                .fit(ObjectFit::Cover),
+                        ),
+                    )
+                    .child(
+                        div().size(px(80.)).child(
+                            Picture::new(ImageSource::Resource(self.url.clone()))
+                                .placeholder(Some(ImageSource::Render(self.placeholder.clone())))
+                                .fit(ObjectFit::Cover),
+                        ),
+                    )
+            }
+        }
+
+        let cache = cx.update(|cx| {
+            let cache = super::super::BoundedImageCache::new(
+                super::super::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            super::super::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let url_for_host = shared_url.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| DupHost {
+                url: url_for_host,
+                placeholder: placeholder_img,
+            });
+            Root::new(host, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                cache.read(cx).contains(&shared_url),
+                "static image with placeholder must load via default BoundedImageCache"
+            );
+            cache.update(cx, |c, cx| c.clear(Some(window), cx));
         });
     }
 }

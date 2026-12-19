@@ -14,8 +14,8 @@ pub(super) use super::selectable::SelectableParagraph;
 pub(crate) use super::time::format_clock_with;
 pub(super) use super::time::{CivilTime, card_stamp, date_label, day_index};
 pub(crate) use super::time::{
-    activity_stamp, clock, day_and_time, day_label, file_day, iso_date, list_stamp,
-    local_offset_now, now_secs, short_date,
+    activity_stamp, clock, day_label, file_day, iso_date, list_stamp, local_offset_now, now_secs,
+    short_date,
 };
 
 #[cfg(test)]
@@ -30,10 +30,12 @@ pub(in crate::messages) use body::{BodyModel, BodyPart, Container, MrkdwnBlock};
 pub(crate) use cards::format_huddle_duration;
 #[cfg(test)]
 pub(super) use inline::jumbomoji_elements;
-pub(super) use inline::{DEFAULT_FLAGS, RunFlags, RunTheme, paragraph_id, text_hash};
+pub(super) use inline::{
+    DEFAULT_FLAGS, RunFlags, RunTheme, paragraph_id, text_hash, unicode_glyph,
+};
 pub(crate) use inline::{Preview, hex_color, memoized_preview, plain_text, render_preview};
-pub(super) use model::UNRESOLVED_MENTION_PLACEHOLDER;
 #[cfg(test)]
 pub(super) use model::{
     RunStyle, Segment, TextOpts, Tone, line_segments, mrkdwn_fences, strip_quote_prefix,
 };
+pub(super) use model::{UNRESOLVED_MENTION_PLACEHOLDER, format_slack_date};

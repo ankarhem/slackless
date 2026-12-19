@@ -21,7 +21,7 @@ use slackless_core::types::TextStyle;
 
 use super::super::{INLINE_EMOJI, LinkHandler, LinkTarget, route_link};
 use super::SelectableParagraph;
-use super::model::{RunStyle, Segment, TextOpts, TextPiece, Tone, line_segments};
+use super::model::{RunStyle, Segment, TextOpts, TextPiece, Tone, line_segments_with_clock};
 use crate::emoji;
 use crate::fixtures::Fixtures;
 
@@ -507,25 +507,35 @@ struct CachedPreview {
 struct PreviewMemo {
     fixtures: Arc<Fixtures>,
     emoji_text: bool,
+    clock_24h: bool,
+    tz_gen: u64,
     previews: HashMap<String, CachedPreview>,
     tick: u64,
 }
 
 const PREVIEW_MEMO_CAP: usize = 1024;
 
-/// [`preview_model`] of `text`, built once per text while the workspace data and the emoji
-/// preference hold; for text a view re-renders every frame.
+/// [`preview_model`] of `text`, built once per text while the workspace data, emoji mode, clock
+/// preference, and display timezone hold; for text a view re-renders every frame.
 pub(crate) fn memoized_preview(text: &str, fixtures: &Arc<Fixtures>, cx: &App) -> Rc<Preview> {
-    let emoji_text = crate::preferences::display_prefs(cx).emoji_text_mode;
+    let prefs = crate::preferences::display_prefs(cx);
+    let emoji_text = prefs.emoji_text_mode;
+    let clock_24h = prefs.clock_24h;
+    let tz_gen = super::super::time::timezone_generation();
     PREVIEWS.with(|memo| {
         let mut memo = memo.borrow_mut();
         let stale = memo.as_ref().is_none_or(|known| {
-            !known.fixtures.shares_data(fixtures) || known.emoji_text != emoji_text
+            !known.fixtures.shares_data(fixtures)
+                || known.emoji_text != emoji_text
+                || known.clock_24h != clock_24h
+                || known.tz_gen != tz_gen
         });
         if stale {
             *memo = Some(PreviewMemo {
                 fixtures: fixtures.clone(),
                 emoji_text,
+                clock_24h,
+                tz_gen,
                 previews: HashMap::new(),
                 tick: 0,
             });
@@ -539,7 +549,7 @@ pub(crate) fn memoized_preview(text: &str, fixtures: &Arc<Fixtures>, cx: &App) -
             entry.last_used = now;
             return entry.preview.clone();
         }
-        let preview = Rc::new(preview_model(text, fixtures, emoji_text));
+        let preview = Rc::new(preview_model(text, fixtures, emoji_text, clock_24h));
         super::body::evict_lru(&mut known.previews, PREVIEW_MEMO_CAP, |entry| {
             entry.last_used
         });
@@ -554,14 +564,20 @@ pub(crate) fn memoized_preview(text: &str, fixtures: &Arc<Fixtures>, cx: &App) -
     })
 }
 
-pub(crate) fn preview_model(text: &str, fixtures: &Fixtures, emoji_text: bool) -> Preview {
-    Preview(line_segments(
+pub(crate) fn preview_model(
+    text: &str,
+    fixtures: &Fixtures,
+    emoji_text: bool,
+    clock_24h: bool,
+) -> Preview {
+    Preview(line_segments_with_clock(
         &parse_mrkdwn_spans(&text.replace('\n', " ")),
         fixtures,
         TextOpts {
             emoji_text,
             verbatim: false,
         },
+        clock_24h,
         false,
     ))
 }
@@ -754,6 +770,35 @@ mod tests {
                 ),
                 "oldest untouched preview must be evicted past PREVIEW_MEMO_CAP"
             );
+
+            // Changing display timezone must invalidate cached `<!date^...>` previews.
+            settings.clock_24h = true;
+            crate::preferences::set_display_prefs(&settings, cx);
+            crate::messages::set_timezone_override(Some("UTC"));
+            let date_text = "Standup <!date^1700000000^{time}|fallback>";
+            let utc_preview = memoized_preview(date_text, &fixtures, cx);
+            let Segment::Text {
+                pieces: utc_pieces, ..
+            } = &utc_preview.0[0]
+            else {
+                panic!("expected Segment::Text");
+            };
+            assert_eq!(utc_pieces[0].text.as_ref(), "Standup 22:13");
+
+            crate::messages::set_timezone_override(Some("America/New_York"));
+            let ny_preview = memoized_preview(date_text, &fixtures, cx);
+            assert!(
+                !Rc::ptr_eq(&utc_preview, &ny_preview),
+                "set_timezone_override must invalidate PreviewMemo"
+            );
+            let Segment::Text {
+                pieces: ny_pieces, ..
+            } = &ny_preview.0[0]
+            else {
+                panic!("expected Segment::Text");
+            };
+            assert_eq!(ny_pieces[0].text.as_ref(), "Standup 17:13");
+            crate::messages::set_timezone_override(None);
         });
     }
 }

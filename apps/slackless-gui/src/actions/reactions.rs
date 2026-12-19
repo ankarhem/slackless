@@ -1,5 +1,7 @@
 //! Reaction pills, reaction tooltips, and local reaction mutations.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -24,7 +26,7 @@ pub const REACTIONS_BOTTOM: Pixels = px(6.);
 pub fn reaction_chips(
     key: &str,
     reactions: &[Reaction],
-    fixtures: &Fixtures,
+    fixtures: &Arc<Fixtures>,
     handler: Option<&ActionHandler>,
     cx: &App,
 ) -> Option<Div> {
@@ -81,7 +83,9 @@ pub fn reaction_chips(
             )
             .tooltip(reaction_tooltip(
                 art,
-                reaction_tip(reaction, fixtures, handler.is_some()),
+                reaction.clone(),
+                Arc::clone(fixtures),
+                handler.is_some(),
             ))
             .when_some(handler.cloned(), |chip, handler| {
                 let name = reaction.name.clone();
@@ -176,12 +180,16 @@ fn reaction_tip(
 
 /// Slack's reaction tooltip (`.c-reaction__tip`): the emoji large on a white 36px tile, then
 /// who reacted in bold with "reacted with :name:" muted, centred in at most 200px.
+/// Resolves reactor names and subtitle lazily on hover instead of allocating every frame.
 fn reaction_tooltip(
     art: emoji::EmojiArt,
-    (who, what): (SharedString, SharedString),
+    reaction: Reaction,
+    fixtures: Arc<Fixtures>,
+    removable: bool,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| {
-        let (art, who, what) = (art.clone(), who.clone(), what.clone());
+        let art = art.clone();
+        let (who, what) = reaction_tip(&reaction, &fixtures, removable);
         Tooltip::element(move |_, cx| {
             // A glyph inks about a quarter past its font size; an image fills the box.
             let size = match art {
@@ -235,14 +243,18 @@ pub fn toggle_reaction(message: &mut Message, me: &UserId, name: &str) -> bool {
             let reacted = match reaction.users.iter().position(|user| user == me) {
                 Some(position) => {
                     reaction.users.remove(position);
+                    reaction.count = reaction.count.saturating_sub(1);
                     false
                 }
                 None => {
                     reaction.users.push(me.clone());
+                    reaction.count = reaction
+                        .count
+                        .saturating_add(1)
+                        .max(reaction.users.len() as u32);
                     true
                 }
             };
-            reaction.count = reaction.users.len() as u32;
             if reaction.count == 0 {
                 message.reactions.remove(index);
             }
@@ -259,8 +271,11 @@ pub fn add_reaction(message: &mut Message, me: &UserId, name: &str) -> bool {
             let added = !reaction.users.contains(me);
             if added {
                 reaction.users.push(me.clone());
+                reaction.count = reaction
+                    .count
+                    .saturating_add(1)
+                    .max(reaction.users.len() as u32);
             }
-            reaction.count = reaction.users.len() as u32;
             added
         }
         None => {
@@ -276,9 +291,9 @@ pub fn add_reaction(message: &mut Message, me: &UserId, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use slackless_core::types::{Reaction, Team, TeamId, User, UserId};
+    use slackless_core::types::{Message, Reaction, Team, TeamId, User, UserId};
 
-    use super::reaction_tip;
+    use super::{add_reaction, reaction_tip, toggle_reaction};
 
     #[test]
     fn reaction_tip_annotates_external_reactors_and_external_workspace_emoji() {
@@ -322,5 +337,51 @@ mod tests {
         let (who2, what2) = reaction_tip(&unicode_reaction, &fixtures, true);
         assert_eq!(who2.as_ref(), "Pat External (PartnerCo)");
         assert_eq!(what2.as_ref(), "reacted with :thumbsup:");
+    }
+
+    #[test]
+    fn toggle_and_add_reaction_preserve_truncated_counts_over_50_users() {
+        let me = UserId::from("U_ME");
+        let truncated_users: Vec<UserId> = (0..50)
+            .map(|i| UserId::from(format!("U_OTHER_{i}")))
+            .collect();
+        let mut msg = Message {
+            reactions: vec![Reaction {
+                name: "tada".to_owned(),
+                count: 120,
+                users: truncated_users,
+            }],
+            ..Default::default()
+        };
+
+        // Toggling on increments 120 -> 121 (never dropping to 51).
+        assert!(toggle_reaction(&mut msg, &me, "tada"));
+        assert_eq!(msg.reactions[0].count, 121);
+        assert_eq!(msg.reactions[0].users.len(), 51);
+
+        // Duplicate add_reaction is a no-op and preserves 121.
+        assert!(!add_reaction(&mut msg, &me, "tada"));
+        assert_eq!(msg.reactions[0].count, 121);
+
+        // Toggling off decrements 121 -> 120 (never dropping to 50 or 49).
+        assert!(!toggle_reaction(&mut msg, &me, "tada"));
+        assert_eq!(msg.reactions[0].count, 120);
+        assert_eq!(msg.reactions[0].users.len(), 50);
+
+        // add_reaction on truncated 120-count reaction increments 120 -> 121.
+        assert!(add_reaction(&mut msg, &me, "tada"));
+        assert_eq!(msg.reactions[0].count, 121);
+
+        // Removing the final count=1 reaction removes the aggregate entry entirely.
+        let mut single = Message {
+            reactions: vec![Reaction {
+                name: "rocket".to_owned(),
+                count: 1,
+                users: vec![me.clone()],
+            }],
+            ..Default::default()
+        };
+        assert!(!toggle_reaction(&mut single, &me, "rocket"));
+        assert!(single.reactions.is_empty());
     }
 }

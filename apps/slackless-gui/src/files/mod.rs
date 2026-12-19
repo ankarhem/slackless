@@ -20,7 +20,7 @@ use slackless_core::types::{ChannelId, Message};
 use crate::fixtures::Fixtures;
 use crate::image_viewer::ImageClick;
 
-use cards::{external_file_card, file_card, pdf_card};
+use cards::{external_file_card_with_links, file_card, pdf_card};
 use gallery::{Gallery, GalleryImage, fixture_thumbnail, has_thumbnail, image_attachment};
 use media_cards::{audio_card, video_card};
 use meta::{inline_allowed, is_audio, is_external_file, is_snippet};
@@ -48,7 +48,15 @@ pub fn attachments(
     on_open: Option<&ImageClick>,
     cx: &App,
 ) -> Option<Div> {
-    attachments_for_surface(fixtures, None, message, ImageSurface::Channel, on_open, cx)
+    attachments_for_surface(
+        fixtures,
+        None,
+        message,
+        ImageSurface::Channel,
+        on_open,
+        None,
+        cx,
+    )
 }
 
 /// Same as [`attachments`], additionally tagging inline video cards with their source `channel`
@@ -58,6 +66,7 @@ pub fn attachments_in_channel(
     channel: Option<&ChannelId>,
     message: &Message,
     on_open: Option<&ImageClick>,
+    links: Option<&crate::messages::LinkHandler>,
     cx: &App,
 ) -> Option<Div> {
     attachments_for_surface(
@@ -66,6 +75,7 @@ pub fn attachments_in_channel(
         message,
         ImageSurface::Channel,
         on_open,
+        links,
         cx,
     )
 }
@@ -78,6 +88,7 @@ pub fn attachments_for_surface(
     message: &Message,
     surface: ImageSurface,
     on_open: Option<&ImageClick>,
+    links: Option<&crate::messages::LinkHandler>,
     cx: &App,
 ) -> Option<Div> {
     if message.files.is_empty() {
@@ -150,7 +161,7 @@ pub fn attachments_for_surface(
                 on_open,
             ))
         } else if is_external_file(file) {
-            external_file_card(file, cx)
+            external_file_card_with_links(file, links, cx)
         } else {
             file_card(file, cx)
         });

@@ -2034,9 +2034,7 @@ pub(super) fn input_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(emoji::replace_shortcodes(
-                            text_of(&raw["label"]).unwrap_or_default(),
-                        )),
+                        .child(plain_label(text_of(&raw["label"]).unwrap_or_default(), cx)),
                 )
                 .when(raw["optional"].as_bool().unwrap_or(false), |label| {
                     label.child(div().text_xs().text_color(muted).child("(optional)"))
@@ -2059,7 +2057,12 @@ pub(super) fn input_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
             )
         })
         .when_some(text_of(&raw["hint"]), |column, hint| {
-            column.child(div().text_xs().text_color(muted).child(hint.to_owned()))
+            column.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(plain_label(hint, cx)),
+            )
         })
 }
 

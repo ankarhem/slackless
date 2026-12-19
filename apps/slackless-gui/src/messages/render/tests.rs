@@ -12,29 +12,42 @@ use super::{body::memoized_mrkdwn, plain_text};
 fn block_kit_mrkdwn_is_modeled_once_per_text() {
     let fixtures = Arc::new(crate::fixtures::load());
     let text = "*hey* <@U0BOB> :rocket:";
-    let first = memoized_mrkdwn(text, false, &fixtures, false);
-    let again = memoized_mrkdwn(text, false, &fixtures, false);
+    let first = memoized_mrkdwn(text, false, &fixtures, false, false);
+    let again = memoized_mrkdwn(text, false, &fixtures, false, false);
     assert!(Rc::ptr_eq(&first, &again), "the same text reuses its model");
     assert!(
         !Rc::ptr_eq(
             &first,
-            &memoized_mrkdwn("*hey* <@U0CARA>", false, &fixtures, false)
+            &memoized_mrkdwn("*hey* <@U0CARA>", false, &fixtures, false, false)
         ),
         "changed text is modeled again"
     );
     assert!(
-        !Rc::ptr_eq(&first, &memoized_mrkdwn(text, true, &fixtures, false)),
+        !Rc::ptr_eq(
+            &first,
+            &memoized_mrkdwn(text, true, &fixtures, false, false)
+        ),
         "a verbatim text object is modeled again"
     );
     assert!(
-        !Rc::ptr_eq(&first, &memoized_mrkdwn(text, false, &fixtures, true)),
+        !Rc::ptr_eq(
+            &first,
+            &memoized_mrkdwn(text, false, &fixtures, true, false)
+        ),
         "the emoji preference re-models"
+    );
+    assert!(
+        !Rc::ptr_eq(
+            &first,
+            &memoized_mrkdwn(text, false, &fixtures, false, true)
+        ),
+        "the clock_24h preference re-models"
     );
     let other_workspace = Arc::new(crate::fixtures::load());
     assert!(
         !Rc::ptr_eq(
             &first,
-            &memoized_mrkdwn(text, false, &other_workspace, false)
+            &memoized_mrkdwn(text, false, &other_workspace, false, false)
         ),
         "new workspace data re-models"
     );
