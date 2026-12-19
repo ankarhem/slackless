@@ -64,6 +64,7 @@ struct WindowPaneSelection {
     pane_hitboxes: HashMap<SelectionPaneId, PaneHitboxEntry>,
     prepaint_gen: u64,
     in_prepaint: bool,
+    cached_has_selection: Option<(u64, bool)>,
     next_prune_at: usize,
 }
 
@@ -76,6 +77,7 @@ impl WindowPaneSelection {
             pane_hitboxes: HashMap::new(),
             prepaint_gen: 0,
             in_prepaint: false,
+            cached_has_selection: None,
             next_prune_at: INITIAL_PRUNE_THRESHOLD,
         }
     }
@@ -187,6 +189,7 @@ fn record_pane_hitbox(window_id: WindowId, pane: SelectionPaneId, hitbox: Hitbox
         if !win.in_prepaint {
             win.in_prepaint = true;
             win.prepaint_gen = win.prepaint_gen.wrapping_add(1);
+            win.cached_has_selection = None;
         }
         let last_seen_gen = win.prepaint_gen;
         win.pane_hitboxes.insert(
@@ -209,8 +212,36 @@ fn finish_pane_prepaint(window_id: WindowId, cx: &mut App) {
         && win.in_prepaint
     {
         win.in_prepaint = false;
+        win.cached_has_selection = None;
         win.prune_stale_pane_hitboxes();
     }
+}
+
+/// Checks `TextSelection::has_selection` at most once per prepaint frame while inside a
+/// [`with_selection_pane`] pass so culling `C` off-screen paragraphs stays `O(V + C)` instead of
+/// `O(C * V)`.
+fn window_has_selection_cached(window: &mut Window, cx: &mut App) -> bool {
+    let window_id = window.window_handle().window_id();
+    let active_gen = cx
+        .try_global::<PaneSelectionRegistry>()
+        .and_then(|reg| reg.windows.get(&window_id))
+        .filter(|win| win.in_prepaint)
+        .map(|win| (win.prepaint_gen, win.cached_has_selection));
+    if let Some((cur_gen, Some((cached_gen, has)))) = active_gen
+        && cached_gen == cur_gen
+    {
+        return has;
+    }
+    let has = TextSelection::has_selection(window, cx);
+    if let Some((cur_gen, _)) = active_gen
+        && let Some(win) = cx
+            .global_mut::<PaneSelectionRegistry>()
+            .windows
+            .get_mut(&window_id)
+    {
+        win.cached_has_selection = Some((cur_gen, has));
+    }
+    has
 }
 
 fn register_pane_paragraph(
@@ -459,6 +490,20 @@ pub(super) struct ParagraphState {
     pub(super) _refresh: Subscription,
 }
 
+/// Per-frame state passed from [`SelectableParagraph::prepaint`] to [`SelectableParagraph::paint`]
+/// when the paragraph is visible in the current content mask or participating in an active window
+/// text selection.
+pub(super) struct PreparedParagraph {
+    handle: TextSelectionHandle,
+    hitbox: Hitbox,
+    local_range: Rc<RefCell<Option<Range<usize>>>>,
+    projected: Rc<RefCell<String>>,
+    hovered_link: Rc<Cell<Option<usize>>>,
+    mouse_down: LinkMouseDown,
+    hover_key: SharedString,
+    visible: bool,
+}
+
 impl SelectableParagraph {
     pub(super) fn new(
         id: ElementId,
@@ -574,7 +619,14 @@ impl SelectableParagraph {
 
     /// An app chip's icon in its slot at `ix`, centered on the line in the link color. Slack
     /// draws the app's own glyph (Jira's mark); the bundled link glyph stands in for it.
-    fn paint_app_icon(&self, layout: &TextLayout, ix: usize, window: &mut Window, cx: &App) {
+    fn paint_app_icon(
+        &self,
+        layout: &TextLayout,
+        ix: usize,
+        mask: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) {
         let Some(at) = layout.position_for_index(ix) else {
             return;
         };
@@ -583,6 +635,9 @@ impl SelectableParagraph {
             Point::new(at.x + px(1.), at.y + (layout.line_height() - side) / 2.),
             gpui_kit::gpui::Size::new(side, side),
         );
+        if !bounds.intersects(&mask) {
+            return;
+        }
         let icon = IconName::Link.path();
         if let Err(e) = window.paint_svg(
             bounds,
@@ -603,6 +658,7 @@ impl SelectableParagraph {
         layout: &TextLayout,
         range: Range<usize>,
         wash: Hsla,
+        mask: Bounds<Pixels>,
         window: &mut Window,
     ) {
         for bounds in self.range_quads(layout, range) {
@@ -613,6 +669,9 @@ impl SelectableParagraph {
                     (bounds.size.height - px(2.)).max(px(1.)),
                 ),
             );
+            if !pill.intersects(&mask) {
+                continue;
+            }
             window.paint_quad(PaintQuad {
                 bounds: pill,
                 background: wash.into(),
@@ -627,9 +686,19 @@ impl SelectableParagraph {
     /// The boxes a text range covers, one per wrapped line, each ending where that line's
     /// text ends (a selection instead runs on to the paragraph's edge).
     fn range_quads(&self, layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        if range.start > range.end {
+            return Vec::new();
+        }
+        let range_end = self
+            .text
+            .floor_char_boundary(range.end.min(self.text.len()));
+        let mut cur_ix = range.start.min(range_end);
+        while cur_ix < range_end && !self.text.is_char_boundary(cur_ix) {
+            cur_ix += 1;
+        }
         let (Some(start), Some(end)) = (
-            layout.position_for_index(range.start),
-            layout.position_for_index(range.end),
+            layout.position_for_index(cur_ix),
+            layout.position_for_index(range_end),
         ) else {
             return Vec::new();
         };
@@ -640,33 +709,95 @@ impl SelectableParagraph {
         if start.y == end.y {
             return vec![quad(start.y, start.x, end.x)];
         }
-        // A wrapped span. The layout places a wrap boundary at the end of the line it closes,
-        // so the farthest position found on a line is where that line's text ends; a line the
-        // span only touches at such a boundary gets no box.
-        let left = layout.bounds().left();
-        let mut quads = Vec::new();
-        let (mut y, mut from, mut to) = (start.y, start.x, start.x);
-        for ix in (range.start..=range.end).filter(|ix| self.text.is_char_boundary(*ix)) {
-            let Some(at) = layout.position_for_index(ix) else {
-                continue;
-            };
-            if at.y == y {
-                to = to.max(at.x);
-                continue;
-            }
-            if to - from > px(1.) {
-                quads.push(quad(y, from, to));
-            }
-            (y, from, to) = (at.y, left, at.x);
+        if cur_ix >= range_end {
+            return Vec::new();
         }
-        if to - from > px(1.) {
-            quads.push(quad(y, from, to));
+        // A wrapped span. `position_for_index(ix).y` is monotonically non-decreasing with `ix`,
+        // and the layout places a wrap boundary at the end of the line it closes, so binary
+        // searching for the largest char boundary still on `cur_y` finds each visual line's end
+        // in O(log N) instead of scanning every character; a line the span only touches at such
+        // a boundary gets no box.
+        let left = layout.bounds().left();
+        let mut cur_pos = start;
+        let mut from = start.x;
+        let mut quads = Vec::new();
+
+        loop {
+            let cur_y = cur_pos.y;
+            if cur_y >= end.y {
+                let to = cur_pos.x.max(end.x);
+                if to - from > px(1.) {
+                    quads.push(quad(cur_y, from, to));
+                }
+                break;
+            }
+
+            let mut lo = cur_ix;
+            let mut lo_pos = cur_pos;
+            let mut hi = range_end;
+            let mut hi_pos = end;
+            let mut fallback = false;
+
+            while let Some(next_lo) = next_char_boundary(&self.text, lo)
+                && next_lo < hi
+            {
+                let mut mid = self.text.floor_char_boundary(lo + (hi - lo) / 2);
+                if mid <= lo {
+                    mid = next_lo;
+                }
+                let Some(mid_pos) = layout.position_for_index(mid) else {
+                    fallback = true;
+                    break;
+                };
+                if mid_pos.y <= cur_y {
+                    lo = mid;
+                    lo_pos = mid_pos;
+                } else {
+                    hi = mid;
+                    hi_pos = mid_pos;
+                }
+            }
+
+            if fallback {
+                let (mut y, mut seg_from, mut to) = (cur_y, from, cur_pos.x);
+                for ix in (cur_ix..=range_end).filter(|ix| self.text.is_char_boundary(*ix)) {
+                    let Some(at) = layout.position_for_index(ix) else {
+                        continue;
+                    };
+                    if at.y == y {
+                        to = to.max(at.x);
+                        continue;
+                    }
+                    if to - seg_from > px(1.) {
+                        quads.push(quad(y, seg_from, to));
+                    }
+                    (y, seg_from, to) = (at.y, left, at.x);
+                }
+                if to - seg_from > px(1.) {
+                    quads.push(quad(y, seg_from, to));
+                }
+                break;
+            }
+
+            let to = cur_pos.x.max(lo_pos.x);
+            if to - from > px(1.) {
+                quads.push(quad(cur_y, from, to));
+            }
+            cur_ix = hi;
+            cur_pos = hi_pos;
+            from = left;
         }
         quads
     }
 
     /// The selection highlight behind the text.
-    fn paint_selection(&self, layout: &TextLayout, range: Range<usize>, window: &mut Window) {
+    fn paint_selection(
+        &self,
+        layout: &TextLayout,
+        range: Range<usize>,
+        mask: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
         let (Some(start), Some(end)) = (
             layout.position_for_index(range.start),
             layout.position_for_index(range.end),
@@ -674,6 +805,9 @@ impl SelectableParagraph {
             return;
         };
         for bounds in Self::span_quads(start, end, layout.bounds(), layout.line_height()) {
+            if !bounds.intersects(&mask) {
+                continue;
+            }
             window.paint_quad(PaintQuad {
                 bounds,
                 background: self.selection.into(),
@@ -692,6 +826,7 @@ impl SelectableParagraph {
         layout: &TextLayout,
         range: Range<usize>,
         color: Hsla,
+        mask: Bounds<Pixels>,
         window: &mut Window,
     ) {
         for bounds in self.range_quads(layout, range) {
@@ -699,6 +834,9 @@ impl SelectableParagraph {
                 Point::new(bounds.origin.x, bounds.bottom() - px(4.)),
                 gpui_kit::gpui::Size::new(bounds.size.width, px(1.)),
             );
+            if !underline.intersects(&mask) {
+                continue;
+            }
             window.paint_quad(PaintQuad {
                 bounds: underline,
                 background: color.into(),
@@ -715,12 +853,13 @@ impl SelectableParagraph {
     /// a release inside one link range, so a drag that selects never activates the link.
     fn paint_links(
         &self,
-        global_id: Option<&GlobalElementId>,
+        prep: &PreparedParagraph,
         hovered_now: Option<usize>,
         layout: &TextLayout,
-        hitbox: &Hitbox,
+        mask: Bounds<Pixels>,
         window: &mut Window,
     ) {
+        let hitbox = &prep.hitbox;
         let owner_view = window.current_view();
         if hovered_now.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
@@ -728,26 +867,17 @@ impl SelectableParagraph {
         if let Some(ix) = hovered_now {
             match self.links.get(ix) {
                 Some((range, LinkTarget::Url(_))) => {
-                    self.paint_hover_underline(layout, range.clone(), self.link, window);
+                    self.paint_hover_underline(layout, range.clone(), self.link, mask, window);
                 }
                 Some((range, LinkTarget::EditHistory { .. })) => {
-                    self.paint_hover_underline(layout, range.clone(), self.muted, window);
+                    self.paint_hover_underline(layout, range.clone(), self.muted, mask, window);
                 }
                 _ => {}
             }
         }
-        let (mouse_down, hovered_link, hover_key) = window.with_element_state::<ParagraphState, _>(
-            global_id.expect("SelectableParagraph must have a stable element id"),
-            |state, _| {
-                let state = state.expect("request_layout retained the paragraph state");
-                let cells = (
-                    state.mouse_down.clone(),
-                    state.hovered_link.clone(),
-                    state.hover_key.clone(),
-                );
-                (cells, state)
-            },
-        );
+        let mouse_down = prep.mouse_down.clone();
+        let hovered_link = prep.hovered_link.clone();
+        let hover_key = prep.hover_key.clone();
         let down = {
             let (layout, links, handler) =
                 (layout.clone(), self.links.clone(), self.handler.clone());
@@ -1056,9 +1186,14 @@ fn word_range_bounded(text: &str, bounds: Range<usize>, offset: usize) -> Option
         .map(|(start, word)| bounds.start + start..bounds.start + start + word.len())
 }
 
+fn next_char_boundary(text: &str, ix: usize) -> Option<usize> {
+    let ch = text.get(ix..)?.chars().next()?;
+    Some(ix + ch.len_utf8())
+}
+
 impl Element for SelectableParagraph {
-    type RequestLayoutState = (TextSelectionHandle, Rc<()>);
-    type PrepaintState = Hitbox;
+    type RequestLayoutState = ();
+    type PrepaintState = Option<PreparedParagraph>;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -1075,61 +1210,8 @@ impl Element for SelectableParagraph {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let handle = window.with_element_state(
-            global_id.expect("SelectableParagraph must have a stable element id"),
-            |retained: Option<ParagraphState>, window| {
-                let retained = retained.unwrap_or_else(|| {
-                    let handle = TextSelectionHandle::new(self.text.clone(), cx);
-                    let local_range: Rc<RefCell<Option<Range<usize>>>> =
-                        Rc::new(RefCell::new(None));
-                    let projected: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-                    {
-                        let local_for_copy = local_range.clone();
-                        let projected_for_copy = projected.clone();
-                        let text_for_copy = self.text.clone();
-                        let omitted_for_copy = self.omitted.clone();
-                        handle.copy_with(
-                            move |_| {
-                                if let Some(range) = local_for_copy.borrow().as_ref() {
-                                    return extract_copied_text(
-                                        &text_for_copy,
-                                        range.clone(),
-                                        &omitted_for_copy,
-                                    );
-                                }
-                                projected_for_copy.borrow().clone()
-                            },
-                            cx,
-                        );
-                    }
-                    {
-                        let local_for_clear = local_range.clone();
-                        handle.clear_with(
-                            move |_| {
-                                *local_for_clear.borrow_mut() = None;
-                            },
-                            cx,
-                        );
-                    }
-                    let refresh = handle.refresh_window_on_change(window, cx);
-                    ParagraphState {
-                        handle,
-                        local_range,
-                        projected,
-                        hovered_link: Rc::new(Cell::new(None)),
-                        mouse_down: Rc::new(Cell::new(None)),
-                        hover_key: format!("{:?}", self.id).into(),
-                        alive: Rc::new(()),
-                        _refresh: refresh,
-                    }
-                });
-                ((retained.handle.clone(), retained.alive.clone()), retained)
-            },
-        );
-        let (layout_id, ()) = self
-            .styled
-            .request_layout(global_id, inspector_id, window, cx);
-        (layout_id, handle)
+        self.styled
+            .request_layout(global_id, inspector_id, window, cx)
     }
 
     fn prepaint(
@@ -1137,31 +1219,109 @@ impl Element for SelectableParagraph {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        (handle, alive): &mut Self::RequestLayoutState,
+        _: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let mask = window.content_mask().bounds;
+        let visible = bounds.intersects(&mask);
+        if !visible && !window_has_selection_cached(window, cx) {
+            crate::perf::record_paragraph_culled();
+            return None;
+        }
         self.styled
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        let (handle, alive, local_range, projected, hovered_link, mouse_down, hover_key) = window
+            .with_element_state(
+                global_id.expect("SelectableParagraph must have a stable element id"),
+                |retained: Option<ParagraphState>, window| {
+                    let retained = retained.unwrap_or_else(|| {
+                        let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                        let local_range: Rc<RefCell<Option<Range<usize>>>> =
+                            Rc::new(RefCell::new(None));
+                        let projected: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+                        {
+                            let local_for_copy = local_range.clone();
+                            let projected_for_copy = projected.clone();
+                            let text_for_copy = self.text.clone();
+                            let omitted_for_copy = self.omitted.clone();
+                            handle.copy_with(
+                                move |_| {
+                                    if let Some(range) = local_for_copy.borrow().as_ref() {
+                                        return extract_copied_text(
+                                            &text_for_copy,
+                                            range.clone(),
+                                            &omitted_for_copy,
+                                        );
+                                    }
+                                    projected_for_copy.borrow().clone()
+                                },
+                                cx,
+                            );
+                        }
+                        {
+                            let local_for_clear = local_range.clone();
+                            handle.clear_with(
+                                move |_| {
+                                    *local_for_clear.borrow_mut() = None;
+                                },
+                                cx,
+                            );
+                        }
+                        let refresh = handle.refresh_window_on_change(window, cx);
+                        ParagraphState {
+                            handle,
+                            local_range,
+                            projected,
+                            hovered_link: Rc::new(Cell::new(None)),
+                            mouse_down: Rc::new(Cell::new(None)),
+                            hover_key: format!("{:?}", self.id).into(),
+                            alive: Rc::new(()),
+                            _refresh: refresh,
+                        }
+                    });
+                    (
+                        (
+                            retained.handle.clone(),
+                            retained.alive.clone(),
+                            retained.local_range.clone(),
+                            retained.projected.clone(),
+                            retained.hovered_link.clone(),
+                            retained.mouse_down.clone(),
+                            retained.hover_key.clone(),
+                        ),
+                        retained,
+                    )
+                },
+            );
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let pane_scope = register_pane_paragraph(
-            handle,
+            &handle,
             &hitbox,
             bounds,
             self.document_order,
-            alive,
+            &alive,
             window,
             cx,
         );
         let mut registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_document_order(self.document_order)
             .with_text_bounds(vec![bounds])
-            .with_rendered_element(handle, window, cx);
+            .with_rendered_element(&handle, window, cx);
         if let Some(scope) = pane_scope {
             registration = registration.with_scope(scope);
         }
         handle.register(registration, window, cx);
-        hitbox
+        Some(PreparedParagraph {
+            handle,
+            hitbox,
+            local_range,
+            projected,
+            hovered_link,
+            mouse_down,
+            hover_key,
+            visible,
+        })
     }
 
     fn paint(
@@ -1169,34 +1329,24 @@ impl Element for SelectableParagraph {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        (handle, _): &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let Some(prep) = prepaint.as_ref() else {
+            return;
+        };
         let layout = self.styled.layout().clone();
-        #[cfg(test)]
-        {
-            super::tests::record_painted_paragraph(&self.text, &layout);
-            word_bounds_tests::record_local_layout(&self.text, &layout);
-        }
-        let projection = handle.update_runs(
-            &[
-                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
-                    .with_document_order(self.document_order),
-            ],
-            cx,
-        );
-        let (local_range, projected) = window.with_element_state::<ParagraphState, _>(
-            global_id.expect("SelectableParagraph must have a stable element id"),
-            |state, _| {
-                let state = state.expect("request_layout retained the paragraph state");
-                let cells = (state.local_range.clone(), state.projected.clone());
-                (cells, state)
-            },
-        );
-        {
-            let mut out = projected.borrow_mut();
+        let projection = if prep.visible || TextSelection::has_selection(window, cx) {
+            let projection = prep.handle.update_runs(
+                &[
+                    TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                        .with_document_order(self.document_order),
+                ],
+                cx,
+            );
+            let mut out = prep.projected.borrow_mut();
             out.clear();
             for range in projection.ranges().iter().flatten() {
                 out.push_str(&extract_copied_text(
@@ -1205,12 +1355,25 @@ impl Element for SelectableParagraph {
                     &self.omitted,
                 ));
             }
+            Some(projection)
+        } else {
+            None
+        };
+        if !prep.visible {
+            crate::perf::record_paragraph_culled();
+            return;
         }
+        crate::perf::record_paragraph_painted();
+        #[cfg(test)]
+        {
+            super::tests::record_painted_paragraph(&self.text, &layout);
+            word_bounds_tests::record_local_layout(&self.text, &layout);
+        }
+        let mask = window.content_mask().bounds;
         for (range, wash) in &self.washes {
-            self.paint_wash(&layout, range.clone(), *wash, window);
+            self.paint_wash(&layout, range.clone(), *wash, mask, window);
         }
-        let mut code_pills: Vec<(Range<usize>, Vec<Bounds<Pixels>>)> =
-            Vec::with_capacity(self.code.len());
+        let mut code_pills: Vec<(Range<usize>, Vec<Bounds<Pixels>>)> = Vec::new();
         for (range, wash) in &self.code {
             let pills: Vec<Bounds<Pixels>> = self
                 .range_quads(&layout, range.clone())
@@ -1221,15 +1384,19 @@ impl Element for SelectableParagraph {
                         Point::new(b.right() + px(2.), b.bottom() - px(1.)),
                     )
                 })
+                .filter(|pill| pill.intersects(&mask))
                 .collect();
+            if pills.is_empty() {
+                continue;
+            }
             self.paint_code_box(&pills, *wash, window);
             code_pills.push((range.clone(), pills));
         }
-        if let Some(range) = local_range.borrow().clone() {
-            self.paint_selection(&layout, range, window);
-        } else {
+        if let Some(range) = prep.local_range.borrow().clone() {
+            self.paint_selection(&layout, range, mask, window);
+        } else if let Some(projection) = projection {
             for range in projection.ranges().iter().flatten().cloned() {
-                self.paint_selection(&layout, range, window);
+                self.paint_selection(&layout, range, mask, window);
             }
         }
         self.styled.paint(
@@ -1242,29 +1409,38 @@ impl Element for SelectableParagraph {
             cx,
         );
         for &ix in &self.icons {
-            self.paint_app_icon(&layout, ix, window, cx);
+            self.paint_app_icon(&layout, ix, mask, window, cx);
         }
         // Selectable text takes the text cursor, as in Slack; links switch it to a hand.
         // Guard `index_for_position` behind `!self.links.is_empty()` and a fast `bounds.contains`
         // check, and compute the hovered link index once for both cursor style and `paint_links`.
         let mouse_pos = window.mouse_position();
-        let hovered_link =
-            if !self.links.is_empty() && bounds.contains(&mouse_pos) && hitbox.is_hovered(window) {
-                layout
-                    .index_for_position(mouse_pos)
-                    .ok()
-                    .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
-            } else {
-                None
-            };
+        let hovered_link = if !self.links.is_empty()
+            && bounds.contains(&mouse_pos)
+            && prep.hitbox.is_hovered(window)
+        {
+            layout
+                .index_for_position(mouse_pos)
+                .ok()
+                .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
+        } else {
+            None
+        };
         if hovered_link.is_none() {
-            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            window.set_cursor_style(CursorStyle::IBeam, &prep.hitbox);
         }
         if self.is_code_block || self.triple_click_line || !code_pills.is_empty() {
-            self.paint_code_clicks(handle, local_range, code_pills, &layout, hitbox, window);
+            self.paint_code_clicks(
+                &prep.handle,
+                prep.local_range.clone(),
+                code_pills,
+                &layout,
+                &prep.hitbox,
+                window,
+            );
         }
         if !self.links.is_empty() {
-            self.paint_links(global_id, hovered_link, &layout, hitbox, window);
+            self.paint_links(prep, hovered_link, &layout, mask, window);
         }
     }
 }
@@ -1886,5 +2062,490 @@ mod word_bounds_tests {
             final_count, 1,
             "pane_hitboxes must stay bounded to live panes after closing ephemeral overlays"
         );
+    }
+
+    #[gpui::test]
+    fn offscreen_paragraph_is_culled_until_selection_is_active(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            AppContext as _, Context, ElementId, IntoElement, Modifiers, MouseButton,
+            MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString,
+            Styled as _, TextRun, Window, div, point, px,
+        };
+        use gpui_kit::base::{Root, TextSelection};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const VISIBLE_TEXT: &str = "Visible alpha link";
+        const OFFSCREEN_TEXT: &str = "Offscreen beta link";
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let clicked: Rc<RefCell<Vec<super::LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let clicked_for_handler = clicked.clone();
+        let handler: super::LinkHandler = Rc::new(move |target, _, _| {
+            clicked_for_handler.borrow_mut().push(target);
+        });
+
+        struct ClippedHost {
+            pane: super::SelectionPaneId,
+            handler: super::LinkHandler,
+        }
+
+        impl Render for ClippedHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let app: &gpui::App = cx;
+                let handler = self.handler.clone();
+                let make_para =
+                    |id: &'static str, text: &'static str, order: u64, url: &'static str| {
+                        let theme =
+                            super::RunTheme::body(app, id.into(), order, Some(handler.clone()));
+                        let run = TextRun {
+                            len: text.len(),
+                            font: theme.base_font.clone(),
+                            color: theme.foreground,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        super::SelectableParagraph::new(
+                            ElementId::Name(id.into()),
+                            SharedString::from(text),
+                            vec![run],
+                            vec![(0..text.len(), super::LinkTarget::Url(url.into()))],
+                            order,
+                            &theme,
+                        )
+                    };
+
+                super::with_selection_pane(
+                    self.pane,
+                    div().w(px(300.)).h(px(200.)).overflow_hidden().child(
+                        div()
+                            .w(px(300.))
+                            .flex()
+                            .flex_col()
+                            .child(make_para(
+                                "cull-visible",
+                                VISIBLE_TEXT,
+                                100,
+                                "https://example.com/visible",
+                            ))
+                            .child(div().h(px(1000.)).flex_none())
+                            .child(make_para(
+                                "cull-offscreen",
+                                OFFSCREEN_TEXT,
+                                200,
+                                "https://example.com/offscreen",
+                            )),
+                    ),
+                )
+            }
+        }
+
+        LOCAL_LAYOUTS.with(|layouts| layouts.borrow_mut().clear());
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| ClippedHost {
+                pane: super::SelectionPaneId::default(),
+                handler,
+            });
+            Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // 1. No active selection: visible paragraph A paints & registers; off-screen paragraph B
+        //    is culled without allocating ParagraphState or registering hitboxes/links.
+        let (has_sel, live_entries) = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let win_id = window.window_handle().window_id();
+            let live = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked")
+                .entries
+                .values()
+                .filter(|entry| entry.alive.upgrade().is_some())
+                .count();
+            (TextSelection::has_selection(window, cx), live)
+        });
+        assert!(!has_sel);
+        assert_eq!(
+            live_entries, 1,
+            "only the visible paragraph may allocate ParagraphState and register when idle"
+        );
+        let (painted_visible, painted_offscreen) = LOCAL_LAYOUTS.with(|layouts| {
+            let layouts = layouts.borrow();
+            (
+                layouts.iter().any(|(t, _)| t.as_ref() == VISIBLE_TEXT),
+                layouts.iter().any(|(t, _)| t.as_ref() == OFFSCREEN_TEXT),
+            )
+        });
+        assert!(painted_visible, "visible paragraph must be painted");
+        assert!(
+            !painted_offscreen,
+            "off-screen paragraph must be culled from paint"
+        );
+
+        // Clicking at off-screen coordinates must not activate the culled paragraph's link.
+        let offscreen_pt = point(px(20.), px(1020.));
+        vcx.simulate_event(MouseDownEvent {
+            position: offscreen_pt,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: offscreen_pt,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        assert!(
+            clicked.borrow().is_empty(),
+            "culled off-screen paragraph must not fire link clicks"
+        );
+
+        // 2. Start a selection on paragraph A: TextSelection::has_selection becomes true, so
+        //    off-screen paragraph B participates in selection registration while still skipping
+        //    off-screen painting.
+        let char_pos = |byte_ix: usize| {
+            LOCAL_LAYOUTS.with(|layouts| {
+                let layout = layouts
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t.as_ref() == VISIBLE_TEXT)
+                    .map(|(_, l)| l.clone())
+                    .expect("visible paragraph layout recorded");
+                let pos = layout
+                    .position_for_index(byte_ix)
+                    .expect("character position in layout");
+                point(pos.x + px(1.), pos.y + layout.line_height() / 2.)
+            })
+        };
+        let p_start = char_pos(0);
+        let p_end = char_pos("Visible".len());
+        vcx.simulate_event(MouseDownEvent {
+            position: p_start,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: p_end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p_end,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+
+        LOCAL_LAYOUTS.with(|layouts| layouts.borrow_mut().clear());
+        let (has_sel, selected, live_entries) = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let win_id = window.window_handle().window_id();
+            let live = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked")
+                .entries
+                .values()
+                .filter(|entry| entry.alive.upgrade().is_some())
+                .count();
+            (
+                TextSelection::has_selection(window, cx),
+                TextSelection::selected_text(window, cx),
+                live,
+            )
+        });
+        assert!(has_sel, "selection must be active after dragging");
+        assert!(
+            selected.contains("Visible"),
+            "drag must select 'Visible', got {selected:?}"
+        );
+        assert_eq!(
+            live_entries, 2,
+            "off-screen paragraph must register to participate while selection is active"
+        );
+        let (painted_visible, painted_offscreen) = LOCAL_LAYOUTS.with(|layouts| {
+            let layouts = layouts.borrow();
+            (
+                layouts.iter().any(|(t, _)| t.as_ref() == VISIBLE_TEXT),
+                layouts.iter().any(|(t, _)| t.as_ref() == OFFSCREEN_TEXT),
+            )
+        });
+        assert!(painted_visible, "visible paragraph must still paint");
+        assert!(
+            !painted_offscreen,
+            "off-screen paragraph must still skip painting quads/text during active selection"
+        );
+
+        // 3. Clearing the selection returns to culling the off-screen paragraph cleanly.
+        let (has_sel, live_entries) = vcx.update(|window, cx| {
+            TextSelection::clear(window, cx);
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let win_id = window.window_handle().window_id();
+            let live = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked")
+                .entries
+                .values()
+                .filter(|entry| entry.alive.upgrade().is_some())
+                .count();
+            (TextSelection::has_selection(window, cx), live)
+        });
+        assert!(!has_sel, "selection must be cleared");
+        assert_eq!(
+            live_entries, 1,
+            "clearing selection must reclaim the off-screen paragraph's ParagraphState"
+        );
+    }
+
+    #[gpui::test]
+    fn range_quads_handles_single_line_and_wrapped_multiline_spans(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Bounds, Context, ElementId, IntoElement, ParentElement as _, Pixels, Point, Render,
+            SharedString, Styled as _, TextLayout, TextRun, Window, div, px,
+        };
+        use std::ops::Range;
+
+        const WRAPPED_TEXT: &str = "prefix alpha_one_segment beta_two_segment gamma_three_segment delta_four_segment suffix";
+        const UTF8_TEXT: &str =
+            "pre café_αβγ_🚀_segment_one café_αβγ_🚀_segment_two café_αβγ_🚀_segment_three end";
+        const NEWLINE_TEXT: &str = "first_line\n\nthird_line";
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct WrapHost;
+
+        impl Render for WrapHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let app: &gpui::App = cx;
+                let make_para = |id: &'static str, text: &'static str, order: u64| {
+                    let theme = super::RunTheme::body(app, id.into(), order, None);
+                    // GPUI requires TextRuns not to span across `\n`; emit one run per line piece.
+                    let runs: Vec<TextRun> = text
+                        .split_inclusive('\n')
+                        .map(|piece| TextRun {
+                            len: piece.len(),
+                            font: theme.base_font.clone(),
+                            color: theme.foreground,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        })
+                        .collect();
+                    super::SelectableParagraph::new(
+                        ElementId::Name(id.into()),
+                        SharedString::from(text),
+                        runs,
+                        Vec::new(),
+                        order,
+                        &theme,
+                    )
+                };
+
+                div()
+                    .w(px(140.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(make_para("rq-wrapped", WRAPPED_TEXT, 10))
+                    .child(make_para("rq-utf8", UTF8_TEXT, 20))
+                    .child(make_para("rq-newline", NEWLINE_TEXT, 30))
+            }
+        }
+
+        // Reference linear-scan oracle matching the original per-char range_quads algorithm.
+        fn reference_range_quads(
+            text: &str,
+            layout: &TextLayout,
+            range: Range<usize>,
+        ) -> Vec<Bounds<Pixels>> {
+            let (Some(start), Some(end)) = (
+                layout.position_for_index(range.start),
+                layout.position_for_index(range.end),
+            ) else {
+                return Vec::new();
+            };
+            let line_height = layout.line_height();
+            let quad = |y: Pixels, left: Pixels, right: Pixels| {
+                Bounds::from_corners(Point::new(left, y), Point::new(right, y + line_height))
+            };
+            if start.y == end.y {
+                return vec![quad(start.y, start.x, end.x)];
+            }
+            let left = layout.bounds().left();
+            let mut quads = Vec::new();
+            let (mut y, mut from, mut to) = (start.y, start.x, start.x);
+            for ix in (range.start..=range.end).filter(|ix| text.is_char_boundary(*ix)) {
+                let Some(at) = layout.position_for_index(ix) else {
+                    continue;
+                };
+                if at.y == y {
+                    to = to.max(at.x);
+                    continue;
+                }
+                if to - from > px(1.) {
+                    quads.push(quad(y, from, to));
+                }
+                (y, from, to) = (at.y, left, at.x);
+            }
+            if to - from > px(1.) {
+                quads.push(quad(y, from, to));
+            }
+            quads
+        }
+
+        LOCAL_LAYOUTS.with(|layouts| layouts.borrow_mut().clear());
+        let (_view, vcx) = cx.add_window_view(|_, _| WrapHost);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let layout_for = |needle: &str| {
+            LOCAL_LAYOUTS.with(|layouts| {
+                layouts
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t.as_ref() == needle)
+                    .map(|(_, l)| l.clone())
+                    .expect("paragraph layout recorded")
+            })
+        };
+
+        let make_probe = |text: &'static str, cx: &gpui::App| {
+            let theme = super::RunTheme::body(cx, "rq-probe".into(), 0, None);
+            let run = TextRun {
+                len: text.len(),
+                font: theme.base_font.clone(),
+                color: theme.foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            super::SelectableParagraph::new(
+                ElementId::Name("rq-probe".into()),
+                SharedString::from(text),
+                vec![run],
+                Vec::new(),
+                0,
+                &theme,
+            )
+        };
+
+        let wrapped_layout = layout_for(WRAPPED_TEXT);
+        let utf8_layout = layout_for(UTF8_TEXT);
+        let newline_layout = layout_for(NEWLINE_TEXT);
+
+        vcx.update(|_, cx| {
+            let wrapped_para = make_probe(WRAPPED_TEXT, cx);
+
+            // 1. Single-line range (O(1) fast path).
+            let single_range = 0.."prefix".len();
+            let single = wrapped_para.range_quads(&wrapped_layout, single_range.clone());
+            assert_eq!(
+                single.len(),
+                1,
+                "single-line span produces exactly one quad"
+            );
+            assert_eq!(
+                single,
+                reference_range_quads(WRAPPED_TEXT, &wrapped_layout, single_range),
+            );
+
+            // 2. Multi-line (>= 3 lines) wrapped inline code / mention span.
+            let span_start = "prefix ".len();
+            let span_end = WRAPPED_TEXT.len() - " suffix".len();
+            let multi_range = span_start..span_end;
+            let multi = wrapped_para.range_quads(&wrapped_layout, multi_range.clone());
+            assert!(
+                multi.len() >= 3,
+                "wrapped range in 140px column must span at least 3 lines, got {}",
+                multi.len()
+            );
+            assert_eq!(
+                multi,
+                reference_range_quads(WRAPPED_TEXT, &wrapped_layout, multi_range),
+                "binary-search range_quads must match linear scan for 3+ wrapped lines"
+            );
+
+            // 3. Range starting directly on a wrap boundary: closing line gets no box.
+            let first_y = wrapped_layout.position_for_index(0).expect("start pos").y;
+            let wrap_boundary = WRAPPED_TEXT
+                .char_indices()
+                .map(|(ix, _)| ix)
+                .take_while(|&ix| {
+                    wrapped_layout
+                        .position_for_index(ix)
+                        .is_some_and(|p| p.y == first_y)
+                })
+                .last()
+                .expect("wrap boundary on line 0");
+            let boundary_range = wrap_boundary..span_end;
+            let boundary_quads = wrapped_para.range_quads(&wrapped_layout, boundary_range.clone());
+            assert_eq!(
+                boundary_quads,
+                reference_range_quads(WRAPPED_TEXT, &wrapped_layout, boundary_range),
+                "range starting at wrap boundary must match linear scan"
+            );
+            assert!(
+                boundary_quads
+                    .first()
+                    .expect("wrapped range produces at least one quad")
+                    .top()
+                    > first_y,
+                "line only touched at wrap boundary must not emit a quad"
+            );
+
+            // 4. Multi-byte UTF-8 wrapped span.
+            let utf8_para = make_probe(UTF8_TEXT, cx);
+            let utf8_range = "pre ".len()..UTF8_TEXT.len() - " end".len();
+            let utf8_quads = utf8_para.range_quads(&utf8_layout, utf8_range.clone());
+            assert!(
+                utf8_quads.len() >= 3,
+                "UTF-8 wrapped range must span at least 3 lines, got {}",
+                utf8_quads.len()
+            );
+            assert_eq!(
+                utf8_quads,
+                reference_range_quads(UTF8_TEXT, &utf8_layout, utf8_range),
+                "binary-search range_quads must match linear scan for multi-byte UTF-8"
+            );
+
+            // 5. Hard newlines with an empty middle line.
+            let nl_para = make_probe(NEWLINE_TEXT, cx);
+            let nl_range = 0..NEWLINE_TEXT.len();
+            let nl_quads = nl_para.range_quads(&newline_layout, nl_range.clone());
+            assert_eq!(
+                nl_quads.len(),
+                2,
+                "empty middle line between hard newlines must not emit a quad"
+            );
+            assert_eq!(
+                nl_quads,
+                reference_range_quads(NEWLINE_TEXT, &newline_layout, nl_range),
+                "binary-search range_quads must match linear scan across hard newlines"
+            );
+        });
     }
 }

@@ -1715,35 +1715,7 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
         theme.foreground,
         theme.muted_foreground,
     );
-    let columns: Vec<(String, String)> = raw["columns"]
-        .as_array()
-        .or_else(|| raw["headers"].as_array())
-        .map(|cols| {
-            cols.iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if let Some(s) = col.as_str() {
-                        (s.to_owned(), s.to_owned())
-                    } else {
-                        let key = col["key"]
-                            .as_str()
-                            .or_else(|| col["id"].as_str())
-                            .or_else(|| col["name"].as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| i.to_string());
-                        let label = col["label"]
-                            .as_str()
-                            .or_else(|| text_of(&col["label"]))
-                            .or_else(|| col["name"].as_str())
-                            .or_else(|| text_of(&col["title"]))
-                            .unwrap_or(&key)
-                            .to_owned();
-                        (key, label)
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let parsed = parse_cached_data_table_block(raw);
 
     let mut table = v_flex()
         .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
@@ -1755,12 +1727,12 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
         .border_color(border)
         .overflow_hidden();
 
-    if !columns.is_empty() {
+    if !parsed.headers.is_empty() {
         let mut hdr = h_flex()
             .w_full()
             .bg(header_bg)
             .font_weight(FontWeight::SEMIBOLD);
-        for (c_ix, (_, label)) in columns.iter().enumerate() {
+        for (c_ix, label) in parsed.headers.iter().enumerate() {
             hdr = hdr.child(
                 div()
                     .flex_1()
@@ -1770,67 +1742,58 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
                     .text_xs()
                     .text_color(fg)
                     .when(c_ix > 0, |c| c.border_l_1().border_color(border))
-                    .child(plain_label(label, cx)),
+                    .child(plain_label(label.as_ref(), cx)),
             );
         }
         table = table.child(hdr);
     }
 
-    if let Some(rows) = raw["rows"].as_array() {
-        for (r_ix, row) in rows.iter().enumerate() {
-            let mut row_el = h_flex()
-                .w_full()
-                .items_start()
-                .border_t_1()
-                .border_color(border);
-            let cell_values: Vec<Json> = if let Some(arr) = row.as_array() {
-                arr.clone()
-            } else if let Some(obj) = row.as_object() {
-                columns
-                    .iter()
-                    .map(|(k, _)| obj.get(k).cloned().unwrap_or(Json::Null))
-                    .collect()
-            } else {
-                continue;
+    for (r_ix, cells) in parsed.rows.iter().enumerate() {
+        let mut row_el = h_flex()
+            .w_full()
+            .items_start()
+            .border_t_1()
+            .border_color(border);
+        for (c_ix, cell) in cells.iter().enumerate() {
+            let cell_body: AnyElement = match cell {
+                ParsedDataTableCell::TextObjectMrkdwn { text, verbatim } => {
+                    messages::mrkdwn_with_verbatim(text.as_ref(), kcx, false, *verbatim, cx)
+                        .into_any_element()
+                }
+                ParsedDataTableCell::TextObjectPlain(text) => div()
+                    .child(plain_label(text.as_ref(), cx))
+                    .into_any_element(),
+                ParsedDataTableCell::Plain(text) => div()
+                    .text_xs()
+                    .text_color(fg)
+                    .child(plain_label(text.as_ref(), cx))
+                    .into_any_element(),
+                ParsedDataTableCell::Literal(text) => div()
+                    .text_xs()
+                    .text_color(fg)
+                    .child(text.clone())
+                    .into_any_element(),
+                ParsedDataTableCell::Empty => div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("—")
+                    .into_any_element(),
             };
-            for (c_ix, val) in cell_values.iter().enumerate() {
-                let cell_body: AnyElement = if let Some(el) = text_object(val, kcx, false, cx) {
-                    el
-                } else if let Some(s) = val.as_str() {
-                    div()
-                        .text_xs()
-                        .text_color(fg)
-                        .child(plain_label(s, cx))
-                        .into_any_element()
-                } else if val.is_number() || val.is_boolean() {
-                    div()
-                        .text_xs()
-                        .text_color(fg)
-                        .child(val.to_string())
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("—")
-                        .into_any_element()
-                };
-                row_el = row_el.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "bk-dt-{}-{ix}-{r_ix}-{c_ix}",
-                            kcx.ts.as_str()
-                        )))
-                        .flex_1()
-                        .min_w_0()
-                        .px_2p5()
-                        .py_1p5()
-                        .when(c_ix > 0, |c| c.border_l_1().border_color(border))
-                        .child(cell_body),
-                );
-            }
-            table = table.child(row_el);
+            row_el = row_el.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "bk-dt-{}-{ix}-{r_ix}-{c_ix}",
+                        kcx.ts.as_str()
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1p5()
+                    .when(c_ix > 0, |c| c.border_l_1().border_color(border))
+                    .child(cell_body),
+            );
         }
+        table = table.child(row_el);
     }
     table
 }
@@ -1913,15 +1876,7 @@ pub(super) fn citation_element(element: &Json, ix: usize, kcx: &KitCx, cx: &App)
 pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
     let theme = cx.theme();
     let (border, header_bg, fg) = (theme.border, theme.secondary, theme.foreground);
-    let alignments: Vec<&str> = raw["column_settings"]
-        .as_array()
-        .map(|cols| {
-            cols.iter()
-                .map(|c| c["align"].as_str().unwrap_or("left"))
-                .collect()
-        })
-        .unwrap_or_default();
-    let rows = raw["rows"].as_array();
+    let parsed = parse_cached_table_block(raw);
     let mut table = v_flex()
         .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
         .w_full()
@@ -1933,55 +1888,47 @@ pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
         .overflow_hidden()
         .text_xs()
         .text_color(fg);
-    if let Some(rows) = rows {
-        for (r_ix, row) in rows.iter().enumerate() {
-            let Some(cells) = row.as_array() else {
-                continue;
-            };
-            let is_header = r_ix == 0;
-            let mut row_el = h_flex()
-                .w_full()
-                .items_stretch()
-                .when(is_header, |r| {
-                    r.bg(header_bg).font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(r_ix > 0, |r| r.border_t_1().border_color(border));
-            for (c_ix, cell) in cells.iter().enumerate() {
-                let align = alignments.get(c_ix).copied().unwrap_or("left");
-                let content: AnyElement = match cell["type"].as_str() {
-                    Some("rich_text") => {
-                        if let Some(block) = parse_cached_rich_text_block(cell) {
-                            let cell_ts =
-                                Ts::new(format!("{}-t{ix}r{r_ix}c{c_ix}", kcx.ts.as_str()));
-                            let nested = kcx.nested(kcx.fixtures, kcx.kit, &cell_ts);
-                            v_flex()
-                                .min_w_0()
-                                .children(messages::render_block(&block, 0, &nested, false, cx))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .child(plain_label(cell["text"].as_str().unwrap_or_default(), cx))
-                                .into_any_element()
-                        }
-                    }
-                    _ => div()
-                        .child(plain_label(cell["text"].as_str().unwrap_or_default(), cx))
-                        .into_any_element(),
-                };
-                row_el = row_el.child(
-                    div()
-                        .flex_1()
+    for (r_ix, cells) in parsed.rows.iter().enumerate() {
+        let is_header = r_ix == 0;
+        let mut row_el = h_flex()
+            .w_full()
+            .items_stretch()
+            .when(is_header, |r| {
+                r.bg(header_bg).font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(r_ix > 0, |r| r.border_t_1().border_color(border));
+        for (c_ix, cell) in cells.iter().enumerate() {
+            let align = parsed
+                .alignments
+                .get(c_ix)
+                .copied()
+                .unwrap_or(TableAlign::Left);
+            let content: AnyElement = match cell {
+                ParsedTableCell::RichText(block) => {
+                    let cell_ts = Ts::new(format!("{}-t{ix}r{r_ix}c{c_ix}", kcx.ts.as_str()));
+                    let nested = kcx.nested(kcx.fixtures, kcx.kit, &cell_ts);
+                    v_flex()
                         .min_w_0()
-                        .px_2p5()
-                        .py_1p5()
-                        .when(c_ix > 0, |c| c.border_l_1().border_color(border))
-                        .when(align == "right", |c| c.flex().justify_end())
-                        .when(align == "center", |c| c.flex().justify_center())
-                        .child(content),
-                );
-            }
-            table = table.child(row_el);
+                        .children(messages::render_block(block, 0, &nested, false, cx))
+                        .into_any_element()
+                }
+                ParsedTableCell::Plain(text) => div()
+                    .child(plain_label(text.as_ref(), cx))
+                    .into_any_element(),
+            };
+            row_el = row_el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1p5()
+                    .when(c_ix > 0, |c| c.border_l_1().border_color(border))
+                    .when(align == TableAlign::Right, |c| c.flex().justify_end())
+                    .when(align == TableAlign::Center, |c| c.flex().justify_center())
+                    .child(content),
+            );
         }
+        table = table.child(row_el);
     }
     table
 }

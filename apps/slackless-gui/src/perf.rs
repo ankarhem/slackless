@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 /// Renders slower than this (ms) are counted as slow frames (> 60fps 16.6ms budget with margin).
@@ -20,6 +21,9 @@ pub const JANK_RENDER_MS: f64 = 50.0;
 const SLOW_SCROLL_CADENCE_MS: f64 = 34.0;
 /// Maximum frame-to-frame interval treated as a continuous-scroll stall rather than an idle gap.
 const MAX_SCROLL_CADENCE_GAP: Duration = Duration::from_millis(2000);
+/// Maximum scroll-event-to-paint latency treated as real first-frame input lag rather than a stale
+/// scroll timestamp left over from a clamped edge, zero-delta momentum event, or popout window.
+const MAX_SCROLL_INPUT_LAG: Duration = Duration::from_millis(500);
 /// Minimum interval between log lines for the same `(view, op)` bucket so bursts never spam logs.
 const LOG_COOLDOWN: Duration = Duration::from_secs(2);
 /// Active scroll window used to identify scroll-time jank and coalesce transient hover churn.
@@ -34,6 +38,38 @@ struct BucketStats {
     last_detail: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FrameCounts {
+    rows: u32,
+    row_render_ms: f64,
+    paragraphs_painted: u32,
+    paragraphs_culled: u32,
+}
+
+impl FrameCounts {
+    fn append_detail(self, out: &mut String, ctx_detail: &str) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let _ = write!(
+            out,
+            "rows={} row_render_ms={:.1}",
+            self.rows, self.row_render_ms
+        );
+        if self.paragraphs_painted > 0 || self.paragraphs_culled > 0 {
+            let _ = write!(
+                out,
+                " para_painted={} para_culled={}",
+                self.paragraphs_painted, self.paragraphs_culled
+            );
+        }
+        if !ctx_detail.is_empty() {
+            out.push(' ');
+            out.push_str(ctx_detail);
+        }
+    }
+}
+
 #[derive(Default)]
 struct PerfState {
     buckets: HashMap<(&'static str, &'static str), BucketStats>,
@@ -43,6 +79,8 @@ struct PerfState {
     prev_frame_scrolling: bool,
     frame_row_count: u32,
     frame_row_render_ms: f64,
+    frame_paragraphs_painted: u32,
+    frame_paragraphs_culled: u32,
 }
 
 thread_local! {
@@ -92,7 +130,7 @@ fn scroll_settle_remaining_at(now: Instant) -> Option<Duration> {
     })
 }
 
-/// Mark the start of the root window's `prepaint` pass and reset per-frame list-row counters.
+/// Mark the start of the root window's `prepaint` pass and reset per-frame counters.
 pub fn begin_frame_prepaint() {
     begin_frame_prepaint_at(Instant::now());
 }
@@ -103,6 +141,8 @@ fn begin_frame_prepaint_at(now: Instant) {
         state.frame_prepaint_start = Some(now);
         state.frame_row_count = 0;
         state.frame_row_render_ms = 0.0;
+        state.frame_paragraphs_painted = 0;
+        state.frame_paragraphs_culled = 0;
     });
 }
 
@@ -115,9 +155,26 @@ pub fn record_list_row_render(elapsed_ms: f64) {
     });
 }
 
+/// Record that one paragraph was painted during the current frame.
+pub fn record_paragraph_painted() {
+    PERF.with(|state| {
+        let mut state = state.borrow_mut();
+        state.frame_paragraphs_painted = state.frame_paragraphs_painted.saturating_add(1);
+    });
+}
+
+/// Record that one offscreen paragraph was culled before shaping/painting during the current frame.
+pub fn record_paragraph_culled() {
+    PERF.with(|state| {
+        let mut state = state.borrow_mut();
+        state.frame_paragraphs_culled = state.frame_paragraphs_culled.saturating_add(1);
+    });
+}
+
 /// Finish the root window's frame measurement during `paint`, recording full-frame draw jank
-/// (`("Window", "draw")`) and continuous-scroll cadence stalls (`("Window", "scroll_cadence")`).
-/// `detail` is evaluated lazily only when a frame exceeds a threshold.
+/// (`("Window", "draw")`), continuous-scroll cadence stalls (`("Window", "scroll_cadence")`), and
+/// first-frame scroll input lag (`("Window", "scroll_input")`). `detail` is evaluated lazily only
+/// when a frame exceeds a threshold.
 pub fn finish_frame_paint(detail: impl FnOnce() -> String) {
     let (draw_report, cadence_report) = finish_frame_paint_at(detail, Instant::now());
     if let Some(report) = draw_report {
@@ -132,7 +189,7 @@ fn finish_frame_paint_at(
     detail: impl FnOnce() -> String,
     now: Instant,
 ) -> (Option<PerfReport>, Option<PerfReport>) {
-    let (start, prev_end, prev_scrolling, last_scroll, rows, row_render_ms) = PERF.with(|state| {
+    let (start, prev_end, prev_scrolling, last_scroll, counts) = PERF.with(|state| {
         let mut state = state.borrow_mut();
         let start = state.frame_prepaint_start.take();
         let prev_end = state.last_frame_end.replace(now);
@@ -141,26 +198,35 @@ fn finish_frame_paint_at(
         let scrolling =
             last_scroll.is_some_and(|t| now.saturating_duration_since(t) <= ACTIVE_SCROLL_WINDOW);
         state.prev_frame_scrolling = scrolling;
-        let rows = state.frame_row_count;
-        let row_render_ms = state.frame_row_render_ms;
+        let counts = FrameCounts {
+            rows: state.frame_row_count,
+            row_render_ms: state.frame_row_render_ms,
+            paragraphs_painted: state.frame_paragraphs_painted,
+            paragraphs_culled: state.frame_paragraphs_culled,
+        };
         state.frame_row_count = 0;
         state.frame_row_render_ms = 0.0;
-        (
-            start,
-            prev_end,
-            prev_scrolling,
-            last_scroll,
-            rows,
-            row_render_ms,
-        )
+        state.frame_paragraphs_painted = 0;
+        state.frame_paragraphs_culled = 0;
+        (start, prev_end, prev_scrolling, last_scroll, counts)
     });
 
     let draw_ms = start.map_or(0.0, |s| {
         now.saturating_duration_since(s).as_secs_f64() * 1000.0
     });
+    let post_paint_ms = match (start, prev_end) {
+        (Some(s), Some(prev)) => s.saturating_duration_since(prev).as_secs_f64() * 1000.0,
+        _ => 0.0,
+    };
+    let scroll_since_prev = last_scroll.filter(|t| prev_end.is_none_or(|prev| *t >= prev));
+    let scroll_lag_ms =
+        scroll_since_prev.map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0);
+    let max_input_lag_ms = MAX_SCROLL_INPUT_LAG.as_secs_f64() * 1000.0;
+    let prev_gap = prev_end.map(|prev| now.saturating_duration_since(prev));
+    let idle_after_scroll =
+        prev_scrolling && prev_gap.is_some_and(|gap| gap > MAX_SCROLL_CADENCE_GAP);
     let interval_ms = prev_end.and_then(|prev| {
-        let scroll_active = prev_scrolling || last_scroll.is_some_and(|t| t >= prev);
-        if !scroll_active {
+        if !(prev_scrolling && last_scroll.is_some_and(|t| t >= prev)) {
             return None;
         }
         let gap = now.saturating_duration_since(prev);
@@ -169,7 +235,10 @@ fn finish_frame_paint_at(
 
     let slow_draw = draw_ms >= SLOW_RENDER_MS;
     let slow_cadence = interval_ms.is_some_and(|ms| ms >= SLOW_SCROLL_CADENCE_MS);
-    if !slow_draw && !slow_cadence {
+    let bounded_scroll_input = (!slow_cadence && !idle_after_scroll)
+        .then(|| scroll_lag_ms.filter(|ms| *ms >= SLOW_RENDER_MS && *ms <= max_input_lag_ms))
+        .flatten();
+    if !slow_draw && !slow_cadence && bounded_scroll_input.is_none() {
         return (None, None);
     }
 
@@ -180,38 +249,46 @@ fn finish_frame_paint_at(
             "draw",
             draw_ms,
             || {
-                if ctx_detail.is_empty() {
-                    format!("rows={rows} row_render_ms={row_render_ms:.1}")
-                } else {
-                    format!("rows={rows} row_render_ms={row_render_ms:.1} {ctx_detail}")
-                }
+                let mut out = String::new();
+                counts.append_detail(&mut out, &ctx_detail);
+                out
             },
             now,
         )
     } else {
         None
     };
-    let cadence_report = if let Some(interval_ms) =
-        interval_ms.filter(|ms| *ms >= SLOW_SCROLL_CADENCE_MS)
-    {
-        record_sample_at(
-            "Window",
-            "scroll_cadence",
-            interval_ms,
-            || {
-                if ctx_detail.is_empty() {
-                    format!("draw_ms={draw_ms:.1} rows={rows} row_render_ms={row_render_ms:.1}")
-                } else {
-                    format!(
-                        "draw_ms={draw_ms:.1} rows={rows} row_render_ms={row_render_ms:.1} {ctx_detail}"
-                    )
-                }
-            },
-            now,
-        )
-    } else {
-        None
-    };
+    let cadence_report =
+        if let Some(interval_ms) = interval_ms.filter(|ms| *ms >= SLOW_SCROLL_CADENCE_MS) {
+            record_sample_at(
+                "Window",
+                "scroll_cadence",
+                interval_ms,
+                || {
+                    let mut out = format!("draw_ms={draw_ms:.1} post_paint_ms={post_paint_ms:.1}");
+                    if let Some(lag_ms) = scroll_lag_ms {
+                        let _ = write!(out, " scroll_lag_ms={lag_ms:.1}");
+                    }
+                    counts.append_detail(&mut out, &ctx_detail);
+                    out
+                },
+                now,
+            )
+        } else if let Some(lag_ms) = bounded_scroll_input {
+            record_sample_at(
+                "Window",
+                "scroll_input",
+                lag_ms,
+                || {
+                    let mut out = format!("draw_ms={draw_ms:.1} scroll_lag_ms={lag_ms:.1}");
+                    counts.append_detail(&mut out, &ctx_detail);
+                    out
+                },
+                now,
+            )
+        } else {
+            None
+        };
     (draw_report, cadence_report)
 }
 
@@ -506,7 +583,7 @@ mod tests {
         assert!((cadence.elapsed_ms - 60.0).abs() < 0.1);
         assert_eq!(
             cadence.detail,
-            "draw_ms=4.0 rows=1 row_render_ms=1.2 channel=C0ENG"
+            "draw_ms=4.0 post_paint_ms=56.0 scroll_lag_ms=0.0 rows=1 row_render_ms=1.2 channel=C0ENG"
         );
 
         // Idle gap (> 2000ms since `last_frame_end`, past cooldown): even when a fresh scroll
@@ -561,8 +638,10 @@ mod tests {
         assert!(draw.is_none());
         assert!(cadence.is_none());
 
-        // 150ms scroll freeze (> ACTIVE_SCROLL_WINDOW 120ms, <= 2000ms): must be reported!
+        // 150ms scroll freeze (> ACTIVE_SCROLL_WINDOW 120ms, <= 2000ms) driven by a new scroll
+        // event after the previous frame: must be reported!
         let t_stall = t0 + Duration::from_millis(155);
+        record_scroll_activity_at(t0 + Duration::from_millis(20));
         begin_frame_prepaint_at(t_stall - Duration::from_millis(4));
         let (draw, cadence) = finish_frame_paint_at(|| "channel=C0STALL".to_owned(), t_stall);
         assert!(draw.is_none());
@@ -570,6 +649,10 @@ mod tests {
         assert_eq!(cadence.view, "Window");
         assert_eq!(cadence.op, "scroll_cadence");
         assert!((cadence.elapsed_ms - 150.0).abs() < 0.1);
+        assert_eq!(
+            cadence.detail,
+            "draw_ms=4.0 post_paint_ms=146.0 scroll_lag_ms=135.0 rows=0 row_render_ms=0.0 channel=C0STALL"
+        );
 
         // 2500ms idle gap (> 2000ms): must be ignored even when a new scroll gesture starts.
         let t_idle = t_stall + Duration::from_millis(2500);
@@ -591,5 +674,254 @@ mod tests {
         begin_frame_prepaint_at(t_ns + Duration::from_millis(150));
         let (_, cadence) = finish_frame_paint_at(String::new, t_ns + Duration::from_millis(154));
         assert!(cadence.is_none());
+    }
+
+    #[test]
+    fn idle_to_fresh_scroll_never_false_alarms_scroll_cadence() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // Idle frame at t=0 sets prev_frame_scrolling = false.
+        begin_frame_prepaint_at(t0);
+        let (draw, cadence) = finish_frame_paint_at(|| "channel=C0IDLE".to_owned(), t0);
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Fresh scroll event at t=500ms, painted in 3ms (draw_ms=3ms, scroll_lag_ms=3ms):
+        // must NOT measure the 500ms idle pause as a scroll_cadence stall.
+        let t_scroll = t0 + Duration::from_millis(500);
+        record_scroll_activity_at(t_scroll);
+        begin_frame_prepaint_at(t_scroll);
+        let mut called = false;
+        let (draw, cadence) = finish_frame_paint_at(
+            || {
+                called = true;
+                "channel=C0IDLE".to_owned()
+            },
+            t_scroll + Duration::from_millis(3),
+        );
+        assert!(draw.is_none());
+        assert!(
+            cadence.is_none(),
+            "idle-to-scroll transition with 3ms lag must not emit scroll_cadence"
+        );
+        assert!(
+            !called,
+            "detail closure must stay lazy on fast fresh scroll"
+        );
+
+        // Scroll-stop settle frame (prev_frame_scrolling = true, NO new scroll event after prev):
+        // must also NOT false-alarm scroll_cadence.
+        let t_settle = t_scroll + Duration::from_millis(140);
+        begin_frame_prepaint_at(t_settle - Duration::from_millis(3));
+        let (draw, cadence) = finish_frame_paint_at(|| "channel=C0IDLE".to_owned(), t_settle);
+        assert!(draw.is_none());
+        assert!(
+            cadence.is_none(),
+            "non-scroll settle frame after scrolling stops must not emit scroll_cadence"
+        );
+    }
+
+    #[test]
+    fn continuous_scroll_cadence_reports_post_paint_and_paragraph_counts() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // Frame 1: actively scrolling at t=0.
+        record_scroll_activity_at(t0);
+        begin_frame_prepaint_at(t0);
+        let (draw, cadence) = finish_frame_paint_at(|| "channel=C0PARA".to_owned(), t0);
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Frame 2: scroll event at t=5ms, prepaint at t=45ms, paint end at t=48ms
+        // (elapsed_ms=48.0, draw_ms=3.0, post_paint_ms=45.0, scroll_lag_ms=43.0).
+        // Below JANK_RENDER_MS (50ms), the first slow sample warms the bucket.
+        record_scroll_activity_at(t0 + Duration::from_millis(5));
+        begin_frame_prepaint_at(t0 + Duration::from_millis(45));
+        for _ in 0..7 {
+            record_paragraph_painted();
+        }
+        for _ in 0..19 {
+            record_paragraph_culled();
+        }
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0PARA".to_owned(),
+            t0 + Duration::from_millis(48),
+        );
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Frame 3: second 48ms continuous-scroll stall flushes immediately with exact breakdown.
+        let t1 = t0 + Duration::from_millis(48);
+        record_scroll_activity_at(t1 + Duration::from_millis(5));
+        begin_frame_prepaint_at(t1 + Duration::from_millis(45));
+        for _ in 0..5 {
+            record_paragraph_painted();
+        }
+        for _ in 0..14 {
+            record_paragraph_culled();
+        }
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0PARA".to_owned(),
+            t1 + Duration::from_millis(48),
+        );
+        assert!(draw.is_none());
+        let cadence =
+            cadence.expect("second 48ms continuous scroll stall must emit scroll_cadence");
+        assert_eq!(cadence.view, "Window");
+        assert_eq!(cadence.op, "scroll_cadence");
+        assert_eq!(cadence.slow_count, 2);
+        assert!((cadence.elapsed_ms - 48.0).abs() < 0.1);
+        assert_eq!(
+            cadence.detail,
+            "draw_ms=3.0 post_paint_ms=45.0 scroll_lag_ms=43.0 rows=0 row_render_ms=0.0 para_painted=5 para_culled=14 channel=C0PARA"
+        );
+    }
+
+    #[test]
+    fn slow_first_frame_scroll_input_lag_is_still_caught() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // Idle frame at t=0.
+        begin_frame_prepaint_at(t0);
+        let (draw, cadence) = finish_frame_paint_at(|| "channel=C0LAG".to_owned(), t0);
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // First scroll after idle at t=500ms, painted at t=545ms (scroll_lag_ms=45ms, draw_ms=3ms):
+        // buffered as sample #1 (< JANK_RENDER_MS).
+        record_scroll_activity_at(t0 + Duration::from_millis(500));
+        begin_frame_prepaint_at(t0 + Duration::from_millis(542));
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0LAG".to_owned(),
+            t0 + Duration::from_millis(545),
+        );
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Return to idle at t=1000ms (no new scroll event -> prev_frame_scrolling = false).
+        begin_frame_prepaint_at(t0 + Duration::from_millis(997));
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0LAG".to_owned(),
+            t0 + Duration::from_millis(1000),
+        );
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Second slow first-frame scroll after idle (scroll_lag_ms=45ms, draw_ms=3ms) flushes!
+        record_scroll_activity_at(t0 + Duration::from_millis(1500));
+        begin_frame_prepaint_at(t0 + Duration::from_millis(1542));
+        record_paragraph_painted();
+        record_paragraph_culled();
+        record_paragraph_culled();
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0LAG".to_owned(),
+            t0 + Duration::from_millis(1545),
+        );
+        assert!(draw.is_none());
+        let lag = cadence.expect("slow first-frame scroll input lag must be reported");
+        assert_eq!(lag.view, "Window");
+        assert_eq!(lag.op, "scroll_input");
+        assert_eq!(lag.slow_count, 2);
+        assert!((lag.elapsed_ms - 45.0).abs() < 0.1);
+        assert_eq!(
+            lag.detail,
+            "draw_ms=3.0 scroll_lag_ms=45.0 rows=0 row_render_ms=0.0 para_painted=1 para_culled=2 channel=C0LAG"
+        );
+
+        // Severe (>= 50ms) first-frame input lag after cooldown reports immediately on sample #1.
+        reset_for_test();
+        let t_sev = Instant::now();
+        begin_frame_prepaint_at(t_sev);
+        let _ = finish_frame_paint_at(String::new, t_sev);
+        record_scroll_activity_at(t_sev + Duration::from_millis(500));
+        begin_frame_prepaint_at(t_sev + Duration::from_millis(552));
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0LAG".to_owned(),
+            t_sev + Duration::from_millis(555),
+        );
+        assert!(draw.is_none());
+        let lag = cadence.expect("severe 55ms first-frame scroll lag must report immediately");
+        assert_eq!(lag.view, "Window");
+        assert_eq!(lag.op, "scroll_input");
+        assert_eq!(lag.slow_count, 1);
+        assert!((lag.elapsed_ms - 55.0).abs() < 0.1);
+        assert_eq!(
+            lag.detail,
+            "draw_ms=3.0 scroll_lag_ms=55.0 rows=0 row_render_ms=0.0 channel=C0LAG"
+        );
+    }
+
+    #[test]
+    fn frame_draw_includes_and_resets_paragraph_counts() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        begin_frame_prepaint_at(t0);
+        record_paragraph_painted();
+        record_paragraph_painted();
+        record_paragraph_culled();
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0DRAW".to_owned(),
+            t0 + Duration::from_millis(60),
+        );
+        let draw = draw.expect("60ms draw must report immediately");
+        assert_eq!(
+            draw.detail,
+            "rows=0 row_render_ms=0.0 para_painted=2 para_culled=1 channel=C0DRAW"
+        );
+        assert!(cadence.is_none());
+
+        // Subsequent frame after cooldown with zero paragraph activity must not leak prior counts.
+        let t1 = t0 + LOG_COOLDOWN + Duration::from_millis(100);
+        begin_frame_prepaint_at(t1);
+        let (draw, _) = finish_frame_paint_at(
+            || "channel=C0DRAW".to_owned(),
+            t1 + Duration::from_millis(60),
+        );
+        let draw = draw.expect("60ms draw after cooldown must report");
+        assert_eq!(draw.detail, "rows=0 row_render_ms=0.0 channel=C0DRAW");
+    }
+
+    #[test]
+    fn stale_scroll_event_from_idle_or_popout_never_fires_scroll_input() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // 1. Frame while idle, followed by a scroll event that does not repaint the main window
+        //    (e.g. clamped top/bottom edge or popout scroll), then an unrelated repaint 5s later.
+        begin_frame_prepaint_at(t0);
+        assert_eq!(
+            finish_frame_paint_at(String::new, t0 + Duration::from_millis(2)),
+            (None, None)
+        );
+        record_scroll_activity_at(t0 + Duration::from_millis(10));
+        let t_later = t0 + Duration::from_secs(5);
+        begin_frame_prepaint_at(t_later);
+        assert_eq!(
+            finish_frame_paint_at(String::new, t_later + Duration::from_millis(3)),
+            (None, None),
+            "stale scroll timestamp (> MAX_SCROLL_INPUT_LAG) must not emit bogus scroll_input"
+        );
+
+        // 2. Actively scrolling frame followed by > MAX_SCROLL_CADENCE_GAP idle pause and a fresh
+        //    scroll event must not bypass MAX_SCROLL_CADENCE_GAP via scroll_input fallback.
+        let t_s1 = t_later + Duration::from_secs(1);
+        record_scroll_activity_at(t_s1);
+        begin_frame_prepaint_at(t_s1);
+        assert_eq!(
+            finish_frame_paint_at(String::new, t_s1 + Duration::from_millis(2)),
+            (None, None)
+        );
+        let t_s2 = t_s1 + MAX_SCROLL_CADENCE_GAP + Duration::from_millis(200);
+        record_scroll_activity_at(t_s2);
+        begin_frame_prepaint_at(t_s2 + Duration::from_millis(60));
+        assert_eq!(
+            finish_frame_paint_at(String::new, t_s2 + Duration::from_millis(63)),
+            (None, None),
+            "post-idle gap > MAX_SCROLL_CADENCE_GAP must not fall through to scroll_input"
+        );
     }
 }

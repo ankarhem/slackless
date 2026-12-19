@@ -843,18 +843,88 @@ where
     }
 }
 
-const BLOCKKIT_CACHE_CAP: usize = 256;
+const BLOCKKIT_CACHE_CAP: usize = 2048;
+const TABLE_BLOCK_CACHE_CAP: usize = 512;
 
-struct CachedRichTextBlock {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug)]
+pub(super) enum ParsedTableCell {
+    RichText(Rc<Block>),
+    Plain(SharedString),
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedTable {
+    pub(super) alignments: Vec<TableAlign>,
+    pub(super) rows: Vec<Vec<ParsedTableCell>>,
+}
+
+#[derive(Debug)]
+pub(super) enum ParsedDataTableCell {
+    TextObjectMrkdwn { text: SharedString, verbatim: bool },
+    TextObjectPlain(SharedString),
+    Plain(SharedString),
+    Literal(SharedString),
+    Empty,
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedDataTable {
+    pub(super) headers: Vec<SharedString>,
+    pub(super) rows: Vec<Vec<ParsedDataTableCell>>,
+}
+
+struct CachedJsonEntry<T> {
     raw: Json,
-    parsed: Option<Rc<Block>>,
+    parsed: T,
     last_used: u64,
 }
 
-#[derive(Default)]
-struct RichTextBlockCache {
-    entries: HashMap<u64, CachedRichTextBlock>,
+struct JsonBlockCache<T> {
+    entries: HashMap<u64, CachedJsonEntry<T>>,
     tick: u64,
+}
+
+impl<T> Default for JsonBlockCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+}
+
+impl<T: Clone> JsonBlockCache<T> {
+    fn get_or_insert_with(&mut self, raw: &Json, cap: usize, parse: impl FnOnce(&Json) -> T) -> T {
+        let key = json_hash(raw);
+        self.tick += 1;
+        let now = self.tick;
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.raw == *raw
+        {
+            entry.last_used = now;
+            return entry.parsed.clone();
+        }
+        let parsed = parse(raw);
+        if !self.entries.contains_key(&key) {
+            evict_lru_map(&mut self.entries, cap, |e| e.last_used);
+        }
+        self.entries.insert(
+            key,
+            CachedJsonEntry {
+                raw: raw.clone(),
+                parsed: parsed.clone(),
+                last_used: now,
+            },
+        );
+        parsed
+    }
 }
 
 struct CachedMarkdown {
@@ -869,10 +939,17 @@ struct MarkdownCache {
 }
 
 thread_local! {
-    /// Bounded LRU cache of deserialized nested `rich_text` JSON blocks (`block()`, `task_card`,
-    /// `table` cells) so scrolling never clones and re-parses JSON on every frame.
-    static RICH_TEXT_BLOCK_CACHE: RefCell<RichTextBlockCache> =
-        RefCell::new(RichTextBlockCache::default());
+    /// Bounded LRU cache of deserialized nested `rich_text` JSON blocks (`block()`, `task_card`)
+    /// so scrolling never clones and re-parses JSON on every frame.
+    static RICH_TEXT_BLOCK_CACHE: RefCell<JsonBlockCache<Option<Rc<Block>>>> =
+        RefCell::new(JsonBlockCache::default());
+    /// Bounded LRU cache of whole parsed Block Kit `table` blocks so scrolling avoids re-parsing
+    /// hundreds of table cells into `Block`/`SharedString` models every frame.
+    static TABLE_BLOCK_CACHE: RefCell<JsonBlockCache<Rc<ParsedTable>>> =
+        RefCell::new(JsonBlockCache::default());
+    /// Bounded LRU cache of whole parsed Block Kit `data_table` blocks.
+    static DATA_TABLE_BLOCK_CACHE: RefCell<JsonBlockCache<Rc<ParsedDataTable>>> =
+        RefCell::new(JsonBlockCache::default());
     /// Bounded LRU cache of standard Markdown -> Slack mrkdwn conversions for `markdown` blocks.
     static MARKDOWN_CACHE: RefCell<MarkdownCache> = RefCell::new(MarkdownCache::default());
 }
@@ -881,36 +958,159 @@ thread_local! {
 /// Verified against the stored `Json` on hit so hash collisions can never return the wrong block.
 pub(super) fn parse_cached_rich_text_block(raw: &Json) -> Option<Rc<Block>> {
     use serde::Deserialize as _;
-    let key = json_hash(raw);
     RICH_TEXT_BLOCK_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        cache.tick += 1;
-        let now = cache.tick;
-        if let Some(entry) = cache.entries.get_mut(&key)
-            && entry.raw == *raw
-        {
-            entry.last_used = now;
-            return entry.parsed.clone();
-        }
-        let parsed = if raw.get("type").and_then(Json::as_str) == Some("rich_text") {
-            RichTextBlock::deserialize(raw)
-                .ok()
-                .map(|rich| Rc::new(Block::RichText(rich)))
+        cache
+            .borrow_mut()
+            .get_or_insert_with(raw, BLOCKKIT_CACHE_CAP, |raw| {
+                if raw.get("type").and_then(Json::as_str) == Some("rich_text") {
+                    RichTextBlock::deserialize(raw)
+                        .ok()
+                        .map(|rich| Rc::new(Block::RichText(rich)))
+                } else {
+                    None
+                }
+            })
+    })
+}
+
+fn parse_table_block(raw: &Json) -> ParsedTable {
+    use serde::Deserialize as _;
+    let alignments = raw["column_settings"]
+        .as_array()
+        .map(|cols| {
+            cols.iter()
+                .map(|c| match c["align"].as_str() {
+                    Some("center") => TableAlign::Center,
+                    Some("right") => TableAlign::Right,
+                    _ => TableAlign::Left,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = raw["rows"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Json::as_array)
+                .map(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| {
+                            if cell["type"].as_str() == Some("rich_text")
+                                && let Ok(rich) = RichTextBlock::deserialize(cell)
+                            {
+                                ParsedTableCell::RichText(Rc::new(Block::RichText(rich)))
+                            } else {
+                                ParsedTableCell::Plain(
+                                    cell["text"].as_str().unwrap_or_default().to_owned().into(),
+                                )
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ParsedTable { alignments, rows }
+}
+
+/// Parse an entire Block Kit `table` block once and reuse the parsed `Rc<ParsedTable>` across
+/// frames, verified against the stored `Json` on hit so hash collisions never return the wrong
+/// table.
+pub(super) fn parse_cached_table_block(raw: &Json) -> Rc<ParsedTable> {
+    TABLE_BLOCK_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(raw, TABLE_BLOCK_CACHE_CAP, |raw| {
+                Rc::new(parse_table_block(raw))
+            })
+    })
+}
+
+fn parse_data_table_cell(val: &Json) -> ParsedDataTableCell {
+    if let Some(text) = text_of(val) {
+        if val["type"].as_str() == Some("mrkdwn") {
+            ParsedDataTableCell::TextObjectMrkdwn {
+                text: text.to_owned().into(),
+                verbatim: val["verbatim"].as_bool().unwrap_or(false),
+            }
         } else {
-            None
-        };
-        if !cache.entries.contains_key(&key) {
-            evict_lru_map(&mut cache.entries, BLOCKKIT_CACHE_CAP, |e| e.last_used);
+            ParsedDataTableCell::TextObjectPlain(text.to_owned().into())
         }
-        cache.entries.insert(
-            key,
-            CachedRichTextBlock {
-                raw: raw.clone(),
-                parsed: parsed.clone(),
-                last_used: now,
-            },
-        );
-        parsed
+    } else if let Some(s) = val.as_str() {
+        ParsedDataTableCell::Plain(s.to_owned().into())
+    } else if val.is_number() || val.is_boolean() {
+        ParsedDataTableCell::Literal(val.to_string().into())
+    } else {
+        ParsedDataTableCell::Empty
+    }
+}
+
+fn parse_data_table_block(raw: &Json) -> ParsedDataTable {
+    let columns: Vec<(String, String)> = raw["columns"]
+        .as_array()
+        .or_else(|| raw["headers"].as_array())
+        .map(|cols| {
+            cols.iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    if let Some(s) = col.as_str() {
+                        (s.to_owned(), s.to_owned())
+                    } else {
+                        let key = col["key"]
+                            .as_str()
+                            .or_else(|| col["id"].as_str())
+                            .or_else(|| col["name"].as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| i.to_string());
+                        let label = col["label"]
+                            .as_str()
+                            .or_else(|| text_of(&col["label"]))
+                            .or_else(|| col["name"].as_str())
+                            .or_else(|| text_of(&col["title"]))
+                            .unwrap_or(&key)
+                            .to_owned();
+                        (key, label)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = raw["rows"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    if let Some(arr) = row.as_array() {
+                        Some(arr.iter().map(parse_data_table_cell).collect())
+                    } else {
+                        row.as_object().map(|obj| {
+                            columns
+                                .iter()
+                                .map(|(k, _)| {
+                                    obj.get(k)
+                                        .map_or(ParsedDataTableCell::Empty, parse_data_table_cell)
+                                })
+                                .collect()
+                        })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let headers = columns.into_iter().map(|(_, label)| label.into()).collect();
+    ParsedDataTable { headers, rows }
+}
+
+/// Parse an entire Block Kit `data_table` block once and reuse the parsed `Rc<ParsedDataTable>`
+/// across frames.
+pub(super) fn parse_cached_data_table_block(raw: &Json) -> Rc<ParsedDataTable> {
+    DATA_TABLE_BLOCK_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(raw, TABLE_BLOCK_CACHE_CAP, |raw| {
+                Rc::new(parse_data_table_block(raw))
+            })
     })
 }
 
@@ -1499,5 +1699,218 @@ mod suggestion_race_tests {
             ),
             "oldest untouched rich_text entry must be evicted past BLOCKKIT_CACHE_CAP"
         );
+    }
+
+    #[test]
+    fn table_block_cache_reuses_rc_is_collision_safe_and_parses_devin_scale_table() {
+        TABLE_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.tick = 0;
+        });
+
+        // Build a 44-row, 4-column Devin-like table with 166 rich_text cells + raw_text cells
+        // + a malformed rich_text cell that must fall back to plain text.
+        let mut rows = Vec::with_capacity(44);
+        // Header row: 4 raw_text cells.
+        rows.push(serde_json::json!([
+            { "type": "raw_text", "text": "Service" },
+            { "type": "raw_text", "text": "Status" },
+            { "type": "raw_text", "text": "Latency" },
+            { "type": "raw_text", "text": "Notes" }
+        ]));
+        let mut rich_count = 0usize;
+        for r in 1..44usize {
+            let mut cells = Vec::with_capacity(4);
+            for c in 0..4usize {
+                if rich_count < 166 {
+                    rich_count += 1;
+                    cells.push(serde_json::json!({
+                        "type": "rich_text",
+                        "elements": [{
+                            "type": "rich_text_section",
+                            "elements": [{ "type": "text", "text": format!("r{r}c{c}") }]
+                        }]
+                    }));
+                } else if r == 43 && c == 3 {
+                    // Malformed rich_text falls back to its plain `text` field.
+                    cells.push(serde_json::json!({
+                        "type": "rich_text",
+                        "elements": "not-an-array",
+                        "text": "fallback-plain"
+                    }));
+                } else {
+                    cells.push(serde_json::json!({
+                        "type": "raw_text",
+                        "text": format!("plain-r{r}c{c}")
+                    }));
+                }
+            }
+            rows.push(Json::Array(cells));
+        }
+
+        let devin_table = serde_json::json!({
+            "type": "table",
+            "column_settings": [
+                { "align": "left" },
+                { "align": "center" },
+                { "align": "right" },
+                {}
+            ],
+            "rows": rows,
+        });
+
+        let parsed1 = parse_cached_table_block(&devin_table);
+        let parsed2 = parse_cached_table_block(&devin_table);
+        assert!(
+            Rc::ptr_eq(&parsed1, &parsed2),
+            "repeat parse_cached_table_block must return pointer-identical Rc<ParsedTable>"
+        );
+        assert_eq!(
+            parsed1.alignments,
+            vec![
+                TableAlign::Left,
+                TableAlign::Center,
+                TableAlign::Right,
+                TableAlign::Left,
+            ]
+        );
+        assert_eq!(parsed1.rows.len(), 44);
+
+        let parsed_rich = parsed1
+            .rows
+            .iter()
+            .flatten()
+            .filter(|cell| matches!(cell, ParsedTableCell::RichText(_)))
+            .count();
+        let parsed_plain = parsed1
+            .rows
+            .iter()
+            .flatten()
+            .filter(|cell| matches!(cell, ParsedTableCell::Plain(_)))
+            .count();
+        assert_eq!(parsed_rich, 166);
+        assert_eq!(parsed_plain, 44 * 4 - 166);
+        assert!(matches!(
+            &parsed1.rows[43][3],
+            ParsedTableCell::Plain(text) if text.as_ref() == "fallback-plain"
+        ));
+
+        // Distinct table gets a distinct Rc<ParsedTable>.
+        let other_table = serde_json::json!({
+            "type": "table",
+            "column_settings": [{ "align": "right" }],
+            "rows": [[{ "type": "raw_text", "text": "only" }]],
+        });
+        let other_parsed = parse_cached_table_block(&other_table);
+        assert!(!Rc::ptr_eq(&parsed1, &other_parsed));
+        assert_eq!(other_parsed.alignments, vec![TableAlign::Right]);
+        assert_eq!(other_parsed.rows.len(), 1);
+
+        // Hash-collision safety: even if an entry with a different raw Json sits under the same
+        // hash slot, equality verification must reject the stale entry and re-parse.
+        let collision_key = json_hash(&other_table);
+        TABLE_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let next_tick = cache.tick + 1;
+            cache.entries.insert(
+                collision_key,
+                CachedJsonEntry {
+                    raw: devin_table.clone(),
+                    parsed: parsed1.clone(),
+                    last_used: next_tick,
+                },
+            );
+        });
+        let recovered = parse_cached_table_block(&other_table);
+        assert!(!Rc::ptr_eq(&parsed1, &recovered));
+        assert_eq!(recovered.rows.len(), 1);
+        assert!(matches!(
+            &recovered.rows[0][0],
+            ParsedTableCell::Plain(text) if text.as_ref() == "only"
+        ));
+    }
+
+    #[test]
+    fn data_table_block_cache_reuses_rc_and_parses_object_and_array_rows() {
+        DATA_TABLE_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.tick = 0;
+        });
+
+        let raw = serde_json::json!({
+            "type": "data_table",
+            "columns": [
+                { "key": "svc", "label": "Service" },
+                { "key": "ok", "label": "Healthy" },
+                { "key": "note", "label": "Note" }
+            ],
+            "rows": [
+                {
+                    "svc": "api",
+                    "ok": true,
+                    "note": { "type": "mrkdwn", "text": "*fast*", "verbatim": true }
+                },
+                [
+                    { "type": "plain_text", "text": "worker" },
+                    42,
+                    null
+                ]
+            ]
+        });
+
+        let p1 = parse_cached_data_table_block(&raw);
+        let p2 = parse_cached_data_table_block(&raw);
+        assert!(Rc::ptr_eq(&p1, &p2));
+        assert_eq!(p1.headers.len(), 3);
+        assert_eq!(p1.headers[0].as_ref(), "Service");
+        assert_eq!(p1.rows.len(), 2);
+        assert!(matches!(&p1.rows[0][0], ParsedDataTableCell::Plain(s) if s.as_ref() == "api"));
+        assert!(matches!(&p1.rows[0][1], ParsedDataTableCell::Literal(s) if s.as_ref() == "true"));
+        assert!(matches!(
+            &p1.rows[0][2],
+            ParsedDataTableCell::TextObjectMrkdwn { text, verbatim: true } if text.as_ref() == "*fast*"
+        ));
+        assert!(matches!(
+            &p1.rows[1][0],
+            ParsedDataTableCell::TextObjectPlain(s) if s.as_ref() == "worker"
+        ));
+        assert!(matches!(&p1.rows[1][1], ParsedDataTableCell::Literal(s) if s.as_ref() == "42"));
+        assert!(matches!(&p1.rows[1][2], ParsedDataTableCell::Empty));
+    }
+
+    #[test]
+    fn blockkit_cache_holds_over_350_distinct_entries_without_eviction() {
+        const { assert!(BLOCKKIT_CACHE_CAP >= 2048) };
+        RICH_TEXT_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.tick = 0;
+        });
+
+        let count = 400usize;
+        let raws: Vec<Json> = (0..count)
+            .map(|ix| {
+                serde_json::json!({
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{ "type": "text", "text": format!("bk-cell-{ix}") }]
+                    }]
+                })
+            })
+            .collect();
+        let first: Vec<Rc<Block>> = raws
+            .iter()
+            .map(|raw| parse_cached_rich_text_block(raw).expect("valid rich_text"))
+            .collect();
+        for (ix, raw) in raws.iter().enumerate() {
+            let hit = parse_cached_rich_text_block(raw).expect("cached rich_text");
+            assert!(
+                Rc::ptr_eq(&first[ix], &hit),
+                "BLOCKKIT_CACHE_CAP must retain entry {ix} of {count} without evicting"
+            );
+        }
     }
 }

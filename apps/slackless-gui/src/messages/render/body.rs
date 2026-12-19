@@ -588,7 +588,7 @@ struct MrkdwnMemo {
 }
 
 /// Texts kept per `verbatim` value before evicting least-recently-used entries.
-const MRKDWN_MEMO_CAP: usize = 512;
+const MRKDWN_MEMO_CAP: usize = 2048;
 
 /// Block Kit text objects (sections, contexts, attachment text) re-render every frame: their
 /// mrkdwn is modeled once per text (and `verbatim`) while the workspace data, emoji mode, clock
@@ -651,7 +651,7 @@ pub(in crate::messages) fn memoized_mrkdwn(
     })
 }
 
-const RICH_TEXT_MEMO_CAP: usize = 256;
+const RICH_TEXT_MEMO_CAP: usize = 2048;
 
 struct CachedRichContainers {
     elements: Vec<RichTextContainer>,
@@ -1672,5 +1672,51 @@ mod tests {
         assert_eq!(container_text(ny_body_rt), "17:13");
 
         crate::messages::set_timezone_override(None);
+    }
+
+    #[test]
+    fn rich_text_and_mrkdwn_memos_hold_over_350_distinct_entries_without_eviction() {
+        const { assert!(RICH_TEXT_MEMO_CAP >= 2048) };
+        const { assert!(MRKDWN_MEMO_CAP >= 2048) };
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let count = 400usize;
+
+        let rich_items: Vec<Vec<RichTextContainer>> = (0..count)
+            .map(|ix| {
+                vec![RichTextContainer::Section(RichTextSection {
+                    elements: vec![RichTextElement::Text(TextElement {
+                        text: format!("devin-table-cell-{ix}"),
+                        style: None,
+                    })],
+                })]
+            })
+            .collect();
+        let rich_first: Vec<Rc<Vec<Container>>> = rich_items
+            .iter()
+            .map(|item| memoized_containers(item, &fixtures, false, false, false))
+            .collect();
+        for (ix, item) in rich_items.iter().enumerate() {
+            let hit = memoized_containers(item, &fixtures, false, false, false);
+            assert!(
+                Rc::ptr_eq(&rich_first[ix], &hit),
+                "rich_text memo must retain entry {ix} of {count} without evicting active cells"
+            );
+        }
+
+        let mrkdwn_items: Vec<String> = (0..count)
+            .map(|ix| format!("*cell-{ix}* value `{ix}`"))
+            .collect();
+        let mrkdwn_first: Vec<Rc<Vec<MrkdwnBlock>>> = mrkdwn_items
+            .iter()
+            .map(|text| memoized_mrkdwn(text, false, &fixtures, false, false))
+            .collect();
+        for (ix, text) in mrkdwn_items.iter().enumerate() {
+            let hit = memoized_mrkdwn(text, false, &fixtures, false, false);
+            assert!(
+                Rc::ptr_eq(&mrkdwn_first[ix], &hit),
+                "mrkdwn memo must retain entry {ix} of {count} without evicting active entries"
+            );
+        }
     }
 }
