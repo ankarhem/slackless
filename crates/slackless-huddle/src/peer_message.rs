@@ -347,8 +347,8 @@ pub fn is_kick_notification_for_self(
     else {
         return false;
     };
-    (!self_user.as_str().is_empty() && target == self_user.as_str())
-        || (!self_attendee_id.is_empty() && target == self_attendee_id)
+    target == self_user.as_str()
+        || target == self_attendee_id
         || parse_external_user_id(target).as_ref() == Some(self_user)
 }
 
@@ -843,5 +843,320 @@ mod tests {
             &evs[0],
             HuddleDataEvent::Caption { lang: Some(l), .. } if l == "sv"
         ));
+    }
+
+    #[test]
+    fn peer_message_builders_populate_from_peer_id_and_payloads() {
+        const FROM: &str = "att-sender-99";
+        let decode_wire = |raw: &[u8]| {
+            PeerMessage::decode(raw).expect("builder must emit valid PeerMessage protobuf")
+        };
+
+        let reacji = decode_wire(&build_reacji_message(
+            FROM,
+            "wave",
+            HuddleReactionKind::Standard,
+            Some("https://cdn.example/wave.png".to_owned()),
+        ));
+        assert_eq!(reacji.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            reacji.reacji,
+            Some(peer_message::Reacji {
+                emoji: Some("wave".to_owned()),
+                r#type: Some(peer_message::reacji::Type::Standard as i32),
+                emoji_url: Some("https://cdn.example/wave.png".to_owned()),
+            })
+        );
+
+        let draw = decode_wire(&build_draw_message(
+            FROM,
+            &HuddleDrawMessage::End {
+                item_id: "stroke-9".to_owned(),
+            },
+        ));
+        assert_eq!(draw.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            draw.draw,
+            Some(peer_message::Draw {
+                r#type: Some(peer_message::draw::Type::End as i32),
+                item_id: Some("stroke-9".to_owned()),
+                ..Default::default()
+            })
+        );
+
+        for enabled in [true, false] {
+            let caps = decode_wire(&build_capabilities_message(FROM, enabled));
+            assert_eq!(caps.from_peer_id_string.as_deref(), Some(FROM));
+            assert_eq!(
+                caps.capabilities,
+                Some(peer_message::Capabilities {
+                    is_draw_enabled: Some(enabled),
+                })
+            );
+        }
+
+        let awareness = decode_wire(&build_sticky_emoji_awareness(
+            FROM,
+            "R99CALL",
+            &UserId::from("U99USER"),
+            Some("raised_hand"),
+            12_345,
+        ));
+        assert_eq!(awareness.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            awareness.awareness_broadcast,
+            Some(peer_message::AwarenessBroadcast {
+                channel: Some("R99CALL".to_owned()),
+                user: Some("U99USER".to_owned()),
+                awareness_state: vec![peer_message::AwarenessPayload {
+                    field_name: Some(AWARENESS_STICKY_EMOJI.to_owned()),
+                    field_value: Some("raised_hand".to_owned()),
+                    field_timestamp_ms: Some(12_345),
+                }],
+            })
+        );
+
+        let jukebox_play = decode_wire(&build_jukebox_message(FROM, Some("synthwave")));
+        assert_eq!(jukebox_play.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            jukebox_play.jukebox_request,
+            Some(peer_message::JukeboxRequest {
+                song_key: Some("synthwave".to_owned()),
+                stop: None,
+            })
+        );
+
+        let jukebox_stop = decode_wire(&build_jukebox_message(FROM, Some("")));
+        assert_eq!(jukebox_stop.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            jukebox_stop.jukebox_request,
+            Some(peer_message::JukeboxRequest {
+                song_key: None,
+                stop: Some(true),
+            })
+        );
+
+        let mute = decode_wire(&build_mute_request_message(FROM, "att-target-7"));
+        assert_eq!(mute.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            mute.mute_request,
+            Some(peer_message::MuteRequest {
+                peer_id: Some("att-target-7".to_owned()),
+            })
+        );
+
+        let share = decode_wire(&build_content_share_details_message(FROM, "screen"));
+        assert_eq!(share.from_peer_id_string.as_deref(), Some(FROM));
+        assert_eq!(
+            share.content_share_details,
+            Some(peer_message::ContentShareDetails {
+                source_type: Some("screen".to_owned()),
+                item_id: Some(FROM.to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn decode_slack_peer_message_ignores_unknown_draw_type_and_resolves_awareness_user() {
+        let sender = UserId::from("U_SENDER");
+
+        // Unknown draw type must not fall into the Position branch or emit any Draw event.
+        let unknown_draw = encode_peer_message(&PeerMessage {
+            draw: Some(peer_message::Draw {
+                r#type: Some(999),
+                item_id: Some("stroke-unknown".to_owned()),
+                x: Some(0.5),
+                y: Some(0.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            decode_slack_peer_message(&sender, "att-sender", "att-me", &unknown_draw, 1).is_empty()
+        );
+
+        let missing_draw_type = encode_peer_message(&PeerMessage {
+            draw: Some(peer_message::Draw {
+                r#type: None,
+                item_id: Some("stroke-none".to_owned()),
+                x: Some(0.5),
+                y: Some(0.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            decode_slack_peer_message(&sender, "att-sender", "att-me", &missing_draw_type, 2)
+                .is_empty()
+        );
+
+        // Case A: non-empty `awareness_broadcast.user` overrides `sender`.
+        let aw_target = encode_peer_message(&PeerMessage {
+            awareness_broadcast: Some(peer_message::AwarenessBroadcast {
+                channel: Some("R1".to_owned()),
+                user: Some("U_TARGET".to_owned()),
+                awareness_state: vec![
+                    peer_message::AwarenessPayload {
+                        field_name: Some(AWARENESS_STICKY_EMOJI.to_owned()),
+                        field_value: Some("coffee".to_owned()),
+                        field_timestamp_ms: Some(100),
+                    },
+                    peer_message::AwarenessPayload {
+                        field_name: Some(AWARENESS_ACTIVE_SONG.to_owned()),
+                        field_value: Some("lofi".to_owned()),
+                        field_timestamp_ms: Some(100),
+                    },
+                ],
+            }),
+            ..Default::default()
+        });
+        let target = UserId::from("U_TARGET");
+        assert_eq!(
+            decode_slack_peer_message(&sender, "att-sender", "att-me", &aw_target, 3),
+            vec![
+                HuddleDataEvent::HandRaise {
+                    user: target.clone(),
+                    raised: false,
+                },
+                HuddleDataEvent::StickyEmoji {
+                    user: target.clone(),
+                    emoji: Some("coffee".to_owned()),
+                },
+                HuddleDataEvent::Jukebox {
+                    user: target,
+                    song_key: Some("lofi".to_owned()),
+                },
+            ]
+        );
+
+        // Case B: empty `awareness_broadcast.user` falls back to `sender`, never `UserId("")`.
+        let aw_empty_user = encode_peer_message(&PeerMessage {
+            awareness_broadcast: Some(peer_message::AwarenessBroadcast {
+                channel: Some("R1".to_owned()),
+                user: Some(String::new()),
+                awareness_state: vec![peer_message::AwarenessPayload {
+                    field_name: Some(AWARENESS_STICKY_EMOJI.to_owned()),
+                    field_value: Some("coffee".to_owned()),
+                    field_timestamp_ms: Some(101),
+                }],
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            decode_slack_peer_message(&sender, "att-sender", "att-me", &aw_empty_user, 4),
+            vec![
+                HuddleDataEvent::HandRaise {
+                    user: sender.clone(),
+                    raised: false,
+                },
+                HuddleDataEvent::StickyEmoji {
+                    user: sender,
+                    emoji: Some("coffee".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn kick_notification_empty_self_ids_and_direct_matches() {
+        let kick_bytes = |target: Option<&str>| {
+            PeerMessage {
+                kick_notification: Some(peer_message::KickNotification {
+                    kicked_user_id: target.map(str::to_owned),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+
+        let empty_user = UserId::from("");
+        assert!(!is_kick_notification_for_self(
+            &kick_bytes(Some("U0OTHER")),
+            &empty_user,
+            ""
+        ));
+        assert!(!is_kick_notification_for_self(
+            &kick_bytes(Some("")),
+            &empty_user,
+            ""
+        ));
+        assert!(!is_kick_notification_for_self(
+            &kick_bytes(Some("   ")),
+            &empty_user,
+            ""
+        ));
+
+        // Direct `target == self_user` match (including non-external-id shape).
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("U0ME")),
+            &UserId::from("U0ME"),
+            ""
+        ));
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("user-with-dash")),
+            &UserId::from("user-with-dash"),
+            ""
+        ));
+        // Direct `target == self_attendee_id` match when `self_user` is empty.
+        assert!(is_kick_notification_for_self(
+            &kick_bytes(Some("att-self-42")),
+            &empty_user,
+            "att-self-42"
+        ));
+    }
+
+    #[test]
+    fn chime_transcript_frame_language_precedence_with_neutral_text() {
+        let build_frame = |language_code: Option<&str>, identified_code: &str| {
+            SdkTranscriptFrame {
+                events: vec![SdkTranscriptEvent {
+                    event: Some(TranscriptEventKind::Transcript(SdkTranscript {
+                        results: vec![SdkTranscriptResult {
+                            is_partial: Some(false),
+                            language_code: language_code.map(str::to_owned),
+                            language_identification: vec![
+                                crate::proto::SdkTranscriptLanguageWithScore {
+                                    language_code: Some(identified_code.to_owned()),
+                                    score: Some(0.9),
+                                },
+                            ],
+                            alternatives: vec![SdkTranscriptAlternative {
+                                // Neutral token so `detect_spoken_lang` returns `None`.
+                                transcript: Some("OK".to_owned()),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    })),
+                }],
+            }
+            .encode_to_vec()
+        };
+
+        // Case A: whitespace-only `language_code` must fall back to `language_identification`.
+        let evs_a = decode_chime_transcript_frame(&build_frame(Some("   "), "sv-SE"), 10);
+        assert_eq!(
+            evs_a,
+            vec![HuddleDataEvent::Caption {
+                user: UserId::from("USLACKBOT"),
+                text: "OK".to_owned(),
+                is_partial: false,
+                at_ms: 10,
+                lang: Some("sv".to_owned()),
+            }]
+        );
+
+        // Case B: explicit `language_code` takes precedence over `language_identification`.
+        let evs_b = decode_chime_transcript_frame(&build_frame(Some("de-DE"), "sv-SE"), 20);
+        assert_eq!(
+            evs_b,
+            vec![HuddleDataEvent::Caption {
+                user: UserId::from("USLACKBOT"),
+                text: "OK".to_owned(),
+                is_partial: false,
+                at_ms: 20,
+                lang: Some("de".to_owned()),
+            }]
+        );
     }
 }

@@ -255,12 +255,9 @@ impl Store {
             return Ok(0);
         }
         let trimmed = text.trim();
-        let fallback_from_cues = if trimmed.is_empty() && !cues.is_empty() {
-            TranscriptCue::plain_text(cues)
-        } else {
-            String::new()
-        };
+        let fallback_from_cues;
         let effective_text = if trimmed.is_empty() {
+            fallback_from_cues = TranscriptCue::plain_text(cues);
             fallback_from_cues.as_str()
         } else {
             trimmed
@@ -739,5 +736,170 @@ mod search_file_transcripts_in_channels_tests {
                 .expect("limit 0")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn search_file_transcripts_pure_exclusion_filters_matching_transcripts() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_ENG");
+
+        let secret_msg = Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "secret clip".into(),
+            files: vec![File {
+                id: FileId::from("F_SECRET"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let public_msg = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "public clip".into(),
+            files: vec![File {
+                id: FileId::from("F_PUBLIC"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch, &[secret_msg, public_msg])
+            .expect("upsert messages");
+
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_SECRET"),
+                "whisper",
+                "top secret roadmap",
+            )
+            .expect("secret transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_PUBLIC"),
+                "whisper",
+                "public release notes",
+            )
+            .expect("public transcript");
+
+        let query = SearchQuery::parse("-secret");
+        assert!(query.terms.is_empty());
+        assert_eq!(query.excluded_terms, vec!["secret"]);
+
+        let ws_hits = store
+            .search_file_transcripts(Some(&ws), &query, 10)
+            .expect("workspace pure exclusion");
+        assert_eq!(ws_hits.len(), 1);
+        assert_eq!(ws_hits[0].transcript.file_id.as_str(), "F_PUBLIC");
+
+        let ch_hits = store
+            .search_file_transcripts_in_channels(&ws, &query, Some(std::slice::from_ref(&ch)), 10)
+            .expect("channel pure exclusion");
+        assert_eq!(ch_hits.len(), 1);
+        assert_eq!(ch_hits[0].transcript.file_id.as_str(), "F_PUBLIC");
+    }
+
+    #[test]
+    fn search_file_transcripts_in_channels_filters_before_applying_limit() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_ENG");
+
+        let msg_newest = Message {
+            ts: Ts::from("1700000300.000100"),
+            text: "newest clip".into(),
+            files: vec![File {
+                id: FileId::from("F_1_NOISE"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let msg_middle = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "middle clip".into(),
+            files: vec![File {
+                id: FileId::from("F_2_OTHER"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let msg_oldest = Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "oldest clip".into(),
+            files: vec![File {
+                id: FileId::from("F_3_NEEDLE"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(&ws, &ch, &[msg_oldest, msg_middle, msg_newest])
+            .expect("upsert messages");
+
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_1_NOISE"),
+                "whisper",
+                "background noise chatter",
+            )
+            .expect("noise transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_2_OTHER"),
+                "whisper",
+                "general status update",
+            )
+            .expect("other transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_3_NEEDLE"),
+                "whisper",
+                "found the needle here",
+            )
+            .expect("needle transcript");
+
+        for (file_id, updated_at) in [
+            ("F_1_NOISE", 300_i64),
+            ("F_2_OTHER", 200_i64),
+            ("F_3_NEEDLE", 100_i64),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE file_transcript SET updated_at = ?1 WHERE workspace_id = ?2 AND file_id = ?3",
+                    params![updated_at, ws.as_str(), file_id],
+                )
+                .expect("set updated_at");
+        }
+
+        // Positive term query with limit = 1 must scan past the two newer non-matching rows
+        // instead of applying SQL LIMIT 1 before term filtering.
+        let needle_hits = store
+            .search_file_transcripts_in_channels(
+                &ws,
+                &SearchQuery::parse("needle"),
+                Some(std::slice::from_ref(&ch)),
+                1,
+            )
+            .expect("needle search");
+        assert_eq!(needle_hits.len(), 1);
+        assert_eq!(needle_hits[0].transcript.file_id.as_str(), "F_3_NEEDLE");
+
+        // Pure-exclusion query with limit = 1 must skip the newest excluded row and return the
+        // newest non-excluded older transcript.
+        let non_noise_hits = store
+            .search_file_transcripts_in_channels(
+                &ws,
+                &SearchQuery::parse("-noise"),
+                Some(std::slice::from_ref(&ch)),
+                1,
+            )
+            .expect("non-noise search");
+        assert_eq!(non_noise_hits.len(), 1);
+        assert_eq!(non_noise_hits[0].transcript.file_id.as_str(), "F_2_OTHER");
     }
 }
