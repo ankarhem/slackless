@@ -222,12 +222,32 @@ impl SlackApi {
         channel: &ChannelId,
         blocks: &[Block],
     ) -> Result<DraftHandle> {
+        self.drafts_update_in_thread(draft, channel, None, blocks)
+            .await
+    }
+
+    /// `drafts.update` optionally scoped to a thread (`destinations[0].thread_ts` when
+    /// `thread_ts` is `Some` and non-empty). Returns the draft with the token Slack answers with,
+    /// for its next write.
+    pub async fn drafts_update_in_thread(
+        &self,
+        draft: &DraftHandle,
+        channel: &ChannelId,
+        thread_ts: Option<&Ts>,
+        blocks: &[Block],
+    ) -> Result<DraftHandle> {
         let blocks = serde_json::to_string(blocks)?;
-        let destinations = serde_json::json!([{ "channel_id": channel.as_str() }]);
+        let mut dest = serde_json::json!({ "channel_id": channel.as_str() });
+        if let Some(ts) = thread_ts.filter(|ts| !ts.as_str().is_empty())
+            && let Some(obj) = dest.as_object_mut()
+        {
+            obj.insert("thread_ts".to_owned(), Value::String(ts.to_string()));
+        }
+        let destinations = Value::Array(vec![dest]).to_string();
         let mut params = vec![
             ("draft_id", draft.id.clone()),
             ("blocks", blocks),
-            ("destinations", destinations.to_string()),
+            ("destinations", destinations),
             ("file_ids", "[]".to_owned()),
             ("client_msg_id", uuid::Uuid::new_v4().to_string()),
             ("_x_mode", MODE_ONLINE.to_owned()),
@@ -296,7 +316,16 @@ impl SlackApi {
         params.push(("count", count.to_string()));
         params.push(("page", page_no.to_string()));
         let resp = self.call::<FilesWire>(method::FILES_LIST, params).await?;
-        Ok(page(resp, |w| w.files))
+        let paging = resp.data.paging;
+        let mut out = page(resp, |w| w.files);
+        if out.next_cursor.is_none()
+            && let Some(paging) = paging
+            && paging.page > 0
+            && paging.page < paging.pages
+        {
+            out.next_cursor = Some((paging.page + 1).to_string());
+        }
+        Ok(out)
     }
 
     /// `files.getUploadURLExternal`: reserve an upload slot for `filename` of `length` bytes.

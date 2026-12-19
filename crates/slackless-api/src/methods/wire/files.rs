@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use serde::Deserialize;
 
-use crate::de::{lenient_i64, lenient_vec, null_default, or_default};
+use crate::de::{lenient_i64, lenient_u32, lenient_vec, null_default, or_default};
 use crate::types::{ChannelId, File, UserId};
 
 /// One pending file to upload through Slack's external upload v2 flow.
@@ -50,10 +50,20 @@ impl FilesFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(in crate::methods) struct FilesPagingWire {
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub(in crate::methods) page: u32,
+    #[serde(default, deserialize_with = "lenient_u32")]
+    pub(in crate::methods) pages: u32,
+}
+
 #[derive(Deserialize)]
 pub(in crate::methods) struct FilesWire {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) files: Vec<File>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub(in crate::methods) paging: Option<FilesPagingWire>,
 }
 
 /// One custom file collection/section (`files.collections.list`, `F-CORE-133`).

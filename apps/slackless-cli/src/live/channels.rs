@@ -108,6 +108,37 @@ pub(crate) fn format_unread_json(
     })
 }
 
+/// Batch-loads conversation labels for `workspace`: `#channel` for named conversations plus
+/// `@<display>` for 1:1 DMs whose peer user is known in the local archive.
+pub(crate) fn conversation_labels(
+    archive: &Archive,
+    workspace: &TeamId,
+) -> HashMap<String, String> {
+    let mut labels = archive.channel_names(workspace).unwrap_or_default();
+    let Ok(dms) = archive.dms(workspace) else {
+        return labels;
+    };
+    let needs_users = dms
+        .iter()
+        .any(|dm| !labels.contains_key(dm.id.as_str()) && dm.user.is_some());
+    if !needs_users {
+        return labels;
+    }
+    let user_names = archive.user_display_map(workspace).unwrap_or_default();
+    for dm in dms {
+        if labels.contains_key(dm.id.as_str()) {
+            continue;
+        }
+        if let Some(peer) = dm.user.as_ref()
+            && let Some(name) = user_names.get(peer)
+            && !name.is_empty()
+        {
+            labels.insert(dm.id.as_str().to_owned(), format!("@{name}"));
+        }
+    }
+    labels
+}
+
 /// `unread`: live unread channels, DMs, mentions, and threads (`client.counts`).
 pub async fn run_unread(ctx: &Ctx, flag: Option<&str>) -> Result<ExitCode> {
     let session = match api_for(ctx, flag) {
@@ -123,10 +154,10 @@ pub async fn run_unread(ctx: &Ctx, flag: Option<&str>) -> Result<ExitCode> {
         .as_ref()
         .and_then(|a| a.notify_levels(&session.workspace).ok())
         .unwrap_or_default();
-    // Batch-load all conversation labels in one query instead of N+1 `resolve_channel` calls.
+    // Batch-load all conversation labels (channels + 1:1 DMs) instead of N+1 `resolve_channel` calls.
     let channel_names = archive
         .as_ref()
-        .and_then(|a| a.channel_names(&session.workspace).ok())
+        .map(|a| conversation_labels(a, &session.workspace))
         .unwrap_or_default();
     let label_for = |id: &ChannelId| -> String {
         channel_names
@@ -448,8 +479,8 @@ pub(crate) async fn backfill_targets(
     if !stored.is_empty() {
         return Ok(stored);
     }
-    // Fresh archive: pull every conversation kind from Slack so `--all` covers public/private
-    // channels, DMs, and group DMs without silent truncation at a small page cap.
+    // Fresh archive: paginate `users.conversations` so `--all` fetches only member channels,
+    // DMs, and group DMs instead of walking 20k+ workspace public channels via `conversations.list`.
     let opts = ListOpts {
         kinds: vec![
             slackless_core::types::ConversationKind::PublicChannel,
@@ -465,7 +496,7 @@ pub(crate) async fn backfill_targets(
     let mut convs = Vec::new();
     for _ in 0..100 {
         let page =
-            match wait_out_rate_limits(|| session.api.conversations_list(&opts, cursor.clone()))
+            match wait_out_rate_limits(|| session.api.users_conversations(&opts, cursor.clone()))
                 .await
             {
                 Ok(page) => page,
@@ -482,6 +513,11 @@ pub(crate) async fn backfill_targets(
     }
     if convs.is_empty() {
         return Ok(stored);
+    }
+    // `users.conversations` returns only conversations the user belongs to and may omit
+    // `is_member: true` on channel payloads; stamp membership before persisting locally.
+    for conv in &mut convs {
+        conv.is_member = true;
     }
     archive
         .store_mut()
@@ -750,5 +786,195 @@ mod tests {
             .expect("read nontop floor")
             .expect("nontop floor present");
         assert!(!nontop_floor.tail_verified);
+    }
+
+    #[tokio::test]
+    async fn backfill_targets_paginates_users_conversations_and_marks_member_channels() {
+        use slackless_core::types::UserId;
+
+        let server = MockServer::start().await;
+        // Page 2 matched first (more specific cursor matcher).
+        Mock::given(http_method("POST"))
+            .and(path("/api/users.conversations"))
+            .and(body_string_contains("cursor=p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    { "id": "C_PRIV", "name": "secret", "is_channel": true, "is_private": true },
+                    { "id": "C_ARCH", "name": "old", "is_channel": true, "is_archived": true }
+                ],
+                "response_metadata": { "next_cursor": "" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Page 1 omits `is_member` on `C_PUB` (real `users.conversations` behavior).
+        Mock::given(http_method("POST"))
+            .and(path("/api/users.conversations"))
+            .and(body_string_contains("exclude_archived=true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    { "id": "C_PUB", "name": "general", "is_channel": true },
+                    { "id": "D_DM1", "is_im": true, "user": "U2" }
+                ],
+                "response_metadata": { "next_cursor": "p2" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ws = TeamId::from("T1");
+        let session = LiveSession {
+            api,
+            workspace: ws.clone(),
+            user_id: UserId::from("U1"),
+        };
+        let mut archive = Archive::from_store(Store::open_in_memory().expect("in-memory store"));
+
+        let targets = backfill_targets(&session, &mut archive)
+            .await
+            .expect("backfill targets");
+        let target_ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(target_ids, vec!["C_PUB", "D_DM1", "C_PRIV"]);
+
+        // Stored channels must have `is_member = true` so subsequent runs reuse the local archive
+        // without hitting the network again.
+        let cached = backfill_targets(&session, &mut archive)
+            .await
+            .expect("cached backfill targets");
+        let cached_ids: Vec<&str> = cached.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(cached_ids.contains(&"C_PUB"));
+        assert!(cached_ids.contains(&"C_PRIV"));
+        assert!(cached_ids.contains(&"D_DM1"));
+        assert!(!cached_ids.contains(&"C_ARCH"));
+    }
+
+    #[test]
+    fn unread_conversation_labels_resolve_one_to_one_dms_via_local_archive() {
+        use slackless_core::types::{Conversation, Profile, User, UserId};
+
+        let ws = TeamId::from("T1");
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_users(
+                &ws,
+                &[
+                    User {
+                        id: UserId::from("U1"),
+                        name: "alice".into(),
+                        profile: Profile {
+                            display_name: Some("Alice Display".into()),
+                            ..Profile::default()
+                        },
+                        ..User::default()
+                    },
+                    User {
+                        id: UserId::from("U2"),
+                        name: "bob".into(),
+                        ..User::default()
+                    },
+                ],
+            )
+            .expect("upsert users");
+        store
+            .upsert_conversations(
+                &ws,
+                &[
+                    Conversation {
+                        id: ChannelId::from("C_ENG"),
+                        name: Some("engineering".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Conversation::default()
+                    },
+                    Conversation {
+                        id: ChannelId::from("D_ALICE"),
+                        is_im: true,
+                        user: Some(UserId::from("U1")),
+                        ..Conversation::default()
+                    },
+                    Conversation {
+                        id: ChannelId::from("D_BOB"),
+                        is_im: true,
+                        user: Some(UserId::from("U2")),
+                        ..Conversation::default()
+                    },
+                    Conversation {
+                        id: ChannelId::from("D_UNKNOWN"),
+                        is_im: true,
+                        user: Some(UserId::from("U999")),
+                        ..Conversation::default()
+                    },
+                    Conversation {
+                        id: ChannelId::from("G_MPIM"),
+                        name: Some("mpdm-alice--bob-1".into()),
+                        is_mpim: true,
+                        ..Conversation::default()
+                    },
+                ],
+            )
+            .expect("upsert conversations");
+        let archive = Archive::from_store(store);
+
+        let labels = conversation_labels(&archive, &ws);
+        let counts = ClientCounts {
+            ims: vec![
+                ConversationCounts {
+                    id: ChannelId::from("D_ALICE"),
+                    dm_count: 1,
+                    has_unreads: true,
+                    ..ConversationCounts::default()
+                },
+                ConversationCounts {
+                    id: ChannelId::from("D_BOB"),
+                    dm_count: 2,
+                    has_unreads: true,
+                    ..ConversationCounts::default()
+                },
+                ConversationCounts {
+                    id: ChannelId::from("D_UNKNOWN"),
+                    dm_count: 1,
+                    has_unreads: true,
+                    ..ConversationCounts::default()
+                },
+            ],
+            mpims: vec![ConversationCounts {
+                id: ChannelId::from("G_MPIM"),
+                has_unreads: true,
+                ..ConversationCounts::default()
+            }],
+            channels: vec![ConversationCounts {
+                id: ChannelId::from("C_ENG"),
+                has_unreads: true,
+                ..ConversationCounts::default()
+            }],
+            ..ClientCounts::default()
+        };
+
+        let summary = summarize_unread(&counts, &HashMap::new(), |id| {
+            labels
+                .get(id.as_str())
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        });
+        let label_by_id: HashMap<&str, &str> = summary
+            .items
+            .iter()
+            .filter_map(|v| Some((v["id"].as_str()?, v["label"].as_str()?)))
+            .collect();
+        assert_eq!(label_by_id.get("D_ALICE"), Some(&"@Alice Display"));
+        assert_eq!(label_by_id.get("D_BOB"), Some(&"@bob"));
+        assert_eq!(label_by_id.get("D_UNKNOWN"), Some(&"D_UNKNOWN"));
+        assert_eq!(label_by_id.get("G_MPIM"), Some(&"#mpdm-alice--bob-1"));
+        assert_eq!(label_by_id.get("C_ENG"), Some(&"#engineering"));
+        assert!(
+            summary
+                .human
+                .contains("dm\tD_ALICE\t@Alice Display\tmentions=1\n")
+        );
+        assert!(summary.human.contains("dm\tD_BOB\t@bob\tmentions=2\n"));
     }
 }

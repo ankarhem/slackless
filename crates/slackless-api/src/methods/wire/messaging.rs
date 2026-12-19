@@ -82,17 +82,80 @@ impl MessageContent {
 
 /// `chat.postMessage` / `chat.update` result.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "PostedMessageWire")]
 pub struct PostedMessage {
-    #[serde(default)]
     pub channel: ChannelId,
     /// Server-assigned ts: the message's permanent id.
-    #[serde(default)]
     pub ts: Ts,
-    #[serde(default, deserialize_with = "or_default")]
     pub message: Option<Message>,
     /// The `client_msg_id` this client generated for a post (dedup / optimistic reconcile).
-    #[serde(skip)]
     pub client_msg_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PostedMessageWire {
+    #[serde(default, deserialize_with = "null_default")]
+    channel: ChannelId,
+    #[serde(default, deserialize_with = "null_default")]
+    ts: Ts,
+    #[serde(default, deserialize_with = "posted_inner_message")]
+    message: Option<Message>,
+}
+
+impl From<PostedMessageWire> for PostedMessage {
+    fn from(wire: PostedMessageWire) -> Self {
+        let mut posted = Self {
+            channel: wire.channel,
+            ts: wire.ts,
+            message: wire.message,
+            client_msg_id: None,
+        };
+        posted.backfill_message();
+        posted
+    }
+}
+
+impl PostedMessage {
+    /// Backfills `message.ts` and `message.channel` from top-level `ts` and `channel` when Slack
+    /// omits them inside the nested `message` object (common on `chat.update`).
+    ///
+    /// Clears `self.message` if `message.ts` is still empty after attempting backfill so callers
+    /// never receive a fabricated [`Message`] with `ts == ""`.
+    pub(in crate::methods) fn backfill_message(&mut self) {
+        if let Some(ref mut msg) = self.message {
+            if msg.ts.as_str().is_empty() && !self.ts.as_str().is_empty() {
+                msg.ts = self.ts.clone();
+            }
+            if msg.ts.as_str().is_empty() {
+                self.message = None;
+                return;
+            }
+            if msg.channel.as_ref().is_none_or(|c| c.as_str().is_empty())
+                && !self.channel.as_str().is_empty()
+            {
+                msg.channel = Some(self.channel.clone());
+            }
+        }
+    }
+}
+
+/// Deserializes `chat.postMessage` / `chat.update`'s inner `message` object.
+///
+/// Slack's `chat.update` commonly omits `ts` inside the nested `message` object (placing it only
+/// at the top level), whereas [`Message`] requires `ts` during deserialization. Injecting an empty
+/// placeholder `ts` when missing lets [`Message`] decode normally so [`PostedMessage::backfill_message`]
+/// can populate `ts` and `channel` from the top-level fields.
+fn posted_inner_message<'de, D>(de: D) -> std::result::Result<Option<Message>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = Value::deserialize(de)?;
+    if let Value::Object(ref mut map) = value
+        && matches!(map.get("ts"), None | Some(Value::Null))
+    {
+        map.insert("ts".to_owned(), Value::String(String::new()));
+    }
+    Ok(Option::<Message>::deserialize(&value).unwrap_or_default())
 }
 
 /// Response to `chat.scheduleMessage` (or `drafts.create` with `date_scheduled`).
@@ -599,5 +662,88 @@ mod tests {
         assert_eq!(channel_wire.messages.len(), 1);
         assert_eq!(channel_wire.messages[0].ts, Ts::from("1.0"));
         assert_eq!(channel_wire.messages[0].text, "ok");
+    }
+
+    #[test]
+    fn posted_message_backfills_missing_inner_ts_and_channel() {
+        let posted: PostedMessage = serde_json::from_value(serde_json::json!({
+            "channel": "C1",
+            "ts": "1700000001.000100",
+            "message": {
+                "text": "edited",
+                "user": "U1"
+            }
+        }))
+        .expect("PostedMessage must decode when inner message omits ts and channel");
+
+        assert_eq!(posted.channel, ChannelId::from("C1"));
+        assert_eq!(posted.ts, Ts::from("1700000001.000100"));
+        let msg = posted.message.expect("inner message must be preserved");
+        assert_eq!(msg.ts, Ts::from("1700000001.000100"));
+        assert_eq!(msg.channel, Some(ChannelId::from("C1")));
+        assert_eq!(msg.text, "edited");
+        assert_eq!(msg.user.as_ref().map(|u| u.as_str()), Some("U1"));
+
+        // Explicit inner ts/channel are preserved rather than overwritten.
+        let preserved: PostedMessage = serde_json::from_value(serde_json::json!({
+            "channel": "C_TOP",
+            "ts": "1700000001.000100",
+            "message": {
+                "channel": "C_INNER",
+                "ts": "1700000002.000200",
+                "text": "kept"
+            }
+        }))
+        .expect("PostedMessage with inner ts/channel");
+        let msg = preserved.message.expect("inner message");
+        assert_eq!(msg.ts, Ts::from("1700000002.000200"));
+        assert_eq!(msg.channel, Some(ChannelId::from("C_INNER")));
+
+        // Empty inner ts/channel are also backfilled.
+        let empty_inner: PostedMessage = serde_json::from_value(serde_json::json!({
+            "channel": "C1",
+            "ts": "1700000001.000100",
+            "message": {
+                "channel": "",
+                "ts": "",
+                "text": "empty"
+            }
+        }))
+        .expect("PostedMessage with empty inner ts/channel");
+        let msg = empty_inner.message.expect("inner message");
+        assert_eq!(msg.ts, Ts::from("1700000001.000100"));
+        assert_eq!(msg.channel, Some(ChannelId::from("C1")));
+    }
+
+    #[test]
+    fn posted_message_drops_inner_message_when_both_top_and_inner_ts_are_empty() {
+        let missing_both: PostedMessage = serde_json::from_value(serde_json::json!({
+            "channel": "C1",
+            "message": {
+                "text": "no ts"
+            }
+        }))
+        .expect("PostedMessage with missing top-level and inner ts");
+        assert_eq!(missing_both.channel, ChannelId::from("C1"));
+        assert!(missing_both.ts.as_str().is_empty());
+        assert_eq!(missing_both.message, None);
+
+        let empty_obj: PostedMessage = serde_json::from_value(serde_json::json!({
+            "message": {}
+        }))
+        .expect("PostedMessage with empty inner message object");
+        assert!(empty_obj.ts.as_str().is_empty());
+        assert_eq!(empty_obj.message, None);
+
+        let null_and_empty: PostedMessage = serde_json::from_value(serde_json::json!({
+            "channel": "C1",
+            "ts": "",
+            "message": {
+                "ts": null,
+                "text": "empty ts"
+            }
+        }))
+        .expect("PostedMessage with empty top-level ts and null inner ts");
+        assert_eq!(null_and_empty.message, None);
     }
 }

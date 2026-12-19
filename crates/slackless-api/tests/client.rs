@@ -544,10 +544,10 @@ async fn download_file_sends_only_the_cookie() {
         .await;
     Mock::given(method("GET"))
         .and(path("/files-pri/T1-F2/b.png"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw("<html>sign in</html>", "text/html; charset=utf-8"),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "<html><head><title>Sign in | Slack</title></head><body><form id=\"signin_form\"></form></body></html>",
+            "text/html; charset=utf-8",
+        ))
         .mount(&server)
         .await;
 
@@ -1961,10 +1961,10 @@ async fn http_error_truncation_decode_auth_expired_and_download_edge_cases() {
             .await;
         Mock::given(method("GET"))
             .and(path("/files/signin.png"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw("<html>login</html>", "Text/HTML; charset=UTF-8"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "<html><head><title>Sign in | Slack</title></head><body><form id=\"signin_form\"></form></body></html>",
+                "Text/HTML; charset=UTF-8",
+            ))
             .mount(&server)
             .await;
 

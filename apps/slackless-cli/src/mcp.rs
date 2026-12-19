@@ -326,6 +326,9 @@ impl McpServer {
         let Some(message) = message else {
             return;
         };
+        if message.ts.as_str().is_empty() {
+            return;
+        }
         let recorded = self.open_archive_rw(workspace).and_then(|mut archive| {
             archive
                 .store_mut()

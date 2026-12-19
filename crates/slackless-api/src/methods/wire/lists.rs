@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::de::value_as_lenient_bool;
+use crate::de::{lenient_vec, value_as_lenient_bool};
 use crate::types::{ChannelId, Message, Ts, UserId};
 
 /// Access level for `slackLists.access.set` (`F-COLLAB-243..245`, `F-COLLAB-274..278`).
@@ -14,9 +14,9 @@ pub use super::{AccessLevel as ListAccessLevel, comment_channel_id as list_comme
 /// Partial-failure report returned by `slackLists.access.delete` (`api-canvases-lists.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ListAccessDeleteResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub failed_to_update_channel_ids: Vec<ChannelId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub failed_to_update_user_ids: Vec<UserId>,
 }
 
@@ -647,4 +647,20 @@ pub(in crate::methods) struct ListRecordCreateWire {
     pub(in crate::methods) record: Option<Value>,
     #[serde(default)]
     pub(in crate::methods) item: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_access_delete_result_tolerates_explicit_json_nulls() {
+        let result: ListAccessDeleteResult = serde_json::from_value(serde_json::json!({
+            "failed_to_update_channel_ids": null,
+            "failed_to_update_user_ids": null
+        }))
+        .expect("ListAccessDeleteResult with nulls");
+        assert!(result.failed_to_update_channel_ids.is_empty());
+        assert!(result.failed_to_update_user_ids.is_empty());
+    }
 }

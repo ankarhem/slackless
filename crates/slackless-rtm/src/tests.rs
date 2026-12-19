@@ -2309,3 +2309,185 @@ async fn wake_during_fresh_dial_is_ignored_while_stale_dial_and_reconnect_now_ca
     let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn hello_timeout_reconnects_even_when_server_answers_pings_with_pongs() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        // Session 1: accept, answer every ping with a matching pong, never send `hello`.
+        let (s1, _) = listener.accept().await.expect("accept s1");
+        let mut ws1 = tokio_tungstenite::accept_async(s1)
+            .await
+            .expect("ws accept s1");
+        let s1_task = tokio::spawn(async move {
+            let mut pongs_sent = 0usize;
+            while let Some(Ok(msg)) = ws1.next().await {
+                if let Ok(text) = msg.into_text()
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                    && val["type"] == "ping"
+                    && let Some(id) = val["id"].as_u64()
+                {
+                    if ws1
+                        .send(Message::text(format!(
+                            r#"{{"type":"pong","reply_to":{id}}}"#
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pongs_sent += 1;
+                }
+            }
+            pongs_sent
+        });
+
+        // Session 2: accept reconnect after hello_timeout and complete handshake with `hello`.
+        let (s2, _) = listener.accept().await.expect("accept s2");
+        let mut ws2 = tokio_tungstenite::accept_async(s2)
+            .await
+            .expect("ws accept s2");
+        ws2.send(Message::text(r#"{"type":"hello"}"#))
+            .await
+            .expect("send hello s2");
+        let _ = ws2.next().await;
+
+        s1_task.await.expect("s1 task join")
+    });
+
+    let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-hello-timeout"));
+    cfg.base_url = format!("ws://{addr}/link/");
+    cfg.ping_interval = Duration::from_millis(25);
+    cfg.hello_timeout = Duration::from_millis(200);
+    cfg.max_missed_pongs = 2;
+    cfg.backoff = Backoff {
+        initial: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    };
+    let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+    let drv = tokio::spawn(driver);
+
+    let mut pongs_seen = 0usize;
+    let mut saw_hello_timeout = false;
+    let mut connected = false;
+    for _ in 0..60 {
+        match next_event(&mut rx).await {
+            RtmEvent::Event(SlackEvent::Pong(_)) => pongs_seen += 1,
+            RtmEvent::State(ConnectionState::Reconnecting { reason, .. }) => {
+                assert!(
+                    reason.contains("hello timed out"),
+                    "expected hello timeout reason, got: {reason}"
+                );
+                saw_hello_timeout = true;
+            }
+            RtmEvent::State(ConnectionState::Connected { .. }) => {
+                connected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        pongs_seen >= 2,
+        "expected server pongs before hello timeout, saw {pongs_seen}"
+    );
+    assert!(saw_hello_timeout, "missing hello must trigger reconnect");
+    assert!(connected, "expected reconnect session to complete hello");
+
+    client.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+    let pongs_sent = server.await.expect("server join");
+    assert!(pongs_sent >= 2, "server sent {pongs_sent} pongs");
+}
+
+#[tokio::test]
+async fn wake_and_reconnect_now_cancel_stalled_sink_send_without_waiting_for_write_timeout() {
+    for mode in ["wake", "reconnect_now"] {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            // Session 1: accept, send hello, then stop reading so kernel TCP buffers fill and
+            // stall the client's `sink.send(...)`.
+            let (s1, _) = listener.accept().await.expect("accept s1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1)
+                .await
+                .expect("ws accept s1");
+            ws1.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello s1");
+
+            // Session 2 must arrive promptly once Wake / ReconnectNow cancels the stalled write.
+            let (s2, _) = listener.accept().await.expect("accept s2");
+            let mut ws2 = tokio_tungstenite::accept_async(s2)
+                .await
+                .expect("ws accept s2");
+            ws2.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello s2");
+            let _ = ws2.next().await;
+            drop(ws1);
+        });
+
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-stalled-write"));
+        cfg.base_url = format!("ws://{addr}/link/");
+        cfg.write_timeout = Duration::from_secs(10);
+        cfg.ping_interval = Duration::from_secs(60);
+        cfg.backoff = Backoff {
+            initial: Duration::from_millis(10),
+            max: Duration::from_millis(20),
+        };
+        let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+        let drv = tokio::spawn(driver);
+
+        loop {
+            if matches!(
+                next_event(&mut rx).await,
+                RtmEvent::State(ConnectionState::Connected { .. })
+            ) {
+                break;
+            }
+        }
+
+        // Push ~16 MiB of typing frames while the peer is not reading to saturate TCP buffers.
+        let big_channel = ChannelId::from("C".repeat(128 * 1024));
+        for _ in 0..128 {
+            let _ = client.user_typing(big_channel.clone(), None);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let started = Instant::now();
+        match mode {
+            "wake" => client.on_system_wake().expect("send wake"),
+            "reconnect_now" => client.reconnect_now().expect("send reconnect_now"),
+            _ => unreachable!(),
+        }
+
+        let mut reconnected = false;
+        for _ in 0..10 {
+            if matches!(
+                next_event(&mut rx).await,
+                RtmEvent::State(ConnectionState::Connected { .. })
+            ) {
+                reconnected = true;
+                break;
+            }
+        }
+        assert!(reconnected, "mode={mode}: expected reconnect to session 2");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "mode={mode}: stalled sink.send was not cancelled promptly ({:?})",
+            started.elapsed()
+        );
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+        server.await.expect("server join");
+    }
+}

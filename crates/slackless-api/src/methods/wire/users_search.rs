@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::de::{lenient_vec, or_default};
+use crate::de::{lenient_vec, null_default, or_default};
 use crate::types::{ChannelId, Conversation, File, Message, User};
 
 /// `sort` for `search.modules.*`.
@@ -92,17 +92,17 @@ pub(in crate::methods) struct ProfileSetWire {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ModulePaginationWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) total_count: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) page: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) page_count: usize,
 }
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct SearchModuleChannelWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) id: ChannelId,
     #[serde(default)]
     pub(in crate::methods) name: Option<String>,
@@ -110,7 +110,7 @@ pub(in crate::methods) struct SearchModuleChannelWire {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct SearchModuleMessageGroupWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(in crate::methods) channel: SearchModuleChannelWire,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) messages: Vec<Message>,
@@ -120,7 +120,7 @@ pub(in crate::methods) struct SearchModuleMessageGroupWire {
 pub(in crate::methods) struct SearchModulesMessagesWire {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) items: Vec<SearchModuleMessageGroupWire>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(in crate::methods) pagination: ModulePaginationWire,
 }
 
@@ -128,7 +128,7 @@ pub(in crate::methods) struct SearchModulesMessagesWire {
 pub(in crate::methods) struct SearchModulesFilesWire {
     #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) items: Vec<File>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(in crate::methods) pagination: ModulePaginationWire,
 }
 
@@ -196,4 +196,49 @@ pub(in crate::methods) struct EdgeChannelsWire {
     pub(in crate::methods) results: Vec<Conversation>,
     #[serde(default, deserialize_with = "or_default")]
     pub(in crate::methods) member_channels: Vec<ChannelId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_modules_wire_types_tolerate_explicit_json_nulls() {
+        let paging: ModulePaginationWire = serde_json::from_value(serde_json::json!({
+            "total_count": null,
+            "page": null,
+            "page_count": null
+        }))
+        .expect("ModulePaginationWire with nulls");
+        assert_eq!(
+            (paging.total_count, paging.page, paging.page_count),
+            (0, 0, 0)
+        );
+
+        let msgs: SearchModulesMessagesWire = serde_json::from_value(serde_json::json!({
+            "items": [{ "channel": null, "messages": null }, { "channel": { "id": null, "name": null }, "messages": [] }],
+            "pagination": null
+        }))
+        .expect("SearchModulesMessagesWire with null pagination");
+        assert_eq!(msgs.pagination.total_count, 0);
+        let parsed = parse_search_modules_messages(msgs);
+        assert!(parsed.hits.is_empty());
+        assert_eq!(parsed.page, 1);
+
+        let files: SearchModulesFilesWire = serde_json::from_value(serde_json::json!({
+            "items": null,
+            "pagination": null
+        }))
+        .expect("SearchModulesFilesWire with null pagination");
+        let parsed_files = parse_search_modules_files(files);
+        assert!(parsed_files.files.is_empty());
+        assert_eq!(
+            (
+                parsed_files.total,
+                parsed_files.page,
+                parsed_files.page_count
+            ),
+            (0, 1, 0)
+        );
+    }
 }

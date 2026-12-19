@@ -146,11 +146,11 @@ pub struct ActivityEntry {
 pub(in crate::methods) struct ActivityItemWire {
     #[serde(rename = "is_unread", default, deserialize_with = "lenient_bool")]
     pub(in crate::methods) unread: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) feed_ts: Ts,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) item: ActivityPayloadWire,
 }
 
@@ -168,51 +168,51 @@ pub(in crate::methods) enum ActivityPayloadWire {
         alias = "unjoined_channel_mention"
     )]
     Mention {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         message: ActivityRefWire,
     },
     /// A followed thread's activity.
     #[serde(rename = "thread_v2")]
     Thread {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         bundle_info: ActivityThreadBundleWire,
     },
     /// Someone reacted to the user's message.
     #[serde(rename = "message_reaction")]
     Reaction {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         message: ActivityRefWire,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         reaction: ActivityReactionWire,
     },
     /// A DM (`bundle_info.payload.dm_entry`).
     #[serde(rename = "dm")]
     Dm {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         bundle_info: ActivityMessageBundleWire,
     },
     /// An app/bot DM (`bundle_info.payload.message`).
     #[serde(rename = "bot_dm_bundle")]
     App {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         bundle_info: ActivityMessageBundleWire,
     },
     /// Channel activity (`bundle_info.payload.channel_entry`).
     #[serde(rename = "channel")]
     Channel {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         bundle_info: ActivityMessageBundleWire,
     },
     /// A Later / saved-item reminder (`saved_reminder`).
     #[serde(rename = "saved_reminder")]
     Reminder {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         message: ActivityRefWire,
         #[serde(default, deserialize_with = "or_default")]
         saved_item: Option<ActivitySavedRefWire>,
-        #[serde(default, alias = "channel_id")]
+        #[serde(default, deserialize_with = "null_default", alias = "channel_id")]
         channel: ChannelId,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         ts: Ts,
     },
     /// An internal or Slack Connect channel/DM invitation.
@@ -222,7 +222,7 @@ pub(in crate::methods) enum ActivityPayloadWire {
         alias = "external_dm_invite"
     )]
     Invitation {
-        #[serde(default, alias = "channel_id")]
+        #[serde(default, deserialize_with = "null_default", alias = "channel_id")]
         channel: ChannelId,
         #[serde(
             default,
@@ -232,9 +232,9 @@ pub(in crate::methods) enum ActivityPayloadWire {
             alias = "user"
         )]
         inviter: Option<UserId>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         ts: Ts,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "or_default")]
         message: ActivityRefWire,
         #[serde(default, deserialize_with = "or_default", alias = "channel_invite")]
         invite: Option<ActivityInviteRefWire>,
@@ -247,18 +247,18 @@ pub(in crate::methods) enum ActivityPayloadWire {
 /// Optional `saved_item` sub-object on a `saved_reminder` activity entry.
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ActivitySavedRefWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) item_id: ChannelId,
-    #[serde(default, alias = "channel_id")]
+    #[serde(default, deserialize_with = "null_default", alias = "channel_id")]
     pub(in crate::methods) channel: ChannelId,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) ts: Ts,
 }
 
 /// Optional `invite` / `channel_invite` sub-object on an invitation activity entry.
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ActivityInviteRefWire {
-    #[serde(default, alias = "channel_id")]
+    #[serde(default, deserialize_with = "null_default", alias = "channel_id")]
     pub(in crate::methods) channel: ChannelId,
     #[serde(
         default,
@@ -268,7 +268,7 @@ pub(in crate::methods) struct ActivityInviteRefWire {
         alias = "user"
     )]
     pub(in crate::methods) inviter: Option<UserId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) ts: Ts,
 }
 
@@ -276,9 +276,9 @@ pub(in crate::methods) struct ActivityInviteRefWire {
 /// through `messages.list`).
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ActivityRefWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) channel: ChannelId,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) ts: Ts,
     #[serde(rename = "author_user_id", default)]
     pub(in crate::methods) author: Option<UserId>,
@@ -303,11 +303,11 @@ pub(in crate::methods) struct ActivityThreadPayloadWire {
 
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ActivityThreadEntryWire {
-    #[serde(rename = "channel_id", default)]
+    #[serde(rename = "channel_id", default, deserialize_with = "null_default")]
     pub(in crate::methods) channel: ChannelId,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) thread_ts: Ts,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) latest_ts: Ts,
     #[serde(default, deserialize_with = "lenient_u32")]
     pub(in crate::methods) unread_msg_count: u32,
@@ -316,7 +316,7 @@ pub(in crate::methods) struct ActivityThreadEntryWire {
 /// `message_reaction`'s `reaction`.
 #[derive(Deserialize, Default)]
 pub(in crate::methods) struct ActivityReactionWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) name: String,
     #[serde(default)]
     pub(in crate::methods) user: Option<UserId>,
@@ -922,5 +922,112 @@ mod tests {
             invalid_rows.is_empty(),
             "invitations lacking ts or both channel+key must be dropped, got {invalid_rows:?}"
         );
+    }
+
+    #[test]
+    fn activity_wire_types_tolerate_explicit_json_nulls() {
+        let item: ActivityItemWire = serde_json::from_value(serde_json::json!({
+            "is_unread": null,
+            "feed_ts": null,
+            "key": null,
+            "item": null
+        }))
+        .expect("ActivityItemWire with explicit nulls");
+        assert!(!item.unread);
+        assert_eq!(item.feed_ts.as_str(), "");
+        assert_eq!(item.key, "");
+        assert!(matches!(item.item, ActivityPayloadWire::Unknown));
+
+        let mention: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "at_user",
+            "message": null
+        }))
+        .expect("Mention with null message");
+        assert!(matches!(mention, ActivityPayloadWire::Mention { .. }));
+
+        let thread: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "thread_v2",
+            "bundle_info": null
+        }))
+        .expect("Thread with null bundle_info");
+        assert!(matches!(thread, ActivityPayloadWire::Thread { .. }));
+
+        let reaction: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "message_reaction",
+            "message": { "channel": null, "ts": null, "author_user_id": null, "thread_ts": null },
+            "reaction": { "name": null, "user": null }
+        }))
+        .expect("Reaction with null fields");
+        assert!(matches!(
+            reaction,
+            ActivityPayloadWire::Reaction {
+                ref message,
+                ref reaction,
+            } if message.channel.as_str().is_empty()
+                && message.ts.as_str().is_empty()
+                && reaction.name.is_empty()
+        ));
+
+        let dm: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "dm",
+            "bundle_info": null
+        }))
+        .expect("Dm with null bundle_info");
+        assert!(matches!(dm, ActivityPayloadWire::Dm { .. }));
+
+        let app: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "bot_dm_bundle",
+            "bundle_info": null
+        }))
+        .expect("App with null bundle_info");
+        assert!(matches!(app, ActivityPayloadWire::App { .. }));
+
+        let channel: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "channel",
+            "bundle_info": null
+        }))
+        .expect("Channel with null bundle_info");
+        assert!(matches!(channel, ActivityPayloadWire::Channel { .. }));
+
+        let reminder: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "saved_reminder",
+            "message": null,
+            "saved_item": null,
+            "channel": null,
+            "ts": null
+        }))
+        .expect("Reminder with null fields");
+        assert!(matches!(reminder, ActivityPayloadWire::Reminder { .. }));
+
+        let invite: ActivityPayloadWire = serde_json::from_value(serde_json::json!({
+            "type": "internal_channel_invite",
+            "channel": null,
+            "inviter_user_id": null,
+            "ts": null,
+            "message": null,
+            "invite": null
+        }))
+        .expect("Invitation with null fields");
+        assert!(matches!(invite, ActivityPayloadWire::Invitation { .. }));
+
+        let entry: ActivityThreadEntryWire = serde_json::from_value(serde_json::json!({
+            "channel_id": null,
+            "thread_ts": null,
+            "latest_ts": null,
+            "unread_msg_count": null
+        }))
+        .expect("ActivityThreadEntryWire with null fields");
+        assert_eq!(entry.channel.as_str(), "");
+        assert_eq!(entry.thread_ts.as_str(), "");
+        assert_eq!(entry.latest_ts.as_str(), "");
+        assert_eq!(entry.unread_msg_count, 0);
+
+        let react: ActivityReactionWire = serde_json::from_value(serde_json::json!({
+            "name": null,
+            "user": null
+        }))
+        .expect("ActivityReactionWire with null fields");
+        assert_eq!(react.name, "");
+        assert!(react.user.is_none());
     }
 }

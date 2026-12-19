@@ -2140,3 +2140,209 @@ async fn activity_feed_sends_filter_params_only_when_non_default() {
         );
     }
 }
+
+#[tokio::test]
+async fn chat_update_and_post_message_backfill_missing_inner_ts_and_channel() {
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::CHAT_UPDATE,
+        json!({
+            "ok": true,
+            "channel": "C1",
+            "ts": "1700000001.000100",
+            "message": { "text": "edited", "user": "U1" }
+        }),
+    )
+    .await;
+    mount_post(
+        &server,
+        method::CHAT_POST_MESSAGE,
+        json!({
+            "ok": true,
+            "channel": "C2",
+            "ts": "1700000002.000200",
+            "message": { "text": "posted", "user": "U2" }
+        }),
+    )
+    .await;
+
+    let updated = api
+        .chat_update(
+            &ChannelId::from("C1"),
+            &Ts::from("1700000001.000100"),
+            &MessageContent::plain("edited"),
+        )
+        .await
+        .expect("chat_update");
+    let msg = updated
+        .message
+        .expect("chat_update must preserve inner message without ts");
+    assert_eq!(msg.ts, Ts::from("1700000001.000100"));
+    assert_eq!(msg.channel, Some(ChannelId::from("C1")));
+    assert_eq!(msg.text, "edited");
+    assert_eq!(msg.user, Some(UserId::from("U1")));
+
+    let posted = api
+        .chat_post_message_with_client_msg_id(
+            &ChannelId::from("C2"),
+            &MessageContent::plain("posted"),
+            None,
+            false,
+            Some("cmid-1"),
+        )
+        .await
+        .expect("chat_post_message_with_client_msg_id");
+    assert_eq!(posted.client_msg_id.as_deref(), Some("cmid-1"));
+    let msg = posted
+        .message
+        .expect("chat_post_message must preserve inner message without ts");
+    assert_eq!(msg.ts, Ts::from("1700000002.000200"));
+    assert_eq!(msg.channel, Some(ChannelId::from("C2")));
+    assert_eq!(msg.text, "posted");
+    assert_eq!(msg.user, Some(UserId::from("U2")));
+}
+
+#[tokio::test]
+async fn drafts_update_in_thread_includes_thread_ts_in_destination() {
+    let (server, api) = mock_api().await;
+    mount_post(
+        &server,
+        method::DRAFTS_UPDATE,
+        json!({
+            "ok": true,
+            "draft": { "id": "Dr01", "last_updated_ts": "101.0000000" }
+        }),
+    )
+    .await;
+
+    let handle = DraftHandle {
+        id: "Dr01".to_owned(),
+        last_updated_ts: Some("100.0000000".to_owned()),
+    };
+    let ch = ChannelId::from("C1");
+    let blocks = vec![Block::from(RichTextBlock::plain_text("reply draft"))];
+
+    api.drafts_update_in_thread(&handle, &ch, Some(&Ts::from("1700000001.000100")), &blocks)
+        .await
+        .expect("drafts_update_in_thread");
+    let form = last_form(&server, method::DRAFTS_UPDATE).await;
+    let destinations: Value =
+        serde_json::from_str(&form["destinations"]).expect("parse destinations JSON");
+    assert_eq!(destinations[0]["channel_id"], "C1");
+    assert_eq!(destinations[0]["thread_ts"], "1700000001.000100");
+
+    api.drafts_update(&handle, &ch, &blocks)
+        .await
+        .expect("drafts_update");
+    let form = last_form(&server, method::DRAFTS_UPDATE).await;
+    let destinations: Value =
+        serde_json::from_str(&form["destinations"]).expect("parse destinations JSON");
+    assert_eq!(destinations[0]["channel_id"], "C1");
+    assert!(destinations[0].get("thread_ts").is_none());
+}
+
+#[tokio::test]
+async fn files_list_populates_next_cursor_from_paging_when_more_pages_exist() {
+    let ch = ChannelId::from("C1");
+
+    // 1. Page 1 of 3 with no cursor -> next_cursor becomes Some("2").
+    {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::FILES_LIST,
+            json!({
+                "ok": true,
+                "files": [{ "id": "F1", "name": "a.txt" }],
+                "paging": { "count": 1, "total": 3, "page": 1, "pages": 3 }
+            }),
+        )
+        .await;
+        let page = api
+            .files_list(&FilesFilter::channel(ch.clone()), 1, 1)
+            .await
+            .expect("files_list page 1/3");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+    }
+
+    // 2. Last page (3 of 3) -> next_cursor is None.
+    {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::FILES_LIST,
+            json!({
+                "ok": true,
+                "files": [{ "id": "F3", "name": "c.txt" }],
+                "paging": { "count": 1, "total": 3, "page": 3, "pages": 3 }
+            }),
+        )
+        .await;
+        let page = api
+            .files_list(&FilesFilter::channel(ch.clone()), 1, 3)
+            .await
+            .expect("files_list page 3/3");
+        assert_eq!(page.next_cursor, None);
+    }
+
+    // 3. Explicit response_metadata.next_cursor takes precedence over paging.
+    {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::FILES_LIST,
+            json!({
+                "ok": true,
+                "files": [],
+                "paging": { "page": 1, "pages": 3 },
+                "response_metadata": { "next_cursor": "cursor-xyz" }
+            }),
+        )
+        .await;
+        let page = api
+            .files_list(&FilesFilter::channel(ch.clone()), 1, 1)
+            .await
+            .expect("files_list with cursor");
+        assert_eq!(page.next_cursor.as_deref(), Some("cursor-xyz"));
+    }
+
+    // 4. Null paging and malformed page=0 paging are tolerated and leave next_cursor None.
+    {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::FILES_LIST,
+            json!({
+                "ok": true,
+                "files": [],
+                "paging": null
+            }),
+        )
+        .await;
+        let page = api
+            .files_list(&FilesFilter::channel(ch.clone()), 1, 1)
+            .await
+            .expect("files_list with null paging");
+        assert_eq!(page.next_cursor, None);
+    }
+    {
+        let (server, api) = mock_api().await;
+        mount_post(
+            &server,
+            method::FILES_LIST,
+            json!({
+                "ok": true,
+                "files": [],
+                "paging": { "page": 0, "pages": 3 }
+            }),
+        )
+        .await;
+        let page = api
+            .files_list(&FilesFilter::channel(ch), 1, 1)
+            .await
+            .expect("files_list with page=0 paging");
+        assert_eq!(page.next_cursor, None);
+    }
+}

@@ -124,6 +124,12 @@ pub(in crate::methods) fn parse_dialog_submit_response(
     if raw["ok"].as_bool() == Some(true) {
         return Ok(DialogSubmitResponse::Accepted);
     }
+    if let Some(code) = raw["error"].as_str() {
+        let err = crate::ApiError::from_slack_error(code);
+        if err.is_auth_expired() {
+            return Err(err);
+        }
+    }
     let mut errors = Vec::new();
     if let Some(arr) = raw["errors"].as_array() {
         for item in arr {
@@ -685,5 +691,25 @@ mod tests {
         }))
         .expect_err("trigger_expired must return Err");
         assert!(!other.is_auth_expired());
+
+        let with_message = parse_dialog_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "invalid_auth",
+            "message": "Invalid authentication"
+        }))
+        .expect_err("invalid_auth carrying message must still return auth-expired Err");
+        assert!(
+            matches!(with_message, crate::ApiError::AuthExpired(ref code) if code == "invalid_auth"),
+            "expected AuthExpired(invalid_auth), got {with_message:?}"
+        );
+
+        let revoked_with_errors = parse_dialog_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "token_revoked",
+            "error_message": "Token has been revoked",
+            "errors": [{"name": "field", "error": "ignored"}]
+        }))
+        .expect_err("token_revoked must take precedence over validation errors");
+        assert!(revoked_with_errors.is_auth_expired());
     }
 }

@@ -53,9 +53,12 @@ pub(crate) fn resolve_text_from(text: &str, mut reader: impl std::io::Read) -> R
     Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
-/// Normalize an emoji shortcode for `reactions.add`/`reactions.remove` by stripping surrounding `:`.
+/// Normalize an emoji shortcode for `reactions.add`/`reactions.remove` by stripping surrounding
+/// whitespace and `:`.
 pub(crate) fn normalize_emoji_shortcode(emoji: &str) -> String {
-    emoji.trim_matches(':').to_owned()
+    emoji
+        .trim_matches(|c: char| c.is_whitespace() || c == ':')
+        .to_owned()
 }
 
 /// The secrets `text` appears to hold, as `kind (preview)` entries, when the pre-send
@@ -118,7 +121,8 @@ pub async fn run_send(
         Ok(posted) => posted,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
-    record_echo(&session.workspace, &channel, posted.message.as_ref());
+    let echo = normalized_echo_message(posted.message, &posted.ts);
+    record_echo(&session.workspace, &channel, echo.as_ref());
     output::emit(
         ctx.json,
         &serde_json::json!({"ok": true, "channel": channel.as_str(), "ts": posted.ts.as_str()}),
@@ -158,7 +162,8 @@ pub async fn run_reply(
         Ok(posted) => posted,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
-    record_echo(&session.workspace, &channel, posted.message.as_ref());
+    let echo = normalized_echo_message(posted.message, &posted.ts);
+    record_echo(&session.workspace, &channel, echo.as_ref());
     output::emit(
         ctx.json,
         &serde_json::json!({
@@ -185,12 +190,15 @@ pub async fn run_react(
     ts: &str,
     emoji: &str,
 ) -> Result<ExitCode> {
+    let name = normalize_emoji_shortcode(emoji);
+    if name.is_empty() {
+        return Ok(fail(ctx, "invalid_args", "emoji shortcode cannot be empty"));
+    }
     let session = match api_for(ctx, flag) {
         Ok(s) => s,
         Err(exit) => return Ok(exit),
     };
     let (channel, label) = resolve_channel(&session.workspace, channel_arg);
-    let name = normalize_emoji_shortcode(emoji);
     let ts = Ts::from(ts.to_owned());
     match session.api.reactions_add(&channel, &ts, &name).await {
         Ok(()) => {
@@ -222,12 +230,15 @@ pub async fn run_unreact(
     ts: &str,
     emoji: &str,
 ) -> Result<ExitCode> {
+    let name = normalize_emoji_shortcode(emoji);
+    if name.is_empty() {
+        return Ok(fail(ctx, "invalid_args", "emoji shortcode cannot be empty"));
+    }
     let session = match api_for(ctx, flag) {
         Ok(s) => s,
         Err(exit) => return Ok(exit),
     };
     let (channel, label) = resolve_channel(&session.workspace, channel_arg);
-    let name = normalize_emoji_shortcode(emoji);
     let ts = Ts::from(ts.to_owned());
     match session.api.reactions_remove(&channel, &ts, &name).await {
         Ok(()) => {
@@ -279,7 +290,13 @@ pub async fn run_edit(
         Ok(msg) => msg,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
-    record_echo(&session.workspace, &channel, updated.message.as_ref());
+    let fallback_ts = if updated.ts.as_str().is_empty() {
+        &ts
+    } else {
+        &updated.ts
+    };
+    let echo = normalized_echo_message(updated.message, fallback_ts);
+    record_echo(&session.workspace, &channel, echo.as_ref());
     output::emit(
         ctx.json,
         &serde_json::json!({
@@ -867,18 +884,46 @@ pub async fn run_unschedule(
     }
 }
 
+/// Backfills `message.ts` from `fallback_ts` when a Slack write response (such as `chat.update`)
+/// carries `ts` at the top level and omits it inside the nested `message` object.
+fn normalized_echo_message(message: Option<Message>, fallback_ts: &Ts) -> Option<Message> {
+    let mut message = message?;
+    if message.ts.as_str().is_empty() && !fallback_ts.as_str().is_empty() {
+        message.ts = fallback_ts.clone();
+    }
+    Some(message)
+}
+
 /// Local-first: record the just-sent message so `read` shows it offline too.
 fn record_echo(workspace: &TeamId, channel: &ChannelId, message: Option<&Message>) {
     let Some(message) = message else {
         return;
     };
+    if message.ts.as_str().is_empty() {
+        return;
+    }
     if let Err(err) = store_echo(workspace, channel, message) {
         eprintln!("slackless: sent, but could not record the echo locally ({err:#})");
     }
 }
 
 fn store_echo(workspace: &TeamId, channel: &ChannelId, message: &Message) -> Result<()> {
+    if message.ts.as_str().is_empty() {
+        return Ok(());
+    }
     let mut archive = Archive::open_or_create_rw(workspace)?;
+    store_echo_in(&mut archive, workspace, channel, message)
+}
+
+fn store_echo_in(
+    archive: &mut Archive,
+    workspace: &TeamId,
+    channel: &ChannelId,
+    message: &Message,
+) -> Result<()> {
+    if message.ts.as_str().is_empty() {
+        return Ok(());
+    }
     archive
         .store_mut()
         .upsert_message(workspace, channel, message)
@@ -1005,7 +1050,16 @@ mod tests {
         assert_eq!(normalize_emoji_shortcode("tada"), "tada");
         assert_eq!(normalize_emoji_shortcode("::fire::"), "fire");
         assert_eq!(normalize_emoji_shortcode(":+1:"), "+1");
+        assert_eq!(normalize_emoji_shortcode(" :tada: "), "tada");
         assert_eq!(normalize_emoji_shortcode("::"), "");
+        assert_eq!(normalize_emoji_shortcode("   "), "");
+        assert_eq!(normalize_emoji_shortcode(" : : "), "");
+        assert_eq!(normalize_emoji_shortcode(": : :"), "");
+        assert_eq!(normalize_emoji_shortcode(": :tada: :"), "tada");
+        assert_eq!(
+            normalize_emoji_shortcode(" :thumbsup::skin-tone-3: "),
+            "thumbsup::skin-tone-3"
+        );
     }
 
     #[test]
@@ -1049,5 +1103,155 @@ mod tests {
             content.text,
             "Klart! *order* satt till `completed`.\n\n_Skrivet av Jakobs AI-assistent 🤖_"
         );
+    }
+
+    #[tokio::test]
+    async fn react_and_unreact_reject_empty_normalized_emoji_before_http() {
+        let server = wiremock::MockServer::start().await;
+        let session = slackless_core::auth::Session::new(
+            server.uri(),
+            "T0REACTEMPTY",
+            "xoxc-test",
+            "xoxd-test",
+            "U0TEST",
+        );
+        let ctx = Ctx::with_sessions(true, None, vec![session]);
+
+        for bad in ["", "::", "  ", " : : ", ":::"] {
+            assert_eq!(
+                run_react(&ctx, None, "C1", "1700000001.000100", bad)
+                    .await
+                    .expect("run_react"),
+                ExitCode::FAILURE,
+                "run_react must reject empty normalized emoji {bad:?}"
+            );
+            assert_eq!(
+                run_unreact(&ctx, None, "C1", "1700000001.000100", bad)
+                    .await
+                    .expect("run_unreact"),
+                ExitCode::FAILURE,
+                "run_unreact must reject empty normalized emoji {bad:?}"
+            );
+        }
+
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty(),
+            "empty emoji shortcodes must fail locally without making HTTP calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_edit_with_missing_inner_message_ts_updates_existing_row_and_record_echo_ignores_empty_ts()
+     {
+        use wiremock::matchers::{body_string_contains, method as http_method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ws = TeamId::from("T0EDITECHOTEST");
+        let ch = ChannelId::from("C1");
+        let orig_ts = Ts::from("1700000001.000100");
+
+        // Use an isolated in-memory archive so parallel tests never see a stray sqlite file in
+        // the shared process test data directory.
+        let mut archive = Archive::from_store(
+            slackless_core::store::Store::open_in_memory().expect("in-memory store"),
+        );
+        archive
+            .store_mut()
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: orig_ts.clone(),
+                    text: "original text".to_owned(),
+                    ..Message::default()
+                },
+            )
+            .expect("seed original message");
+
+        // Direct defense-in-depth check: empty message.ts is ignored without touching disk or store.
+        let empty_ts_msg = Message {
+            ts: Ts::from(""),
+            text: "should never be stored".to_owned(),
+            ..Message::default()
+        };
+        record_echo(&ws, &ch, Some(&empty_ts_msg));
+        assert!(
+            !crate::archive::store_path(&ws)
+                .expect("archive path")
+                .exists(),
+            "record_echo with empty ts must return before creating an archive on disk"
+        );
+        store_echo_in(&mut archive, &ws, &ch, &empty_ts_msg).expect("empty ts no-op");
+        assert!(
+            archive
+                .store()
+                .message(&ws, &ch, &Ts::from(""))
+                .expect("lookup empty ts")
+                .is_none(),
+            "store_echo_in must never insert a ts == \"\" row"
+        );
+        assert_eq!(archive.message_count(&ws).expect("count"), 1);
+
+        // Mock `chat.update` omitting inner `message.ts` (top-level `ts` present).
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/chat.update"))
+            .and(body_string_contains("channel=C1"))
+            .and(body_string_contains("ts=1700000001.000100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channel": "C1",
+                "ts": "1700000001.000100",
+                "text": "edited body",
+                "message": {
+                    "text": "edited body",
+                    "user": "U1",
+                    "edited": { "user": "U1", "ts": "1700000005.000100" }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = slackless_core::api::SlackApi::new(
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let updated = api
+            .chat_update(&ch, &orig_ts, &mrkdwn_content("edited body"))
+            .await
+            .expect("chat_update");
+        let fallback_ts = if updated.ts.as_str().is_empty() {
+            &orig_ts
+        } else {
+            &updated.ts
+        };
+        let echo = normalized_echo_message(updated.message, fallback_ts).expect("echo message");
+        store_echo_in(&mut archive, &ws, &ch, &echo).expect("store edited echo");
+
+        assert_eq!(
+            archive.message_count(&ws).expect("count after edit"),
+            1,
+            "edit must update the existing row without creating a second ts == \"\" row"
+        );
+        assert!(
+            archive
+                .store()
+                .message(&ws, &ch, &Ts::from(""))
+                .expect("lookup empty ts after edit")
+                .is_none()
+        );
+        let updated_row = archive
+            .store()
+            .message(&ws, &ch, &orig_ts)
+            .expect("lookup edited row")
+            .expect("edited row exists");
+        assert_eq!(updated_row.message.text, "edited body");
     }
 }

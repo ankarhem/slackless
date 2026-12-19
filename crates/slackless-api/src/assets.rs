@@ -188,10 +188,34 @@ pub(crate) async fn stream_to_path(
     response: reqwest::Response,
     dest: &Path,
     max_bytes: u64,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, DownloadError> {
+    stream_to_path_checked(response, dest, max_bytes, 0, |_| Ok(()), on_progress).await
+}
+
+/// As [`stream_to_path`], but when `sniff_limit > 0` buffers leading chunks up to at least
+/// `sniff_limit` bytes (or EOF) and validates them with `check_prefix` before creating any file on
+/// disk.
+pub(crate) async fn stream_to_path_checked(
+    response: reqwest::Response,
+    dest: &Path,
+    max_bytes: u64,
+    sniff_limit: usize,
+    check_prefix: impl FnOnce(&[u8]) -> Result<()>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, DownloadError> {
     static PART_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut body = CappedBody::new(response, max_bytes)?;
+    let mut prefix = Vec::new();
+    if sniff_limit > 0 {
+        while prefix.len() < sniff_limit {
+            let Some(chunk) = body.chunk().await? else {
+                break;
+            };
+            prefix.extend_from_slice(&chunk);
+        }
+        check_prefix(&prefix)?;
+    }
     let mut path = dest.as_os_str().to_owned();
     path.push(format!(
         ".{}-{}.part",
@@ -208,6 +232,15 @@ pub(crate) async fn stream_to_path(
     part.kept = false;
     on_progress(0, body.announced);
     let mut reported = 0;
+    if !prefix.is_empty() {
+        file.write_all(&prefix)
+            .await
+            .map_err(DownloadError::Write)?;
+        if body.received - reported >= PROGRESS_STEP {
+            reported = body.received;
+            on_progress(reported, body.announced);
+        }
+    }
     while let Some(chunk) = body.chunk().await? {
         file.write_all(&chunk).await.map_err(DownloadError::Write)?;
         if body.received - reported >= PROGRESS_STEP {

@@ -1034,3 +1034,371 @@ fn local_browse_maintenance_and_search_export_work_on_temp_archive() {
     assert_eq!(all_val["count"], 1);
     assert_eq!(all_val["all_workspaces"], true);
 }
+
+#[tokio::test]
+async fn saved_list_hydrates_messages_files_and_falls_back_to_local_archive() {
+    let server = MockServer::start().await;
+    let ws = TeamId::from("T0SAVEDHYDRATE");
+
+    // Seed an isolated temp archive (never the shared process test data dir) with a message that
+    // `messages.list` will omit so fallback is verified without polluting sibling tests.
+    let tmp = TempDir::new("saved-hydrate");
+    let db_path = tmp.path().join("T0SAVEDHYDRATE.sqlite");
+    {
+        let mut archive = Archive::open_rw_or_create_path(&db_path).expect("open scratch archive");
+        archive
+            .store_mut()
+            .upsert_message(
+                &ws,
+                &ChannelId::from("C2"),
+                &Message {
+                    ts: Ts::from("1700000002.000100"),
+                    text: "Local archive fallback".to_owned(),
+                    ..Message::default()
+                },
+            )
+            .expect("seed local fallback message");
+    }
+
+    Mock::given(http_method("POST"))
+        .and(path("/api/saved.list"))
+        .and(body_string_contains("filter=saved"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "saved_items": [
+                { "item_id": "C1", "item_type": "message", "ts": "1700000001.000100" },
+                { "item_id": "C2", "item_type": "message", "ts": "1700000002.000100" },
+                { "item_id": "F_PLAN", "item_type": "file", "ts": "" },
+                { "item_id": "C3", "item_type": "message", "ts": "1700000003.000100" }
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/messages.list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages_data": {
+                "C1": {
+                    "messages": [
+                        { "ts": "1700000001.000100", "text": "Ship release v2" }
+                    ]
+                }
+            }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/api/files.info"))
+        .and(body_string_contains("file=F_PLAN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "file": { "id": "F_PLAN", "title": "Q4 Launch Plan", "name": "q4.pdf" }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let session = Session::new(
+        server.uri(),
+        ws.as_str(),
+        "xoxc-test",
+        "xoxd-test",
+        "U0TEST",
+    );
+    let ctx = Ctx::with_sessions(true, None, vec![session]);
+
+    // 1. End-to-end `run_saved_list` succeeds and invokes saved.list + messages.list + files.info.
+    assert_eq!(
+        run_saved_list(&ctx, None, "saved", 20)
+            .await
+            .expect("run_saved_list"),
+        ExitCode::SUCCESS
+    );
+
+    // 2. Verify exact hydrated JSON and human output previews across all 4 cases.
+    let api = slackless_core::api::SlackApi::new(
+        &format!("{}/api/", server.uri()),
+        "xoxc-test",
+        "xoxd-test",
+    )
+    .expect("api");
+    let mut items = api.saved_list("saved", 20).await.expect("saved_list");
+    let archive = Archive::open_path(&db_path)
+        .expect("open archive")
+        .expect("archive exists");
+    hydrate_saved_items(&api, Some(&archive), &ws, &mut items).await;
+    let (json, human) = format_saved_list("saved", &items);
+
+    assert_eq!(json["count"], 4);
+    assert_eq!(json["items"][0]["text"], "Ship release v2");
+    assert_eq!(json["items"][1]["text"], "Local archive fallback");
+    assert_eq!(json["items"][2]["text"], "Q4 Launch Plan");
+    assert_eq!(json["items"][3]["text"], serde_json::Value::Null);
+    assert!(human.contains("C1\t1700000001.000100\tInProgress\tShip release v2\n"));
+    assert!(human.contains("C2\t1700000002.000100\tInProgress\tLocal archive fallback\n"));
+    assert!(human.contains("F_PLAN\t\tInProgress\tQ4 Launch Plan\n"));
+    assert!(human.contains("C3\t1700000003.000100\tInProgress\t(no preview)\n"));
+
+    // 3. When `messages.list` fails (unmounted server), hydration still falls back gracefully to
+    //    local archive without failing.
+    let failing_server = MockServer::start().await;
+    let failing_api = slackless_core::api::SlackApi::new(
+        &format!("{}/api/", failing_server.uri()),
+        "xoxc-test",
+        "xoxd-test",
+    )
+    .expect("failing api");
+    let mut fallback_items = vec![slackless_core::api::SavedItem {
+        channel: ChannelId::from("C2"),
+        ts: Ts::from("1700000002.000100"),
+        state: slackless_core::api::SavedItemState::InProgress,
+        date_due: None,
+        date_created: None,
+        message: None,
+        file: None,
+    }];
+    hydrate_saved_items(&failing_api, Some(&archive), &ws, &mut fallback_items).await;
+    let (fallback_json, _) = format_saved_list("saved", &fallback_items);
+    assert_eq!(fallback_json["items"][0]["text"], "Local archive fallback");
+}
+
+fn sha1_rfc6455(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, h) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&h.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode_rfc6455(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn ws_accept_key(client_key: &str) -> String {
+    let mut input = Vec::with_capacity(client_key.len() + 36);
+    input.extend_from_slice(client_key.trim().as_bytes());
+    input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64_encode_rfc6455(&sha1_rfc6455(&input))
+}
+
+fn ws_text_frame(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(bytes.len() + 4);
+    frame.push(0x81);
+    if bytes.len() < 126 {
+        frame.push(bytes.len() as u8);
+    } else {
+        frame.push(126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+#[tokio::test]
+async fn run_watch_clean_count_exit_sends_close_and_unexpected_stream_drop_fails() {
+    use std::io::{Read as _, Write as _};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    // Verify RFC 6455 section 4.2.2 test vector for our mock WS handshake helper.
+    assert_eq!(
+        ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    // 1. Clean `--count 1` exit against mock WS server: returns SUCCESS and sends WS Close frame.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ws mock");
+    let addr = listener.local_addr().expect("ws mock addr");
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    let server_thread = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        sock.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set_read_timeout");
+        let mut req = Vec::new();
+        let mut buf = [0u8; 512];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).expect("read ws upgrade");
+            assert!(n > 0, "unexpected EOF reading upgrade headers");
+            req.extend_from_slice(&buf[..n]);
+        }
+        let req_str = String::from_utf8_lossy(&req);
+        let key = req_str
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| val.trim().to_owned())
+            })
+            .expect("Sec-WebSocket-Key header");
+        let accept = ws_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).expect("write 101");
+        sock.write_all(&ws_text_frame(r#"{"type":"hello"}"#))
+            .expect("write hello");
+        sock.write_all(&ws_text_frame(
+            r#"{"type":"message","channel":"C1","ts":"1700000001.000100","user":"U1","text":"watch live"}"#,
+        ))
+        .expect("write message");
+        sock.flush().expect("flush");
+
+        let mut head = [0u8; 2];
+        let got_close = sock.read_exact(&mut head).is_ok() && (head[0] & 0x0f) == 0x08;
+        let _ = close_tx.send(got_close);
+    });
+
+    let ws_url = format!("ws://{addr}/link/");
+    let session = Session::new(
+        "https://acme.slack.com/",
+        "T0WATCHMOCK",
+        "xoxc-test",
+        "xoxd-test",
+        "U0TEST",
+    );
+    let ctx = Ctx::with_sessions(true, None, vec![session]);
+
+    let exit = run_watch_on(&ctx, None, Some("C1"), NonZeroUsize::new(1), Some(&ws_url))
+        .await
+        .expect("run_watch_on");
+    assert_eq!(exit, ExitCode::SUCCESS);
+    let saw_close_frame = tokio::time::timeout(Duration::from_secs(3), close_rx)
+        .await
+        .expect("timed out waiting for close frame")
+        .expect("close_rx");
+    assert!(
+        saw_close_frame,
+        "clean --count exit must close RTM gracefully and transmit a WebSocket Close frame"
+    );
+    server_thread.join().expect("server thread join");
+
+    // 2. Unexpected stream drop (`rx.recv()` returns `None` without `Disconnected` or reaching
+    //    `--count`) must return ExitCode::FAILURE.
+    let (rtm, _unused_rx, _unspawned_driver) = slackless_core::rtm::RtmClient::new(
+        slackless_core::rtm::RtmConfig::new(slackless_core::rtm::ConnectParams::new("xoxc-test")),
+    )
+    .expect("rtm client");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let driver_task = tokio::spawn(async move {
+        drop(tx);
+    });
+    let drop_exit = drive_watch(
+        &ctx,
+        &TeamId::from("T0WATCHMOCK"),
+        None,
+        None,
+        NonZeroUsize::new(1),
+        WatchStream {
+            rtm,
+            rx,
+            driver_task,
+        },
+    )
+    .await;
+    assert_eq!(
+        drop_exit,
+        ExitCode::FAILURE,
+        "unexpected realtime stream drop must fail with non-zero exit code"
+    );
+
+    // 3. Fatal 401 rejection from server emits ConnectionState::Disconnected -> ExitCode::FAILURE.
+    let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 401 mock");
+    let auth_addr = auth_listener.local_addr().expect("401 addr");
+    let auth_thread = std::thread::spawn(move || {
+        let (mut sock, _) = auth_listener.accept().expect("accept 401");
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf);
+        let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+    });
+    let auth_ws_url = format!("ws://{auth_addr}/link/");
+    let auth_exit = run_watch_on(&ctx, None, None, NonZeroUsize::new(1), Some(&auth_ws_url))
+        .await
+        .expect("run_watch_on 401");
+    assert_eq!(auth_exit, ExitCode::FAILURE);
+    auth_thread.join().expect("auth thread join");
+}

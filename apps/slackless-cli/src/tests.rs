@@ -3668,28 +3668,27 @@ async fn backfill_targets_canvas_share_post_and_file_pins_cover_live_edge_cases(
     .expect("api");
     let ws = TeamId::from("T0NG");
 
-    // 1. backfill_targets on a fresh empty archive paginates conversations.list, persists them,
-    //    excludes archived/non-member channels, and includes member channels + DMs.
+    // 1. backfill_targets on a fresh empty archive paginates users.conversations, persists them,
+    //    excludes archived channels, and includes member channels (even if `is_member` is omitted) + DMs.
     Mock::given(method("POST"))
-        .and(path("/api/conversations.list"))
+        .and(path("/api/users.conversations"))
         .and(body_string_contains("cursor=p2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true,
             "channels": [
                 { "id": "D1", "is_im": true, "user": "U2" },
-                { "id": "C_ARCH", "name": "old", "is_channel": true, "is_member": true, "is_archived": true }
+                { "id": "C_ARCH", "name": "old", "is_channel": true, "is_archived": true }
             ],
             "response_metadata": { "next_cursor": "" }
         })))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/api/conversations.list"))
+        .and(path("/api/users.conversations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true,
             "channels": [
-                { "id": "C_MEM", "name": "general", "is_channel": true, "is_member": true },
-                { "id": "C_NOTMEM", "name": "other", "is_channel": true, "is_member": false }
+                { "id": "C_MEM", "name": "general", "is_channel": true }
             ],
             "response_metadata": { "next_cursor": "p2" }
         })))

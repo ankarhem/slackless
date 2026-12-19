@@ -54,6 +54,7 @@ impl SlackApi {
             .call::<PostedMessage>(method::CHAT_POST_MESSAGE, params)
             .await?
             .data;
+        posted.backfill_message();
         posted.client_msg_id = Some(client_msg_id);
         Ok(posted)
     }
@@ -382,7 +383,9 @@ impl SlackApi {
             ("_x_mode", MODE_ONLINE.to_owned()),
         ];
         content.push(&mut params)?;
-        Ok(self.call(method::CHAT_UPDATE, params).await?.data)
+        let mut posted: PostedMessage = self.call(method::CHAT_UPDATE, params).await?.data;
+        posted.backfill_message();
+        Ok(posted)
     }
 
     /// `chat.delete`.

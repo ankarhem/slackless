@@ -163,6 +163,7 @@ pub enum MrkdwnSpan {
     Date {
         timestamp: i64,
         format: String,
+        link: Option<String>,
         fallback: String,
     },
 }
@@ -348,15 +349,20 @@ fn parse_span_reference(
             style: active,
         });
     } else if let Some(rest) = target.strip_prefix("!date^") {
-        let mut parts = rest.split('^');
+        let mut parts = rest.splitn(3, '^');
         let timestamp = parts.next()?.parse::<i64>().ok()?;
-        let format = parts.next().unwrap_or_default().to_owned();
+        let format = unescape_mrkdwn(parts.next().unwrap_or_default()).into_owned();
+        let link = parts
+            .next()
+            .filter(|l| !l.is_empty())
+            .map(|l| unescape_mrkdwn(l).into_owned());
         let fallback = label
             .map(|l| unescape_mrkdwn(l).into_owned())
             .unwrap_or_else(|| format.clone());
         out.push(MrkdwnSpan::Date {
             timestamp,
             format,
+            link,
             fallback,
         });
     } else if let Some(name) = target.strip_prefix('!') {
@@ -1040,5 +1046,62 @@ impl Reader<'_> {
         self.inline(line, inner_start..close, active.with(style));
         self.doc.append(m);
         Some(close + 1 - range.start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_date_preserves_optional_link_and_unescapes_segments() {
+        let spans = parse_mrkdwn_spans(
+            "Meet <!date^1700000000^{date_short_pretty} at {time}^https://example.com/ev?a=1&amp;b=2|Nov 14 &amp; later>",
+        );
+        assert_eq!(
+            spans,
+            vec![
+                MrkdwnSpan::Text {
+                    text: "Meet ".to_owned(),
+                    style: Style::NONE,
+                },
+                MrkdwnSpan::Date {
+                    timestamp: 1_700_000_000,
+                    format: "{date_short_pretty} at {time}".to_owned(),
+                    link: Some("https://example.com/ev?a=1&b=2".to_owned()),
+                    fallback: "Nov 14 & later".to_owned(),
+                },
+            ]
+        );
+
+        // Missing or empty link segment yields `link: None`.
+        let without_link = parse_mrkdwn_spans("<!date^1700000000^{date_short}|Nov 14>");
+        assert_eq!(
+            without_link,
+            vec![MrkdwnSpan::Date {
+                timestamp: 1_700_000_000,
+                format: "{date_short}".to_owned(),
+                link: None,
+                fallback: "Nov 14".to_owned(),
+            }]
+        );
+        let empty_link = parse_mrkdwn_spans("<!date^1700000000^{date_short}^|Nov 14>");
+        assert_eq!(empty_link, without_link);
+
+        // Non-numeric timestamp stays literal text.
+        let invalid = parse_mrkdwn_spans("<!date^not_a_ts^{date_short}|Nov 14>");
+        assert_eq!(
+            invalid,
+            vec![MrkdwnSpan::Text {
+                text: "<!date^not_a_ts^{date_short}|Nov 14>".to_owned(),
+                style: Style::NONE,
+            }]
+        );
+
+        // Plain-text extraction uses fallback even when a link segment is present.
+        assert_eq!(
+            mrkdwn_to_plain("Due <!date^1700000000^{date}^https://example.com|Nov 14>"),
+            "Due Nov 14"
+        );
     }
 }

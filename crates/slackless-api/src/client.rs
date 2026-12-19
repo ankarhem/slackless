@@ -9,14 +9,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue, RETRY_AFTER};
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, HeaderValue, RETRY_AFTER};
 use reqwest::{Request, Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 
-use crate::assets::stream_to_path;
-use crate::types::ApiResponse;
-use crate::types::endpoints;
+use crate::assets::{stream_to_path, stream_to_path_checked};
+use crate::types::{ApiResponse, ResponseError, endpoints};
 use crate::{ApiError, DownloadError, Result};
 /// Maximum entries retained in the in-memory diagnostic net-log ring buffer (`F-SHELL-158`).
 const MAX_NET_LOG_ENTRIES: usize = 500;
@@ -232,8 +231,10 @@ impl SlackApi {
     /// Honors [`set_proxy_url`] / `SLACKLESS_PROXY` (plus standard `HTTPS_PROXY` / `HTTP_PROXY`
     /// environment variables, `F-SHELL-192`).
     pub fn new(base_url: &str, token: impl Into<String>, d_cookie: &str) -> Result<Self> {
-        let http = build_http_client(proxy_url().as_deref(), DEFAULT_REQUEST_TIMEOUT)?;
-        Self::with_http_client(http, base_url, token, d_cookie)
+        let proxy = proxy_url();
+        let http = build_http_client(proxy.as_deref(), DEFAULT_REQUEST_TIMEOUT)?;
+        let files = build_file_client(proxy.as_deref())?;
+        Self::with_http_clients(http, files, base_url, token, d_cookie)
     }
 
     /// As [`SlackApi::new`] for workspace domain `acme` (Grid: `acme.enterprise`); tests only.
@@ -242,9 +243,21 @@ impl SlackApi {
         Self::new(&endpoints::workspace_api_base(domain), token, d_cookie)
     }
 
-    /// As [`SlackApi::new`] with a caller-configured `reqwest::Client`.
+    /// As [`SlackApi::new`] with a caller-configured `reqwest::Client`, used for both API calls
+    /// and Slack-hosted file downloads without consulting the process-wide proxy override.
     pub fn with_http_client(
         http: reqwest::Client,
+        base_url: &str,
+        token: impl Into<String>,
+        d_cookie: &str,
+    ) -> Result<Self> {
+        let files = http.clone();
+        Self::with_http_clients(http, files, base_url, token, d_cookie)
+    }
+
+    fn with_http_clients(
+        http: reqwest::Client,
+        files: reqwest::Client,
         base_url: &str,
         token: impl Into<String>,
         d_cookie: &str,
@@ -261,7 +274,7 @@ impl SlackApi {
         cookie.set_sensitive(true);
         Ok(Self {
             http,
-            files: build_file_client(proxy_url().as_deref())?,
+            files,
             base,
             edge_base: Url::parse(endpoints::EDGE_API_BASE).expect("EDGE_API_BASE is a valid URL"),
             token: token.into(),
@@ -348,6 +361,15 @@ impl SlackApi {
         let status = resp.status();
         let body = resp.bytes().await?;
         match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(value)
+                if !status.is_success()
+                    && value
+                        .get("ok")
+                        .and_then(serde_json::Value::as_bool)
+                        .is_none() =>
+            {
+                Err(status_error(status, &body))
+            }
             Ok(value) => Ok(value),
             Err(_) if !status.is_success() => Err(status_error(status, &body)),
             Err(e) => Err(ApiError::Decode(e)),
@@ -402,8 +424,11 @@ impl SlackApi {
     /// to `https` Slack hosts (or this client's own API host); anything else is refused.
     pub async fn download_file(&self, url_private: &str) -> Result<Bytes> {
         const MAX_IN_MEMORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
-        let resp = self.file_response(url_private).await?;
+        let (resp, inspect_signin_html) = self.file_response(url_private).await?;
         let bytes = crate::assets::read_capped(resp, MAX_IN_MEMORY_FILE_BYTES).await?;
+        if inspect_signin_html && is_slack_signin_html_bytes(&bytes) {
+            return Err(ApiError::FileAuthRejected);
+        }
         Ok(Bytes::from(bytes))
     }
 
@@ -415,8 +440,26 @@ impl SlackApi {
         url_private: &str,
         dest: &Path,
     ) -> Result<u64, DownloadError> {
-        let resp = self.file_response(url_private).await?;
-        stream_to_path(resp, dest, MAX_FILE_BYTES, |_, _| {}).await
+        let (resp, inspect_signin_html) = self.file_response(url_private).await?;
+        if inspect_signin_html {
+            stream_to_path_checked(
+                resp,
+                dest,
+                MAX_FILE_BYTES,
+                SIGNIN_SNIFF_BYTES,
+                |prefix| {
+                    if is_slack_signin_html_bytes(prefix) {
+                        Err(ApiError::FileAuthRejected)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| {},
+            )
+            .await
+        } else {
+            stream_to_path(resp, dest, MAX_FILE_BYTES, |_, _| {}).await
+        }
     }
 
     /// Returns the `d=...` `Cookie` header value if and only if `url` is a trusted Slack file
@@ -429,28 +472,24 @@ impl SlackApi {
         self.cookie.to_str().ok().map(str::to_owned)
     }
 
-    /// The 2xx answer for a Slack-hosted file, before its body is read.
-    async fn file_response(&self, url_private: &str) -> Result<Response> {
+    /// The 2xx answer for a Slack-hosted file, before its body is read, plus whether the caller
+    /// must inspect the leading bytes for a Slack sign-in HTML interstitial (true for inline
+    /// `text/html` without `Content-Disposition: attachment`).
+    async fn file_response(&self, url_private: &str) -> Result<(Response, bool)> {
         let resp = self.fetch_trusted_file(url_private).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.bytes().await?;
             return Err(status_error(status, &body));
         }
-        // A 200 text/html is Slack's sign-in page: the cookie was not accepted.
-        let is_html = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| {
-                ct.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("text/html")
-            });
-        if is_html {
+        if is_signin_url_path(resp.url().path()) {
             return Err(ApiError::FileAuthRejected);
         }
-        Ok(resp)
+        let inspect_signin_html = is_html_content_type(&resp) && !is_attachment_disposition(&resp);
+        if inspect_signin_html && !self.is_trusted_file_url(resp.url()) {
+            return Err(ApiError::FileAuthRejected);
+        }
+        Ok((resp, inspect_signin_html))
     }
 
     /// Downloads a Slack-hosted HTML document (such as a Canvas `url_private` export), sending
@@ -460,14 +499,15 @@ impl SlackApi {
         const MAX_HTML_FILE_BYTES: u64 = 32 * 1024 * 1024;
         let resp = self.fetch_trusted_file(url_private).await?;
         let status = resp.status();
-        let final_path = resp.url().path().to_ascii_lowercase();
+        let final_url = resp.url().clone();
+        let is_attachment = is_attachment_disposition(&resp);
         let body = crate::assets::read_capped(resp, MAX_HTML_FILE_BYTES).await?;
         if !status.is_success() {
             return Err(status_error(status, &body));
         }
         let text = String::from_utf8_lossy(&body).into_owned();
-        if final_path.starts_with("/signin")
-            || final_path.contains("/workspace-signin")
+        if is_signin_url_path(final_url.path())
+            || (!is_attachment && !self.is_trusted_file_url(&final_url))
             || is_slack_signin_html(&text)
         {
             return Err(ApiError::FileAuthRejected);
@@ -610,12 +650,17 @@ impl SlackApi {
     }
 }
 
-/// Decodes a Slack JSON response body, falling back to [`ApiError::Status`] on non-2xx HTML/text.
+/// Decodes a Slack JSON response body, falling back to [`ApiError::Status`] on non-2xx non-Slack
+/// bodies (HTML, text, or proxy/gateway JSON lacking Slack's envelope).
 async fn decode_api_response<T: DeserializeOwned>(resp: Response) -> Result<ApiResponse<T>> {
     let status = resp.status();
     let body = resp.bytes().await?;
     match serde_json::from_slice::<serde_json::Value>(&body) {
-        Ok(value) => Ok(ApiResponse::<T>::from_value(value)?),
+        Ok(value) => match ApiResponse::<T>::from_value(value) {
+            Ok(decoded) => Ok(decoded),
+            Err(ResponseError::Json(_)) if !status.is_success() => Err(status_error(status, &body)),
+            Err(err) => Err(err.into()),
+        },
         Err(_) if !status.is_success() => Err(status_error(status, &body)),
         Err(e) => Err(ApiError::Decode(e)),
     }
@@ -642,10 +687,47 @@ fn status_error(status: StatusCode, body: &[u8]) -> ApiError {
     }
 }
 
+/// Maximum leading bytes inspected to distinguish Slack's sign-in interstitial from a legitimate
+/// HTML file download.
+const SIGNIN_SNIFF_BYTES: usize = 8192;
+
+fn is_signin_url_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("/signin") || lower.contains("/workspace-signin") || lower.contains("/sso/")
+}
+
+fn is_html_content_type(resp: &Response) -> bool {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/html")
+        })
+}
+
+fn is_attachment_disposition(resp: &Response) -> bool {
+    resp.headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|cd| {
+            cd.split(';')
+                .next()
+                .is_some_and(|disp| disp.trim().eq_ignore_ascii_case("attachment"))
+        })
+}
+
+fn is_slack_signin_html_bytes(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(SIGNIN_SNIFF_BYTES)];
+    let sample = String::from_utf8_lossy(prefix);
+    is_slack_signin_html(&sample)
+}
+
 /// Heuristic for Slack's HTML sign-in interstitial returned when a file-host `d` cookie is
 /// rejected on an HTML document download (such as a Canvas `url_private` export).
 fn is_slack_signin_html(html: &str) -> bool {
-    let sample = &html[..html.floor_char_boundary(html.len().min(8192))];
+    let sample = &html[..html.floor_char_boundary(html.len().min(SIGNIN_SNIFF_BYTES))];
     let lower = sample.to_ascii_lowercase();
     lower.contains("id=\"signin_form\"")
         || lower.contains("data-qa=\"signin")
@@ -898,5 +980,505 @@ mod tests {
             assert!(is_slack_signin_html(page), "{page}");
         }
         assert!(!is_slack_signin_html("<h1>How to sign in to the VPN</h1>"));
+    }
+
+    #[tokio::test]
+    async fn with_http_client_uses_supplied_client_for_file_downloads() {
+        install_default_crypto_provider();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-custom-file-client",
+            HeaderValue::from_static("from-caller"),
+        );
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .build()
+            .expect("custom reqwest client");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F1/notes.txt"))
+            .and(wiremock::matchers::header(
+                "x-custom-file-client",
+                "from-caller",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("hello from custom client", "text/plain"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("with_http_client");
+        let bytes = api
+            .download_file(&format!("{}/files-pri/T1-F1/notes.txt", server.uri()))
+            .await
+            .expect("download_file must use supplied reqwest::Client");
+        assert_eq!(&bytes[..], b"hello from custom client");
+    }
+
+    #[tokio::test]
+    async fn decode_api_response_maps_non_2xx_non_slack_json_to_status_error() {
+        install_default_crypto_provider();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/auth.test"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(503)
+                    .set_body_json(serde_json::json!({"message": "Service Unavailable"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let err = api.auth_test().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::Status {
+                    status: 503,
+                    ref body,
+                } if body.contains("Service Unavailable")
+            ),
+            "expected ApiError::Status(503), got {err:?}"
+        );
+
+        // HTTP 200 carrying JSON missing `"ok"` decodes as ApiError::Decode (not Status(200)).
+        let server_200 = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/auth.test"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"message": "no ok field"})),
+            )
+            .mount(&server_200)
+            .await;
+        let api_200 = SlackApi::with_http_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            &format!("{}/api/", server_200.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let err_200 = api_200.auth_test().await.unwrap_err();
+        assert!(
+            matches!(err_200, ApiError::Decode(_)),
+            "200 missing ok must return Decode, got {err_200:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_file_allows_legitimate_html_and_rejects_signin_pages_and_redirects() {
+        install_default_crypto_provider();
+        let server = wiremock::MockServer::start().await;
+
+        // (a) 200 text/html with Content-Disposition: attachment succeeds (even if body mentions sign-in).
+        let attachment_html =
+            "<html><head><title>Sign in | Archived Export</title></head><body>ok</body></html>";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F1/export.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header(
+                        "content-disposition",
+                        "attachment; filename=\"export.html\"",
+                    )
+                    .set_body_raw(attachment_html, "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        // (b) 200 text/html inline non-signin report succeeds (larger than 8 KiB to test multi-chunk streaming).
+        let report_html = format!(
+            "<!DOCTYPE html><html><body><h1>Quarterly Report</h1><p>{}</p></body></html>",
+            "metrics ".repeat(2000)
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F2/report.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(report_html.clone(), "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        // (c) 200 text/html Slack sign-in interstitial returns FileAuthRejected.
+        let signin_html = "<!DOCTYPE html><html><head><title>Sign in | Slack</title></head><body><form id=\"signin_form\"></form></body></html>";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F3/secret.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(signin_html, "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        // (d) 302 redirect to /signin returns FileAuthRejected even if the landing body has no markers.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F4/redirect.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", "/signin?redir=%2Ffiles-pri"),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/signin"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("<html><body>Welcome</body></html>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+
+        // In-memory download_file checks.
+        let got_attachment = api
+            .download_file(&format!("{}/files-pri/T1-F1/export.html", server.uri()))
+            .await
+            .expect("attachment html should succeed");
+        assert_eq!(&got_attachment[..], attachment_html.as_bytes());
+
+        let got_report = api
+            .download_file(&format!("{}/files-pri/T1-F2/report.html", server.uri()))
+            .await
+            .expect("non-signin inline html should succeed");
+        assert_eq!(&got_report[..], report_html.as_bytes());
+
+        let err = api
+            .download_file(&format!("{}/files-pri/T1-F3/secret.html", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+
+        let err = api
+            .download_file(&format!("{}/files-pri/T1-F4/redirect.html", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+
+        // Streamed download_file_to_path checks.
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-api-html-download-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let n_attachment = api
+            .download_file_to_path(
+                &format!("{}/files-pri/T1-F1/export.html", server.uri()),
+                &dir.join("export.html"),
+            )
+            .await
+            .expect("streamed attachment html should succeed");
+        assert_eq!(n_attachment, attachment_html.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.join("export.html")).expect("read export"),
+            attachment_html.as_bytes()
+        );
+
+        let n_report = api
+            .download_file_to_path(
+                &format!("{}/files-pri/T1-F2/report.html", server.uri()),
+                &dir.join("report.html"),
+            )
+            .await
+            .expect("streamed non-signin html should succeed");
+        assert_eq!(n_report, report_html.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.join("report.html")).expect("read report"),
+            report_html.as_bytes()
+        );
+
+        let err = api
+            .download_file_to_path(
+                &format!("{}/files-pri/T1-F3/secret.html", server.uri()),
+                &dir.join("secret.html"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::Api(ApiError::FileAuthRejected)),
+            "{err:?}"
+        );
+        assert!(
+            !dir.join("secret.html").exists(),
+            "rejected signin html must not be written to disk"
+        );
+
+        let err = api
+            .download_file_to_path(
+                &format!("{}/files-pri/T1-F4/redirect.html", server.uri()),
+                &dir.join("redirect.html"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::Api(ApiError::FileAuthRejected)),
+            "{err:?}"
+        );
+        assert!(!dir.join("redirect.html").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_off_origin_sso_idp_html_and_sso_path_redirects() {
+        install_default_crypto_provider();
+        let slack_server = wiremock::MockServer::start().await;
+        let idp_server = wiremock::MockServer::start().await;
+
+        // Off-origin SSO IdP HTML landing page (no Slack signin markers, no Content-Disposition: attachment).
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/app/slack"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                "<html><head><title>Acme Corp</title></head><body>Okta</body></html>",
+                "text/html",
+            ))
+            .mount(&idp_server)
+            .await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F5/sso-idp.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/app/slack", idp_server.uri())),
+            )
+            .mount(&slack_server)
+            .await;
+
+        // Same-origin redirect to `/sso/saml` returning custom corporate HTML.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F6/sso-saml.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302).insert_header("location", "/sso/saml"),
+            )
+            .mount(&slack_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/sso/saml"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                "<html><head><title>Acme Corp</title></head><body>SAML</body></html>",
+                "text/html",
+            ))
+            .mount(&slack_server)
+            .await;
+
+        // Off-origin attachment download (e.g. CDN/S3 presigned URL with attachment disposition) still succeeds.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/cdn/export.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header(
+                        "content-disposition",
+                        "attachment; filename=\"export.html\"",
+                    )
+                    .set_body_raw("<html><body>CDN export</body></html>", "text/html"),
+            )
+            .mount(&idp_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F7/cdn.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/cdn/export.html", idp_server.uri())),
+            )
+            .mount(&slack_server)
+            .await;
+
+        // Off-origin binary download without Content-Disposition: attachment must still succeed
+        // (non-HTML Content-Type is never treated as an HTML sign-in interstitial).
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/cdn/photo.png"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(b"\x89PNG\r\n\x1a\n".to_vec(), "image/png"),
+            )
+            .mount(&idp_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F8/photo.png"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/cdn/photo.png", idp_server.uri())),
+            )
+            .mount(&slack_server)
+            .await;
+
+        // Trusted-origin inline HTML succeeds through download_html_file.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/files-pri/T1-F9/canvas.html"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("<html><body>Canvas doc</body></html>", "text/html"),
+            )
+            .mount(&slack_server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", slack_server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+
+        let err = api
+            .download_file(&format!(
+                "{}/files-pri/T1-F5/sso-idp.html",
+                slack_server.uri()
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+
+        let err = api
+            .download_html_file(&format!(
+                "{}/files-pri/T1-F5/sso-idp.html",
+                slack_server.uri()
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+
+        let err = api
+            .download_file(&format!(
+                "{}/files-pri/T1-F6/sso-saml.html",
+                slack_server.uri()
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::FileAuthRejected), "{err:?}");
+
+        let cdn_bytes = api
+            .download_file(&format!("{}/files-pri/T1-F7/cdn.html", slack_server.uri()))
+            .await
+            .expect("off-origin attachment download should succeed");
+        assert_eq!(&cdn_bytes[..], b"<html><body>CDN export</body></html>");
+
+        let cdn_html = api
+            .download_html_file(&format!("{}/files-pri/T1-F7/cdn.html", slack_server.uri()))
+            .await
+            .expect("off-origin attachment download_html_file should succeed");
+        assert_eq!(cdn_html, "<html><body>CDN export</body></html>");
+
+        let trusted_html = api
+            .download_html_file(&format!(
+                "{}/files-pri/T1-F9/canvas.html",
+                slack_server.uri()
+            ))
+            .await
+            .expect("trusted-origin inline HTML should succeed");
+        assert_eq!(trusted_html, "<html><body>Canvas doc</body></html>");
+
+        let png_bytes = api
+            .download_file(&format!("{}/files-pri/T1-F8/photo.png", slack_server.uri()))
+            .await
+            .expect("off-origin binary PNG without attachment header must succeed");
+        assert_eq!(&png_bytes[..], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[tokio::test]
+    async fn call_raw_json_maps_non_2xx_non_slack_json_to_status_error() {
+        install_default_crypto_provider();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/dialog.submit"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(503)
+                    .set_body_json(serde_json::json!({"message": "Service Unavailable"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let err = api
+            .dialog_submit("D1", &serde_json::json!({"field": "value"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::Status {
+                    status: 503,
+                    ref body,
+                } if body.contains("Service Unavailable")
+            ),
+            "expected ApiError::Status(503), got {err:?}"
+        );
+
+        // HTTP 503 carrying Slack's `"ok": false` envelope is still decoded as Slack error.
+        let server_slack_err = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/dialog.submit"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(503)
+                    .set_body_json(serde_json::json!({"ok": false, "error": "invalid_auth"})),
+            )
+            .mount(&server_slack_err)
+            .await;
+        let api_slack_err = SlackApi::with_http_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            &format!("{}/api/", server_slack_err.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let err = api_slack_err
+            .dialog_submit("D1", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.is_auth_expired(), "expected auth expired, got {err:?}");
     }
 }

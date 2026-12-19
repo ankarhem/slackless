@@ -69,7 +69,9 @@ pub(crate) use huddle::{
 #[cfg(test)]
 pub(crate) use list::{effective_list_format, select_list_primary_column};
 #[cfg(test)]
-pub(crate) use saved::{format_mark_thread_output, format_saved_list, mark_thread_cursor};
+pub(crate) use saved::{
+    format_mark_thread_output, format_saved_list, hydrate_saved_items, mark_thread_cursor,
+};
 #[cfg(test)]
 pub(crate) use session::{classify_api_error, display_channel, resolve_channel_with};
 #[cfg(test)]
@@ -77,4 +79,6 @@ pub(crate) use status::{
     compute_status_expiration, format_status_set, format_status_show, normalize_status_emoji,
 };
 #[cfg(test)]
-pub(crate) use watch::{format_watch_event, mirror_event, watch_reached_limit};
+pub(crate) use watch::{
+    WatchStream, drive_watch, format_watch_event, mirror_event, run_watch_on, watch_reached_limit,
+};

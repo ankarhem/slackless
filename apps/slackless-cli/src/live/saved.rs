@@ -1,10 +1,11 @@
 //! `mark-thread` and `saved` (Later) live commands.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use slackless_core::api::{SavedItem, SavedMark};
-use slackless_core::types::{ChannelId, TeamId, Ts};
+use slackless_core::api::{SavedItem, SavedItemState, SavedMark, SlackApi};
+use slackless_core::types::{ChannelId, Message, TeamId, Ts};
 
 use crate::Ctx;
 use crate::archive::Archive;
@@ -184,26 +185,137 @@ pub async fn run_mark_thread(
     }
 }
 
+/// Cap on per-invocation `files.info` lookups when hydrating saved file items (`F...` with empty `ts`).
+const MAX_SAVED_FILE_HYDRATIONS: usize = 24;
+
+fn saved_item_preview(it: &SavedItem) -> Option<&str> {
+    if let Some(msg) = it.message.as_ref() {
+        if !msg.text.is_empty() {
+            return Some(msg.text.as_str());
+        }
+        if let Some(file) = msg.files.first()
+            && let Some(label) = file
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| file.name.as_deref().filter(|s| !s.is_empty()))
+        {
+            return Some(label);
+        }
+        return Some(msg.text.as_str());
+    }
+    it.file.as_ref().and_then(|f| {
+        f.title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| f.name.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| (!f.id.as_str().is_empty()).then_some(f.id.as_str()))
+    })
+}
+
+/// Best-effort hydration for `saved.list` rows:
+/// - Saved messages (non-empty `ts`) are fetched in batch via `messages.list`, falling back to
+///   the local SQLite archive if a message is absent or `messages.list` fails.
+/// - Saved files (empty `ts`, `F...` file ID) are hydrated via `files.info` (capped at
+///   [`MAX_SAVED_FILE_HYDRATIONS`], prioritizing active `InProgress` entries), falling back
+///   gracefully on per-item failures.
+pub(crate) async fn hydrate_saved_items(
+    api: &SlackApi,
+    archive: Option<&Archive>,
+    workspace: &TeamId,
+    items: &mut [SavedItem],
+) {
+    let mut grouped: HashMap<ChannelId, Vec<Ts>> = HashMap::new();
+    for item in items.iter() {
+        if item.message.is_none()
+            && !item.ts.as_str().is_empty()
+            && !item.channel.as_str().is_empty()
+        {
+            let stamps = grouped.entry(item.channel.clone()).or_default();
+            if !stamps.contains(&item.ts) {
+                stamps.push(item.ts.clone());
+            }
+        }
+    }
+    if !grouped.is_empty() {
+        let by_channel: Vec<(ChannelId, Vec<Ts>)> = grouped.into_iter().collect();
+        if let Ok(bodies) = api.messages_list(&by_channel).await {
+            let mut lookup: HashMap<(ChannelId, Ts), Message> = HashMap::new();
+            for (channel, messages) in bodies {
+                for msg in messages {
+                    lookup.insert((channel.clone(), msg.ts.clone()), msg);
+                }
+            }
+            for item in items.iter_mut() {
+                if item.message.is_none()
+                    && !item.ts.as_str().is_empty()
+                    && let Some(msg) = lookup.get(&(item.channel.clone(), item.ts.clone()))
+                {
+                    item.message = Some(msg.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(archive) = archive {
+        for item in items.iter_mut() {
+            if item.message.is_none()
+                && !item.ts.as_str().is_empty()
+                && !item.channel.as_str().is_empty()
+                && let Ok(Some(stored)) =
+                    archive.store().message(workspace, &item.channel, &item.ts)
+            {
+                item.message = Some(stored.message);
+            }
+        }
+    }
+
+    let mut file_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            (item.file.is_none()
+                && item.ts.as_str().is_empty()
+                && item.channel.as_str().starts_with('F'))
+            .then_some(idx)
+        })
+        .collect();
+    file_indices.sort_by_key(|&idx| u8::from(items[idx].state != SavedItemState::InProgress));
+    file_indices.truncate(MAX_SAVED_FILE_HYDRATIONS);
+    for idx in file_indices {
+        let file_id = items[idx].channel.as_str().to_owned();
+        match api.files_info(&file_id).await {
+            Ok(file) => items[idx].file = Some(file),
+            Err(err)
+                if err.is_auth_expired()
+                    || matches!(err, slackless_core::api::ApiError::RateLimited { .. }) =>
+            {
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 pub(crate) fn format_saved_list(filter: &str, items: &[SavedItem]) -> (serde_json::Value, String) {
     let json_items: Vec<serde_json::Value> = items
         .iter()
         .map(|it| {
+            let preview = saved_item_preview(it);
             serde_json::json!({
                 "channel": it.channel.as_str(),
                 "ts": it.ts.as_str(),
                 "state": it.state,
                 "date_due": it.date_due,
-                "text": it.message.as_ref().map(|m| m.text.as_str()),
+                "text": preview,
             })
         })
         .collect();
     let mut human = String::new();
     for it in items {
-        let preview = it
-            .message
-            .as_ref()
-            .map(|m| m.text.as_str())
-            .unwrap_or("(no preview)");
+        let preview = saved_item_preview(it)
+            .map(|s| s.replace('\n', " "))
+            .unwrap_or_else(|| "(no preview)".to_owned());
         human.push_str(&format!(
             "{}\t{}\t{:?}\t{}\n",
             it.channel, it.ts, it.state, preview
@@ -224,10 +336,18 @@ pub async fn run_saved_list(
         Ok(s) => s,
         Err(exit) => return Ok(exit),
     };
-    let items = match session.api.saved_list(filter, limit).await {
+    let mut items = match session.api.saved_list(filter, limit).await {
         Ok(items) => items,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
+    let archive = Archive::open(&session.workspace).ok().flatten();
+    hydrate_saved_items(
+        &session.api,
+        archive.as_ref(),
+        &session.workspace,
+        &mut items,
+    )
+    .await;
     let (json, human) = format_saved_list(filter, &items);
     output::emit(ctx.json, &json, &human);
     Ok(ExitCode::SUCCESS)
@@ -323,7 +443,6 @@ pub async fn run_saved_delete(
 #[cfg(test)]
 mod tests {
     use slackless_core::store::Store;
-    use slackless_core::types::Message;
 
     use super::*;
 
@@ -429,5 +548,96 @@ mod tests {
             ),
             Ts::from("1700000250.000100")
         );
+    }
+
+    #[tokio::test]
+    async fn hydrate_saved_items_short_circuits_files_info_on_auth_expired_and_rate_limit() {
+        use wiremock::matchers::{body_string_contains, method as http_method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ws = TeamId::from("T1");
+        let make_file_items = || {
+            vec![
+                SavedItem {
+                    channel: ChannelId::from("F_ONE"),
+                    ts: Ts::from(""),
+                    state: SavedItemState::InProgress,
+                    date_due: None,
+                    date_created: None,
+                    message: None,
+                    file: None,
+                },
+                SavedItem {
+                    channel: ChannelId::from("F_TWO"),
+                    ts: Ts::from(""),
+                    state: SavedItemState::InProgress,
+                    date_due: None,
+                    date_created: None,
+                    message: None,
+                    file: None,
+                },
+            ]
+        };
+
+        // 1. AuthExpired on first file stops immediately without requesting F_TWO.
+        let auth_server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.info"))
+            .and(body_string_contains("file=F_ONE"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": false, "error": "invalid_auth" })),
+            )
+            .expect(1)
+            .mount(&auth_server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.info"))
+            .and(body_string_contains("file=F_TWO"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "file": { "id": "F_TWO" } })),
+            )
+            .expect(0)
+            .mount(&auth_server)
+            .await;
+        let auth_api = SlackApi::new(
+            &format!("{}/api/", auth_server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let mut items = make_file_items();
+        hydrate_saved_items(&auth_api, None, &ws, &mut items).await;
+        assert!(items.iter().all(|it| it.file.is_none()));
+
+        // 2. RateLimited on first file stops immediately without requesting F_TWO.
+        let rl_server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.info"))
+            .and(body_string_contains("file=F_ONE"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .expect(4)
+            .mount(&rl_server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/files.info"))
+            .and(body_string_contains("file=F_TWO"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "file": { "id": "F_TWO" } })),
+            )
+            .expect(0)
+            .mount(&rl_server)
+            .await;
+        let rl_api = SlackApi::new(
+            &format!("{}/api/", rl_server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let mut rl_items = make_file_items();
+        hydrate_saved_items(&rl_api, None, &ws, &mut rl_items).await;
+        assert!(rl_items.iter().all(|it| it.file.is_none()));
     }
 }

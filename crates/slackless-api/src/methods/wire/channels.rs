@@ -114,14 +114,15 @@ pub(in crate::methods) struct MemberIdsWire {
 /// `admin.roles.entity.listAssignments`: who holds which role on one entity.
 #[derive(Deserialize)]
 pub(in crate::methods) struct RoleAssignmentsWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) role_assignments: Vec<RoleAssignmentWire>,
 }
 
 #[derive(Deserialize)]
 pub(in crate::methods) struct RoleAssignmentWire {
+    #[serde(default, deserialize_with = "null_default")]
     pub(in crate::methods) role_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub(in crate::methods) users: Vec<UserId>,
 }
 
@@ -388,4 +389,34 @@ pub(in crate::methods) fn parse_connect_invites(raw: &serde_json::Value) -> Vec<
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_assignments_wire_tolerates_explicit_json_nulls() {
+        let outer_null: RoleAssignmentsWire = serde_json::from_value(serde_json::json!({
+            "role_assignments": null
+        }))
+        .expect("RoleAssignmentsWire with null role_assignments");
+        assert!(outer_null.role_assignments.is_empty());
+
+        let inner_null: RoleAssignmentsWire = serde_json::from_value(serde_json::json!({
+            "role_assignments": [
+                { "role_id": null, "users": null },
+                { "role_id": "Rl0A", "users": ["U1", null] }
+            ]
+        }))
+        .expect("RoleAssignmentsWire with null inner fields");
+        assert_eq!(inner_null.role_assignments.len(), 2);
+        assert_eq!(inner_null.role_assignments[0].role_id, "");
+        assert!(inner_null.role_assignments[0].users.is_empty());
+        assert_eq!(inner_null.role_assignments[1].role_id, "Rl0A");
+        assert_eq!(
+            inner_null.role_assignments[1].users,
+            vec![UserId::from("U1")]
+        );
+    }
 }

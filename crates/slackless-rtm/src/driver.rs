@@ -365,14 +365,20 @@ impl Driver {
         let (mut sink, mut stream) = socket.split();
         let period = self.config.ping_interval.max(Duration::from_millis(1));
         let max_missed_pongs = self.config.max_missed_pongs.max(1);
+        let hello_timeout = self.config.hello_timeout.max(Duration::from_millis(1));
+        let max_pending_sends = self.config.command_buffer.max(1);
         let mut ping = tokio::time::interval_at(Instant::now() + period, period);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let hello_deadline = tokio::time::sleep(hello_timeout);
+        tokio::pin!(hello_deadline);
         let mut unanswered: u32 = 0;
         let mut hello_at: Option<Instant> = None;
         let mut last_rx: Option<Instant> = None;
         let mut wake_probing = false;
         let mut wake_probe_id: Option<u64> = None;
+        let mut pending_sends: VecDeque<Outgoing> = VecDeque::new();
 
+        let healthy_after = self.config.healthy_after;
         let is_healthy = |hello_at: Option<Instant>, last_rx: Option<Instant>, unanswered: u32| {
             hello_at.is_some_and(|h| {
                 // Exclude dead-air missed-pong waits so blackholed sockets cannot reset backoff.
@@ -381,7 +387,7 @@ impl Driver {
                 } else {
                     Instant::now()
                 };
-                active_end.saturating_duration_since(h) >= self.config.healthy_after
+                active_end.saturating_duration_since(h) >= healthy_after
             })
         };
 
@@ -394,6 +400,12 @@ impl Driver {
 
         loop {
             let outgoing = tokio::select! {
+                () = std::future::ready(()), if !pending_sends.is_empty() => {
+                    let Some(frame) = pending_sends.pop_front() else {
+                        continue;
+                    };
+                    frame
+                }
                 // A frame is read only once the last one's events reached the receiver, so a
                 // receiver that falls behind pauses the socket, not this loop: pings, sends and
                 // close keep flowing. Pongs left unread count as missed, so a receiver stalled for
@@ -521,6 +533,16 @@ impl Driver {
                     let _ = tokio::time::timeout(close_timeout, sink.send(Message::Close(None))).await;
                     return (End::Stop("event receiver dropped".into()), false);
                 }
+                () = &mut hello_deadline, if hello_at.is_none() => {
+                    tracing::warn!(
+                        timeout_ms = hello_timeout.as_millis() as u64,
+                        "rtm hello timed out; reconnecting"
+                    );
+                    return (
+                        End::Lost("hello timed out".into()),
+                        lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
+                    );
+                }
                 _ = ping.tick() => {
                     if unanswered >= max_missed_pongs {
                         let reason = if wake_probing {
@@ -550,6 +572,13 @@ impl Driver {
                     Some(Command::Send(frame)) => {
                         remember(&mut self.presence_sub, &frame);
                         if hello_at.is_none() {
+                            continue;
+                        }
+                        if !pending_sends.is_empty() {
+                            if pending_sends.len() >= max_pending_sends {
+                                pending_sends.pop_front();
+                            }
+                            pending_sends.push_back(frame);
                             continue;
                         }
                         frame
@@ -588,16 +617,58 @@ impl Driver {
             self.next_id += 1;
             let write_timeout =
                 effective_write_timeout(self.config.write_timeout, period, wake_probing);
-            let send_res = tokio::select! {
-                res = tokio::time::timeout(
-                    write_timeout,
-                    sink.send(Message::text(outgoing.encode(id))),
-                ) => res,
-                () = wait_for_close(&mut self.close) => {
-                    return (End::Stop("closed by client".into()), false);
-                }
-                () = self.events.closed() => {
-                    return (End::Stop("event receiver dropped".into()), false);
+            let write_fut =
+                tokio::time::timeout(write_timeout, sink.send(Message::text(outgoing.encode(id))));
+            tokio::pin!(write_fut);
+            let send_res = loop {
+                tokio::select! {
+                    res = &mut write_fut => break res,
+                    () = &mut hello_deadline, if hello_at.is_none() => {
+                        tracing::warn!(
+                            timeout_ms = hello_timeout.as_millis() as u64,
+                            "rtm hello timed out during write; reconnecting"
+                        );
+                        return (
+                            End::Lost("hello timed out".into()),
+                            lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
+                        );
+                    }
+                    () = wait_for_close(&mut self.close) => {
+                        return (End::Stop("closed by client".into()), false);
+                    }
+                    () = self.events.closed() => {
+                        return (End::Stop("event receiver dropped".into()), false);
+                    }
+                    cmd = self.commands.recv() => match cmd {
+                        None => return (End::Stop("closed by client".into()), false),
+                        Some(Command::Send(frame)) => {
+                            remember(&mut self.presence_sub, &frame);
+                            if hello_at.is_some() {
+                                if pending_sends.len() >= max_pending_sends {
+                                    pending_sends.pop_front();
+                                }
+                                pending_sends.push_back(frame);
+                            }
+                        }
+                        Some(Command::ReconnectNow) => {
+                            tracing::info!("rtm in-flight write cancelled for immediate reconnect");
+                            self.reconnect_url = None;
+                            return (End::RetryNow, true);
+                        }
+                        Some(Command::Wake) => {
+                            if wake_probing || !accept_wake(last_wake) {
+                                tracing::debug!(
+                                    "ignoring duplicate wake during in-flight write"
+                                );
+                                continue;
+                            }
+                            tracing::info!(
+                                "rtm in-flight write cancelled after wake; reconnecting immediately"
+                            );
+                            self.reconnect_url = None;
+                            return (End::RetryNow, true);
+                        }
+                    },
                 }
             };
             match send_res {
